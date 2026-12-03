@@ -36,7 +36,7 @@ try {
     if (Test-Path $mainCpp) {
         $cpp = Get-Content $mainCpp -Raw
         $cpp = $cpp -replace 'L"lanlink_app"', 'L"LanLink"'
-        $cpp = $cpp -replace 'Win32Window::Size size\(1280, 720\)', 'Win32Window::Size size(920, 620)'
+        $cpp = $cpp -replace 'Win32Window::Size size\(1280, 720\)', 'Win32Window::Size size(960, 680)'
         Set-Content $mainCpp $cpp
     }
 

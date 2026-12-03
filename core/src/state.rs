@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::adapters::civ6::Civ6AddonManager;
+use crate::adapters::presets::builtin_game_presets;
 use crate::config::{
     default_verified_public_relays, encode_invite, generate_random_room_credentials,
     normalize_easytier_uri, ConfigStore, PersistedConfig, DYNAMIC_PUBLIC_NODE_ENDPOINT,
@@ -25,7 +26,7 @@ use crate::models::{
     PortForwardRule, RelayNode, RelayNodeInput, RoomProfile, RoomProfileInput, RoomRole,
     SessionStatus, StartSessionRequest, StoredRoomProfile, UserSettings, WsEvent,
 };
-use crate::network::{ping_relay_uri, run_diagnostics};
+use crate::network::{is_elevated_admin, ping_relay_uri, run_diagnostics};
 
 const MAX_RECENT_LOGS: usize = 200;
 
@@ -59,6 +60,14 @@ impl AppState {
         let store = ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?;
         let persisted = store.load().unwrap_or_default();
         let (ws_tx, _) = broadcast::channel(128);
+        let init_bins = discover_easytier_binaries(easytier_dir.as_deref());
+        let init_diag = DiagnosticReport {
+            is_elevated_admin: is_elevated_admin(),
+            easytier_found: init_bins.core_path.is_some(),
+            easytier_path: init_bins.core_path.map(|p| p.display().to_string()),
+            easytier_cli_found: init_bins.cli_path.is_some(),
+            ..DiagnosticReport::default()
+        };
 
         Ok(Arc::new(Self {
             store,
@@ -69,7 +78,7 @@ impl AppState {
             last_session_req: RwLock::new(None),
             peers: RwLock::new(Vec::new()),
             peer_vips_shared: Arc::new(RwLock::new(Vec::new())),
-            diagnostics: RwLock::new(DiagnosticReport::default()),
+            diagnostics: RwLock::new(init_diag),
             runner: Mutex::new(None),
             poller_task: Mutex::new(None),
             broadcast_relay: Mutex::new(None),
@@ -391,6 +400,13 @@ impl AppState {
             return Err("房间密码不能为空（EasyTier 将使用密码进行端到端加密）".into());
         }
 
+        // Preserve active add-ons across session restarts / mode switches / hot-reloads
+        let was_civ6_enabled = self.civ6.lock().await.is_enabled();
+        let was_broadcast_ports: Option<Vec<u16>> = {
+            let guard = self.broadcast_relay.lock().await;
+            guard.as_ref().map(|r| r.ports.clone())
+        };
+
         // Stop any previous session first
         self.stop_session().await;
 
@@ -423,7 +439,7 @@ impl AppState {
             HOST_DEFAULT_VIP.to_string()
         };
 
-        let civ6_enabled = self.civ6.lock().await.is_enabled();
+        let civ6_enabled = was_civ6_enabled;
         let civ6_tunnel_port =
             if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client && civ6_enabled {
                 let p = pick_free_local_tcp_port();
@@ -578,6 +594,11 @@ impl AppState {
                 self.append_log("warn", "civ6", format!("文明6增强自动启动失败: {e}"))
                     .await;
             }
+        }
+
+        if let Some(ports) = was_broadcast_ports {
+            let relay = LanBroadcastRelay::start(ports, self.peer_vips_shared.clone());
+            *self.broadcast_relay.lock().await = Some(relay);
         }
 
         // Spawn background RPC peer poller (every 1.5s)
@@ -949,7 +970,161 @@ impl AppState {
         Ok(self.ping_all_relays().await)
     }
 
+    /// Switch the active room's network mode (`tun` <-> `no_tun`).
+    /// If a session is currently running, automatically restarts EasyTier so the mode takes effect immediately.
+    pub async fn switch_network_mode(self: &Arc<Self>, mode: NetworkMode) -> Result<bool, String> {
+        {
+            let mut cfg = self.persisted.write().await;
+            cfg.settings.preferred_mode = mode;
+            if let Some(active_id) = cfg.active_room_id.clone() {
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                    room.mode = mode;
+                    room.updated_at = Utc::now();
+                }
+            } else if let Some(first) = cfg.rooms.first_mut() {
+                first.mode = mode;
+                first.updated_at = Utc::now();
+            }
+            self.store.save(&cfg).map_err(|e| e.to_string())?;
+        }
+
+        let is_running = {
+            let s = self.session.read().await;
+            matches!(s.status, SessionStatus::Connected | SessionStatus::Starting)
+        };
+
+        let mode_label = match mode {
+            NetworkMode::Tun => "虚拟局域网 (TUN)",
+            NetworkMode::NoTun => "免权限端口隧道 (No-TUN)",
+        };
+
+        if is_running {
+            self.append_log(
+                "info",
+                "session",
+                format!("已切换为 {mode_label}，正在自动重启联机引擎使其生效..."),
+            )
+            .await;
+            self.start_active_room(None).await?;
+            Ok(true)
+        } else {
+            self.append_log("info", "session", format!("已切换联机模式为 {mode_label}"))
+                .await;
+            self.broadcast_snapshot().await;
+            Ok(false)
+        }
+    }
+
     // ==================== Games & Add-ons ====================
+
+    /// Atomically enable or disable a built-in game preset:
+    /// - Adds/removes all linked port forwards for No-TUN mode in one step
+    /// - Optionally enables LAN broadcast relay when the game uses LAN discovery
+    /// - Performs a single seamless hot-reload if currently connected in No-TUN mode.
+    pub async fn toggle_game_preset(
+        self: &Arc<Self>,
+        preset_id: &str,
+        enable: bool,
+    ) -> Result<bool, String> {
+        let presets = builtin_game_presets();
+        let preset = presets
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| format!("未找到游戏预设: {preset_id}"))?;
+
+        let changed = {
+            let mut cfg = self.persisted.write().await;
+            if enable {
+                let mut added = false;
+                for port in &preset.ports {
+                    let exists = cfg
+                        .port_forwards
+                        .iter()
+                        .any(|r| r.remote_port == port.port && r.protocol == port.protocol);
+                    if !exists {
+                        cfg.port_forwards.push(PortForwardRule {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: format!("{} ({})", preset.name_zh, port.label),
+                            protocol: port.protocol,
+                            local_port: port.port,
+                            remote_port: port.port,
+                            enabled: true,
+                            preset_id: Some(preset.id.clone()),
+                        });
+                        added = true;
+                    }
+                }
+                if added {
+                    self.store.save(&cfg).map_err(|e| e.to_string())?;
+                }
+                added
+            } else {
+                let before = cfg.port_forwards.len();
+                cfg.port_forwards.retain(|r| {
+                    if r.preset_id.as_deref() == Some(preset_id) {
+                        return false;
+                    }
+                    // Also clean up legacy rules matching the exact preset ports
+                    !preset.ports.iter().any(|p| {
+                        r.remote_port == p.port
+                            && r.protocol == p.protocol
+                            && r.name.starts_with(&preset.name_zh)
+                    })
+                });
+                let removed = cfg.port_forwards.len() != before;
+                if removed {
+                    self.store.save(&cfg).map_err(|e| e.to_string())?;
+                }
+                removed
+            }
+        };
+
+        if enable {
+            if let Some(bport) = preset.broadcast_port {
+                let already_has = {
+                    let guard = self.broadcast_relay.lock().await;
+                    guard.as_ref().is_some_and(|r| r.ports.contains(&bport))
+                };
+                if !already_has {
+                    let mut ports = {
+                        let guard = self.broadcast_relay.lock().await;
+                        guard
+                            .as_ref()
+                            .map(|r| r.ports.clone())
+                            .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec())
+                    };
+                    if !ports.contains(&bport) {
+                        ports.push(bport);
+                    }
+                    self.toggle_broadcast_relay(true, Some(ports)).await;
+                }
+            }
+            self.append_log(
+                "ok",
+                "games",
+                format!("已启用游戏预设「{}」并联动端口转发", preset.name_zh),
+            )
+            .await;
+        } else {
+            self.append_log(
+                "info",
+                "games",
+                format!("已关闭游戏预设「{}」并清理联动端口", preset.name_zh),
+            )
+            .await;
+        }
+
+        self.broadcast_snapshot().await;
+        if changed {
+            self.hot_reload_if_notun(&format!(
+                "{}游戏预设「{}」",
+                if enable { "开启" } else { "关闭" },
+                preset.name_zh
+            ))
+            .await;
+        }
+        Ok(changed)
+    }
 
     pub async fn add_port_forward(
         self: &Arc<Self>,

@@ -1,16 +1,16 @@
 import 'package:flutter/material.dart';
 
-/// FlClash 0.8.x-inspired compact MD3 card with tonal surface and crisp thin outline.
+/// FlClash 0.8.x-inspired MD3 card with tonal surface and crisp thin outline.
 class CommonCard extends StatelessWidget {
   const CommonCard({
     super.key,
     required this.child,
     this.onTap,
-    this.padding = const EdgeInsets.all(14),
+    this.padding = const EdgeInsets.all(16),
     this.selected = false,
     this.color,
     this.borderColor,
-    this.radius = 14,
+    this.radius = 16,
   });
 
   final Widget child;
@@ -26,11 +26,11 @@ class CommonCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final bg = color ??
         (selected
-            ? cs.secondaryContainer.withValues(alpha: 0.4)
+            ? cs.secondaryContainer.withValues(alpha: 0.42)
             : cs.surfaceContainerLowest);
     final outline = borderColor ??
         (selected
-            ? cs.primary.withValues(alpha: 0.7)
+            ? cs.primary.withValues(alpha: 0.72)
             : cs.outlineVariant.withValues(alpha: 0.55));
 
     return AnimatedContainer(
@@ -41,7 +41,7 @@ class CommonCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(radius),
         border: Border.all(
           color: outline,
-          width: selected ? 1.4 : 1.0,
+          width: selected ? 1.5 : 1.0,
         ),
       ),
       child: Material(
@@ -60,7 +60,7 @@ class CommonCard extends StatelessWidget {
   }
 }
 
-/// Compact MD3 tonal pill badge.
+/// Crisp MD3 tonal pill badge with readable typography.
 class TonalBadge extends StatelessWidget {
   const TonalBadge({
     super.key,
@@ -82,7 +82,7 @@ class TonalBadge extends StatelessWidget {
     final fg = foregroundColor ?? cs.onSurfaceVariant;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(999),
@@ -91,15 +91,15 @@ class TonalBadge extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (icon != null) ...[
-            Icon(icon, size: 13, color: fg),
-            const SizedBox(width: 4),
+            Icon(icon, size: 14, color: fg),
+            const SizedBox(width: 5),
           ],
           Flexible(
             child: Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
                     color: fg,
                     fontWeight: FontWeight.w600,
                   ),
@@ -111,7 +111,7 @@ class TonalBadge extends StatelessWidget {
   }
 }
 
-/// Compact FlClash-style card header row.
+/// Standard FlClash-style card header row with comfortable readable title.
 class CardHeader extends StatelessWidget {
   const CardHeader({
     super.key,
@@ -132,12 +132,12 @@ class CardHeader extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     return Row(
       children: [
-        Icon(icon, size: 17, color: iconColor ?? cs.primary),
-        const SizedBox(width: 7),
+        Icon(icon, size: 20, color: iconColor ?? cs.primary),
+        const SizedBox(width: 8),
         Expanded(
           child: Text(
             title,
-            style: tt.titleSmall?.copyWith(
+            style: tt.titleMedium?.copyWith(
               fontWeight: FontWeight.w600,
               color: cs.onSurface,
             ),

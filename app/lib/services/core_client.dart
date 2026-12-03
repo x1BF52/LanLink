@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../models/app_models.dart';
+import '../utils/win_titlebar.dart';
 
 class CoreApiException implements Exception {
   CoreApiException(this.message);
@@ -28,7 +29,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.2.1';
+  static const String expectedCoreVersion = '0.2.2';
 
   /// Check if `lanlink-core` is already listening on localhost, returning its version if healthy.
   Future<String?> fetchHealthVersion() async {
@@ -50,6 +51,31 @@ class CoreClient {
   /// Check if `lanlink-core` is already listening on localhost.
   Future<bool> checkHealth() async => (await fetchHealthVersion()) != null;
 
+  String? _resolveDataDir() {
+    if (Platform.isWindows) {
+      final localAppData = Platform.environment['LOCALAPPDATA'];
+      if (localAppData != null && localAppData.isNotEmpty) {
+        return '$localAppData\\LanLink';
+      }
+    }
+    return null;
+  }
+
+  List<String> _buildCoreArgs(String coreExePath) {
+    final sep = Platform.pathSeparator;
+    final coreDir = File(coreExePath).parent.path;
+    final binDir = '$coreDir${sep}bin';
+    final dataDir = _resolveDataDir();
+    return <String>[
+      '--port',
+      '$port',
+      '--parent-pid',
+      '$pid',
+      if (dataDir != null) ...['--data-dir', dataDir],
+      if (Directory(binDir).existsSync()) ...['--easytier-dir', binDir],
+    ];
+  }
+
   /// Auto-launch the bundled `lanlink-core.exe` (or `lanlink-core`) with `--parent-pid`
   /// so the daemon automatically stops and frees all file handles when the GUI exits.
   /// If an outdated daemon version is occupying the port, automatically shut it down first.
@@ -59,9 +85,8 @@ class CoreClient {
       if (runningVer == expectedCoreVersion) {
         return true;
       }
-      // Outdated daemon detected on port -> cleanly replace it with the bundled version.
       await shutdownDaemonCleanly();
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await _waitUntilDown();
     }
     final exePath = _findCoreExecutable();
     if (exePath == null) {
@@ -70,18 +95,71 @@ class CoreClient {
     try {
       _daemonProcess = await Process.start(
         exePath,
-        ['--port', '$port', '--parent-pid', '$pid'],
+        _buildCoreArgs(exePath),
         workingDirectory: File(exePath).parent.path,
         runInShell: false,
       );
-      for (var i = 0; i < 20; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 200));
-        if (await checkHealth()) {
-          return true;
-        }
-      }
+      return await _waitUntilHealthy();
     } catch (_) {
       return false;
+    }
+  }
+
+  /// FlClash-style in-place core elevation on Windows:
+  /// Keeps the Flutter window open while restarting ONLY `lanlink-core.exe` with UAC ("runas").
+  /// Bound to `--parent-pid`, so closing the window still cleans up everything with zero file locks!
+  Future<bool> elevateCoreInPlaceWindows() async {
+    if (!Platform.isWindows) return false;
+    final exePath = _findCoreExecutable();
+    if (exePath == null) {
+      throw CoreApiException('未找到核心程序 lanlink-core.exe，无法提权');
+    }
+
+    final coreDir = File(exePath).parent.path;
+    final args = _buildCoreArgs(exePath);
+    final quotedArgs = args.map((a) {
+      if (a.contains(' ') || a.contains('"')) {
+        return '"${a.replaceAll('"', '\\"')}"';
+      }
+      return a;
+    }).join(' ');
+
+    await shutdownDaemonCleanly();
+    await _waitUntilDown();
+
+    final launched = launchElevatedProcessWindows(
+      executablePath: exePath,
+      arguments: quotedArgs,
+      workingDirectory: coreDir,
+    );
+
+    if (!launched) {
+      // User cancelled UAC prompt -> seamlessly restore normal non-admin core!
+      await ensureDaemonRunning();
+      return false;
+    }
+
+    final healthy = await _waitUntilHealthy(maxAttempts: 35);
+    if (!healthy) {
+      await ensureDaemonRunning();
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _waitUntilDown() async {
+    for (var i = 0; i < 12; i++) {
+      if (!await checkHealth()) return;
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+    }
+  }
+
+  Future<bool> _waitUntilHealthy({int maxAttempts = 25}) async {
+    for (var i = 0; i < maxAttempts; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (await checkHealth()) {
+        return true;
+      }
     }
     return false;
   }
@@ -135,31 +213,6 @@ class CoreClient {
       _daemonProcess?.kill();
     } catch (_) {}
     _daemonProcess = null;
-  }
-
-  /// Relaunch the Flutter Windows app with Administrator privileges via UAC prompt.
-  Future<bool> elevateAndRestartWindows() async {
-    if (!Platform.isWindows) return false;
-    final exe = Platform.resolvedExecutable;
-    await shutdownDaemonCleanly();
-    try {
-      final escaped = exe.replaceAll("'", "''");
-      final res = await Process.run(
-        'powershell',
-        [
-          '-NoProfile',
-          '-WindowStyle',
-          'Hidden',
-          '-Command',
-          "Start-Process -FilePath '$escaped' -Verb RunAs",
-        ],
-        runInShell: false,
-      );
-      if (res.exitCode == 0) {
-        exit(0);
-      }
-    } catch (_) {}
-    return false;
   }
 
   void dispose() {
@@ -302,6 +355,14 @@ class CoreClient {
     await _request('POST', '/api/v1/session/stop');
   }
 
+  /// Switch active room mode (`tun` / `no_tun`), auto-restarting EasyTier if currently connected.
+  Future<bool> switchNetworkMode(String mode) async {
+    final data = await _request('POST', '/api/v1/session/mode', body: {
+      'mode': mode,
+    }) as Map<String, dynamic>;
+    return (data['restarted'] as bool?) ?? false;
+  }
+
   Future<String> generateInvite({
     required bool includeSecret,
     required bool includeRelays,
@@ -353,6 +414,16 @@ class CoreClient {
   }
 
   // ==================== Games & Add-ons ====================
+
+  Future<void> toggleGamePreset({
+    required String presetId,
+    required bool enable,
+  }) async {
+    await _request('POST', '/api/v1/games/presets/toggle', body: {
+      'preset_id': presetId,
+      'enable': enable,
+    });
+  }
 
   Future<void> addPortForward({
     required String name,

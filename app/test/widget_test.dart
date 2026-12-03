@@ -5,9 +5,9 @@ import 'package:lanlink_app/state/app_controller.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 
 void main() {
-  testWidgets('LanLinkShell renders compact 920x620 desktop dashboard cleanly',
+  testWidgets('LanLinkShell renders 960x680 desktop dashboard with TUN toggle',
       (WidgetTester tester) async {
-    tester.view.physicalSize = const Size(920, 620);
+    tester.view.physicalSize = const Size(960, 680);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -29,6 +29,7 @@ void main() {
     expect(find.text('仪表盘'), findsWidgets);
     expect(find.text('启动联机'), findsOneWidget);
     expect(find.text('复制邀请码'), findsOneWidget);
+    expect(find.text('虚拟局域网模式 (TUN)'), findsOneWidget);
   });
 
   testWidgets('LanLinkShell shrinks to 520x380 without RenderFlex overflow',

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import 'tun_helper.dart';
 
 void _showToast(BuildContext context, String msg) {
   if (!context.mounted) return;
@@ -428,11 +429,21 @@ Future<void> showImportInviteDialog(
 
   if (parsed != null && (action == 'save' || action == 'connect')) {
     try {
-      await controller.importInviteAsRoom(
+      final room = await controller.importInviteAsRoom(
         parsed!,
         secretOverride: secretCtrl.text.trim(),
-        autoConnect: action == 'connect',
+        autoConnect: false,
       );
+      if (action == 'connect' && context.mounted) {
+        final ready = await ensureCoreElevatedForRoom(
+          context,
+          controller,
+          roomId: room.id,
+        );
+        if (ready) {
+          await controller.startActiveRoom(roomId: room.id);
+        }
+      }
       if (context.mounted) {
         _showToast(
           context,

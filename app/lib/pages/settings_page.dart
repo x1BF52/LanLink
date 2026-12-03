@@ -174,24 +174,20 @@ class SettingsPage extends StatelessWidget {
                         children: [
                           if (Platform.isWindows && !diag.isElevatedAdmin) ...[
                             OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                              ),
-                              onPressed: () =>
-                                  controller.elevateAndRestartWindows(),
-                              icon: const Icon(Icons.shield_outlined, size: 16),
-                              label: Text(s.t('管理员重启', 'Run as Admin')),
+                              onPressed: controller.busy
+                                  ? null
+                                  : () =>
+                                      controller.elevateCoreInPlaceWindows(),
+                              icon: const Icon(Icons.shield_outlined, size: 17),
+                              label: Text(s.t('授权 TUN 权限', 'Authorize TUN')),
                             ),
                             const SizedBox(width: 8),
                           ],
                           FilledButton.tonalIcon(
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                            ),
                             onPressed: controller.busy
                                 ? null
                                 : () => controller.runDiagnostics(),
-                            icon: const Icon(Icons.refresh_rounded, size: 16),
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
                             label: Text(s.t('重新体检', 'Run Check')),
                           ),
                         ],

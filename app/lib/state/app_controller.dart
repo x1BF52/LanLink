@@ -35,6 +35,27 @@ class AppController extends ChangeNotifier {
   RoomProfile? get activeRoom => _snapshot.activeRoom;
   S get strings => S(_snapshot.settings.language);
 
+  /// Whether the active session (if running) or active room profile is configured for TUN mode.
+  bool get isTunEnabled {
+    if (_snapshot.session.isActive) {
+      return _snapshot.session.mode == 'tun';
+    }
+    return (_snapshot.activeRoom?.mode ?? _snapshot.settings.preferredMode) ==
+        'tun';
+  }
+
+  /// Whether a built-in game preset's port forward rules are currently active.
+  bool isPresetEnabled(GamePreset preset) {
+    if (preset.ports.isEmpty) return false;
+    return preset.ports.every(
+      (p) => _snapshot.portForwards.any(
+        (r) =>
+            r.presetId == preset.id ||
+            (r.remotePort == p.port && r.protocol == p.protocol),
+      ),
+    );
+  }
+
   Future<void> init() async {
     _busy = true;
     notifyListeners();
@@ -66,7 +87,22 @@ class AppController extends ChangeNotifier {
     await _client.shutdownDaemonCleanly();
   }
 
-  Future<bool> elevateAndRestartWindows() => _client.elevateAndRestartWindows();
+  /// In-place UAC elevation for `lanlink-core.exe` on Windows (GUI stays open, zero flicker!).
+  Future<bool> elevateCoreInPlaceWindows() async {
+    if (!Platform.isWindows) return false;
+    _busy = true;
+    notifyListeners();
+    try {
+      await _wsSub?.cancel();
+      final ok = await _client.elevateCoreInPlaceWindows();
+      await _syncInitialData();
+      _connectWsLoop();
+      return ok && _snapshot.diagnostics.isElevatedAdmin;
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
 
   Future<void> _syncInitialData() async {
     try {
@@ -146,7 +182,7 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  // ==================== Primary FAB Toggle ====================
+  // ==================== Primary FAB & Mode Switching ====================
 
   Future<void> toggleConnection() async {
     if (_snapshot.session.isActive) {
@@ -178,6 +214,18 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// Switch between `tun` and `no_tun`, automatically restarting EasyTier if running.
+  Future<bool> switchNetworkMode(String mode) async {
+    _busy = true;
+    notifyListeners();
+    try {
+      return await _client.switchNetworkMode(mode);
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
   // ==================== Rooms (FlClash Profiles) ====================
 
   Future<RoomProfile> createQuickRoom({String? label, String? mode}) =>
@@ -197,9 +245,10 @@ class AppController extends ChangeNotifier {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
-  }) {
+  }) async {
+    final RoomProfile saved;
     if (id != null && id.isNotEmpty) {
-      return _client.updateRoom(
+      saved = await _client.updateRoom(
         id: id,
         label: label,
         role: role,
@@ -210,17 +259,19 @@ class AppController extends ChangeNotifier {
         usePublicRelays: usePublicRelays,
         civ6Addon: civ6Addon,
       );
+    } else {
+      saved = await _client.createRoom(
+        label: label,
+        role: role,
+        mode: mode,
+        roomName: roomName,
+        roomSecret: roomSecret,
+        peerUris: peerUris,
+        usePublicRelays: usePublicRelays,
+        civ6Addon: civ6Addon,
+      );
     }
-    return _client.createRoom(
-      label: label,
-      role: role,
-      mode: mode,
-      roomName: roomName,
-      roomSecret: roomSecret,
-      peerUris: peerUris,
-      usePublicRelays: usePublicRelays,
-      civ6Addon: civ6Addon,
-    );
+    return saved;
   }
 
   Future<void> selectRoom(String id) => _client.selectRoom(id);
@@ -281,6 +332,10 @@ class AppController extends ChangeNotifier {
 
   // ==================== Games & Add-ons ====================
 
+  Future<void> toggleGamePreset(GamePreset preset, bool enable) async {
+    await _client.toggleGamePreset(presetId: preset.id, enable: enable);
+  }
+
   Future<void> addPortForward({
     required String name,
     required String protocol,
@@ -295,28 +350,6 @@ class AppController extends ChangeNotifier {
         remotePort: remotePort,
         presetId: presetId,
       );
-
-  Future<void> applyGamePreset(GamePreset preset) async {
-    for (final p in preset.ports) {
-      final exists = _snapshot.portForwards.any(
-        (r) => r.remotePort == p.port && r.protocol == p.protocol,
-      );
-      if (!exists) {
-        await _client.addPortForward(
-          name: '${preset.nameZh} (${p.label})',
-          protocol: p.protocol,
-          localPort: p.port,
-          remotePort: p.port,
-          presetId: preset.id,
-        );
-      }
-    }
-    if (preset.broadcastPort != null && !_snapshot.broadcastRelay.enabled) {
-      final ports = {..._snapshot.broadcastRelay.ports, preset.broadcastPort!}
-          .toList();
-      await _client.toggleBroadcastRelay(enable: true, ports: ports);
-    }
-  }
 
   Future<void> removePortForward(String id) => _client.removePortForward(id);
 

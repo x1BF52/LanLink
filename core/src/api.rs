@@ -43,6 +43,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/rooms/:id/select", post(select_room))
         .route("/api/v1/session/start", post(start_session))
         .route("/api/v1/session/stop", post(stop_session))
+        .route("/api/v1/session/mode", post(switch_session_mode))
         .route("/api/v1/invite/generate", post(generate_invite))
         .route("/api/v1/invite/parse", post(parse_invite))
         .route("/api/v1/relays", post(add_relay))
@@ -51,6 +52,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/relays/:id", delete(delete_relay))
         .route("/api/v1/relays/:id/ping", post(ping_relay))
         .route("/api/v1/games/presets", get(get_game_presets))
+        .route("/api/v1/games/presets/toggle", post(toggle_game_preset))
         .route("/api/v1/games/forwards", post(add_port_forward))
         .route("/api/v1/games/forwards/:id", delete(delete_port_forward))
         .route("/api/v1/games/broadcast/toggle", post(toggle_broadcast))
@@ -68,6 +70,7 @@ async fn health() -> impl IntoResponse {
         "status": "ok",
         "service": "lanlink-core",
         "version": env!("CARGO_PKG_VERSION"),
+        "is_elevated_admin": crate::network::is_elevated_admin(),
     }))
 }
 
@@ -239,6 +242,45 @@ async fn add_port_forward(
 ) -> impl IntoResponse {
     match state.add_port_forward(req).await {
         Ok(rule) => (StatusCode::OK, Json(rule)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SwitchModeRequest {
+    mode: NetworkMode,
+}
+
+async fn switch_session_mode(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SwitchModeRequest>,
+) -> impl IntoResponse {
+    match state.switch_network_mode(req.mode).await {
+        Ok(restarted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "restarted": restarted})),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TogglePresetRequest {
+    preset_id: String,
+    enable: bool,
+}
+
+async fn toggle_game_preset(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TogglePresetRequest>,
+) -> impl IntoResponse {
+    match state.toggle_game_preset(&req.preset_id, req.enable).await {
+        Ok(changed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "changed": changed})),
+        )
+            .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -420,7 +462,31 @@ mod tests {
             .unwrap();
         assert_eq!(rule.remote_port, 25565);
 
-        // 4. Civ VI add-on is disabled by default and toggles cleanly
+        // 4. Toggle game preset atomically (adds & removes linked ports + broadcast relay)
+        assert!(state.toggle_game_preset("terraria", true).await.unwrap());
+        assert!(state
+            .snapshot()
+            .await
+            .port_forwards
+            .iter()
+            .any(|r| r.preset_id.as_deref() == Some("terraria") && r.remote_port == 7777));
+        assert!(state.toggle_game_preset("terraria", false).await.unwrap());
+        assert!(!state
+            .snapshot()
+            .await
+            .port_forwards
+            .iter()
+            .any(|r| r.preset_id.as_deref() == Some("terraria")));
+
+        // 5. Switch network mode persists to active room
+        let restarted = state.switch_network_mode(NetworkMode::Tun).await.unwrap();
+        assert!(!restarted);
+        assert_eq!(
+            state.snapshot().await.settings.preferred_mode,
+            NetworkMode::Tun
+        );
+
+        // 6. Civ VI add-on is disabled by default and toggles cleanly
         assert!(!state.snapshot().await.civ6.enabled);
         state
             .toggle_civ6_addon(true, Some("10.144.144.1".into()))
@@ -430,7 +496,7 @@ mod tests {
         state.toggle_civ6_addon(false, None).await.unwrap();
         assert!(!state.snapshot().await.civ6.enabled);
 
-        // 5. Clean up
+        // 7. Clean up
         state.remove_relay(&relay.id).await.unwrap();
         state.remove_port_forward(&rule.id).await.unwrap();
         state.delete_room(&quick.id).await.unwrap();

@@ -29,6 +29,23 @@ typedef _DwmSetWindowAttributeDart = int Function(
   int cbAttribute,
 );
 
+typedef _ShellExecuteWNative = IntPtr Function(
+  IntPtr hwnd,
+  Pointer<Utf16> lpOperation,
+  Pointer<Utf16> lpFile,
+  Pointer<Utf16> lpParameters,
+  Pointer<Utf16> lpDirectory,
+  Int32 nShowCmd,
+);
+typedef _ShellExecuteWDart = int Function(
+  int hwnd,
+  Pointer<Utf16> lpOperation,
+  Pointer<Utf16> lpFile,
+  Pointer<Utf16> lpParameters,
+  Pointer<Utf16> lpDirectory,
+  int nShowCmd,
+);
+
 /// Syncs the native Windows 10/11 title bar with Flutter's active MD3 light/dark theme
 /// and surface color so dark mode never leaves a glaring white caption bar at the top.
 void applyWindowsTitleBarTheme({
@@ -92,5 +109,40 @@ void applyWindowsTitleBarTheme({
     }
   } catch (_) {
     // Non-fatal fallback if DWM API is unavailable on older Windows builds.
+  }
+}
+
+/// Launches a Windows executable with Administrator privileges via native `ShellExecuteW("runas")`.
+/// Zero console window flash; returns true if UAC was accepted and process launched (`HINSTANCE > 32`).
+bool launchElevatedProcessWindows({
+  required String executablePath,
+  required String arguments,
+  required String workingDirectory,
+}) {
+  if (!Platform.isWindows) return false;
+
+  try {
+    final shell32 = DynamicLibrary.open('shell32.dll');
+    final shellExecuteW =
+        shell32.lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>(
+      'ShellExecuteW',
+    );
+
+    final opPtr = 'runas'.toNativeUtf16();
+    final filePtr = executablePath.toNativeUtf16();
+    final paramsPtr = arguments.toNativeUtf16();
+    final dirPtr = workingDirectory.toNativeUtf16();
+    try {
+      // SW_HIDE = 0 (lanlink-core.exe is already windows_subsystem="windows")
+      final res = shellExecuteW(0, opPtr, filePtr, paramsPtr, dirPtr, 0);
+      return res > 32;
+    } finally {
+      calloc.free(opPtr);
+      calloc.free(filePtr);
+      calloc.free(paramsPtr);
+      calloc.free(dirPtr);
+    }
+  } catch (_) {
+    return false;
   }
 }
