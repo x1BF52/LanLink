@@ -571,7 +571,6 @@ class _DashboardPageState extends State<DashboardPage> {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     final civ6 = snap.civ6;
     final activePresets =
         c.presets.where((p) => !p.requiresSpecialAdapter && c.isPresetEnabled(p)).toList();
