@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/md3_theme.dart';
+import '../widgets/common_card.dart';
 
 class GamesPage extends StatefulWidget {
   const GamesPage({super.key, required this.controller});
@@ -117,7 +119,7 @@ class _GamesPageState extends State<GamesPage> {
           localPort: lp,
           remotePort: rp,
         );
-        _toast(s.t('已添加端口映射（免权限模式重连后生效）', 'Port rule added'));
+        _toast(s.t('已添加端口映射（若已连接将自动热重载生效）', 'Port forward added'));
       } catch (e) {
         _toast(e.toString());
       }
@@ -131,45 +133,25 @@ class _GamesPageState extends State<GamesPage> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
-    final s = c.strings;
-    final cs = Theme.of(context).colorScheme;
     final snap = c.snapshot;
     final genericPresets =
         c.presets.where((p) => !p.requiresSpecialAdapter).toList();
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 48),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1040),
+          constraints: const BoxConstraints(maxWidth: 1080),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 1. Universal LAN Broadcast Relay
-              _buildBroadcastRelayCard(context, snap.broadcastRelay, cs),
-              const SizedBox(height: 20),
-
-              // 2. Universal Game Presets
-              _buildGenericPresetsSection(context, genericPresets, cs),
-              const SizedBox(height: 20),
-
-              // 3. Custom Port Forward Rules (for No-TUN mode)
-              _buildPortForwardsCard(context, snap.portForwards, cs),
-              const SizedBox(height: 24),
-
-              // 4. Optional Civilization VI Dedicated Add-on
-              _buildCiv6OptionalAddonCard(context, snap, cs),
-              const SizedBox(height: 16),
-              Text(
-                s.t(
-                  '说明：常规局域网游戏只需在「联机大厅」启动虚拟局域网 (TUN) 即可直连；只有文明 6 等特殊发现协议游戏才需要打开下方的可选增强模块。',
-                  'Note: Standard LAN games work out-of-the-box in TUN mode. Only enable special add-ons like Civ VI when needed.',
-                ),
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: cs.onSurfaceVariant),
-              ),
+              _buildBroadcastRelayCard(context, snap.broadcastRelay),
+              const SizedBox(height: 14),
+              _buildPresetsCard(context, genericPresets),
+              const SizedBox(height: 14),
+              _buildPortForwardsCard(context, snap.portForwards),
+              const SizedBox(height: 14),
+              _buildCiv6OptionalAddonCard(context, snap.civ6),
             ],
           ),
         ),
@@ -180,208 +162,187 @@ class _GamesPageState extends State<GamesPage> {
   Widget _buildBroadcastRelayCard(
     BuildContext context,
     BroadcastRelayStatus relay,
-    ColorScheme cs,
   ) {
     final c = widget.controller;
     final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
-    return Card(
-      color: relay.enabled ? cs.secondaryContainer : cs.surfaceContainerLow,
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Row(
-          children: [
-            CircleAvatar(
-              backgroundColor:
-                  relay.enabled ? cs.secondary : cs.surfaceContainerHighest,
-              foregroundColor: relay.enabled ? cs.onSecondary : cs.primary,
-              child: const Icon(Icons.cell_tower_rounded),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    s.t('通用局域网广播转发', 'Universal LAN Broadcast Relay'),
-                    style: tt.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: relay.enabled
-                          ? cs.onSecondaryContainer
-                          : cs.onSurface,
-                    ),
+    return CommonCard(
+      selected: relay.enabled,
+      child: Row(
+        children: [
+          CircleAvatar(
+            radius: 20,
+            backgroundColor: relay.enabled
+                ? cs.primaryContainer
+                : cs.surfaceContainerHighest,
+            foregroundColor:
+                relay.enabled ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+            child: const Icon(Icons.campaign_outlined, size: 20),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  s.t('通用局域网广播转发器', 'Universal LAN Broadcast Relay'),
+                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  s.t(
+                    '将局域网广播/组播（如 Minecraft 4445/19132）定向同步给虚拟局域网内所有好友，解决游戏内刷不出局域网房间。',
+                    'Forwards local LAN broadcasts (e.g. Minecraft 4445/19132) to all virtual LAN peers.',
                   ),
-                  const SizedBox(height: 4),
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                if (relay.enabled) ...[
+                  const SizedBox(height: 6),
                   Text(
-                    relay.enabled
-                        ? '${relay.lastActivity} · Ports: ${relay.ports.join(", ")}'
-                        : s.t(
-                            '将 Minecraft (4445/19132) 等游戏的局域网广播转为单播同步给所有队友，大厅直接刷出房间',
-                            'Forwards LAN broadcast/multicast announcements (e.g. Minecraft 4445/19132) to all virtual LAN peers',
-                          ),
-                    style: tt.bodySmall?.copyWith(
-                      color: relay.enabled
-                          ? cs.onSecondaryContainer
-                          : cs.onSurfaceVariant,
+                    relay.lastActivity,
+                    style: tt.labelSmall?.copyWith(
+                      color: cs.primary,
+                      fontFeatures: kTabularFigures,
                     ),
                   ),
                 ],
-              ),
+              ],
             ),
-            Switch(
-              value: relay.enabled,
-              onChanged: c.coreConnected
-                  ? (v) async {
-                      try {
-                        await c.toggleBroadcastRelay(v);
-                      } catch (e) {
-                        _toast(e.toString());
-                      }
-                    }
-                  : null,
-            ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 12),
+          Switch(
+            value: relay.enabled,
+            onChanged: c.coreConnected
+                ? (v) => c.toggleBroadcastRelay(v)
+                : null,
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildGenericPresetsSection(
-    BuildContext context,
-    List<GamePreset> presets,
-    ColorScheme cs,
-  ) {
+  Widget _buildPresetsCard(BuildContext context, List<GamePreset> presets) {
     final c = widget.controller;
     final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.sports_esports_outlined, color: cs.primary),
-                const SizedBox(width: 10),
-                Text(
-                  s.t('常用局域网游戏预设', 'Popular LAN Game Presets'),
-                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                ),
-              ],
+    return CommonCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CardHeader(
+            icon: Icons.sports_esports_outlined,
+            title: s.t('常用局域网游戏一键预设', 'Popular LAN Game Presets'),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            s.t(
+              '虚拟局域网 (TUN) 模式下所有游戏可直接连虚拟 IP；免权限模式下点「一键应用」自动添加端口映射并热重载。',
+              'In TUN mode games connect via virtual IP directly; in No-TUN mode click Apply to auto-forward ports.',
             ),
-            const SizedBox(height: 6),
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
+          const SizedBox(height: 14),
+          if (presets.isEmpty)
             Text(
-              s.t(
-                '一键添加对应端口规则（免权限隧道模式）或开启广播发现（虚拟局域网模式）',
-                'One-click apply port rules (No-TUN) or LAN broadcast discovery (TUN)',
-              ),
+              s.t('正在从引擎加载预设...', 'Loading presets...'),
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-            const SizedBox(height: 16),
-            if (presets.isEmpty)
-              Text(
-                s.t('正在加载预设列表...', 'Loading game presets...'),
-                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-              )
-            else
-              LayoutBuilder(
-                builder: (ctx, box) {
-                  final cols = box.maxWidth >= 820
-                      ? 3
-                      : box.maxWidth >= 540
-                          ? 2
-                          : 1;
-                  return GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: cols,
-                      crossAxisSpacing: 12,
-                      mainAxisSpacing: 12,
-                      mainAxisExtent: 154,
-                    ),
-                    itemCount: presets.length,
-                    itemBuilder: (ctx, i) {
-                      final p = presets[i];
-                      final portsSummary = p.ports
-                          .map((pp) => '${pp.protocol.toUpperCase()} ${pp.port}')
-                          .join(' / ');
-                      return Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: cs.surfaceContainer,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: cs.outlineVariant),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.isZh ? p.nameZh : p.nameEn,
-                              maxLines: 1,
+            )
+          else
+            LayoutBuilder(
+              builder: (ctx, box) {
+                final cols = box.maxWidth >= 820
+                    ? 3
+                    : box.maxWidth >= 520
+                        ? 2
+                        : 1;
+                return GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: cols,
+                    crossAxisSpacing: 12,
+                    mainAxisSpacing: 12,
+                    mainAxisExtent: 144,
+                  ),
+                  itemCount: presets.length,
+                  itemBuilder: (ctx, i) {
+                    final p = presets[i];
+                    final portsSummary = p.ports
+                        .map((pp) => '${pp.protocol.toUpperCase()} ${pp.port}')
+                        .join(' / ');
+                    return CommonCard(
+                      padding: const EdgeInsets.all(14),
+                      color: cs.surfaceContainerLow,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            s.isZh ? p.nameZh : p.nameEn,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.titleSmall
+                                ?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 4),
+                          Expanded(
+                            child: Text(
+                              s.isZh ? p.descriptionZh : p.descriptionEn,
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: tt.titleSmall
-                                  ?.copyWith(fontWeight: FontWeight.w600),
+                              style: tt.bodySmall
+                                  ?.copyWith(color: cs.onSurfaceVariant),
                             ),
-                            const SizedBox(height: 4),
-                            Expanded(
-                              child: Text(
-                                s.isZh ? p.descriptionZh : p.descriptionEn,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: tt.bodySmall
-                                    ?.copyWith(color: cs.onSurfaceVariant),
+                          ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  portsSummary,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: tt.labelSmall?.copyWith(
+                                    color: cs.primary,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: kTabularFigures,
+                                  ),
+                                ),
                               ),
-                            ),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    portsSummary,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: tt.labelSmall?.copyWith(
-                                      color: cs.primary,
-                                      fontWeight: FontWeight.w600,
-                                    ),
+                              FilledButton.tonal(
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
                                   ),
+                                  visualDensity: VisualDensity.compact,
                                 ),
-                                FilledButton.tonal(
-                                  style: FilledButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                    ),
-                                    visualDensity: VisualDensity.compact,
-                                  ),
-                                  onPressed: c.coreConnected
-                                      ? () async {
-                                          try {
-                                            await c.applyGamePreset(p);
-                                            _toast(s.t(
-                                              '已应用「${p.nameZh}」配置',
-                                              'Applied ${p.nameEn}',
-                                            ));
-                                          } catch (e) {
-                                            _toast(e.toString());
-                                          }
+                                onPressed: c.coreConnected
+                                    ? () async {
+                                        try {
+                                          await c.applyGamePreset(p);
+                                          _toast(s.t(
+                                            '已应用「${p.nameZh}」配置（免权限模式自动热生效）',
+                                            'Applied ${p.nameEn}',
+                                          ));
+                                        } catch (e) {
+                                          _toast(e.toString());
                                         }
-                                      : null,
-                                  child: Text(s.t('一键应用', 'Apply')),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  );
-                },
-              ),
-          ],
-        ),
+                                      }
+                                    : null,
+                                child: Text(s.t('应用', 'Apply')),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+        ],
       ),
     );
   }
@@ -389,305 +350,261 @@ class _GamesPageState extends State<GamesPage> {
   Widget _buildPortForwardsCard(
     BuildContext context,
     List<PortForwardRule> rules,
-    ColorScheme cs,
   ) {
     final c = widget.controller;
     final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Row(
+    return CommonCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CardHeader(
+            icon: Icons.swap_horiz_rounded,
+            title: s.t('免权限端口映射规则', 'Driver-free Port Forwards'),
+            trailing: FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: c.coreConnected ? _showAddPortDialog : null,
+              icon: const Icon(Icons.add_rounded, size: 16),
+              label: Text(s.t('自定义端口', 'Add Port')),
+            ),
+          ),
+          const SizedBox(height: 10),
+          if (rules.isEmpty)
+            Text(
+              s.t(
+                '暂无端口映射规则。点上方游戏预设或「自定义端口」即可添加，已连接时会自动热重载。',
+                'No port rules yet. Apply a preset above or add a custom port.',
+              ),
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: rules.length,
+              separatorBuilder: (_, __) => const Divider(),
+              itemBuilder: (ctx, i) {
+                final r = rules[i];
+                return ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: TonalBadge(
+                    label: r.protocol.toUpperCase(),
+                    backgroundColor: cs.secondaryContainer,
+                    foregroundColor: cs.onSecondaryContainer,
+                  ),
+                  title: Text(
+                    r.name,
+                    style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '127.0.0.1:${r.localPort}  →  10.144.144.1:${r.remotePort}',
+                    style: tt.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                  trailing: IconButton(
+                    tooltip: s.t('删除规则', 'Remove'),
+                    onPressed: () => c.removePortForward(r.id),
+                    icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Optional Civilization VI Add-on Card (Decoupled, off by default, supports hot-reload).
+  Widget _buildCiv6OptionalAddonCard(
+    BuildContext context,
+    Civ6AdapterState civ6,
+  ) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    return CommonCard(
+      selected: civ6.enabled,
+      color: civ6.enabled
+          ? cs.tertiaryContainer.withValues(alpha: 0.4)
+          : cs.surfaceContainerLowest,
+      borderColor: civ6.enabled ? cs.tertiary.withValues(alpha: 0.7) : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              CircleAvatar(
+                radius: 20,
+                backgroundColor: civ6.enabled
+                    ? cs.tertiary
+                    : cs.surfaceContainerHighest,
+                foregroundColor:
+                    civ6.enabled ? cs.onTertiary : cs.onSurfaceVariant,
+                child: const Icon(Icons.public_rounded, size: 20),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.swap_horiz_rounded, color: cs.primary),
-                    const SizedBox(width: 10),
+                    Row(
+                      children: [
+                        Text(
+                          s.t('文明 6 (Civilization VI) 联机增强', 'Civilization VI Add-on'),
+                          style: tt.titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(width: 8),
+                        TonalBadge(
+                          label: s.t('可选扩展', 'Optional'),
+                          backgroundColor: cs.tertiaryContainer,
+                          foregroundColor: cs.onTertiaryContainer,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
                     Text(
-                      s.t('端口映射规则（免权限模式使用）', 'Port Forwarding Rules (No-TUN)'),
-                      style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+                      s.t(
+                        '文明 6 局域网检测机制与普通游戏不同（需定向补发 62900 发现包与 62056 会话桥接）。不玩文明 6 时保持关闭即可，零性能开销；联机途中随时开启自动热生效。',
+                        'Specialized 62900 discovery & 62056 session helper for Civ VI. Keep off for other games; hot-reloads automatically.',
+                      ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                   ],
                 ),
-                FilledButton.tonalIcon(
-                  onPressed: c.coreConnected ? _showAddPortDialog : null,
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: Text(s.t('添加端口', 'Add Port')),
+              ),
+              const SizedBox(width: 12),
+              Switch(
+                value: civ6.enabled,
+                onChanged: c.coreConnected
+                    ? (v) async {
+                        try {
+                          await c.toggleCiv6Addon(
+                            v,
+                            targetHostIp: _civ6HostIpCtrl.text.trim(),
+                          );
+                        } catch (e) {
+                          _toast(e.toString());
+                        }
+                      }
+                    : null,
+              ),
+            ],
+          ),
+          if (civ6.enabled) ...[
+            const SizedBox(height: 14),
+            const Divider(),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                TonalBadge(
+                  icon: civ6.gameRunning
+                      ? Icons.videogame_asset_rounded
+                      : Icons.videogame_asset_off_outlined,
+                  backgroundColor: civ6.gameRunning
+                      ? cs.primaryContainer
+                      : cs.surfaceContainerHighest,
+                  foregroundColor: civ6.gameRunning
+                      ? cs.onPrimaryContainer
+                      : cs.onSurfaceVariant,
+                  label: civ6.gameRunning
+                      ? s.t('文明6 运行中', 'Civ VI Running')
+                      : s.t('未检测到文明6进程', 'Civ VI Not Detected'),
+                ),
+                TonalBadge(
+                  icon: Icons.radar_rounded,
+                  label: civ6.roomPort62900Ready
+                      ? s.t('62900 已开房', '62900 Ready')
+                      : '62900 -',
+                ),
+                TonalBadge(
+                  icon: Icons.sync_alt_rounded,
+                  label: civ6.sessionPort62056Ready
+                      ? s.t('62056 会话就绪', '62056 Ready')
+                      : '62056 -',
+                ),
+                TonalBadge(label: civ6.activeMode),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _civ6HostIpCtrl,
+                    decoration: InputDecoration(
+                      labelText: s.t('房主虚拟 IP（默认 10.144.144.1）', 'Host Virtual IP'),
+                      prefixIcon: const Icon(Icons.dns_outlined),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                FilledButton.icon(
+                  onPressed: _probingCiv6
+                      ? null
+                      : () async {
+                          setState(() => _probingCiv6 = true);
+                          try {
+                            final msg = await c.probeCiv6(
+                              targetHostIp: _civ6HostIpCtrl.text.trim(),
+                            );
+                            _toast(msg);
+                          } catch (e) {
+                            _toast(e.toString());
+                          } finally {
+                            if (mounted) setState(() => _probingCiv6 = false);
+                          }
+                        },
+                  icon: _probingCiv6
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.wifi_find_rounded, size: 18),
+                  label: Text(s.t('探测 62900 房间', 'Probe 62900')),
                 ),
               ],
             ),
             const SizedBox(height: 12),
-            if (rules.isEmpty)
-              Text(
-                s.t(
-                  '暂无端口映射规则。使用虚拟局域网 (TUN) 模式时无需配置此项；使用免权限模式时点击上方游戏预设或「添加端口」。',
-                  'No port rules yet. Not needed in TUN mode; use presets or Add Port for No-TUN mode.',
-                ),
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-              )
-            else
-              ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: rules.length,
-                separatorBuilder: (_, __) => const Divider(),
-                itemBuilder: (ctx, i) {
-                  final r = rules[i];
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Chip(
-                      label: Text(r.protocol.toUpperCase()),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    title: Text(r.name),
-                    subtitle: Text(
-                      '127.0.0.1:${r.localPort}  →  Host:${r.remotePort}',
-                    ),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.delete_outline_rounded),
-                      onPressed: () => c.removePortForward(r.id),
-                    ),
-                  );
-                },
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerLowest,
+                borderRadius: BorderRadius.circular(12),
               ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCiv6OptionalAddonCard(
-    BuildContext context,
-    AppSnapshot snap,
-    ColorScheme cs,
-  ) {
-    final c = widget.controller;
-    final s = c.strings;
-    final tt = Theme.of(context).textTheme;
-    final civ6 = snap.civ6;
-
-    return Card(
-      color: civ6.enabled ? cs.primaryContainer : cs.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: BorderSide(
-          color: civ6.enabled ? cs.primary : cs.outlineVariant,
-          width: civ6.enabled ? 1.5 : 1,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                CircleAvatar(
-                  backgroundColor:
-                      civ6.enabled ? cs.primary : cs.surfaceContainerHighest,
-                  foregroundColor: civ6.enabled ? cs.onPrimary : cs.primary,
-                  child: const Icon(Icons.public_rounded),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Wrap(
-                        spacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            s.t('文明 6 联机增强模块', 'Civilization VI Add-on'),
-                            style: tt.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
-                              color: civ6.enabled
-                                  ? cs.onPrimaryContainer
-                                  : cs.onSurface,
-                            ),
-                          ),
-                          Chip(
-                            label: Text(s.t('可选扩展', 'Optional')),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        s.t(
-                          '针对文明 6 特殊的 62900 临时端口搜房与 62056 会话机制：不玩文明 6 时保持关闭即可，零后台开销。',
-                          'Handles Civ VI custom 62900 ephemeral discovery & 62056 session. Keep off for other games.',
-                        ),
-                        style: tt.bodySmall?.copyWith(
-                          color: civ6.enabled
-                              ? cs.onPrimaryContainer
-                              : cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    civ6.lastActivity,
+                    style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
                   ),
-                ),
-                Switch(
-                  value: civ6.enabled,
-                  onChanged: c.coreConnected
-                      ? (v) async {
-                          try {
-                            await c.toggleCiv6Addon(
-                              v,
-                              targetHostIp: _civ6HostIpCtrl.text.trim(),
-                            );
-                          } catch (e) {
-                            _toast(e.toString());
-                          }
-                        }
-                      : null,
-                ),
-              ],
+                  const SizedBox(height: 4),
+                  Text(
+                    '62900 Req/Resp: ${civ6.discoveryRequests} / ${civ6.discoveryResponses}'
+                    '   ·   62056 TX/RX: ${civ6.sessionTxPackets} / ${civ6.sessionRxPackets}',
+                    style: tt.labelSmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ],
+              ),
             ),
-            if (civ6.enabled) ...[
-              const SizedBox(height: 18),
-              Divider(color: cs.outlineVariant),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  _statusPill(
-                    context,
-                    icon: civ6.gameRunning
-                        ? Icons.check_circle_rounded
-                        : Icons.hourglass_empty_rounded,
-                    label: civ6.gameRunning
-                        ? s.t('文明 6 运行中', 'Civ VI Running')
-                        : s.t('未检测到文明 6 进程', 'Civ VI Not Running'),
-                    active: civ6.gameRunning,
-                  ),
-                  _statusPill(
-                    context,
-                    icon: Icons.meeting_room_outlined,
-                    label: civ6.roomPort62900Ready
-                        ? '62900 OK'
-                        : s.t('62900 未开房', '62900 Idle'),
-                    active: civ6.roomPort62900Ready,
-                  ),
-                  _statusPill(
-                    context,
-                    icon: Icons.sync_alt_rounded,
-                    label: civ6.sessionPort62056Ready
-                        ? '62056 OK'
-                        : s.t('62056 待命', '62056 Idle'),
-                    active: civ6.sessionPort62056Ready,
-                  ),
-                  _statusPill(
-                    context,
-                    icon: Icons.tune_rounded,
-                    label: 'Mode: ${civ6.activeMode}',
-                    active: true,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _civ6HostIpCtrl,
-                      decoration: InputDecoration(
-                        labelText: s.t('房主虚拟 IP（默认 10.144.144.1）', 'Host Virtual IP'),
-                        prefixIcon: const Icon(Icons.dns_outlined),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  FilledButton.icon(
-                    onPressed: _probingCiv6
-                        ? null
-                        : () async {
-                            setState(() => _probingCiv6 = true);
-                            try {
-                              final msg = await c.probeCiv6(
-                                targetHostIp: _civ6HostIpCtrl.text.trim(),
-                              );
-                              _toast(msg);
-                            } catch (e) {
-                              _toast(e.toString());
-                            } finally {
-                              if (mounted) setState(() => _probingCiv6 = false);
-                            }
-                          },
-                    icon: _probingCiv6
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.wifi_find_rounded),
-                    label: Text(s.t('探测 62900 房间', 'Probe 62900')),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: cs.surface,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      civ6.lastActivity,
-                      style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '62900 Req/Resp: ${civ6.discoveryRequests} / ${civ6.discoveryResponses}'
-                      '   ·   62056 TX/RX: ${civ6.sessionTxPackets} / ${civ6.sessionRxPackets}',
-                      style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant),
-                    ),
-                  ],
-                ),
-              ),
-            ],
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _statusPill(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    required bool active,
-  }) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: active ? cs.surface : cs.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            icon,
-            size: 16,
-            color: active ? cs.primary : cs.onSurfaceVariant,
-          ),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium,
-          ),
         ],
       ),
     );

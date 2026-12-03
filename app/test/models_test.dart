@@ -5,19 +5,23 @@ import 'package:lanlink_app/models/app_models.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 
 void main() {
-  test('AppSnapshot parses Rust core JSON payload cleanly', () {
+  test('AppSnapshot parses v0.2 Rust core JSON with rooms and public relays', () {
     final json = <String, dynamic>{
-      'core_version': '0.1.0',
+      'core_version': '0.2.0',
       'session': {
         'status': 'connected',
         'role': 'host',
-        'mode': 'tun',
+        'mode': 'no_tun',
         'nickname': 'HostPC',
         'room_name': 'friday-night',
         'virtual_ip': '10.144.144.1',
         'host_virtual_ip': '10.144.144.1',
-        'peer_uris': ['tcp://1.2.3.4:11010'],
+        'peer_uris': ['tcp://183.66.27.22:39409'],
         'enable_kcp': true,
+        'connected_relay_name': 'PublicServer_Zkitefly-Easytier',
+        'connected_relay_rtt_ms': 13.3,
+        'total_rx_bytes': 4096,
+        'total_tx_bytes': 2048,
       },
       'peers': [
         {
@@ -32,18 +36,50 @@ void main() {
           'tx_bytes': 2048,
           'nat_type': 'FullCone',
           'is_self': false,
+          'is_public_server': false,
+        },
+        {
+          'id': '2',
+          'hostname': 'PublicServer_Zkitefly-Easytier',
+          'virtual_ip': '',
+          'route_type': 'p2p',
+          'tunnel_proto': 'tcp',
+          'latency_ms': 13.3,
+          'loss_rate': 0.0,
+          'rx_bytes': 512,
+          'tx_bytes': 512,
+          'nat_type': 'PortRestricted',
+          'is_self': false,
+          'is_public_server': true,
         },
       ],
       'relays': [
         {
-          'id': 'r1',
-          'name': 'Tokyo VPS',
-          'uri': 'tcp://1.2.3.4:11010',
-          'notes': '1Gbps',
-          'last_rtt_ms': 42.0,
+          'id': 'pub-zkitefly',
+          'name': '公益 · 重庆电信 (Zkitefly)',
+          'uri': 'tcp://183.66.27.22:39409',
+          'notes': 'verified',
+          'is_public': true,
+          'is_builtin': true,
+          'last_rtt_ms': 13.3,
           'reachable': true,
         },
       ],
+      'rooms': [
+        {
+          'id': 'r-1',
+          'label': '我的开黑房间',
+          'role': 'host',
+          'mode': 'no_tun',
+          'room_name': 'friday-night',
+          'room_secret': 'abcd-1234',
+          'peer_uris': [],
+          'use_public_relays': true,
+          'civ6_addon': false,
+          'updated_at': '2026-12-03T00:00:00Z',
+        },
+      ],
+      'active_room_id': 'r-1',
       'port_forwards': [],
       'broadcast_relay': {
         'enabled': true,
@@ -78,7 +114,7 @@ void main() {
       },
       'settings': {
         'nickname': 'HostPC',
-        'preferred_mode': 'tun',
+        'preferred_mode': 'no_tun',
         'enable_kcp': true,
         'theme_mode': 'dark',
         'seed_color_hex': '#006E5F',
@@ -89,12 +125,12 @@ void main() {
 
     final snap = AppSnapshot.fromJson(json);
     expect(snap.session.isConnected, isTrue);
-    expect(snap.session.virtualIp, '10.144.144.1');
-    expect(snap.peers.single.routeType, 'p2p');
-    expect(snap.peers.single.latencyMs, 14.5);
-    expect(snap.civ6.enabled, isFalse);
-    expect(snap.broadcastRelay.enabled, isTrue);
-    expect(snap.settings.seedColorHex, '#006E5F');
+    expect(snap.session.connectedRelayName, 'PublicServer_Zkitefly-Easytier');
+    expect(snap.playerPeers.length, 1);
+    expect(snap.publicServerPeers.length, 1);
+    expect(snap.activeRoom?.label, '我的开黑房间');
+    expect(snap.relays.single.isPublic, isTrue);
+    expect(formatBytes(4096), '4.0 KB');
   });
 
   test('MD3 theme builder produces valid light and dark schemes', () {
@@ -103,7 +139,7 @@ void main() {
     final dark = buildLanLinkTheme(seedColor: seed, brightness: Brightness.dark);
     expect(light.useMaterial3, isTrue);
     expect(dark.colorScheme.brightness, Brightness.dark);
-    expect(const S('zh').navLobby, '联机大厅');
-    expect(const S('en').navLobby, 'Lobby');
+    expect(const S('zh').navDashboard, '仪表盘');
+    expect(const S('en').navDashboard, 'Dashboard');
   });
 }

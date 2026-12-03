@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod adapters;
 mod api;
 mod config;
@@ -5,15 +7,19 @@ mod easytier;
 mod lan_broadcast;
 mod models;
 mod network;
+mod process_guard;
 mod state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
+use tokio::sync::Notify;
 use tracing_subscriber::EnvFilter;
 
 use crate::api::build_router;
+use crate::process_guard::spawn_parent_watchdog;
 use crate::state::AppState;
 
 #[derive(Debug, Parser)]
@@ -30,6 +36,10 @@ struct Cli {
     /// Optional directory containing easytier-core & easytier-cli binaries
     #[arg(long)]
     easytier_dir: Option<PathBuf>,
+
+    /// Parent GUI process ID; daemon automatically cleans up and exits when parent closes
+    #[arg(long)]
+    parent_pid: Option<u32>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -55,8 +65,13 @@ async fn main() {
 
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let shutdown_notify = Arc::new(Notify::new());
 
-    let state = match AppState::new(data_dir.clone(), cli.easytier_dir) {
+    if let Some(ppid) = cli.parent_pid {
+        spawn_parent_watchdog(ppid, shutdown_notify.clone());
+    }
+
+    let state = match AppState::new(data_dir.clone(), cli.easytier_dir, shutdown_notify.clone()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Fatal: {e}");
@@ -64,10 +79,11 @@ async fn main() {
         }
     };
 
-    // Run initial non-blocking environment check in background
+    // Run initial non-blocking environment check + public relay latency probe in background
     let init_state = state.clone();
     tokio::spawn(async move {
         init_state.refresh_diagnostics().await;
+        init_state.ping_all_relays().await;
     });
 
     let router = build_router(state.clone());
@@ -89,7 +105,10 @@ async fn main() {
     let shutdown_state = state.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = shutdown_notify.notified() => {}
+            }
             tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");
             shutdown_state.stop_session().await;
         })

@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Downloads official EasyTier Windows x64 binaries (easytier-core.exe, easytier-cli.exe, wintun.dll)
-    into the target directory.
+    Downloads official EasyTier Windows x64 binaries (ALL .exe and .dll files including
+    easytier-core.exe, easytier-cli.exe, wintun.dll, Packet.dll) into the target directory.
 
 .EXAMPLE
     .\scripts\download-easytier.ps1
-    .\scripts\download-easytier.ps1 -Version "v2.2.4" -OutDir ".\bin"
+    .\scripts\download-easytier.ps1 -Version "v2.6.4" -OutDir ".\bin"
 #>
 param(
     [string]$Version = "latest",
@@ -49,18 +49,19 @@ try {
     Write-Host "[LanLink] Downloading $($asset.name) ($($release.tag_name)) ..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
 
-    Write-Host "[LanLink] Extracting binaries ..." -ForegroundColor Cyan
+    Write-Host "[LanLink] Extracting ALL EasyTier executables and runtime DLLs ..." -ForegroundColor Cyan
     Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
 
-    $wanted = @("easytier-core.exe", "easytier-cli.exe", "wintun.dll")
-    foreach ($file in $wanted) {
-        $found = Get-ChildItem -Path $tmpDir -Recurse -Filter $file | Select-Object -First 1
-        if ($found) {
-            Copy-Item -Path $found.FullName -Destination (Join-Path $OutDir $file) -Force
-            Write-Host "  -> Copied $file" -ForegroundColor Green
-        } else {
-            Write-Warning "  -> $file not found in archive"
-        }
+    # Copy EVERY .exe and .dll (crucial: includes Packet.dll & wintun.dll to prevent 0xc0000135!)
+    $binaries = Get-ChildItem -Path $tmpDir -Recurse -File | Where-Object {
+        $_.Extension -in @(".exe", ".dll")
+    }
+    if (-not $binaries) {
+        throw "No .exe or .dll files found in $($asset.name)"
+    }
+    foreach ($file in $binaries) {
+        Copy-Item -Path $file.FullName -Destination (Join-Path $OutDir $file.Name) -Force
+        Write-Host "  -> Copied $($file.Name) ($([Math]::Round($file.Length / 1KB, 1)) KB)" -ForegroundColor Green
     }
 }
 finally {

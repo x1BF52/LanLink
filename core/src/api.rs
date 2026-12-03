@@ -12,8 +12,8 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::adapters::presets::builtin_game_presets;
 use crate::config::decode_invite;
 use crate::models::{
-    AddPortForwardRequest, GenerateInviteRequest, ParseInviteRequest, RelayNodeInput,
-    StartSessionRequest, UserSettings, WsEvent,
+    AddPortForwardRequest, GenerateInviteRequest, NetworkMode, ParseInviteRequest, RelayNodeInput,
+    RoomProfileInput, StartSessionRequest, UserSettings, WsEvent,
 };
 use crate::state::AppState;
 
@@ -34,12 +34,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/shutdown", post(shutdown_daemon))
         .route("/api/v1/snapshot", get(get_snapshot))
+        .route("/api/v1/rooms", post(create_room))
+        .route("/api/v1/rooms/quick", post(create_quick_room))
+        .route("/api/v1/rooms/start-active", post(start_active_room))
+        .route("/api/v1/rooms/:id", put(update_room).delete(delete_room))
+        .route("/api/v1/rooms/:id/select", post(select_room))
         .route("/api/v1/session/start", post(start_session))
         .route("/api/v1/session/stop", post(stop_session))
         .route("/api/v1/invite/generate", post(generate_invite))
         .route("/api/v1/invite/parse", post(parse_invite))
         .route("/api/v1/relays", post(add_relay))
+        .route("/api/v1/relays/ping-all", post(ping_all_relays))
+        .route("/api/v1/relays/sync-public", post(sync_public_relays))
         .route("/api/v1/relays/:id", delete(delete_relay))
         .route("/api/v1/relays/:id/ping", post(ping_relay))
         .route("/api/v1/games/presets", get(get_game_presets))
@@ -63,8 +71,88 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
+async fn shutdown_daemon(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.stop_session().await;
+    state.request_shutdown();
+    Json(serde_json::json!({"ok": true}))
+}
+
 async fn get_snapshot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.snapshot().await)
+}
+
+async fn create_room(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<RoomProfileInput>,
+) -> impl IntoResponse {
+    match state.upsert_room(None, input).await {
+        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct QuickRoomRequest {
+    label: Option<String>,
+    mode: Option<NetworkMode>,
+}
+
+async fn create_quick_room(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<QuickRoomRequest>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match state.create_random_room(req.label, req.mode).await {
+        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn update_room(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(input): Json<RoomProfileInput>,
+) -> impl IntoResponse {
+    match state.upsert_room(Some(id), input).await {
+        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn delete_room(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.delete_room(&id).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn select_room(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.select_room(&id).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct StartActiveRoomRequest {
+    room_id: Option<String>,
+}
+
+async fn start_active_room(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<StartActiveRoomRequest>>,
+) -> impl IntoResponse {
+    let room_id = body.and_then(|b| b.0.room_id);
+    match state.start_active_room(room_id.as_deref()).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 async fn start_session(
@@ -125,6 +213,18 @@ async fn ping_relay(
 ) -> impl IntoResponse {
     match state.ping_relay(&id).await {
         Ok(node) => (StatusCode::OK, Json(node)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn ping_all_relays(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let list = state.ping_all_relays().await;
+    Json(list)
+}
+
+async fn sync_public_relays(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.sync_public_relays().await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -225,7 +325,6 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 }
 
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
-    // Push full initial snapshot immediately on connect
     let initial = WsEvent::Snapshot {
         data: Box::new(state.snapshot().await),
     };
@@ -275,13 +374,28 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
 mod tests {
     use super::*;
     use crate::models::{AddPortForwardRequest, PortProtocol};
+    use tokio::sync::Notify;
 
     #[tokio::test]
-    async fn test_app_state_relay_forward_and_civ6_lifecycle() {
+    async fn test_app_state_rooms_relays_forwards_and_civ6_lifecycle() {
         let dir = std::env::temp_dir().join(format!("lanlink_api_test_{}", uuid::Uuid::new_v4()));
-        let state = AppState::new(dir.clone(), None).unwrap();
+        let state = AppState::new(dir.clone(), None, Arc::new(Notify::new())).unwrap();
 
-        // 1. Add and remove a relay node
+        // 0. Built-in public relays & starter room pre-seeded
+        let init_snap = state.snapshot().await;
+        assert!(init_snap.relays.len() >= 4);
+        assert_eq!(init_snap.rooms.len(), 1);
+        assert!(init_snap.active_room_id.is_some());
+
+        // 1. Quick random room creation
+        let quick = state
+            .create_random_room(Some("周五开黑".into()), Some(NetworkMode::NoTun))
+            .await
+            .unwrap();
+        assert_eq!(quick.label, "周五开黑");
+        assert_eq!(state.snapshot().await.rooms.len(), 2);
+
+        // 2. Add and remove a custom VPS relay node
         let relay = state
             .add_relay(RelayNodeInput {
                 name: "My VPS".into(),
@@ -291,9 +405,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(relay.uri, "tcp://vps.example.com:11010");
-        assert_eq!(state.snapshot().await.relays.len(), 1);
+        assert!(!relay.is_public);
 
-        // 2. Add a generic game port forward (Minecraft)
+        // 3. Add a generic game port forward (Minecraft)
         let rule = state
             .add_port_forward(AddPortForwardRequest {
                 name: "Minecraft".into(),
@@ -305,9 +419,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rule.remote_port, 25565);
-        assert_eq!(state.snapshot().await.port_forwards.len(), 1);
 
-        // 3. Civ VI add-on is disabled by default and can be toggled cleanly
+        // 4. Civ VI add-on is disabled by default and toggles cleanly
         assert!(!state.snapshot().await.civ6.enabled);
         state
             .toggle_civ6_addon(true, Some("10.144.144.1".into()))
@@ -317,10 +430,10 @@ mod tests {
         state.toggle_civ6_addon(false, None).await.unwrap();
         assert!(!state.snapshot().await.civ6.enabled);
 
-        // 4. Clean up
+        // 5. Clean up
         state.remove_relay(&relay.id).await.unwrap();
         state.remove_port_forward(&rule.id).await.unwrap();
-        assert!(state.snapshot().await.relays.is_empty());
+        state.delete_room(&quick.id).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

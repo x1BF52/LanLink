@@ -1,6 +1,6 @@
 [package]
 name = "lanlink-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "LanLink core engine: EasyTier-powered universal LAN multiplayer daemon with pluggable game adapters (including optional Civ VI add-on)"
 license = "MIT"
@@ -23,6 +23,7 @@ toml = "0.8"
 tower-http = { version = "0.5", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 uuid = { version = "1.10", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -32,6 +33,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
 

@@ -40,7 +40,8 @@ class CoreClient {
     }
   }
 
-  /// Auto-launch the bundled `lanlink-core.exe` (or `lanlink-core`) if not already running.
+  /// Auto-launch the bundled `lanlink-core.exe` (or `lanlink-core`) with `--parent-pid`
+  /// so the daemon automatically stops and frees all file handles when the GUI exits.
   Future<bool> ensureDaemonRunning() async {
     if (await checkHealth()) {
       return true;
@@ -52,10 +53,10 @@ class CoreClient {
     try {
       _daemonProcess = await Process.start(
         exePath,
-        ['--port', '$port'],
+        ['--port', '$port', '--parent-pid', '$pid'],
+        workingDirectory: File(exePath).parent.path,
         runInShell: false,
       );
-      // Wait up to 4 seconds for HTTP server to come up
       for (var i = 0; i < 20; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 200));
         if (await checkHealth()) {
@@ -103,9 +104,52 @@ class CoreClient {
     _ws = null;
   }
 
+  /// Ask `lanlink-core` to stop EasyTier and exit cleanly before GUI closes.
+  Future<void> shutdownDaemonCleanly() async {
+    try {
+      final req = await _http
+          .postUrl(Uri.parse('$baseUrl/api/v1/shutdown'))
+          .timeout(const Duration(milliseconds: 600));
+      final resp = await req.close().timeout(const Duration(milliseconds: 800));
+      await resp.drain<void>();
+    } catch (_) {}
+    await closeWebSocket();
+    try {
+      _daemonProcess?.kill();
+    } catch (_) {}
+    _daemonProcess = null;
+  }
+
+  /// Relaunch the Flutter Windows app with Administrator privileges via UAC prompt.
+  Future<bool> elevateAndRestartWindows() async {
+    if (!Platform.isWindows) return false;
+    final exe = Platform.resolvedExecutable;
+    await shutdownDaemonCleanly();
+    try {
+      final escaped = exe.replaceAll("'", "''");
+      final res = await Process.run(
+        'powershell',
+        [
+          '-NoProfile',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          "Start-Process -FilePath '$escaped' -Verb RunAs",
+        ],
+        runInShell: false,
+      );
+      if (res.exitCode == 0) {
+        exit(0);
+      }
+    } catch (_) {}
+    return false;
+  }
+
   void dispose() {
     closeWebSocket();
-    _daemonProcess?.kill();
+    try {
+      _daemonProcess?.kill();
+    } catch (_) {}
     _daemonProcess = null;
     _http.close(force: true);
   }
@@ -138,7 +182,7 @@ class CoreClient {
     if (body != null) {
       req.write(jsonEncode(body));
     }
-    final resp = await req.close().timeout(const Duration(seconds: 15));
+    final resp = await req.close().timeout(const Duration(seconds: 20));
     final raw = await utf8.decodeStream(resp);
     final decoded = raw.isEmpty ? <String, dynamic>{} : jsonDecode(raw);
 
@@ -164,25 +208,78 @@ class CoreClient {
         .toList();
   }
 
-  Future<void> startSession({
+  // ==================== Rooms ====================
+
+  Future<RoomProfile> createQuickRoom({String? label, String? mode}) async {
+    final data = await _request('POST', '/api/v1/rooms/quick', body: {
+      if (label != null && label.isNotEmpty) 'label': label,
+      if (mode != null && mode.isNotEmpty) 'mode': mode,
+    }) as Map<String, dynamic>;
+    return RoomProfile.fromJson(data);
+  }
+
+  Future<RoomProfile> createRoom({
+    required String label,
     required String role,
-    required String nickname,
+    required String mode,
     required String roomName,
     required String roomSecret,
-    required String mode,
     required List<String> peerUris,
-    required bool enableKcp,
+    required bool usePublicRelays,
+    required bool civ6Addon,
   }) async {
-    await _request('POST', '/api/v1/session/start', body: {
+    final data = await _request('POST', '/api/v1/rooms', body: {
+      'label': label,
       'role': role,
-      'nickname': nickname,
+      'mode': mode,
       'room_name': roomName,
       'room_secret': roomSecret,
-      'mode': mode,
       'peer_uris': peerUris,
-      'enable_kcp': enableKcp,
+      'use_public_relays': usePublicRelays,
+      'civ6_addon': civ6Addon,
+    }) as Map<String, dynamic>;
+    return RoomProfile.fromJson(data);
+  }
+
+  Future<RoomProfile> updateRoom({
+    required String id,
+    required String label,
+    required String role,
+    required String mode,
+    required String roomName,
+    required String roomSecret,
+    required List<String> peerUris,
+    required bool usePublicRelays,
+    required bool civ6Addon,
+  }) async {
+    final data = await _request('PUT', '/api/v1/rooms/$id', body: {
+      'label': label,
+      'role': role,
+      'mode': mode,
+      'room_name': roomName,
+      'room_secret': roomSecret,
+      'peer_uris': peerUris,
+      'use_public_relays': usePublicRelays,
+      'civ6_addon': civ6Addon,
+    }) as Map<String, dynamic>;
+    return RoomProfile.fromJson(data);
+  }
+
+  Future<void> deleteRoom(String id) async {
+    await _request('DELETE', '/api/v1/rooms/$id');
+  }
+
+  Future<void> selectRoom(String id) async {
+    await _request('POST', '/api/v1/rooms/$id/select');
+  }
+
+  Future<void> startActiveRoom({String? roomId}) async {
+    await _request('POST', '/api/v1/rooms/start-active', body: {
+      if (roomId != null) 'room_id': roomId,
     });
   }
+
+  // ==================== Session ====================
 
   Future<void> stopSession() async {
     await _request('POST', '/api/v1/session/stop');
@@ -206,6 +303,8 @@ class CoreClient {
     return InvitePayload.fromJson(data);
   }
 
+  // ==================== Relays ====================
+
   Future<void> addRelay({
     required String name,
     required String uri,
@@ -227,6 +326,16 @@ class CoreClient {
         as Map<String, dynamic>;
     return RelayNode.fromJson(data);
   }
+
+  Future<void> pingAllRelays() async {
+    await _request('POST', '/api/v1/relays/ping-all');
+  }
+
+  Future<void> syncPublicRelays() async {
+    await _request('POST', '/api/v1/relays/sync-public');
+  }
+
+  // ==================== Games & Add-ons ====================
 
   Future<void> addPortForward({
     required String name,

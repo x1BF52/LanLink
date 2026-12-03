@@ -1,0 +1,131 @@
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// Spawns a watchdog that triggers `shutdown_notify` as soon as `parent_pid` exits.
+/// This guarantees `lanlink-core.exe` (and its child `easytier-core.exe`) never lingers
+/// after the GUI window is closed, preventing locked files when deleting or upgrading.
+pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
+    if parent_pid == 0 {
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        std::thread::Builder::new()
+            .name("parent-pid-watchdog".to_string())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::Threading::{
+                    OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+                };
+                unsafe {
+                    let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
+                    if handle.is_null() {
+                        // Parent already exited (or inaccessible): shut down cleanly.
+                        shutdown_notify.notify_one();
+                        return;
+                    }
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                    CloseHandle(handle);
+                    shutdown_notify.notify_one();
+                }
+            })
+            .ok();
+    }
+
+    #[cfg(unix)]
+    {
+        tokio::spawn(async move {
+            let proc_path = format!("/proc/{parent_pid}");
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if !std::path::Path::new(&proc_path).exists() {
+                    shutdown_notify.notify_one();
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// On Windows, wraps a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Assigning child processes (like `easytier-core.exe`) to this Job guarantees
+/// the Windows kernel terminates them immediately if `lanlink-core.exe` dies.
+#[cfg(windows)]
+pub struct ChildJobGuard {
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ChildJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for ChildJobGuard {}
+
+#[cfg(windows)]
+impl ChildJobGuard {
+    pub fn new() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { job })
+        }
+    }
+
+    pub fn assign_pid(&self, pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if !proc_handle.is_null() {
+                let _ = AssignProcessToJobObject(self.job, proc_handle);
+                CloseHandle(proc_handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            if !self.job.is_null() {
+                CloseHandle(self.job);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ChildJobGuard;
+
+#[cfg(not(windows))]
+impl ChildJobGuard {
+    pub fn new() -> Option<Self> {
+        Some(Self)
+    }
+
+    pub fn assign_pid(&self, _pid: u32) {}
+}

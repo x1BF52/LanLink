@@ -1,10 +1,10 @@
-/// Strongly typed Dart models mirroring `lanlink-core`'s JSON schema.
+/// Strongly typed Dart models mirroring `lanlink-core` v0.2 JSON schema.
 
 class ActiveSessionInfo {
   const ActiveSessionInfo({
     this.status = 'disconnected',
     this.role = 'host',
-    this.mode = 'tun',
+    this.mode = 'no_tun',
     this.nickname = '',
     this.roomName = '',
     this.virtualIp = '',
@@ -13,6 +13,10 @@ class ActiveSessionInfo {
     this.enableKcp = true,
     this.startedAt,
     this.errorMessage,
+    this.connectedRelayName,
+    this.connectedRelayRttMs,
+    this.totalRxBytes = 0,
+    this.totalTxBytes = 0,
   });
 
   final String status;
@@ -26,16 +30,21 @@ class ActiveSessionInfo {
   final bool enableKcp;
   final String? startedAt;
   final String? errorMessage;
+  final String? connectedRelayName;
+  final double? connectedRelayRttMs;
+  final int totalRxBytes;
+  final int totalTxBytes;
 
   bool get isConnected => status == 'connected';
   bool get isStarting => status == 'starting';
+  bool get isError => status == 'error';
   bool get isActive => isConnected || isStarting;
 
   factory ActiveSessionInfo.fromJson(Map<String, dynamic> json) {
     return ActiveSessionInfo(
       status: (json['status'] as String?) ?? 'disconnected',
       role: (json['role'] as String?) ?? 'host',
-      mode: (json['mode'] as String?) ?? 'tun',
+      mode: (json['mode'] as String?) ?? 'no_tun',
       nickname: (json['nickname'] as String?) ?? '',
       roomName: (json['room_name'] as String?) ?? '',
       virtualIp: (json['virtual_ip'] as String?) ?? '',
@@ -46,6 +55,53 @@ class ActiveSessionInfo {
       enableKcp: (json['enable_kcp'] as bool?) ?? true,
       startedAt: json['started_at'] as String?,
       errorMessage: json['error_message'] as String?,
+      connectedRelayName: json['connected_relay_name'] as String?,
+      connectedRelayRttMs: (json['connected_relay_rtt_ms'] as num?)?.toDouble(),
+      totalRxBytes: (json['total_rx_bytes'] as num?)?.toInt() ?? 0,
+      totalTxBytes: (json['total_tx_bytes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class RoomProfile {
+  const RoomProfile({
+    required this.id,
+    required this.label,
+    required this.role,
+    required this.mode,
+    required this.roomName,
+    required this.roomSecret,
+    this.peerUris = const [],
+    this.usePublicRelays = true,
+    this.civ6Addon = false,
+    this.updatedAt = '',
+  });
+
+  final String id;
+  final String label;
+  final String role;
+  final String mode;
+  final String roomName;
+  final String roomSecret;
+  final List<String> peerUris;
+  final bool usePublicRelays;
+  final bool civ6Addon;
+  final String updatedAt;
+
+  factory RoomProfile.fromJson(Map<String, dynamic> json) {
+    return RoomProfile(
+      id: (json['id'] as String?) ?? '',
+      label: (json['label'] as String?) ?? '',
+      role: (json['role'] as String?) ?? 'host',
+      mode: (json['mode'] as String?) ?? 'no_tun',
+      roomName: (json['room_name'] as String?) ?? '',
+      roomSecret: (json['room_secret'] as String?) ?? '',
+      peerUris: ((json['peer_uris'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
+      civ6Addon: (json['civ6_addon'] as bool?) ?? false,
+      updatedAt: (json['updated_at'] as String?) ?? '',
     );
   }
 }
@@ -63,6 +119,7 @@ class PeerInfo {
     this.txBytes = 0,
     this.natType = 'Unknown',
     this.isSelf = false,
+    this.isPublicServer = false,
   });
 
   final String id;
@@ -76,6 +133,7 @@ class PeerInfo {
   final int txBytes;
   final String natType;
   final bool isSelf;
+  final bool isPublicServer;
 
   factory PeerInfo.fromJson(Map<String, dynamic> json) {
     return PeerInfo(
@@ -90,6 +148,7 @@ class PeerInfo {
       txBytes: (json['tx_bytes'] as num?)?.toInt() ?? 0,
       natType: (json['nat_type'] as String?) ?? 'Unknown',
       isSelf: (json['is_self'] as bool?) ?? false,
+      isPublicServer: (json['is_public_server'] as bool?) ?? false,
     );
   }
 }
@@ -100,6 +159,8 @@ class RelayNode {
     required this.name,
     required this.uri,
     this.notes = '',
+    this.isPublic = false,
+    this.isBuiltin = false,
     this.lastRttMs,
     this.reachable,
   });
@@ -108,6 +169,8 @@ class RelayNode {
   final String name;
   final String uri;
   final String notes;
+  final bool isPublic;
+  final bool isBuiltin;
   final double? lastRttMs;
   final bool? reachable;
 
@@ -117,6 +180,8 @@ class RelayNode {
       name: (json['name'] as String?) ?? '',
       uri: (json['uri'] as String?) ?? '',
       notes: (json['notes'] as String?) ?? '',
+      isPublic: (json['is_public'] as bool?) ?? false,
+      isBuiltin: (json['is_builtin'] as bool?) ?? false,
       lastRttMs: (json['last_rtt_ms'] as num?)?.toDouble(),
       reachable: json['reachable'] as bool?,
     );
@@ -183,7 +248,7 @@ class GamePreset {
     required this.descriptionZh,
     required this.descriptionEn,
     required this.category,
-    required this.ports,
+    this.ports = const [],
     this.broadcastPort,
     this.requiresSpecialAdapter = false,
   });
@@ -222,7 +287,7 @@ class BroadcastRelayStatus {
     this.enabled = false,
     this.ports = const [4445, 19132],
     this.forwardedPackets = 0,
-    this.lastActivity = '',
+    this.lastActivity = '未启用',
   });
 
   final bool enabled;
@@ -233,7 +298,7 @@ class BroadcastRelayStatus {
   factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
     return BroadcastRelayStatus(
       enabled: (json['enabled'] as bool?) ?? false,
-      ports: ((json['ports'] as List?) ?? const [])
+      ports: ((json['ports'] as List?) ?? const [4445, 19132])
           .map((e) => (e as num).toInt())
           .toList(),
       forwardedPackets: (json['forwarded_packets'] as num?)?.toInt() ?? 0,
@@ -257,7 +322,7 @@ class Civ6AdapterState {
     this.discoveryResponses = 0,
     this.sessionTxPackets = 0,
     this.sessionRxPackets = 0,
-    this.lastActivity = '',
+    this.lastActivity = '未启用（可选游戏增强模块）',
   });
 
   final bool enabled;
@@ -351,7 +416,7 @@ class DiagnosticReport {
 class UserSettings {
   const UserSettings({
     this.nickname = 'Player',
-    this.preferredMode = 'tun',
+    this.preferredMode = 'no_tun',
     this.enableKcp = true,
     this.themeMode = 'system',
     this.seedColorHex = '#1A73E8',
@@ -395,7 +460,7 @@ class UserSettings {
   factory UserSettings.fromJson(Map<String, dynamic> json) {
     return UserSettings(
       nickname: (json['nickname'] as String?) ?? 'Player',
-      preferredMode: (json['preferred_mode'] as String?) ?? 'tun',
+      preferredMode: (json['preferred_mode'] as String?) ?? 'no_tun',
       enableKcp: (json['enable_kcp'] as bool?) ?? true,
       themeMode: (json['theme_mode'] as String?) ?? 'system',
       seedColorHex: (json['seed_color_hex'] as String?) ?? '#1A73E8',
@@ -435,7 +500,7 @@ class InvitePayload {
     required this.roomName,
     this.roomSecret,
     this.peerUris = const [],
-    this.recommendedMode = 'tun',
+    this.recommendedMode = 'no_tun',
     this.hostVirtualIp = '10.144.144.1',
     this.civ6AddonSuggested = false,
   });
@@ -454,7 +519,7 @@ class InvitePayload {
       peerUris: ((json['peer_uris'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
-      recommendedMode: (json['recommended_mode'] as String?) ?? 'tun',
+      recommendedMode: (json['recommended_mode'] as String?) ?? 'no_tun',
       hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
       civ6AddonSuggested: (json['civ6_addon_suggested'] as bool?) ?? false,
     );
@@ -463,10 +528,12 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.1.0',
+    this.coreVersion = '0.2.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
+    this.rooms = const [],
+    this.activeRoomId,
     this.portForwards = const [],
     this.broadcastRelay = const BroadcastRelayStatus(),
     this.civ6 = const Civ6AdapterState(),
@@ -479,6 +546,8 @@ class AppSnapshot {
   final ActiveSessionInfo session;
   final List<PeerInfo> peers;
   final List<RelayNode> relays;
+  final List<RoomProfile> rooms;
+  final String? activeRoomId;
   final List<PortForwardRule> portForwards;
   final BroadcastRelayStatus broadcastRelay;
   final Civ6AdapterState civ6;
@@ -486,9 +555,25 @@ class AppSnapshot {
   final UserSettings settings;
   final List<LogEntry> recentLogs;
 
+  RoomProfile? get activeRoom {
+    if (rooms.isEmpty) return null;
+    if (activeRoomId != null) {
+      for (final r in rooms) {
+        if (r.id == activeRoomId) return r;
+      }
+    }
+    return rooms.first;
+  }
+
+  List<PeerInfo> get playerPeers =>
+      peers.where((p) => !p.isPublicServer).toList();
+
+  List<PeerInfo> get publicServerPeers =>
+      peers.where((p) => p.isPublicServer).toList();
+
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.1.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.2.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),
@@ -500,6 +585,11 @@ class AppSnapshot {
           .whereType<Map<String, dynamic>>()
           .map(RelayNode.fromJson)
           .toList(),
+      rooms: ((json['rooms'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(RoomProfile.fromJson)
+          .toList(),
+      activeRoomId: json['active_room_id'] as String?,
       portForwards: ((json['port_forwards'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(PortForwardRule.fromJson)
@@ -526,4 +616,13 @@ class AppSnapshot {
           .toList(),
     );
   }
+}
+
+String formatBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  if (bytes < 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }

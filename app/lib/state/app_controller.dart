@@ -25,14 +25,6 @@ class AppController extends ChangeNotifier {
   StreamSubscription<dynamic>? _wsSub;
   bool _disposed = false;
 
-  // Draft form state shared between Lobby and Invite Import
-  String draftRole = 'host';
-  String draftRoomName = '';
-  String draftRoomSecret = '';
-  String draftNickname = '';
-  String draftMode = 'tun';
-  final Set<String> selectedRelayUris = {};
-
   AppSnapshot get snapshot => _snapshot;
   List<GamePreset> get presets => _presets;
   List<LogEntry> get logs => _logs;
@@ -40,6 +32,7 @@ class AppController extends ChangeNotifier {
   bool get busy => _busy;
   String? get connectionBannerError => _connectionBannerError;
   UserSettings get settings => _snapshot.settings;
+  RoomProfile? get activeRoom => _snapshot.activeRoom;
   S get strings => S(_snapshot.settings.language);
 
   Future<void> init() async {
@@ -66,11 +59,21 @@ class AppController extends ChangeNotifier {
     await init();
   }
 
+  Future<void> shutdownCleanly() async {
+    _disposed = true;
+    _reconnectTimer?.cancel();
+    await _wsSub?.cancel();
+    await _client.shutdownDaemonCleanly();
+  }
+
+  Future<bool> elevateAndRestartWindows() => _client.elevateAndRestartWindows();
+
   Future<void> _syncInitialData() async {
     try {
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
-      _applySnapshot(snap, initial: true);
+      _snapshot = snap;
+      _logs = snap.recentLogs;
       _presets = presetList;
       _coreConnected = true;
       _connectionBannerError = null;
@@ -98,9 +101,10 @@ class AppController extends ChangeNotifier {
             final msg = jsonDecode(raw) as Map<String, dynamic>;
             final type = msg['type'] as String?;
             if (type == 'snapshot' && msg['data'] is Map<String, dynamic>) {
-              _applySnapshot(
-                AppSnapshot.fromJson(msg['data'] as Map<String, dynamic>),
-              );
+              final snap =
+                  AppSnapshot.fromJson(msg['data'] as Map<String, dynamic>);
+              _snapshot = snap;
+              _logs = snap.recentLogs;
               notifyListeners();
             } else if (type == 'log' && msg['entry'] is Map<String, dynamic>) {
               final entry =
@@ -142,40 +146,21 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  void _applySnapshot(AppSnapshot snap, {bool initial = false}) {
-    _snapshot = snap;
-    _logs = snap.recentLogs;
-    if (initial || draftNickname.isEmpty) {
-      draftNickname = snap.settings.nickname;
-    }
-    if (initial) {
-      draftMode = snap.settings.preferredMode;
-      if (selectedRelayUris.isEmpty && snap.relays.isNotEmpty) {
-        selectedRelayUris.add(snap.relays.first.uri);
-      }
+  // ==================== Primary FAB Toggle ====================
+
+  Future<void> toggleConnection() async {
+    if (_snapshot.session.isActive) {
+      await stopSession();
+    } else {
+      await startActiveRoom();
     }
   }
 
-  Future<void> startSession({
-    required String role,
-    required String nickname,
-    required String roomName,
-    required String roomSecret,
-    required String mode,
-    required List<String> peerUris,
-  }) async {
+  Future<void> startActiveRoom({String? roomId}) async {
     _busy = true;
     notifyListeners();
     try {
-      await _client.startSession(
-        role: role,
-        nickname: nickname,
-        roomName: roomName,
-        roomSecret: roomSecret,
-        mode: mode,
-        peerUris: peerUris,
-        enableKcp: _snapshot.settings.enableKcp,
-      );
+      await _client.startActiveRoom(roomId: roomId);
     } finally {
       _busy = false;
       notifyListeners();
@@ -193,30 +178,91 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<String> generateInvite({
-    required bool includeSecret,
-    required bool includeRelays,
+  // ==================== Rooms (FlClash Profiles) ====================
+
+  Future<RoomProfile> createQuickRoom({String? label, String? mode}) =>
+      _client.createQuickRoom(
+        label: label,
+        mode: mode ??
+            (_snapshot.diagnostics.isElevatedAdmin ? 'tun' : 'no_tun'),
+      );
+
+  Future<RoomProfile> saveRoom({
+    String? id,
+    required String label,
+    required String role,
+    required String mode,
+    required String roomName,
+    required String roomSecret,
+    required List<String> peerUris,
+    required bool usePublicRelays,
+    required bool civ6Addon,
   }) {
-    return _client.generateInvite(
-      includeSecret: includeSecret,
-      includeRelays: includeRelays,
+    if (id != null && id.isNotEmpty) {
+      return _client.updateRoom(
+        id: id,
+        label: label,
+        role: role,
+        mode: mode,
+        roomName: roomName,
+        roomSecret: roomSecret,
+        peerUris: peerUris,
+        usePublicRelays: usePublicRelays,
+        civ6Addon: civ6Addon,
+      );
+    }
+    return _client.createRoom(
+      label: label,
+      role: role,
+      mode: mode,
+      roomName: roomName,
+      roomSecret: roomSecret,
+      peerUris: peerUris,
+      usePublicRelays: usePublicRelays,
+      civ6Addon: civ6Addon,
     );
   }
 
-  Future<InvitePayload> importInviteCode(String code) async {
-    final payload = await _client.parseInvite(code);
-    draftRole = 'client';
-    draftRoomName = payload.roomName;
-    if (payload.roomSecret != null && payload.roomSecret!.isNotEmpty) {
-      draftRoomSecret = payload.roomSecret!;
+  Future<void> selectRoom(String id) => _client.selectRoom(id);
+
+  Future<void> deleteRoom(String id) => _client.deleteRoom(id);
+
+  Future<String> generateInvite({
+    required bool includeSecret,
+    required bool includeRelays,
+  }) =>
+      _client.generateInvite(
+        includeSecret: includeSecret,
+        includeRelays: includeRelays,
+      );
+
+  Future<InvitePayload> parseInvite(String code) => _client.parseInvite(code);
+
+  Future<RoomProfile> importInviteAsRoom(
+    InvitePayload payload, {
+    required String secretOverride,
+    bool autoConnect = false,
+  }) async {
+    final secret = (payload.roomSecret?.isNotEmpty ?? false)
+        ? payload.roomSecret!
+        : secretOverride;
+    final room = await _client.createRoom(
+      label: '加入 · ${payload.roomName}',
+      role: 'client',
+      mode: payload.recommendedMode,
+      roomName: payload.roomName,
+      roomSecret: secret,
+      peerUris: payload.peerUris,
+      usePublicRelays: payload.peerUris.isEmpty,
+      civ6Addon: payload.civ6AddonSuggested,
+    );
+    if (autoConnect) {
+      await startActiveRoom(roomId: room.id);
     }
-    draftMode = payload.recommendedMode;
-    selectedRelayUris
-      ..clear()
-      ..addAll(payload.peerUris);
-    notifyListeners();
-    return payload;
+    return room;
   }
+
+  // ==================== Relays ====================
 
   Future<void> addRelay({
     required String name,
@@ -228,6 +274,12 @@ class AppController extends ChangeNotifier {
   Future<void> removeRelay(String id) => _client.removeRelay(id);
 
   Future<RelayNode> pingRelay(String id) => _client.pingRelay(id);
+
+  Future<void> pingAllRelays() => _client.pingAllRelays();
+
+  Future<void> syncPublicRelays() => _client.syncPublicRelays();
+
+  // ==================== Games & Add-ons ====================
 
   Future<void> addPortForward({
     required String name,
@@ -288,13 +340,19 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> toggleQuickBrightness(bool currentlyDark) async {
+    final nextMode = currentlyDark ? 'light' : 'dark';
+    await updateSettings(settings.copyWith(themeMode: nextMode));
+  }
+
   Future<void> updateSettings(UserSettings next) async {
-    // Optimistically apply visual theme/language changes immediately
     _snapshot = AppSnapshot(
       coreVersion: _snapshot.coreVersion,
       session: _snapshot.session,
       peers: _snapshot.peers,
       relays: _snapshot.relays,
+      rooms: _snapshot.rooms,
+      activeRoomId: _snapshot.activeRoomId,
       portForwards: _snapshot.portForwards,
       broadcastRelay: _snapshot.broadcastRelay,
       civ6: _snapshot.civ6,

@@ -54,6 +54,9 @@ const List<SeedColorPreset> kSeedColorPresets = [
   ),
 ];
 
+/// Tabular numeral feature so live latency, traffic, and timers never jitter.
+const List<FontFeature> kTabularFigures = [FontFeature.tabularFigures()];
+
 Color parseSeedColor(String hex) {
   final cleaned = hex.replaceAll('#', '').trim();
   if (cleaned.length == 6) {
@@ -76,8 +79,8 @@ ThemeMode parseThemeMode(String mode) {
   }
 }
 
-/// Builds a strictly compliant Material Design 3 ThemeData from a seed color.
-/// Depth is communicated through tonal surface containers rather than drop shadows.
+/// FlClash 0.8.x-inspired Material Design 3 theme:
+/// Crisp tonal surface hierarchy, clean thin outlines, subtle elevation, and clear Windows typography.
 ThemeData buildLanLinkTheme({
   required Color seedColor,
   required Brightness brightness,
@@ -90,57 +93,87 @@ ThemeData buildLanLinkTheme({
   return ThemeData(
     useMaterial3: true,
     colorScheme: colorScheme,
+    fontFamilyFallback: const ['Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'sans-serif'],
     scaffoldBackgroundColor: colorScheme.surface,
     appBarTheme: AppBarTheme(
       centerTitle: false,
       scrolledUnderElevation: 0,
+      elevation: 0,
+      toolbarHeight: 58,
       backgroundColor: colorScheme.surface,
       foregroundColor: colorScheme.onSurface,
+      titleTextStyle: TextStyle(
+        fontSize: 19,
+        fontWeight: FontWeight.w600,
+        color: colorScheme.onSurface,
+        letterSpacing: -0.2,
+      ),
     ),
     cardTheme: CardThemeData(
       elevation: 0,
-      color: colorScheme.surfaceContainerLow,
+      color: colorScheme.surfaceContainerLowest,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.55),
+        ),
       ),
       margin: EdgeInsets.zero,
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: colorScheme.surfaceContainerHighest,
+      fillColor: colorScheme.surfaceContainerLow,
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(12),
         borderSide: BorderSide(color: colorScheme.outlineVariant),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(12),
-        borderSide: BorderSide(color: colorScheme.outlineVariant),
+        borderSide: BorderSide(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.7),
+        ),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(12),
-        borderSide: BorderSide(color: colorScheme.primary, width: 2),
+        borderSide: BorderSide(color: colorScheme.primary, width: 1.8),
       ),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: colorScheme.surfaceContainerLow,
       indicatorColor: colorScheme.secondaryContainer,
-      selectedIconTheme: IconThemeData(color: colorScheme.onSecondaryContainer),
-      unselectedIconTheme: IconThemeData(color: colorScheme.onSurfaceVariant),
+      minWidth: 76,
+      selectedIconTheme: IconThemeData(
+        color: colorScheme.onSecondaryContainer,
+        size: 22,
+      ),
+      unselectedIconTheme: IconThemeData(
+        color: colorScheme.onSurfaceVariant,
+        size: 22,
+      ),
       selectedLabelTextStyle: TextStyle(
+        fontSize: 12,
         color: colorScheme.onSurface,
         fontWeight: FontWeight.w600,
       ),
       unselectedLabelTextStyle: TextStyle(
+        fontSize: 12,
         color: colorScheme.onSurfaceVariant,
+        fontWeight: FontWeight.w500,
       ),
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: colorScheme.surfaceContainer,
       indicatorColor: colorScheme.secondaryContainer,
+      height: 68,
+    ),
+    floatingActionButtonTheme: FloatingActionButtonThemeData(
+      elevation: 2,
+      highlightElevation: 4,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
     ),
     dividerTheme: DividerThemeData(
-      color: colorScheme.outlineVariant,
+      color: colorScheme.outlineVariant.withValues(alpha: 0.5),
       thickness: 1,
       space: 1,
     ),
@@ -149,7 +182,8 @@ ThemeData buildLanLinkTheme({
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
     ),
     dialogTheme: DialogThemeData(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      backgroundColor: colorScheme.surfaceContainerHigh,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
     ),
   );
 }

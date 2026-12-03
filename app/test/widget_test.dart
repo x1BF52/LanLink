@@ -5,7 +5,7 @@ import 'package:lanlink_app/state/app_controller.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 
 void main() {
-  testWidgets('LanLinkShell renders Material 3 desktop shell cleanly',
+  testWidgets('LanLinkShell renders FlClash-style MD3 desktop dashboard cleanly',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -26,7 +26,7 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('LanLink'), findsWidgets);
-    expect(find.text('联机大厅'), findsWidgets);
+    expect(find.text('仪表盘'), findsWidgets);
+    expect(find.text('启动联机'), findsOneWidget);
   });
 }

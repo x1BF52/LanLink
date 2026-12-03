@@ -30,3 +30,6 @@ vps_nodes.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Single-file launcher
+/launcher/target/

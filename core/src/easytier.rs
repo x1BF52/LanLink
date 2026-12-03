@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use crate::models::{
     NetworkMode, PeerInfo, PortForwardRule, PortProtocol, RoomRole, StartSessionRequest,
 };
+use crate::process_guard::ChildJobGuard;
 
 pub const HOST_DEFAULT_VIP: &str = "10.144.144.1";
 pub const CIV6_TUNNEL_PORT: u16 = 38669;
@@ -196,6 +197,8 @@ pub struct EasyTierRunner {
     pub cli_path: Option<PathBuf>,
     #[allow(dead_code)]
     pub virtual_ip: String,
+    #[allow(dead_code)]
+    _job_guard: Option<ChildJobGuard>,
 }
 
 impl EasyTierRunner {
@@ -211,7 +214,7 @@ impl EasyTierRunner {
         log_tx: mpsc::UnboundedSender<(String, String)>,
     ) -> Result<Self, String> {
         let core_path = bins.core_path.as_ref().ok_or_else(|| {
-            "未找到 easytier-core 可执行文件，请先运行 scripts/download-easytier.ps1 或将其放入 bin/ 目录".to_string()
+            "未找到 easytier-core 可执行文件，请确认 bin/ 目录完整或重新下载完整新版。".to_string()
         })?;
 
         let rpc_port = pick_free_local_tcp_port();
@@ -237,7 +240,14 @@ impl EasyTierRunner {
         }
 
         let mut cmd = Command::new(core_path);
-        cmd.arg("-c")
+        // Set working directory to core_path's folder so Windows DLL loader always finds Packet.dll & wintun.dll
+        if let Some(bin_dir) = core_path.parent() {
+            cmd.current_dir(bin_dir);
+        }
+        // Pass `--rpc-portal` explicitly on CLI: EasyTier v2.6+ ignores `rpc_portal` inside `-c` TOML files.
+        cmd.arg("--rpc-portal")
+            .arg(format!("127.0.0.1:{rpc_port}"))
+            .arg("-c")
             .arg(&config_file)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -252,6 +262,11 @@ impl EasyTierRunner {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 easytier-core 失败: {e}"))?;
+
+        let job_guard = ChildJobGuard::new();
+        if let (Some(ref guard), Some(pid)) = (&job_guard, child.id()) {
+            guard.assign_pid(pid);
+        }
 
         if let Some(stdout) = child.stdout.take() {
             let tx = log_tx.clone();
@@ -285,12 +300,23 @@ impl EasyTierRunner {
             rpc_port,
             cli_path: bins.cli_path.clone(),
             virtual_ip,
+            _job_guard: job_guard,
         })
     }
 
     pub fn try_check_exited(&mut self) -> Option<String> {
         match self.child.try_wait() {
-            Ok(Some(status)) => Some(format!("easytier-core 意外退出 (code={status})")),
+            Ok(Some(status)) => {
+                let code = status.code();
+                if matches!(code, Some(-1073741515) | Some(-1073741701)) {
+                    Some(
+                        "easytier-core 启动失败 (0xc0000135 缺少运行库 DLL)：请确认 bin/ 目录下包含 Packet.dll 与 wintun.dll。"
+                            .to_string(),
+                    )
+                } else {
+                    Some(format!("easytier-core 意外退出 ({status})"))
+                }
+            }
             Ok(None) => None,
             Err(e) => Some(format!("检测 easytier-core 状态失败: {e}")),
         }
@@ -402,6 +428,9 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             .map(|v| v.to_string().trim_matches('"').to_string())
             .unwrap_or_else(|| format!("{hostname}@{ipv4}"));
 
+        let is_public_server =
+            !is_self && (hostname.starts_with("PublicServer_") || ipv4.is_empty());
+
         peers.push(PeerInfo {
             id,
             hostname,
@@ -414,6 +443,7 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             tx_bytes: parse_human_or_u64(item.get("tx_bytes")),
             nat_type,
             is_self,
+            is_public_server,
         });
     }
 

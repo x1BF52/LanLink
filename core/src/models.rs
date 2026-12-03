@@ -44,14 +44,21 @@ pub enum PortProtocol {
     Both,
 }
 
-/// A saved custom EasyTier VPS relay node.
+/// A saved EasyTier relay/coordination node (either verified community public node or custom VPS).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayNode {
     pub id: String,
     pub name: String,
     /// EasyTier peer URI, e.g. `tcp://my.vps.com:11010` or `udp://1.2.3.4:11010`
     pub uri: String,
+    #[serde(default)]
     pub notes: String,
+    /// True if pre-seeded as a verified public EasyTier relay node.
+    #[serde(default)]
+    pub is_public: bool,
+    /// True if built-in default node (can still be unchecked or deleted by user).
+    #[serde(default)]
+    pub is_builtin: bool,
     /// Optional latency from last probe (milliseconds)
     pub last_rtt_ms: Option<f64>,
     pub reachable: Option<bool>,
@@ -67,7 +74,59 @@ pub struct RelayNodeInput {
     pub notes: String,
 }
 
-/// Request to start a room session.
+/// A saved Room Profile (FlClash-style Profile card: select a room card and click Start FAB).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomProfile {
+    pub id: String,
+    pub label: String,
+    pub role: RoomRole,
+    pub mode: NetworkMode,
+    pub room_name: String,
+    /// Decrypted secret for local UI display/edit; persisted encrypted on disk.
+    pub room_secret: String,
+    #[serde(default)]
+    pub peer_uris: Vec<String>,
+    #[serde(default)]
+    pub use_public_relays: bool,
+    #[serde(default)]
+    pub civ6_addon: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Disk representation of RoomProfile (secret is always ChaCha20-Poly1305 encrypted).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredRoomProfile {
+    pub id: String,
+    pub label: String,
+    pub role: RoomRole,
+    pub mode: NetworkMode,
+    pub room_name: String,
+    pub encrypted_secret: String,
+    #[serde(default)]
+    pub peer_uris: Vec<String>,
+    #[serde(default)]
+    pub use_public_relays: bool,
+    #[serde(default)]
+    pub civ6_addon: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RoomProfileInput {
+    pub label: String,
+    pub role: RoomRole,
+    pub mode: NetworkMode,
+    pub room_name: String,
+    pub room_secret: String,
+    #[serde(default)]
+    pub peer_uris: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_public_relays: bool,
+    #[serde(default)]
+    pub civ6_addon: bool,
+}
+
+/// Request to start a room session directly (or from an active RoomProfile).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartSessionRequest {
     pub role: RoomRole,
@@ -75,7 +134,7 @@ pub struct StartSessionRequest {
     pub room_name: String,
     pub room_secret: String,
     pub mode: NetworkMode,
-    /// Relay URIs to connect to (selected VPS nodes or direct P2P URIs).
+    /// Relay URIs to connect to (selected public/VPS nodes or direct P2P URIs).
     #[serde(default)]
     pub peer_uris: Vec<String>,
     /// Optional KCP proxy for lossy networks (helps Civ VI & RTS games avoid desync).
@@ -89,7 +148,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Connected peer reported by EasyTier RPC (or fallback parser).
+/// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub id: String,
@@ -104,6 +163,9 @@ pub struct PeerInfo {
     pub tx_bytes: u64,
     pub nat_type: String,
     pub is_self: bool,
+    /// True for EasyTier PublicServer_* relay nodes (not a game player).
+    #[serde(default)]
+    pub is_public_server: bool,
 }
 
 /// A game port-forwarding rule (used in No-TUN mode and shown as reference in TUN mode).
@@ -298,6 +360,14 @@ pub struct ActiveSessionInfo {
     pub enable_kcp: bool,
     pub started_at: Option<DateTime<Utc>>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub connected_relay_name: Option<String>,
+    #[serde(default)]
+    pub connected_relay_rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub total_rx_bytes: u64,
+    #[serde(default)]
+    pub total_tx_bytes: u64,
 }
 
 /// Complete state snapshot sent on `/api/v1/snapshot` and pushed over `/api/v1/ws`.
@@ -307,6 +377,8 @@ pub struct AppSnapshot {
     pub session: ActiveSessionInfo,
     pub peers: Vec<PeerInfo>,
     pub relays: Vec<RelayNode>,
+    pub rooms: Vec<RoomProfile>,
+    pub active_room_id: Option<String>,
     pub port_forwards: Vec<PortForwardRule>,
     pub broadcast_relay: BroadcastRelayStatus,
     pub civ6: Civ6AdapterState,

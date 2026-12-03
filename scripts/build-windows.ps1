@@ -1,21 +1,23 @@
 <#
 .SYNOPSIS
-    One-click local Windows portable release builder for LanLink (Flutter MD3 + Rust Core + EasyTier).
+    One-click local Windows release builder for LanLink:
+    Produces BOTH portable ZIP (dist\LanLink-windows-x64.zip) and single-file SFX exe (dist\LanLink.exe).
 #>
 $ErrorActionPreference = "Stop"
 
 $Root = Resolve-Path "$PSScriptRoot\.."
 $CoreDir = Join-Path $Root "core"
 $AppDir = Join-Path $Root "app"
+$LauncherDir = Join-Path $Root "launcher"
 $BinDir = Join-Path $Root "bin"
 $DistDir = Join-Path $Root "dist\LanLink-windows-x64"
 
-Write-Host "=== [1/5] Checking EasyTier binaries ===" -ForegroundColor Cyan
-if (-not (Test-Path (Join-Path $BinDir "easytier-core.exe"))) {
+Write-Host "=== [1/6] Checking EasyTier binaries (including Packet.dll & wintun.dll) ===" -ForegroundColor Cyan
+if (-not (Test-Path (Join-Path $BinDir "easytier-core.exe")) -or -not (Test-Path (Join-Path $BinDir "Packet.dll"))) {
     & (Join-Path $PSScriptRoot "download-easytier.ps1") -OutDir $BinDir
 }
 
-Write-Host "=== [2/5] Building Rust Core (lanlink-core.exe) ===" -ForegroundColor Cyan
+Write-Host "=== [2/6] Building Rust Core (lanlink-core.exe) ===" -ForegroundColor Cyan
 Push-Location $CoreDir
 try {
     cargo test
@@ -24,7 +26,7 @@ try {
     Pop-Location
 }
 
-Write-Host "=== [3/5] Preparing Flutter Windows Runner ===" -ForegroundColor Cyan
+Write-Host "=== [3/6] Preparing Flutter Windows Runner ===" -ForegroundColor Cyan
 Push-Location $AppDir
 try {
     if (-not (Test-Path (Join-Path $AppDir "windows"))) {
@@ -39,13 +41,13 @@ try {
     flutter analyze --no-fatal-infos
     flutter test
 
-    Write-Host "=== [4/5] Building Flutter Windows Release ===" -ForegroundColor Cyan
+    Write-Host "=== [4/6] Building Flutter Windows Release ===" -ForegroundColor Cyan
     flutter build windows --release
 } finally {
     Pop-Location
 }
 
-Write-Host "=== [5/5] Packaging Portable Bundle ===" -ForegroundColor Cyan
+Write-Host "=== [5/6] Packaging Portable Bundle ZIP ===" -ForegroundColor Cyan
 if (Test-Path $DistDir) {
     Remove-Item -Recurse -Force $DistDir
 }
@@ -61,4 +63,17 @@ $ZipPath = Join-Path $Root "dist\LanLink-windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath -Force
 
-Write-Host "Done! Portable package created at: $ZipPath" -ForegroundColor Green
+Write-Host "=== [6/6] Building Single-File Portable Launcher (dist\LanLink.exe) ===" -ForegroundColor Cyan
+Push-Location $LauncherDir
+try {
+    $env:LANLINK_PAYLOAD_ZIP = $ZipPath
+    cargo build --release
+    Copy-Item -Path (Join-Path $LauncherDir "target\release\lanlink-launcher.exe") -Destination (Join-Path $Root "dist\LanLink.exe") -Force
+} finally {
+    Remove-Item Env:\LANLINK_PAYLOAD_ZIP -ErrorAction SilentlyContinue
+    Pop-Location
+}
+
+Write-Host "Done! Artifacts created:" -ForegroundColor Green
+Write-Host "  - Single-file EXE: $(Join-Path $Root 'dist\LanLink.exe')" -ForegroundColor Green
+Write-Host "  - Portable ZIP:    $ZipPath" -ForegroundColor Green
