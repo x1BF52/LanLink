@@ -389,7 +389,6 @@ class _DashboardPageState extends State<DashboardPage> {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     final diag = snap.diagnostics;
     final session = snap.session;
 

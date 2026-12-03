@@ -79,8 +79,8 @@ class CoreClient {
       '${Directory.current.path}${sep}bin$sep$name',
       '${Directory.current.path}${sep}core${sep}target${sep}release$sep$name',
       '${Directory.current.path}${sep}core${sep}target${sep}debug$sep$name',
-      '${Directory.current.path}${sep}..${sep}core${sep}target${sep}release$sep$name',
-      '${Directory.current.path}${sep}..${sep}core${sep}target${sep}debug$sep$name',
+      '${Directory.current.path}$sep..${sep}core${sep}target${sep}release$sep$name',
+      '${Directory.current.path}$sep..${sep}core${sep}target${sep}debug$sep$name',
     ];
     for (final path in candidates) {
       if (File(path).existsSync()) {

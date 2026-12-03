@@ -52,9 +52,11 @@ try {
     Write-Host "[LanLink] Extracting ALL EasyTier executables and runtime DLLs ..." -ForegroundColor Cyan
     Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
 
-    # Copy EVERY .exe and .dll (crucial: includes Packet.dll & wintun.dll to prevent 0xc0000135!)
+    # Copy easytier-core.exe, easytier-cli.exe, and EVERY .dll (Packet.dll, wintun.dll, etc.)
+    # Skips unused easytier-web*.exe (~45 MB) while guaranteeing zero 0xc0000135 missing-DLL errors.
+    $keepExes = @("easytier-core.exe", "easytier-cli.exe")
     $binaries = Get-ChildItem -Path $tmpDir -Recurse -File | Where-Object {
-        $_.Extension -in @(".exe", ".dll")
+        $_.Extension -eq ".dll" -or ($keepExes -contains $_.Name)
     }
     if (-not $binaries) {
         throw "No .exe or .dll files found in $($asset.name)"

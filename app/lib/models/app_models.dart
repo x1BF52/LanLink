@@ -1,4 +1,4 @@
-/// Strongly typed Dart models mirroring `lanlink-core` v0.2 JSON schema.
+// Strongly typed Dart models mirroring `lanlink-core` v0.2 JSON schema.
 
 class ActiveSessionInfo {
   const ActiveSessionInfo({
