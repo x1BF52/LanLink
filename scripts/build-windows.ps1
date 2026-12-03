@@ -34,7 +34,10 @@ try {
     }
     $mainCpp = Join-Path $AppDir "windows\runner\main.cpp"
     if (Test-Path $mainCpp) {
-        (Get-Content $mainCpp -Raw) -replace 'L"lanlink_app"', 'L"LanLink"' | Set-Content $mainCpp
+        $cpp = Get-Content $mainCpp -Raw
+        $cpp = $cpp -replace 'L"lanlink_app"', 'L"LanLink"'
+        $cpp = $cpp -replace 'Win32Window::Size size\(1280, 720\)', 'Win32Window::Size size(920, 620)'
+        Set-Content $mainCpp $cpp
     }
 
     flutter pub get

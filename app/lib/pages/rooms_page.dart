@@ -5,8 +5,7 @@ import '../state/app_controller.dart';
 import '../widgets/common_card.dart';
 import '../widgets/room_dialogs.dart';
 
-/// FlClash "Profiles"-style Room Management page.
-/// Select a room card, then click the bottom-right FAB (or card Play button) to connect.
+/// Compact FlClash "Profiles"-style Room Management page.
 class RoomsPage extends StatelessWidget {
   const RoomsPage({
     super.key,
@@ -33,19 +32,21 @@ class RoomsPage extends StatelessWidget {
     final activeId = snap.activeRoom?.id;
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 96),
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 80),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1080),
+          constraints: const BoxConstraints(maxWidth: 1020),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Quick Action Strip (Create Random / Custom / Paste Invite)
               Wrap(
-                spacing: 10,
-                runSpacing: 10,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                     onPressed: c.coreConnected
                         ? () async {
                             try {
@@ -54,7 +55,7 @@ class RoomsPage extends StatelessWidget {
                                 _toast(
                                   context,
                                   s.t(
-                                    '已快速生成房间「${room.label}」，点右下角即可开房！',
+                                    '已生成房间「${room.label}」，点右下角即可开房！',
                                     'Created room "${room.label}"',
                                   ),
                                 );
@@ -64,70 +65,65 @@ class RoomsPage extends StatelessWidget {
                             }
                           }
                         : null,
-                    icon: const Icon(Icons.auto_awesome_rounded, size: 18),
-                    label: Text(s.t('一键随机建房', 'Quick Random Room')),
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                    label: Text(s.t('一键随机建房', 'Quick Room')),
                   ),
                   FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                     onPressed: c.coreConnected
                         ? () => showRoomEditorDialog(context, c)
                         : null,
-                    icon: const Icon(Icons.add_rounded, size: 18),
-                    label: Text(s.t('自定义新建房间', 'Custom Room')),
+                    icon: const Icon(Icons.add_rounded, size: 16),
+                    label: Text(s.t('自定义房间', 'Custom')),
                   ),
                   OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                     onPressed: c.coreConnected
                         ? () => showImportInviteDialog(context, c)
                         : null,
-                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
-                    label: Text(s.t('粘贴邀请码加入', 'Join via Invite')),
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+                    label: Text(s.t('粘贴邀请码加入', 'Join Invite')),
                   ),
                 ],
               ),
-              const SizedBox(height: 18),
-
+              const SizedBox(height: 12),
               if (rooms.isEmpty)
                 CommonCard(
-                  padding: const EdgeInsets.all(32),
-                  child: Column(
-                    children: [
-                      Icon(
-                        Icons.meeting_room_outlined,
-                        size: 40,
-                        color: cs.onSurfaceVariant,
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        s.t('暂无房间配置，点上方「一键随机建房」或「粘贴邀请码」开始！', 'No rooms yet.'),
-                        style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-                      ),
-                    ],
+                  padding: const EdgeInsets.all(24),
+                  child: Center(
+                    child: Text(
+                      s.t('暂无房间配置，点上方「一键随机建房」开始！', 'No rooms yet.'),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
                   ),
                 )
               else
                 LayoutBuilder(
                   builder: (ctx, box) {
-                    final cols = box.maxWidth >= 700 ? 2 : 1;
-                    return GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: cols,
-                        crossAxisSpacing: 14,
-                        mainAxisSpacing: 14,
-                        mainAxisExtent: 176,
-                      ),
-                      itemCount: rooms.length,
-                      itemBuilder: (ctx, idx) {
-                        final r = rooms[idx];
+                    final twoCols = box.maxWidth >= 560;
+                    final cardWidth =
+                        twoCols ? (box.maxWidth - 10) / 2 : box.maxWidth;
+                    return Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: rooms.map((r) {
                         final isSelected = r.id == activeId;
-                        final isRunning = isSelected && snap.session.isConnected;
-                        return _buildRoomCard(
-                          context,
-                          r,
-                          isSelected: isSelected,
-                          isRunning: isRunning,
+                        final isRunning =
+                            isSelected && snap.session.isConnected;
+                        return SizedBox(
+                          width: cardWidth,
+                          child: _buildRoomCard(
+                            context,
+                            r,
+                            isSelected: isSelected,
+                            isRunning: isRunning,
+                          ),
                         );
-                      },
+                      }).toList(),
                     );
                   },
                 ),
@@ -153,6 +149,7 @@ class RoomsPage extends StatelessWidget {
       selected: isSelected,
       onTap: () => c.selectRoom(r.id),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
@@ -161,16 +158,16 @@ class RoomsPage extends StatelessWidget {
                 isSelected
                     ? Icons.radio_button_checked_rounded
                     : Icons.radio_button_unchecked_rounded,
-                size: 20,
+                size: 18,
                 color: isSelected ? cs.primary : cs.onSurfaceVariant,
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   r.label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ),
               if (isRunning)
@@ -181,17 +178,17 @@ class RoomsPage extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           Text(
             '${s.t('房间号', 'Room')}: ${r.roomName}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: tt.bodySmall?.copyWith(
+            style: tt.labelSmall?.copyWith(
               color: cs.onSurfaceVariant,
               fontFamily: 'monospace',
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           Wrap(
             spacing: 6,
             runSpacing: 6,
@@ -214,12 +211,12 @@ class RoomsPage extends StatelessWidget {
                 ),
             ],
           ),
-          const Spacer(),
+          const SizedBox(height: 8),
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
             children: [
               IconButton(
-                tooltip: s.t('分享邀请码', 'Share'),
+                tooltip: s.t('复制邀请码', 'Share Invite'),
                 visualDensity: VisualDensity.compact,
                 onPressed: () async {
                   await c.selectRoom(r.id);
@@ -227,14 +224,14 @@ class RoomsPage extends StatelessWidget {
                     await showShareInviteDialog(context, c);
                   }
                 },
-                icon: const Icon(Icons.share_outlined, size: 18),
+                icon: const Icon(Icons.share_outlined, size: 17),
               ),
               IconButton(
                 tooltip: s.t('编辑', 'Edit'),
                 visualDensity: VisualDensity.compact,
                 onPressed: () =>
                     showRoomEditorDialog(context, c, existing: r),
-                icon: const Icon(Icons.edit_outlined, size: 18),
+                icon: const Icon(Icons.edit_outlined, size: 17),
               ),
               IconButton(
                 tooltip: s.t('删除', 'Delete'),
@@ -242,13 +239,13 @@ class RoomsPage extends StatelessWidget {
                 onPressed: c.snapshot.rooms.length <= 1
                     ? null
                     : () => c.deleteRoom(r.id),
-                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                icon: const Icon(Icons.delete_outline_rounded, size: 17),
               ),
               const SizedBox(width: 4),
               FilledButton.tonal(
                 style: FilledButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
                 ),
                 onPressed: c.busy
                     ? null

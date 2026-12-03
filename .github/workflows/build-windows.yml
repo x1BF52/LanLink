@@ -62,7 +62,10 @@ jobs:
             flutter create --platforms=windows --project-name lanlink_app .
           }
           if (Test-Path "windows/runner/main.cpp") {
-            (Get-Content "windows/runner/main.cpp" -Raw) -replace 'L"lanlink_app"', 'L"LanLink"' | Set-Content "windows/runner/main.cpp"
+            $cpp = Get-Content "windows/runner/main.cpp" -Raw
+            $cpp = $cpp -replace 'L"lanlink_app"', 'L"LanLink"'
+            $cpp = $cpp -replace 'Win32Window::Size size\(1280, 720\)', 'Win32Window::Size size(920, 620)'
+            Set-Content "windows/runner/main.cpp" $cpp
           }
           flutter pub get
           flutter analyze --no-fatal-infos

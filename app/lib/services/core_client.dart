@@ -28,27 +28,44 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  /// Check if `lanlink-core` is already listening on localhost.
-  Future<bool> checkHealth() async {
+  static const String expectedCoreVersion = '0.2.1';
+
+  /// Check if `lanlink-core` is already listening on localhost, returning its version if healthy.
+  Future<String?> fetchHealthVersion() async {
     try {
       final req = await _http.getUrl(Uri.parse('$baseUrl/api/v1/health'));
       final resp = await req.close().timeout(const Duration(seconds: 2));
-      await resp.drain<void>();
-      return resp.statusCode == 200;
+      final raw = await utf8.decodeStream(resp);
+      if (resp.statusCode != 200) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return (decoded['version'] as String?) ?? '';
+      }
+      return '';
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
+  /// Check if `lanlink-core` is already listening on localhost.
+  Future<bool> checkHealth() async => (await fetchHealthVersion()) != null;
+
   /// Auto-launch the bundled `lanlink-core.exe` (or `lanlink-core`) with `--parent-pid`
   /// so the daemon automatically stops and frees all file handles when the GUI exits.
+  /// If an outdated daemon version is occupying the port, automatically shut it down first.
   Future<bool> ensureDaemonRunning() async {
-    if (await checkHealth()) {
-      return true;
+    final runningVer = await fetchHealthVersion();
+    if (runningVer != null) {
+      if (runningVer == expectedCoreVersion) {
+        return true;
+      }
+      // Outdated daemon detected on port -> cleanly replace it with the bundled version.
+      await shutdownDaemonCleanly();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
     }
     final exePath = _findCoreExecutable();
     if (exePath == null) {
-      return false;
+      return await checkHealth();
     }
     try {
       _daemonProcess = await Process.start(

@@ -138,19 +138,19 @@ class _GamesPageState extends State<GamesPage> {
         c.presets.where((p) => !p.requiresSpecialAdapter).toList();
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 48),
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 36),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1080),
+          constraints: const BoxConstraints(maxWidth: 1020),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _buildBroadcastRelayCard(context, snap.broadcastRelay),
-              const SizedBox(height: 14),
+              const SizedBox(height: 10),
               _buildPresetsCard(context, genericPresets),
-              const SizedBox(height: 14),
+              const SizedBox(height: 10),
               _buildPortForwardsCard(context, snap.portForwards),
-              const SizedBox(height: 14),
+              const SizedBox(height: 10),
               _buildCiv6OptionalAddonCard(context, snap.civ6),
             ],
           ),

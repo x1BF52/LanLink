@@ -10,6 +10,7 @@ import 'pages/rooms_page.dart';
 import 'pages/settings_page.dart';
 import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
+import 'utils/win_titlebar.dart';
 import 'widgets/room_dialogs.dart';
 
 void main() {
@@ -74,8 +75,9 @@ class _LanLinkAppState extends State<LanLinkApp> {
   }
 }
 
-/// FlClash 0.8.x-inspired MD3 Desktop Shell:
-/// Sleek compact NavigationRail + clean AppBar + FadeThrough page switcher + single primary FAB.
+/// FlClash 0.8.x-inspired compact MD3 Desktop Shell:
+/// Syncs native Windows dark title bar, supports shrinking cleanly in both axes,
+/// and keeps a single dominant primary FAB.
 class LanLinkShell extends StatefulWidget {
   const LanLinkShell({super.key, required this.controller});
 
@@ -87,11 +89,31 @@ class LanLinkShell extends StatefulWidget {
 
 class _LanLinkShellState extends State<LanLinkShell> {
   int _selectedIndex = 0;
+  Brightness? _lastSyncedBrightness;
+  int? _lastSyncedSurfaceArgb;
 
   void _goTo(int index) {
     if (_selectedIndex != index) {
       setState(() => _selectedIndex = index);
     }
+  }
+
+  void _syncNativeTitleBarIfNeeded(ThemeData theme) {
+    if (!Platform.isWindows) return;
+    final brightness = theme.brightness;
+    final surface = theme.colorScheme.surface;
+    final argb = surface.toARGB32();
+    if (_lastSyncedBrightness == brightness && _lastSyncedSurfaceArgb == argb) {
+      return;
+    }
+    _lastSyncedBrightness = brightness;
+    _lastSyncedSurfaceArgb = argb;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      applyWindowsTitleBarTheme(
+        isDark: brightness == Brightness.dark,
+        surfaceColor: surface,
+      );
+    });
   }
 
   Future<void> _onToggleFab() async {
@@ -108,12 +130,16 @@ class _LanLinkShellState extends State<LanLinkShell> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    _syncNativeTitleBarIfNeeded(theme);
+
     final c = widget.controller;
     final s = c.strings;
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final width = MediaQuery.sizeOf(context).width;
-    final isCompact = width < 680;
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final size = MediaQuery.sizeOf(context);
+    final isCompactWidth = size.width < 600;
+    final showActionLabels = size.width >= 760;
     final session = c.snapshot.session;
     final diag = c.snapshot.diagnostics;
 
@@ -158,35 +184,71 @@ class _LanLinkShellState extends State<LanLinkShell> {
 
     final appBarActions = <Widget>[
       if (Platform.isWindows && !diag.isElevatedAdmin)
-        Tooltip(
-          message: s.t('以管理员身份重启（解锁 TUN 虚拟局域网模式）', 'Restart as Administrator'),
-          child: TextButton.icon(
-            onPressed: () => c.elevateAndRestartWindows(),
-            icon: const Icon(Icons.shield_outlined, size: 17),
-            label: Text(s.t('管理员重启', 'Admin')),
-          ),
+        showActionLabels
+            ? TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => c.elevateAndRestartWindows(),
+                icon: const Icon(Icons.shield_outlined, size: 16),
+                label: Text(s.t('管理员重启', 'Admin')),
+              )
+            : IconButton(
+                tooltip: s.t('以管理员身份重启', 'Run as Admin'),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => c.elevateAndRestartWindows(),
+                icon: const Icon(Icons.shield_outlined, size: 19),
+              ),
+      if (showActionLabels)
+        TextButton.icon(
+          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+          onPressed: c.coreConnected && c.activeRoom != null
+              ? () => showShareInviteDialog(context, c)
+              : null,
+          icon: const Icon(Icons.share_rounded, size: 16),
+          label: Text(s.t('分享邀请码', 'Share')),
+        )
+      else
+        IconButton(
+          tooltip: s.t('分享/复制邀请码', 'Share Invite'),
+          visualDensity: VisualDensity.compact,
+          onPressed: c.coreConnected && c.activeRoom != null
+              ? () => showShareInviteDialog(context, c)
+              : null,
+          icon: const Icon(Icons.share_rounded, size: 19),
         ),
-      IconButton(
-        tooltip: s.t('粘贴邀请码加入', 'Join via Invite'),
-        onPressed: c.coreConnected
-            ? () => showImportInviteDialog(context, c)
-            : null,
-        icon: const Icon(Icons.qr_code_scanner_rounded, size: 21),
-      ),
+      if (showActionLabels)
+        TextButton.icon(
+          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+          onPressed: c.coreConnected
+              ? () => showImportInviteDialog(context, c)
+              : null,
+          icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+          label: Text(s.t('粘贴邀请码', 'Join')),
+        )
+      else
+        IconButton(
+          tooltip: s.t('粘贴邀请码加入', 'Join via Invite'),
+          visualDensity: VisualDensity.compact,
+          onPressed: c.coreConnected
+              ? () => showImportInviteDialog(context, c)
+              : null,
+          icon: const Icon(Icons.qr_code_scanner_rounded, size: 19),
+        ),
       IconButton(
         tooltip: isDark
             ? s.t('切换到浅色主题', 'Light Mode')
             : s.t('切换到深色主题', 'Dark Mode'),
+        visualDensity: VisualDensity.compact,
         onPressed: () => c.toggleQuickBrightness(isDark),
         icon: Icon(
           isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-          size: 21,
+          size: 19,
         ),
       ),
-      const SizedBox(width: 8),
+      const SizedBox(width: 6),
     ];
 
-    // FlClash iconic primary Extended FAB on Dashboard & Rooms tabs
     final showFab = _selectedIndex == 0 || _selectedIndex == 1;
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
@@ -199,8 +261,8 @@ class _LanLinkShellState extends State<LanLinkShell> {
                 : cs.onPrimaryContainer,
             icon: (c.busy || session.isStarting)
                 ? SizedBox(
-                    width: 18,
-                    height: 18,
+                    width: 17,
+                    height: 17,
                     child: CircularProgressIndicator(
                       strokeWidth: 2.2,
                       color: session.isConnected
@@ -212,6 +274,7 @@ class _LanLinkShellState extends State<LanLinkShell> {
                     session.isConnected
                         ? Icons.stop_rounded
                         : Icons.play_arrow_rounded,
+                    size: 20,
                   ),
             label: Text(
               (c.busy || session.isStarting)
@@ -232,7 +295,7 @@ class _LanLinkShellState extends State<LanLinkShell> {
             leading: Icon(Icons.link_off_rounded, color: cs.onErrorContainer),
             content: Text(
               c.connectionBannerError!,
-              style: TextStyle(color: cs.onErrorContainer),
+              style: TextStyle(color: cs.onErrorContainer, fontSize: 12.5),
             ),
             actions: [
               TextButton(
@@ -243,18 +306,12 @@ class _LanLinkShellState extends State<LanLinkShell> {
           ),
         Expanded(
           child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 220),
+            duration: const Duration(milliseconds: 180),
             switchInCurve: Curves.easeOutCubic,
             switchOutCurve: Curves.easeInCubic,
             transitionBuilder: (child, anim) => FadeTransition(
               opacity: anim,
-              child: SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(0, 0.015),
-                  end: Offset.zero,
-                ).animate(anim),
-                child: child,
-              ),
+              child: child,
             ),
             child: currentPage(),
           ),
@@ -262,7 +319,7 @@ class _LanLinkShellState extends State<LanLinkShell> {
       ],
     );
 
-    if (isCompact) {
+    if (isCompactWidth) {
       return Scaffold(
         appBar: AppBar(
           title: Text(pageTitles[_selectedIndex]),
@@ -290,56 +347,70 @@ class _LanLinkShellState extends State<LanLinkShell> {
       floatingActionButton: primaryFab,
       body: Row(
         children: [
-          NavigationRail(
-            labelType: NavigationRailLabelType.all,
-            selectedIndex: _selectedIndex,
-            onDestinationSelected: _goTo,
-            leading: Padding(
-              padding: const EdgeInsets.only(top: 14, bottom: 10),
-              child: Tooltip(
-                message: 'LanLink · EasyTier',
-                child: Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: session.isConnected
-                        ? cs.primary
-                        : cs.primaryContainer,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Icon(
-                    Icons.lan_rounded,
-                    size: 22,
-                    color: session.isConnected
-                        ? cs.onPrimary
-                        : cs.onPrimaryContainer,
-                  ),
-                ),
-              ),
-            ),
-            trailing: Expanded(
-              child: Align(
-                alignment: Alignment.bottomCenter,
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
-                  child: Text(
-                    'v${c.snapshot.coreVersion}',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: cs.onSurfaceVariant,
+          // Scroll-safe NavigationRail: shrinking window height never triggers overflow stripes!
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              return SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: IntrinsicHeight(
+                    child: NavigationRail(
+                      labelType: NavigationRailLabelType.all,
+                      selectedIndex: _selectedIndex,
+                      onDestinationSelected: _goTo,
+                      leading: Padding(
+                        padding: const EdgeInsets.only(top: 10, bottom: 6),
+                        child: Tooltip(
+                          message: 'LanLink · EasyTier',
+                          child: Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: session.isConnected
+                                  ? cs.primary
+                                  : cs.primaryContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(
+                              Icons.lan_rounded,
+                              size: 20,
+                              color: session.isConnected
+                                  ? cs.onPrimary
+                                  : cs.onPrimaryContainer,
+                            ),
+                          ),
                         ),
+                      ),
+                      trailing: Expanded(
+                        child: Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 8, bottom: 10),
+                            child: Text(
+                              'v${c.snapshot.coreVersion}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontSize: 10.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      destinations: navItems
+                          .map(
+                            (item) => NavigationRailDestination(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              icon: Icon(item.$1),
+                              selectedIcon: Icon(item.$2),
+                              label: Text(item.$3),
+                            ),
+                          )
+                          .toList(),
+                    ),
                   ),
                 ),
-              ),
-            ),
-            destinations: navItems
-                .map(
-                  (item) => NavigationRailDestination(
-                    icon: Icon(item.$1),
-                    selectedIcon: Icon(item.$2),
-                    label: Text(item.$3),
-                  ),
-                )
-                .toList(),
+              );
+            },
           ),
           const VerticalDivider(width: 1),
           Expanded(
