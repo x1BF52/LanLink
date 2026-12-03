@@ -1,0 +1,32 @@
+# Rust
+/core/target/
+**/target/
+Cargo.lock
+
+# Flutter / Dart
+/app/.dart_tool/
+/app/.packages
+/app/build/
+/app/.flutter-plugins
+/app/.flutter-plugins-dependencies
+/app/windows/flutter/ephemeral/
+/app/linux/flutter/ephemeral/
+/app/macos/Flutter/ephemeral/
+
+# Bundled binaries & build artifacts
+/dist/
+/bin/
+*.exe
+*.dll
+*.zip
+
+# Local runtime config / secrets
+.lanlink-data/
+*.secret.key
+vps_nodes.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

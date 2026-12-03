@@ -1,0 +1,511 @@
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+
+use crate::models::{
+    NetworkMode, PeerInfo, PortForwardRule, PortProtocol, RoomRole, StartSessionRequest,
+};
+
+pub const HOST_DEFAULT_VIP: &str = "10.144.144.1";
+pub const CIV6_TUNNEL_PORT: u16 = 38669;
+
+#[derive(Debug, Clone)]
+pub struct EasyTierBinaries {
+    pub core_path: Option<PathBuf>,
+    pub cli_path: Option<PathBuf>,
+}
+
+/// Locate `easytier-core` and `easytier-cli` binaries.
+pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries {
+    let core_name = if cfg!(windows) {
+        "easytier-core.exe"
+    } else {
+        "easytier-core"
+    };
+    let cli_name = if cfg!(windows) {
+        "easytier-cli.exe"
+    } else {
+        "easytier-cli"
+    };
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = custom_dir {
+        search_dirs.push(d.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            search_dirs.push(parent.to_path_buf());
+            search_dirs.push(parent.join("bin"));
+            if let Some(grand) = parent.parent() {
+                search_dirs.push(grand.join("bin"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd.join("bin"));
+        search_dirs.push(cwd.clone());
+    }
+
+    let find_bin = |name: &str| -> Option<PathBuf> {
+        for dir in &search_dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        // Fallback: check PATH
+        if let Ok(path_env) = std::env::var("PATH") {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            for p in path_env.split(sep) {
+                let candidate = PathBuf::from(p).join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    };
+
+    EasyTierBinaries {
+        core_path: find_bin(core_name),
+        cli_path: find_bin(cli_name),
+    }
+}
+
+/// Deterministically choose a clean RFC1918 private virtual IP in `10.144.144.0/24`.
+/// Host gets `10.144.144.1`; Clients get `10.144.144.2..250` derived from nickname + machine seed.
+pub fn assign_virtual_ip(
+    role: RoomRole,
+    nickname: &str,
+    seed: &str,
+    override_ip: Option<&str>,
+) -> String {
+    if let Some(ip) = override_ip {
+        let trimmed = ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    match role {
+        RoomRole::Host => HOST_DEFAULT_VIP.to_string(),
+        RoomRole::Client => {
+            let mut hasher = Sha256::new();
+            hasher.update(nickname.as_bytes());
+            hasher.update(b":");
+            hasher.update(seed.as_bytes());
+            let digest = hasher.finalize();
+            let octet = 2 + (digest[0] % 248);
+            format!("10.144.144.{octet}")
+        }
+    }
+}
+
+/// Allocate an available localhost TCP port for EasyTier's RPC portal.
+pub fn pick_free_local_tcp_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(15888)
+}
+
+/// Build an EasyTier TOML configuration string.
+/// Passing configuration via a private temp file keeps `network_secret` out of process CLI args.
+pub fn build_easytier_toml(
+    req: &StartSessionRequest,
+    virtual_ip: &str,
+    host_virtual_ip: &str,
+    rpc_port: u16,
+    port_forwards: &[PortForwardRule],
+    civ6_notun_local_tunnel_port: Option<u16>,
+) -> String {
+    let mut lines = Vec::new();
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+
+    lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
+    lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
+    lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
+    lines.push("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]".to_string());
+    lines.push(String::new());
+
+    lines.push("[network_identity]".to_string());
+    lines.push(format!("network_name = \"{}\"", esc(&req.room_name)));
+    lines.push(format!("network_secret = \"{}\"", esc(&req.room_secret)));
+    lines.push(String::new());
+
+    for uri in &req.peer_uris {
+        let trimmed = uri.trim();
+        if !trimmed.is_empty() {
+            lines.push("[[peer]]".to_string());
+            lines.push(format!("uri = \"{}\"", esc(trimmed)));
+            lines.push(String::new());
+        }
+    }
+
+    // In No-TUN mode, register EasyTier native port forwards for clients
+    if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client {
+        for rule in port_forwards.iter().filter(|r| r.enabled) {
+            let protos: &[&str] = match rule.protocol {
+                PortProtocol::Tcp => &["tcp"],
+                PortProtocol::Udp => &["udp"],
+                PortProtocol::Both => &["tcp", "udp"],
+            };
+            for proto in protos {
+                lines.push("[[port_forward]]".to_string());
+                lines.push(format!("proto = \"{proto}\""));
+                lines.push(format!("bind_addr = \"127.0.0.1:{}\"", rule.local_port));
+                lines.push(format!(
+                    "dst_addr = \"{host_virtual_ip}:{}\"",
+                    rule.remote_port
+                ));
+                lines.push(String::new());
+            }
+        }
+
+        if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
+            lines.push("[[port_forward]]".to_string());
+            lines.push("proto = \"udp\"".to_string());
+            lines.push(format!("bind_addr = \"127.0.0.1:{local_civ6_port}\""));
+            lines.push(format!(
+                "dst_addr = \"{host_virtual_ip}:{CIV6_TUNNEL_PORT}\""
+            ));
+            lines.push(String::new());
+        }
+    }
+
+    lines.push("[flags]".to_string());
+    lines.push(format!("no_tun = {}", req.mode == NetworkMode::NoTun));
+    lines.push(format!("enable_kcp_proxy = {}", req.enable_kcp));
+    lines.push("enable_encryption = true".to_string());
+    lines.push("enable_ipv6 = true".to_string());
+    lines.push("multi_thread = true".to_string());
+
+    lines.join("\n")
+}
+
+/// Active running EasyTier child process handle.
+pub struct EasyTierRunner {
+    child: Child,
+    config_file: PathBuf,
+    pub rpc_port: u16,
+    pub cli_path: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub virtual_ip: String,
+}
+
+impl EasyTierRunner {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn(
+        bins: &EasyTierBinaries,
+        data_dir: &Path,
+        req: &StartSessionRequest,
+        virtual_ip: String,
+        host_virtual_ip: &str,
+        port_forwards: &[PortForwardRule],
+        civ6_notun_local_tunnel_port: Option<u16>,
+        log_tx: mpsc::UnboundedSender<(String, String)>,
+    ) -> Result<Self, String> {
+        let core_path = bins.core_path.as_ref().ok_or_else(|| {
+            "未找到 easytier-core 可执行文件，请先运行 scripts/download-easytier.ps1 或将其放入 bin/ 目录".to_string()
+        })?;
+
+        let rpc_port = pick_free_local_tcp_port();
+        let toml_content = build_easytier_toml(
+            req,
+            &virtual_ip,
+            host_virtual_ip,
+            rpc_port,
+            port_forwards,
+            civ6_notun_local_tunnel_port,
+        );
+
+        let runtime_dir = data_dir.join("runtime");
+        std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("创建临时运行目录失败: {e}"))?;
+        let config_file = runtime_dir.join(format!("easytier-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&config_file, toml_content)
+            .map_err(|e| format!("写入 EasyTier 配置失败: {e}"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let mut cmd = Command::new(core_path);
+        cmd.arg("-c")
+            .arg(&config_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW = 0x08000000 so no black console window flashes
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 easytier-core 失败: {e}"))?;
+
+        if let Some(stdout) = child.stdout.take() {
+            let tx = log_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(("info".to_string(), trimmed.to_string()));
+                    }
+                }
+            });
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            let tx = log_tx;
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(("warn".to_string(), trimmed.to_string()));
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            child,
+            config_file,
+            rpc_port,
+            cli_path: bins.cli_path.clone(),
+            virtual_ip,
+        })
+    }
+
+    pub fn try_check_exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(format!("easytier-core 意外退出 (code={status})")),
+            Ok(None) => None,
+            Err(e) => Some(format!("检测 easytier-core 状态失败: {e}")),
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        let _ = std::fs::remove_file(&self.config_file);
+    }
+
+    /// Query structured peer info from `easytier-cli -p 127.0.0.1:<rpc_port> -o json peer`.
+    pub async fn query_peers_json(&self) -> Option<Vec<PeerInfo>> {
+        let cli_path = self.cli_path.as_ref()?;
+        let mut cmd = Command::new(cli_path);
+        cmd.arg("-p")
+            .arg(format!("127.0.0.1:{}", self.rpc_port))
+            .arg("-o")
+            .arg("json")
+            .arg("peer")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_easytier_cli_peers(&stdout)
+    }
+}
+
+impl Drop for EasyTierRunner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.config_file);
+    }
+}
+
+/// Parse `easytier-cli -o json peer` JSON array into normalized `PeerInfo` entries.
+/// Resilient to field variations across EasyTier v2.x releases.
+pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
+    let val: serde_json::Value = serde_json::from_str(raw_json.trim()).ok()?;
+    let arr = val.as_array()?;
+    let mut peers = Vec::with_capacity(arr.len());
+
+    for item in arr {
+        let ipv4 = item
+            .get("ipv4")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let hostname = item
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let cost = item
+            .get("cost")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+        let is_self = cost == "local";
+        let route_type = if is_self {
+            "local".to_string()
+        } else if cost.contains("p2p") || cost == "direct" {
+            "p2p".to_string()
+        } else if cost.contains("relay") {
+            "relay".to_string()
+        } else {
+            cost
+        };
+
+        let latency_ms = item.get("lat_ms").and_then(|v| {
+            v.as_f64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.trim_end_matches("ms").trim().parse().ok())
+            })
+        });
+        let loss_rate = item.get("loss_rate").and_then(|v| {
+            v.as_f64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.trim_end_matches('%').trim().parse().ok())
+            })
+        });
+        let tunnel_proto = item
+            .get("tunnel_proto")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string();
+        let nat_type = item
+            .get("nat_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let id = item
+            .get("id")
+            .map(|v| v.to_string().trim_matches('"').to_string())
+            .unwrap_or_else(|| format!("{hostname}@{ipv4}"));
+
+        peers.push(PeerInfo {
+            id,
+            hostname,
+            virtual_ip: ipv4,
+            route_type,
+            tunnel_proto,
+            latency_ms,
+            loss_rate,
+            rx_bytes: parse_human_or_u64(item.get("rx_bytes")),
+            tx_bytes: parse_human_or_u64(item.get("tx_bytes")),
+            nat_type,
+            is_self,
+        });
+    }
+
+    Some(peers)
+}
+
+fn parse_human_or_u64(v: Option<&serde_json::Value>) -> u64 {
+    let Some(v) = v else { return 0 };
+    if let Some(n) = v.as_u64() {
+        return n;
+    }
+    let Some(s) = v.as_str() else { return 0 };
+    let trimmed = s.trim();
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return n;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(n) = lower.strip_suffix("gb") {
+        (n, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(n) = lower.strip_suffix("mb") {
+        (n, 1024.0 * 1024.0)
+    } else if let Some(n) = lower.strip_suffix("kb") {
+        (n, 1024.0)
+    } else if let Some(n) = lower.strip_suffix('b') {
+        (n, 1.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    num_str
+        .trim()
+        .parse::<f64>()
+        .map(|f| (f * mult) as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_easytier_toml_for_tun_and_notun() {
+        let req = StartSessionRequest {
+            role: RoomRole::Client,
+            nickname: "Alice".into(),
+            room_name: "lan-party".into(),
+            room_secret: "secret-123".into(),
+            mode: NetworkMode::NoTun,
+            peer_uris: vec!["tcp://1.2.3.4:11010".into()],
+            enable_kcp: true,
+            virtual_ip_override: None,
+        };
+        let rules = vec![PortForwardRule {
+            id: "1".into(),
+            name: "Minecraft".into(),
+            protocol: PortProtocol::Tcp,
+            local_port: 25565,
+            remote_port: 25565,
+            enabled: true,
+            preset_id: Some("minecraft".into()),
+        }];
+        let toml_str = build_easytier_toml(
+            &req,
+            "10.144.144.8",
+            HOST_DEFAULT_VIP,
+            15888,
+            &rules,
+            Some(41000),
+        );
+        assert!(toml_str.contains("no_tun = true"));
+        assert!(toml_str.contains("enable_encryption = true"));
+        assert!(toml_str.contains("bind_addr = \"127.0.0.1:25565\""));
+        assert!(toml_str.contains("dst_addr = \"10.144.144.1:38669\""));
+        // Verify valid TOML syntax
+        let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            parsed["network_identity"]["network_name"].as_str(),
+            Some("lan-party")
+        );
+    }
+
+    #[test]
+    fn test_parse_easytier_cli_peers() {
+        let sample = r#"[
+          {"ipv4":"10.144.144.1/24","hostname":"HostPC","cost":"Local","lat_ms":"-","loss_rate":"-","rx_bytes":"0 B","tx_bytes":"0 B","tunnel_proto":"-","nat_type":"PortRestricted"},
+          {"ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"p2p","lat_ms":"18.4","loss_rate":"0.0%","rx_bytes":"1.5 MB","tx_bytes":"512 KB","tunnel_proto":"udp","nat_type":"FullCone"}
+        ]"#;
+        let peers = parse_easytier_cli_peers(sample).unwrap();
+        assert_eq!(peers.len(), 2);
+        assert!(peers[0].is_self);
+        assert_eq!(peers[0].virtual_ip, "10.144.144.1");
+        assert_eq!(peers[1].route_type, "p2p");
+        assert_eq!(peers[1].latency_ms, Some(18.4));
+        assert!(peers[1].rx_bytes > 1_000_000);
+    }
+}

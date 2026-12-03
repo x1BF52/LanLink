@@ -1,0 +1,324 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Role inside a LanLink virtual room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomRole {
+    #[default]
+    Host,
+    Client,
+}
+
+/// Core EasyTier operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    /// Virtual LAN (TUN adapter, 10.144.144.x/24). Universal for ~95% of LAN games.
+    /// Requires Administrator privileges on Windows to create the Wintun adapter.
+    #[default]
+    Tun,
+    /// Driver-free port forwarding mode (`--no-tun`). Zero admin rights required.
+    /// Maps selected game ports (or Civ VI bridge) to 127.0.0.1 / 127.0.127.x.
+    NoTun,
+}
+
+/// Lifecycle state of the EasyTier session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    #[default]
+    Disconnected,
+    Starting,
+    Connected,
+    Error,
+}
+
+/// Transport protocol for a custom port-forwarding rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+    Both,
+}
+
+/// A saved custom EasyTier VPS relay node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayNode {
+    pub id: String,
+    pub name: String,
+    /// EasyTier peer URI, e.g. `tcp://my.vps.com:11010` or `udp://1.2.3.4:11010`
+    pub uri: String,
+    pub notes: String,
+    /// Optional latency from last probe (milliseconds)
+    pub last_rtt_ms: Option<f64>,
+    pub reachable: Option<bool>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Payload used when creating or updating a relay node via API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RelayNodeInput {
+    pub name: String,
+    pub uri: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// Request to start a room session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartSessionRequest {
+    pub role: RoomRole,
+    pub nickname: String,
+    pub room_name: String,
+    pub room_secret: String,
+    pub mode: NetworkMode,
+    /// Relay URIs to connect to (selected VPS nodes or direct P2P URIs).
+    #[serde(default)]
+    pub peer_uris: Vec<String>,
+    /// Optional KCP proxy for lossy networks (helps Civ VI & RTS games avoid desync).
+    #[serde(default = "default_true")]
+    pub enable_kcp: bool,
+    /// Optional fixed virtual IPv4 override (e.g. "10.144.144.1").
+    pub virtual_ip_override: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Connected peer reported by EasyTier RPC (or fallback parser).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub id: String,
+    pub hostname: String,
+    pub virtual_ip: String,
+    /// "local", "p2p", "relay", or "unknown"
+    pub route_type: String,
+    pub tunnel_proto: String,
+    pub latency_ms: Option<f64>,
+    pub loss_rate: Option<f64>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub nat_type: String,
+    pub is_self: bool,
+}
+
+/// A game port-forwarding rule (used in No-TUN mode and shown as reference in TUN mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    pub id: String,
+    pub name: String,
+    pub protocol: PortProtocol,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub enabled: bool,
+    pub preset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddPortForwardRequest {
+    pub name: String,
+    pub protocol: PortProtocol,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub preset_id: Option<String>,
+}
+
+/// Built-in preset for common LAN games.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GamePreset {
+    pub id: String,
+    pub name_zh: String,
+    pub name_en: String,
+    pub description_zh: String,
+    pub description_en: String,
+    pub category: String,
+    pub ports: Vec<PresetPort>,
+    pub broadcast_port: Option<u16>,
+    pub requires_special_adapter: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetPort {
+    pub protocol: PortProtocol,
+    pub port: u16,
+    pub label: String,
+}
+
+/// General-purpose LAN broadcast relay status (e.g. Minecraft UDP 4445).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BroadcastRelayStatus {
+    pub enabled: bool,
+    pub ports: Vec<u16>,
+    pub forwarded_packets: u64,
+    pub last_activity: String,
+}
+
+/// Civilization VI optional add-on status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Civ6AdapterState {
+    pub enabled: bool,
+    pub active_mode: String,
+    pub game_running: bool,
+    pub processes: Vec<String>,
+    pub room_port_62900_ready: bool,
+    pub session_port_62056_ready: bool,
+    pub ephemeral_port_count: usize,
+    pub target_host_ip: String,
+    pub fake_host_ip: String,
+    pub discovery_requests: u64,
+    pub discovery_responses: u64,
+    pub session_tx_packets: u64,
+    pub session_rx_packets: u64,
+    pub last_activity: String,
+}
+
+impl Default for Civ6AdapterState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active_mode: "inactive".to_string(),
+            game_running: false,
+            processes: Vec::new(),
+            room_port_62900_ready: false,
+            session_port_62056_ready: false,
+            ephemeral_port_count: 0,
+            target_host_ip: "10.144.144.1".to_string(),
+            fake_host_ip: "127.0.127.1".to_string(),
+            discovery_requests: 0,
+            discovery_responses: 0,
+            session_tx_packets: 0,
+            session_rx_packets: 0,
+            last_activity: "未启用（可选游戏增强模块）".to_string(),
+        }
+    }
+}
+
+/// Invite link payload encoded inside `lanlink://v1/<base64url>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvitePayload {
+    pub version: u8,
+    pub room_name: String,
+    pub room_secret: Option<String>,
+    pub peer_uris: Vec<String>,
+    pub recommended_mode: NetworkMode,
+    pub host_virtual_ip: String,
+    pub civ6_addon_suggested: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenerateInviteRequest {
+    #[serde(default = "default_true")]
+    pub include_secret: bool,
+    #[serde(default = "default_true")]
+    pub include_relays: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GenerateInviteResponse {
+    pub invite_code: String,
+    pub payload: InvitePayload,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParseInviteRequest {
+    pub invite_code: String,
+}
+
+/// Network diagnostic summary.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiagnosticReport {
+    pub checked_at: Option<DateTime<Utc>>,
+    pub has_public_ipv6: bool,
+    pub local_ipv4s: Vec<String>,
+    pub local_ipv6s: Vec<String>,
+    pub stun_public_addr: Option<String>,
+    pub nat_hint: String,
+    pub easytier_found: bool,
+    pub easytier_path: Option<String>,
+    pub easytier_cli_found: bool,
+    pub is_elevated_admin: bool,
+    pub notes: Vec<String>,
+}
+
+/// Structured log entry streamed to Flutter UI over WebSocket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: u64,
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+}
+
+/// User preferences persisted to disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSettings {
+    pub nickname: String,
+    pub preferred_mode: NetworkMode,
+    pub enable_kcp: bool,
+    pub theme_mode: String,
+    pub seed_color_hex: String,
+    pub language: String,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            nickname: default_hostname(),
+            preferred_mode: NetworkMode::Tun,
+            enable_kcp: true,
+            theme_mode: "system".to_string(),
+            seed_color_hex: "#1A73E8".to_string(),
+            language: "zh".to_string(),
+        }
+    }
+}
+
+fn default_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Player".to_string())
+}
+
+/// Active session metadata visible in the UI snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActiveSessionInfo {
+    pub status: SessionStatus,
+    pub role: RoomRole,
+    pub mode: NetworkMode,
+    pub nickname: String,
+    pub room_name: String,
+    pub virtual_ip: String,
+    pub host_virtual_ip: String,
+    pub peer_uris: Vec<String>,
+    pub enable_kcp: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub error_message: Option<String>,
+}
+
+/// Complete state snapshot sent on `/api/v1/snapshot` and pushed over `/api/v1/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSnapshot {
+    pub core_version: String,
+    pub session: ActiveSessionInfo,
+    pub peers: Vec<PeerInfo>,
+    pub relays: Vec<RelayNode>,
+    pub port_forwards: Vec<PortForwardRule>,
+    pub broadcast_relay: BroadcastRelayStatus,
+    pub civ6: Civ6AdapterState,
+    pub diagnostics: DiagnosticReport,
+    pub settings: UserSettings,
+    pub recent_logs: Vec<LogEntry>,
+}
+
+/// WebSocket envelope sent from Rust core to Flutter client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsEvent {
+    Snapshot { data: Box<AppSnapshot> },
+    Log { entry: LogEntry },
+}

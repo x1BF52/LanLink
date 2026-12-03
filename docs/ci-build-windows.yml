@@ -1,0 +1,94 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build LanLink (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Test & Lint Rust Core (Windows target)
+        working-directory: core
+        run: |
+          cargo test --verbose
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build Rust Core (Release)
+        working-directory: core
+        run: cargo build --release
+
+      - name: Download EasyTier Windows binaries
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/download-easytier.ps1 -OutDir ./bin
+
+      - name: Setup Flutter (Stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Windows Runner & Analyze/Test Flutter App
+        working-directory: app
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "windows")) {
+            flutter create --platforms=windows --project-name lanlink_app .
+          }
+          if (Test-Path "windows/runner/main.cpp") {
+            (Get-Content "windows/runner/main.cpp" -Raw) -replace 'L"lanlink_app"', 'L"LanLink"' | Set-Content "windows/runner/main.cpp"
+          }
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Build Flutter Windows Release
+        working-directory: app
+        run: flutter build windows --release
+
+      - name: Assemble Portable Windows ZIP
+        shell: pwsh
+        run: |
+          $dist = "dist/LanLink-windows-x64"
+          New-Item -ItemType Directory -Force -Path "$dist/bin" | Out-Null
+          Copy-Item -Path "app/build/windows/x64/runner/Release/*" -Destination $dist -Recurse -Force
+          Copy-Item -Path "core/target/release/lanlink-core.exe" -Destination $dist -Force
+          Copy-Item -Path "bin/*" -Destination "$dist/bin" -Force
+          Compress-Archive -Path "$dist/*" -DestinationPath "dist/LanLink-windows-x64.zip" -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanLink-windows-x64
+          path: dist/LanLink-windows-x64.zip
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/LanLink-windows-x64.zip
+          generate_release_notes: true

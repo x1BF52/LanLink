@@ -1,0 +1,529 @@
+/// Strongly typed Dart models mirroring `lanlink-core`'s JSON schema.
+
+class ActiveSessionInfo {
+  const ActiveSessionInfo({
+    this.status = 'disconnected',
+    this.role = 'host',
+    this.mode = 'tun',
+    this.nickname = '',
+    this.roomName = '',
+    this.virtualIp = '',
+    this.hostVirtualIp = '10.144.144.1',
+    this.peerUris = const [],
+    this.enableKcp = true,
+    this.startedAt,
+    this.errorMessage,
+  });
+
+  final String status;
+  final String role;
+  final String mode;
+  final String nickname;
+  final String roomName;
+  final String virtualIp;
+  final String hostVirtualIp;
+  final List<String> peerUris;
+  final bool enableKcp;
+  final String? startedAt;
+  final String? errorMessage;
+
+  bool get isConnected => status == 'connected';
+  bool get isStarting => status == 'starting';
+  bool get isActive => isConnected || isStarting;
+
+  factory ActiveSessionInfo.fromJson(Map<String, dynamic> json) {
+    return ActiveSessionInfo(
+      status: (json['status'] as String?) ?? 'disconnected',
+      role: (json['role'] as String?) ?? 'host',
+      mode: (json['mode'] as String?) ?? 'tun',
+      nickname: (json['nickname'] as String?) ?? '',
+      roomName: (json['room_name'] as String?) ?? '',
+      virtualIp: (json['virtual_ip'] as String?) ?? '',
+      hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
+      peerUris: ((json['peer_uris'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      enableKcp: (json['enable_kcp'] as bool?) ?? true,
+      startedAt: json['started_at'] as String?,
+      errorMessage: json['error_message'] as String?,
+    );
+  }
+}
+
+class PeerInfo {
+  const PeerInfo({
+    required this.id,
+    required this.hostname,
+    required this.virtualIp,
+    required this.routeType,
+    required this.tunnelProto,
+    this.latencyMs,
+    this.lossRate,
+    this.rxBytes = 0,
+    this.txBytes = 0,
+    this.natType = 'Unknown',
+    this.isSelf = false,
+  });
+
+  final String id;
+  final String hostname;
+  final String virtualIp;
+  final String routeType;
+  final String tunnelProto;
+  final double? latencyMs;
+  final double? lossRate;
+  final int rxBytes;
+  final int txBytes;
+  final String natType;
+  final bool isSelf;
+
+  factory PeerInfo.fromJson(Map<String, dynamic> json) {
+    return PeerInfo(
+      id: (json['id'] as String?) ?? '',
+      hostname: (json['hostname'] as String?) ?? 'Player',
+      virtualIp: (json['virtual_ip'] as String?) ?? '',
+      routeType: (json['route_type'] as String?) ?? 'unknown',
+      tunnelProto: (json['tunnel_proto'] as String?) ?? '-',
+      latencyMs: (json['latency_ms'] as num?)?.toDouble(),
+      lossRate: (json['loss_rate'] as num?)?.toDouble(),
+      rxBytes: (json['rx_bytes'] as num?)?.toInt() ?? 0,
+      txBytes: (json['tx_bytes'] as num?)?.toInt() ?? 0,
+      natType: (json['nat_type'] as String?) ?? 'Unknown',
+      isSelf: (json['is_self'] as bool?) ?? false,
+    );
+  }
+}
+
+class RelayNode {
+  const RelayNode({
+    required this.id,
+    required this.name,
+    required this.uri,
+    this.notes = '',
+    this.lastRttMs,
+    this.reachable,
+  });
+
+  final String id;
+  final String name;
+  final String uri;
+  final String notes;
+  final double? lastRttMs;
+  final bool? reachable;
+
+  factory RelayNode.fromJson(Map<String, dynamic> json) {
+    return RelayNode(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      uri: (json['uri'] as String?) ?? '',
+      notes: (json['notes'] as String?) ?? '',
+      lastRttMs: (json['last_rtt_ms'] as num?)?.toDouble(),
+      reachable: json['reachable'] as bool?,
+    );
+  }
+}
+
+class PortForwardRule {
+  const PortForwardRule({
+    required this.id,
+    required this.name,
+    required this.protocol,
+    required this.localPort,
+    required this.remotePort,
+    this.enabled = true,
+    this.presetId,
+  });
+
+  final String id;
+  final String name;
+  final String protocol;
+  final int localPort;
+  final int remotePort;
+  final bool enabled;
+  final String? presetId;
+
+  factory PortForwardRule.fromJson(Map<String, dynamic> json) {
+    return PortForwardRule(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      protocol: (json['protocol'] as String?) ?? 'tcp',
+      localPort: (json['local_port'] as num?)?.toInt() ?? 0,
+      remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
+      enabled: (json['enabled'] as bool?) ?? true,
+      presetId: json['preset_id'] as String?,
+    );
+  }
+}
+
+class PresetPort {
+  const PresetPort({
+    required this.protocol,
+    required this.port,
+    required this.label,
+  });
+
+  final String protocol;
+  final int port;
+  final String label;
+
+  factory PresetPort.fromJson(Map<String, dynamic> json) {
+    return PresetPort(
+      protocol: (json['protocol'] as String?) ?? 'tcp',
+      port: (json['port'] as num?)?.toInt() ?? 0,
+      label: (json['label'] as String?) ?? '',
+    );
+  }
+}
+
+class GamePreset {
+  const GamePreset({
+    required this.id,
+    required this.nameZh,
+    required this.nameEn,
+    required this.descriptionZh,
+    required this.descriptionEn,
+    required this.category,
+    required this.ports,
+    this.broadcastPort,
+    this.requiresSpecialAdapter = false,
+  });
+
+  final String id;
+  final String nameZh;
+  final String nameEn;
+  final String descriptionZh;
+  final String descriptionEn;
+  final String category;
+  final List<PresetPort> ports;
+  final int? broadcastPort;
+  final bool requiresSpecialAdapter;
+
+  factory GamePreset.fromJson(Map<String, dynamic> json) {
+    return GamePreset(
+      id: (json['id'] as String?) ?? '',
+      nameZh: (json['name_zh'] as String?) ?? '',
+      nameEn: (json['name_en'] as String?) ?? '',
+      descriptionZh: (json['description_zh'] as String?) ?? '',
+      descriptionEn: (json['description_en'] as String?) ?? '',
+      category: (json['category'] as String?) ?? 'other',
+      ports: ((json['ports'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(PresetPort.fromJson)
+          .toList(),
+      broadcastPort: (json['broadcast_port'] as num?)?.toInt(),
+      requiresSpecialAdapter:
+          (json['requires_special_adapter'] as bool?) ?? false,
+    );
+  }
+}
+
+class BroadcastRelayStatus {
+  const BroadcastRelayStatus({
+    this.enabled = false,
+    this.ports = const [4445, 19132],
+    this.forwardedPackets = 0,
+    this.lastActivity = '',
+  });
+
+  final bool enabled;
+  final List<int> ports;
+  final int forwardedPackets;
+  final String lastActivity;
+
+  factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
+    return BroadcastRelayStatus(
+      enabled: (json['enabled'] as bool?) ?? false,
+      ports: ((json['ports'] as List?) ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      forwardedPackets: (json['forwarded_packets'] as num?)?.toInt() ?? 0,
+      lastActivity: (json['last_activity'] as String?) ?? '',
+    );
+  }
+}
+
+class Civ6AdapterState {
+  const Civ6AdapterState({
+    this.enabled = false,
+    this.activeMode = 'inactive',
+    this.gameRunning = false,
+    this.processes = const [],
+    this.roomPort62900Ready = false,
+    this.sessionPort62056Ready = false,
+    this.ephemeralPortCount = 0,
+    this.targetHostIp = '10.144.144.1',
+    this.fakeHostIp = '127.0.127.1',
+    this.discoveryRequests = 0,
+    this.discoveryResponses = 0,
+    this.sessionTxPackets = 0,
+    this.sessionRxPackets = 0,
+    this.lastActivity = '',
+  });
+
+  final bool enabled;
+  final String activeMode;
+  final bool gameRunning;
+  final List<String> processes;
+  final bool roomPort62900Ready;
+  final bool sessionPort62056Ready;
+  final int ephemeralPortCount;
+  final String targetHostIp;
+  final String fakeHostIp;
+  final int discoveryRequests;
+  final int discoveryResponses;
+  final int sessionTxPackets;
+  final int sessionRxPackets;
+  final String lastActivity;
+
+  factory Civ6AdapterState.fromJson(Map<String, dynamic> json) {
+    return Civ6AdapterState(
+      enabled: (json['enabled'] as bool?) ?? false,
+      activeMode: (json['active_mode'] as String?) ?? 'inactive',
+      gameRunning: (json['game_running'] as bool?) ?? false,
+      processes: ((json['processes'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      roomPort62900Ready: (json['room_port_62900_ready'] as bool?) ?? false,
+      sessionPort62056Ready:
+          (json['session_port_62056_ready'] as bool?) ?? false,
+      ephemeralPortCount: (json['ephemeral_port_count'] as num?)?.toInt() ?? 0,
+      targetHostIp: (json['target_host_ip'] as String?) ?? '10.144.144.1',
+      fakeHostIp: (json['fake_host_ip'] as String?) ?? '127.0.127.1',
+      discoveryRequests: (json['discovery_requests'] as num?)?.toInt() ?? 0,
+      discoveryResponses: (json['discovery_responses'] as num?)?.toInt() ?? 0,
+      sessionTxPackets: (json['session_tx_packets'] as num?)?.toInt() ?? 0,
+      sessionRxPackets: (json['session_rx_packets'] as num?)?.toInt() ?? 0,
+      lastActivity: (json['last_activity'] as String?) ?? '',
+    );
+  }
+}
+
+class DiagnosticReport {
+  const DiagnosticReport({
+    this.checkedAt,
+    this.hasPublicIpv6 = false,
+    this.localIpv4s = const [],
+    this.localIpv6s = const [],
+    this.stunPublicAddr,
+    this.natHint = '',
+    this.easytierFound = false,
+    this.easytierPath,
+    this.easytierCliFound = false,
+    this.isElevatedAdmin = false,
+    this.notes = const [],
+  });
+
+  final String? checkedAt;
+  final bool hasPublicIpv6;
+  final List<String> localIpv4s;
+  final List<String> localIpv6s;
+  final String? stunPublicAddr;
+  final String natHint;
+  final bool easytierFound;
+  final String? easytierPath;
+  final bool easytierCliFound;
+  final bool isElevatedAdmin;
+  final List<String> notes;
+
+  factory DiagnosticReport.fromJson(Map<String, dynamic> json) {
+    return DiagnosticReport(
+      checkedAt: json['checked_at'] as String?,
+      hasPublicIpv6: (json['has_public_ipv6'] as bool?) ?? false,
+      localIpv4s: ((json['local_ipv4s'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      localIpv6s: ((json['local_ipv6s'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      stunPublicAddr: json['stun_public_addr'] as String?,
+      natHint: (json['nat_hint'] as String?) ?? '',
+      easytierFound: (json['easytier_found'] as bool?) ?? false,
+      easytierPath: json['easytier_path'] as String?,
+      easytierCliFound: (json['easytier_cli_found'] as bool?) ?? false,
+      isElevatedAdmin: (json['is_elevated_admin'] as bool?) ?? false,
+      notes: ((json['notes'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+    );
+  }
+}
+
+class UserSettings {
+  const UserSettings({
+    this.nickname = 'Player',
+    this.preferredMode = 'tun',
+    this.enableKcp = true,
+    this.themeMode = 'system',
+    this.seedColorHex = '#1A73E8',
+    this.language = 'zh',
+  });
+
+  final String nickname;
+  final String preferredMode;
+  final bool enableKcp;
+  final String themeMode;
+  final String seedColorHex;
+  final String language;
+
+  UserSettings copyWith({
+    String? nickname,
+    String? preferredMode,
+    bool? enableKcp,
+    String? themeMode,
+    String? seedColorHex,
+    String? language,
+  }) {
+    return UserSettings(
+      nickname: nickname ?? this.nickname,
+      preferredMode: preferredMode ?? this.preferredMode,
+      enableKcp: enableKcp ?? this.enableKcp,
+      themeMode: themeMode ?? this.themeMode,
+      seedColorHex: seedColorHex ?? this.seedColorHex,
+      language: language ?? this.language,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'nickname': nickname,
+        'preferred_mode': preferredMode,
+        'enable_kcp': enableKcp,
+        'theme_mode': themeMode,
+        'seed_color_hex': seedColorHex,
+        'language': language,
+      };
+
+  factory UserSettings.fromJson(Map<String, dynamic> json) {
+    return UserSettings(
+      nickname: (json['nickname'] as String?) ?? 'Player',
+      preferredMode: (json['preferred_mode'] as String?) ?? 'tun',
+      enableKcp: (json['enable_kcp'] as bool?) ?? true,
+      themeMode: (json['theme_mode'] as String?) ?? 'system',
+      seedColorHex: (json['seed_color_hex'] as String?) ?? '#1A73E8',
+      language: (json['language'] as String?) ?? 'zh',
+    );
+  }
+}
+
+class LogEntry {
+  const LogEntry({
+    required this.id,
+    required this.timestamp,
+    required this.level,
+    required this.source,
+    required this.message,
+  });
+
+  final int id;
+  final String timestamp;
+  final String level;
+  final String source;
+  final String message;
+
+  factory LogEntry.fromJson(Map<String, dynamic> json) {
+    return LogEntry(
+      id: (json['id'] as num?)?.toInt() ?? 0,
+      timestamp: (json['timestamp'] as String?) ?? '',
+      level: (json['level'] as String?) ?? 'info',
+      source: (json['source'] as String?) ?? 'core',
+      message: (json['message'] as String?) ?? '',
+    );
+  }
+}
+
+class InvitePayload {
+  const InvitePayload({
+    required this.roomName,
+    this.roomSecret,
+    this.peerUris = const [],
+    this.recommendedMode = 'tun',
+    this.hostVirtualIp = '10.144.144.1',
+    this.civ6AddonSuggested = false,
+  });
+
+  final String roomName;
+  final String? roomSecret;
+  final List<String> peerUris;
+  final String recommendedMode;
+  final String hostVirtualIp;
+  final bool civ6AddonSuggested;
+
+  factory InvitePayload.fromJson(Map<String, dynamic> json) {
+    return InvitePayload(
+      roomName: (json['room_name'] as String?) ?? '',
+      roomSecret: json['room_secret'] as String?,
+      peerUris: ((json['peer_uris'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      recommendedMode: (json['recommended_mode'] as String?) ?? 'tun',
+      hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
+      civ6AddonSuggested: (json['civ6_addon_suggested'] as bool?) ?? false,
+    );
+  }
+}
+
+class AppSnapshot {
+  const AppSnapshot({
+    this.coreVersion = '0.1.0',
+    this.session = const ActiveSessionInfo(),
+    this.peers = const [],
+    this.relays = const [],
+    this.portForwards = const [],
+    this.broadcastRelay = const BroadcastRelayStatus(),
+    this.civ6 = const Civ6AdapterState(),
+    this.diagnostics = const DiagnosticReport(),
+    this.settings = const UserSettings(),
+    this.recentLogs = const [],
+  });
+
+  final String coreVersion;
+  final ActiveSessionInfo session;
+  final List<PeerInfo> peers;
+  final List<RelayNode> relays;
+  final List<PortForwardRule> portForwards;
+  final BroadcastRelayStatus broadcastRelay;
+  final Civ6AdapterState civ6;
+  final DiagnosticReport diagnostics;
+  final UserSettings settings;
+  final List<LogEntry> recentLogs;
+
+  factory AppSnapshot.fromJson(Map<String, dynamic> json) {
+    return AppSnapshot(
+      coreVersion: (json['core_version'] as String?) ?? '0.1.0',
+      session: json['session'] is Map<String, dynamic>
+          ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
+          : const ActiveSessionInfo(),
+      peers: ((json['peers'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(PeerInfo.fromJson)
+          .toList(),
+      relays: ((json['relays'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(RelayNode.fromJson)
+          .toList(),
+      portForwards: ((json['port_forwards'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(PortForwardRule.fromJson)
+          .toList(),
+      broadcastRelay: json['broadcast_relay'] is Map<String, dynamic>
+          ? BroadcastRelayStatus.fromJson(
+              json['broadcast_relay'] as Map<String, dynamic>,
+            )
+          : const BroadcastRelayStatus(),
+      civ6: json['civ6'] is Map<String, dynamic>
+          ? Civ6AdapterState.fromJson(json['civ6'] as Map<String, dynamic>)
+          : const Civ6AdapterState(),
+      diagnostics: json['diagnostics'] is Map<String, dynamic>
+          ? DiagnosticReport.fromJson(
+              json['diagnostics'] as Map<String, dynamic>,
+            )
+          : const DiagnosticReport(),
+      settings: json['settings'] is Map<String, dynamic>
+          ? UserSettings.fromJson(json['settings'] as Map<String, dynamic>)
+          : const UserSettings(),
+      recentLogs: ((json['recent_logs'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(LogEntry.fromJson)
+          .toList(),
+    );
+  }
+}
