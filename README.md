@@ -48,17 +48,16 @@ project/
 ├── scripts/
 │   ├── download-easytier.ps1     # 自动下载官方 EasyTier Windows 二进制
 │   └── build-windows.ps1         # Windows 一键本地打包绿色版 ZIP
-└── docs/
-    └── ci-build-windows.yml      # GitHub Actions 云端自动编译发布 Windows 模板
+└── .github/workflows/
+    └── build-windows.yml         # GitHub Actions 云端自动编译发布 Windows 成品
 ```
 
 ---
 
 ## 小白快速上手（无需本地配环境）
 
-1. 在 GitHub 仓库网页上启用云端自动编译：点击 **Add file → Create new file**，路径填 `.github/workflows/build-windows.yml`，把 [docs/ci-build-windows.yml](docs/ci-build-windows.yml) 的内容完整粘贴进去并提交（因本地推送 Token 仅含 `repo` 权限不含 `workflow` 权限，首次需在网页上创建该文件）。
-2. 打开 GitHub 页面的 **Actions → Build Windows Release → Run workflow**（或推送 `v0.1.0` 标签自动发布 Release）。
-3. 下载编译好的 **`LanLink-windows-x64.zip`** 并解压，双击 **`lanlink_app.exe`** 即可使用（若要使用虚拟局域网 TUN 模式，请右键“以管理员身份运行”）。
+1. 打开 GitHub 页面的 **Actions → Build Windows Release**，查看自动构建任务（或手动点击 **Run workflow**；推送 `v0.1.0` 标签会自动发布 Release）。
+2. 在构建完成的页面下方 **Artifacts** 中下载 **`LanLink-windows-x64.zip`** 并解压，双击 **`lanlink_app.exe`** 即可使用（若要使用虚拟局域网 TUN 模式，请右键“以管理员身份运行”）。
 
 ### 30 秒自建 EasyTier 中继（可选）
 
