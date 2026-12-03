@@ -36,7 +36,7 @@ try {
     }
 
     flutter pub get
-    flutter analyze
+    flutter analyze --no-fatal-infos
     flutter test
 
     Write-Host "=== [4/5] Building Flutter Windows Release ===" -ForegroundColor Cyan

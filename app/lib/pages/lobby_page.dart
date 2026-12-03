@@ -292,7 +292,6 @@ class _LobbyPageState extends State<LobbyPage> {
   Widget build(BuildContext context) {
     _syncFromController();
     final c = widget.controller;
-    final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final snap = c.snapshot;
     final session = snap.session;

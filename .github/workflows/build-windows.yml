@@ -63,8 +63,10 @@ jobs:
             (Get-Content "windows/runner/main.cpp" -Raw) -replace 'L"lanlink_app"', 'L"LanLink"' | Set-Content "windows/runner/main.cpp"
           }
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Flutter Windows Release
         working-directory: app

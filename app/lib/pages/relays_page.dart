@@ -316,9 +316,9 @@ class _RelaysPageState extends State<RelaysPage> {
                           color: cs.surfaceContainerHighest,
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: SelectableText(
+                        child: const SelectableText(
                           _dockerOpenCmd,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontFamily: 'monospace',
                             fontSize: 12.5,
                           ),
