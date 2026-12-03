@@ -1,19 +1,43 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
+import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
 
-class SettingsPage extends StatelessWidget {
+class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.controller});
 
   final AppController controller;
 
   @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  late final TextEditingController _feedUrlCtrl;
+  String _syncedFeedValue = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _syncedFeedValue = widget.controller.settings.relayFeedUrl;
+    _feedUrlCtrl = TextEditingController(text: _syncedFeedValue);
+  }
+
+  @override
+  void dispose() {
+    _feedUrlCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     final s = controller.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
@@ -21,8 +45,14 @@ class SettingsPage extends StatelessWidget {
     final settings = snap.settings;
     final diag = snap.diagnostics;
 
+    if (settings.relayFeedUrl != _syncedFeedValue &&
+        !FocusScope.of(context).hasFocus) {
+      _syncedFeedValue = settings.relayFeedUrl;
+      _feedUrlCtrl.text = _syncedFeedValue;
+    }
+
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 36),
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1020),
@@ -36,7 +66,7 @@ class SettingsPage extends StatelessWidget {
                   children: [
                     CardHeader(
                       icon: Icons.palette_outlined,
-                      title: s.t('Material Design 3 外观与语言', 'MD3 Appearance & Language'),
+                      title: s.t('外观与语言 (Material Design 3)', 'Appearance & Language'),
                     ),
                     const SizedBox(height: 16),
                     Text(
@@ -82,22 +112,32 @@ class SettingsPage extends StatelessWidget {
                               segments: [
                                 ButtonSegment(
                                   value: 'system',
-                                  icon: const Icon(Icons.brightness_auto_rounded, size: 17),
+                                  icon: const Icon(
+                                    Icons.brightness_auto_rounded,
+                                    size: 17,
+                                  ),
                                   label: Text(s.t('自动', 'Auto')),
                                 ),
                                 ButtonSegment(
                                   value: 'light',
-                                  icon: const Icon(Icons.light_mode_outlined, size: 17),
+                                  icon: const Icon(
+                                    Icons.light_mode_outlined,
+                                    size: 17,
+                                  ),
                                   label: Text(s.t('浅色', 'Light')),
                                 ),
                                 ButtonSegment(
                                   value: 'dark',
-                                  icon: const Icon(Icons.dark_mode_outlined, size: 17),
+                                  icon: const Icon(
+                                    Icons.dark_mode_outlined,
+                                    size: 17,
+                                  ),
                                   label: Text(s.t('深色', 'Dark')),
                                 ),
                               ],
                               selected: {settings.themeMode},
-                              onSelectionChanged: (v) => controller.updateSettings(
+                              onSelectionChanged: (v) =>
+                                  controller.updateSettings(
                                 settings.copyWith(themeMode: v.first),
                               ),
                             ),
@@ -117,7 +157,8 @@ class SettingsPage extends StatelessWidget {
                                 ButtonSegment(value: 'en', label: Text('English')),
                               ],
                               selected: {settings.language},
-                              onSelectionChanged: (v) => controller.updateSettings(
+                              onSelectionChanged: (v) =>
+                                  controller.updateSettings(
                                 settings.copyWith(language: v.first),
                               ),
                             ),
@@ -130,14 +171,14 @@ class SettingsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
 
-              // 2. Engine Preferences
+              // 2. Engine & Node Feed Preferences
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     CardHeader(
                       icon: Icons.tune_rounded,
-                      title: s.t('联机引擎偏好', 'Engine Preferences'),
+                      title: s.t('联机引擎与节点订阅', 'Engine & Node Feed'),
                     ),
                     const SizedBox(height: 8),
                     SwitchListTile(
@@ -151,10 +192,50 @@ class SettingsPage extends StatelessWidget {
                       ),
                       subtitle: Text(
                         s.t(
-                          '在跨运营商丢包环境下自动加速 TCP 流量，减少文明 6、策略/沙盒游戏掉线与卡顿',
+                          '在跨运营商丢包环境下自动加速 TCP 流量，减少联机游戏掉线与卡顿',
                           'Accelerates TCP over lossy networks to reduce game desyncs',
                         ),
                       ),
+                    ),
+                    const Divider(),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _feedUrlCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t(
+                                '自定义公共节点订阅源 URL（可选，留空使用内置社区源）',
+                                'Custom Node Feed URL (Optional)',
+                              ),
+                              hintText: 'https://your-api.example.com/nodes.json',
+                              prefixIcon:
+                                  const Icon(Icons.rss_feed_rounded, size: 18),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        FilledButton.tonal(
+                          onPressed: !controller.coreConnected
+                              ? null
+                              : () async {
+                                  final url = _feedUrlCtrl.text.trim();
+                                  _syncedFeedValue = url;
+                                  await controller.updateSettings(
+                                    settings.copyWith(relayFeedUrl: url),
+                                  );
+                                  if (context.mounted) {
+                                    context.showToast(
+                                      url.isEmpty
+                                          ? s.t('已恢复内置社区节点源', 'Reset to built-in feed')
+                                          : s.t('已保存自定义节点订阅源', 'Saved custom node feed'),
+                                    );
+                                  }
+                                },
+                          child: Text(s.t('保存', 'Save')),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -205,10 +286,10 @@ class SettingsPage extends StatelessWidget {
                     const Divider(),
                     _diagRow(
                       context,
-                      s.t('管理员权限 (TUN 所需)', 'Administrator Rights'),
+                      s.t('TUN 授权状态', 'TUN Authorization'),
                       diag.isElevatedAdmin
-                          ? s.t('已提权（支持虚拟局域网 TUN 与免权限双模式）', 'Elevated (TUN + No-TUN ready)')
-                          : s.t('标准权限（免权限模式可直接用；TUN 请点上方管理员重启）', 'Standard (No-TUN ready)'),
+                          ? s.t('已授权（支持 TUN 虚拟网卡与免权限双模式）', 'Authorized (TUN + No-TUN ready)')
+                          : s.t('标准权限（在联机页点 TUN 开关可一键授权）', 'Standard (toggle TUN to authorize)'),
                       ok: diag.isElevatedAdmin,
                     ),
                     const Divider(),
@@ -217,7 +298,7 @@ class SettingsPage extends StatelessWidget {
                       s.t('公网 IPv6 状态', 'Public IPv6'),
                       diag.hasPublicIpv6
                           ? '${s.t('可用', 'Available')} (${diag.localIpv6s.take(2).join(', ')})'
-                          : s.t('未检测到公网 IPv6（将走 IPv4 打洞或公益/VPS 中继）', 'Not detected'),
+                          : s.t('未检测到公网 IPv6（将走 IPv4 打洞或节点中继）', 'Not detected'),
                       ok: diag.hasPublicIpv6,
                     ),
                     const Divider(),
@@ -234,7 +315,7 @@ class SettingsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
 
-              // 4. Live Core Logs
+              // 4. Live Core Logs with 1-click Copy Sanitized Diagnostics
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -242,7 +323,29 @@ class SettingsPage extends StatelessWidget {
                     CardHeader(
                       icon: Icons.receipt_long_outlined,
                       title: s.t('实时引擎日志', 'Live Core Logs'),
-                      trailing: TonalBadge(label: 'Core v${snap.coreVersion}'),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TonalBadge(label: 'Core v${snap.coreVersion}'),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              final report =
+                                  controller.buildSanitizedDiagnosticLog();
+                              await Clipboard.setData(
+                                ClipboardData(text: report),
+                              );
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t('已复制脱敏诊断日志', 'Sanitized logs copied'),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.copy_rounded, size: 16),
+                            label: Text(s.t('复制日志', 'Copy Logs')),
+                          ),
+                        ],
+                      ),
                     ),
                     const SizedBox(height: 10),
                     Container(

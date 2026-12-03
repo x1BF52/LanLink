@@ -13,6 +13,16 @@ class CoreApiException implements Exception {
   String toString() => message;
 }
 
+class CoreHealthInfo {
+  const CoreHealthInfo({
+    required this.version,
+    required this.isElevatedAdmin,
+  });
+
+  final String version;
+  final bool isElevatedAdmin;
+}
+
 /// Manages the bundled `lanlink-core` daemon process and communicates over localhost REST + WebSocket.
 class CoreClient {
   CoreClient({this.host = '127.0.0.1', this.port = 17890});
@@ -29,10 +39,10 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.2.2';
+  static const String expectedCoreVersion = '0.3.0';
 
-  /// Check if `lanlink-core` is already listening on localhost, returning its version if healthy.
-  Future<String?> fetchHealthVersion() async {
+  /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
+  Future<CoreHealthInfo?> fetchHealthInfo() async {
     try {
       final req = await _http.getUrl(Uri.parse('$baseUrl/api/v1/health'));
       final resp = await req.close().timeout(const Duration(seconds: 2));
@@ -40,16 +50,19 @@ class CoreClient {
       if (resp.statusCode != 200) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
-        return (decoded['version'] as String?) ?? '';
+        return CoreHealthInfo(
+          version: (decoded['version'] as String?) ?? '',
+          isElevatedAdmin: (decoded['is_elevated_admin'] as bool?) ?? false,
+        );
       }
-      return '';
+      return const CoreHealthInfo(version: '', isElevatedAdmin: false);
     } catch (_) {
       return null;
     }
   }
 
   /// Check if `lanlink-core` is already listening on localhost.
-  Future<bool> checkHealth() async => (await fetchHealthVersion()) != null;
+  Future<bool> checkHealth() async => (await fetchHealthInfo()) != null;
 
   String? _resolveDataDir() {
     if (Platform.isWindows) {
@@ -76,13 +89,12 @@ class CoreClient {
     ];
   }
 
-  /// Auto-launch the bundled `lanlink-core.exe` (or `lanlink-core`) with `--parent-pid`
-  /// so the daemon automatically stops and frees all file handles when the GUI exits.
-  /// If an outdated daemon version is occupying the port, automatically shut it down first.
+  /// Auto-launch the bundled `lanlink-core` with `--parent-pid` so the daemon
+  /// automatically exits and frees all file handles when the GUI closes.
   Future<bool> ensureDaemonRunning() async {
-    final runningVer = await fetchHealthVersion();
-    if (runningVer != null) {
-      if (runningVer == expectedCoreVersion) {
+    final running = await fetchHealthInfo();
+    if (running != null) {
+      if (running.version == expectedCoreVersion) {
         return true;
       }
       await shutdownDaemonCleanly();
@@ -107,7 +119,7 @@ class CoreClient {
 
   /// FlClash-style in-place core elevation on Windows:
   /// Keeps the Flutter window open while restarting ONLY `lanlink-core.exe` with UAC ("runas").
-  /// Bound to `--parent-pid`, so closing the window still cleans up everything with zero file locks!
+  /// Strictly verifies the newly started daemon reports `is_elevated_admin == true`.
   Future<bool> elevateCoreInPlaceWindows() async {
     if (!Platform.isWindows) return false;
     final exePath = _findCoreExecutable();
@@ -125,7 +137,7 @@ class CoreClient {
     }).join(' ');
 
     await shutdownDaemonCleanly();
-    await _waitUntilDown();
+    await _waitUntilDown(maxAttempts: 20);
 
     final launched = launchElevatedProcessWindows(
       executablePath: exePath,
@@ -134,30 +146,36 @@ class CoreClient {
     );
 
     if (!launched) {
-      // User cancelled UAC prompt -> seamlessly restore normal non-admin core!
       await ensureDaemonRunning();
       return false;
     }
 
-    final healthy = await _waitUntilHealthy(maxAttempts: 35);
-    if (!healthy) {
+    final elevated = await _waitUntilHealthy(
+      maxAttempts: 35,
+      requireElevated: true,
+    );
+    if (!elevated) {
       await ensureDaemonRunning();
       return false;
     }
     return true;
   }
 
-  Future<void> _waitUntilDown() async {
-    for (var i = 0; i < 12; i++) {
+  Future<void> _waitUntilDown({int maxAttempts = 15}) async {
+    for (var i = 0; i < maxAttempts; i++) {
       if (!await checkHealth()) return;
-      await Future<void>.delayed(const Duration(milliseconds: 180));
+      await Future<void>.delayed(const Duration(milliseconds: 160));
     }
   }
 
-  Future<bool> _waitUntilHealthy({int maxAttempts = 25}) async {
+  Future<bool> _waitUntilHealthy({
+    int maxAttempts = 25,
+    bool requireElevated = false,
+  }) async {
     for (var i = 0; i < maxAttempts; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
-      if (await checkHealth()) {
+      final info = await fetchHealthInfo();
+      if (info != null && (!requireElevated || info.isElevatedAdmin)) {
         return true;
       }
     }
@@ -216,10 +234,7 @@ class CoreClient {
   }
 
   void dispose() {
-    closeWebSocket();
-    try {
-      _daemonProcess?.kill();
-    } catch (_) {}
+    unawaited(closeWebSocket());
     _daemonProcess = null;
     _http.close(force: true);
   }
@@ -227,40 +242,29 @@ class CoreClient {
   Future<dynamic> _request(
     String method,
     String path, {
-    Map<String, dynamic>? body,
+    Object? body,
   }) async {
     final uri = Uri.parse('$baseUrl$path');
-    final HttpClientRequest req;
-    switch (method) {
-      case 'GET':
-        req = await _http.getUrl(uri);
-        break;
-      case 'POST':
-        req = await _http.postUrl(uri);
-        break;
-      case 'PUT':
-        req = await _http.putUrl(uri);
-        break;
-      case 'DELETE':
-        req = await _http.deleteUrl(uri);
-        break;
-      default:
-        throw CoreApiException('Unsupported HTTP method: $method');
-    }
-
+    final req = await _http.openUrl(method, uri);
     req.headers.contentType = ContentType.json;
     if (body != null) {
       req.write(jsonEncode(body));
     }
-    final resp = await req.close().timeout(const Duration(seconds: 20));
+    final resp = await req.close().timeout(const Duration(seconds: 15));
     final raw = await utf8.decodeStream(resp);
-    final decoded = raw.isEmpty ? <String, dynamic>{} : jsonDecode(raw);
-
-    if (resp.statusCode >= 400) {
-      if (decoded is Map<String, dynamic> && decoded['error'] != null) {
-        throw CoreApiException(decoded['error'].toString());
+    dynamic decoded;
+    if (raw.isNotEmpty) {
+      try {
+        decoded = jsonDecode(raw);
+      } catch (_) {
+        decoded = raw;
       }
-      throw CoreApiException('HTTP ${resp.statusCode}: $raw');
+    }
+    if (resp.statusCode >= 400) {
+      final msg = (decoded is Map && decoded['error'] != null)
+          ? decoded['error'].toString()
+          : '请求失败 (HTTP ${resp.statusCode})';
+      throw CoreApiException(msg);
     }
     return decoded;
   }
@@ -284,8 +288,8 @@ class CoreClient {
     final data = await _request('POST', '/api/v1/rooms/quick', body: {
       if (label != null && label.isNotEmpty) 'label': label,
       if (mode != null && mode.isNotEmpty) 'mode': mode,
-    }) as Map<String, dynamic>;
-    return RoomProfile.fromJson(data);
+    });
+    return RoomProfile.fromJson(data as Map<String, dynamic>);
   }
 
   Future<RoomProfile> createRoom({
@@ -297,6 +301,7 @@ class CoreClient {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
+    String? hostVirtualIp,
   }) async {
     final data = await _request('POST', '/api/v1/rooms', body: {
       'label': label,
@@ -307,8 +312,10 @@ class CoreClient {
       'peer_uris': peerUris,
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
-    }) as Map<String, dynamic>;
-    return RoomProfile.fromJson(data);
+      if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
+        'host_virtual_ip': hostVirtualIp,
+    });
+    return RoomProfile.fromJson(data as Map<String, dynamic>);
   }
 
   Future<RoomProfile> updateRoom({
@@ -321,6 +328,7 @@ class CoreClient {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
+    String? hostVirtualIp,
   }) async {
     final data = await _request('PUT', '/api/v1/rooms/$id', body: {
       'label': label,
@@ -331,16 +339,18 @@ class CoreClient {
       'peer_uris': peerUris,
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
-    }) as Map<String, dynamic>;
-    return RoomProfile.fromJson(data);
-  }
-
-  Future<void> deleteRoom(String id) async {
-    await _request('DELETE', '/api/v1/rooms/$id');
+      if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
+        'host_virtual_ip': hostVirtualIp,
+    });
+    return RoomProfile.fromJson(data as Map<String, dynamic>);
   }
 
   Future<void> selectRoom(String id) async {
     await _request('POST', '/api/v1/rooms/$id/select');
+  }
+
+  Future<void> deleteRoom(String id) async {
+    await _request('DELETE', '/api/v1/rooms/$id');
   }
 
   Future<void> startActiveRoom({String? roomId}) async {
@@ -397,6 +407,13 @@ class CoreClient {
 
   Future<void> removeRelay(String id) async {
     await _request('DELETE', '/api/v1/relays/$id');
+  }
+
+  Future<RelayNode> toggleRelay(String id, bool enabled) async {
+    final data = await _request('POST', '/api/v1/relays/$id/toggle', body: {
+      'enabled': enabled,
+    }) as Map<String, dynamic>;
+    return RelayNode.fromJson(data);
   }
 
   Future<RelayNode> pingRelay(String id) async {

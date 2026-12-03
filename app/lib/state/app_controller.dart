@@ -23,7 +23,12 @@ class AppController extends ChangeNotifier {
   String? _connectionBannerError;
   Timer? _reconnectTimer;
   StreamSubscription<dynamic>? _wsSub;
+  int _wsGeneration = 0;
   bool _disposed = false;
+
+  /// Tracks the most recent invite link generated/copied by THIS user so the
+  /// auto-clipboard detector never prompts about your own copied link.
+  String? lastSelfGeneratedInvite;
 
   AppSnapshot get snapshot => _snapshot;
   List<GamePreset> get presets => _presets;
@@ -35,7 +40,7 @@ class AppController extends ChangeNotifier {
   RoomProfile? get activeRoom => _snapshot.activeRoom;
   S get strings => S(_snapshot.settings.language);
 
-  /// Whether the active session (if running) or active room profile is configured for TUN mode.
+  /// Whether the active session (if running) or active room is configured for TUN mode.
   bool get isTunEnabled {
     if (_snapshot.session.isActive) {
       return _snapshot.session.mode == 'tun';
@@ -44,17 +49,23 @@ class AppController extends ChangeNotifier {
         'tun';
   }
 
-  /// Whether a built-in game preset's port forward rules are currently active.
+  /// Whether a built-in game preset's linked rules are currently active.
   bool isPresetEnabled(GamePreset preset) {
     if (preset.ports.isEmpty) return false;
     return preset.ports.every(
       (p) => _snapshot.portForwards.any(
         (r) =>
-            r.presetId == preset.id ||
-            (r.remotePort == p.port && r.protocol == p.protocol),
+            r.presetId == preset.id &&
+            r.remotePort == p.port &&
+            r.protocol == p.protocol,
       ),
     );
   }
+
+  /// List of currently active generic game presets.
+  List<GamePreset> get activeGenericPresets => _presets
+      .where((p) => !p.requiresSpecialAdapter && isPresetEnabled(p))
+      .toList();
 
   Future<void> init() async {
     _busy = true;
@@ -63,7 +74,7 @@ class AppController extends ChangeNotifier {
     final ok = await _client.ensureDaemonRunning();
     if (ok) {
       await _syncInitialData();
-      _connectWsLoop();
+      unawaited(_connectWsLoop());
     } else {
       _coreConnected = false;
       _connectionBannerError =
@@ -82,21 +93,23 @@ class AppController extends ChangeNotifier {
 
   Future<void> shutdownCleanly() async {
     _disposed = true;
+    _wsGeneration++;
     _reconnectTimer?.cancel();
     await _wsSub?.cancel();
     await _client.shutdownDaemonCleanly();
   }
 
-  /// In-place UAC elevation for `lanlink-core.exe` on Windows (GUI stays open, zero flicker!).
+  /// In-place UAC elevation for `lanlink-core.exe` on Windows (GUI stays open, zero flicker).
   Future<bool> elevateCoreInPlaceWindows() async {
     if (!Platform.isWindows) return false;
     _busy = true;
     notifyListeners();
     try {
+      _wsGeneration++;
       await _wsSub?.cancel();
       final ok = await _client.elevateCoreInPlaceWindows();
       await _syncInitialData();
-      _connectWsLoop();
+      unawaited(_connectWsLoop());
       return ok && _snapshot.diagnostics.isElevatedAdmin;
     } finally {
       _busy = false;
@@ -121,10 +134,15 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _connectWsLoop() async {
+  Future<void> _connectWsLoop() async {
     if (_disposed) return;
+    final gen = ++_wsGeneration;
     try {
       final WebSocket ws = await _client.connectWebSocket();
+      if (_disposed || gen != _wsGeneration) {
+        await ws.close();
+        return;
+      }
       _coreConnected = true;
       _connectionBannerError = null;
       notifyListeners();
@@ -132,7 +150,7 @@ class AppController extends ChangeNotifier {
       await _wsSub?.cancel();
       _wsSub = ws.listen(
         (dynamic raw) {
-          if (raw is! String) return;
+          if (raw is! String || _disposed || gen != _wsGeneration) return;
           try {
             final msg = jsonDecode(raw) as Map<String, dynamic>;
             final type = msg['type'] as String?;
@@ -153,16 +171,16 @@ class AppController extends ChangeNotifier {
             }
           } catch (_) {}
         },
-        onError: (_) => _onWsClosed(),
-        onDone: _onWsClosed,
+        onError: (_) => _onWsClosed(gen),
+        onDone: () => _onWsClosed(gen),
       );
     } catch (_) {
-      _onWsClosed();
+      _onWsClosed(gen);
     }
   }
 
-  void _onWsClosed() {
-    if (_disposed) return;
+  void _onWsClosed(int gen) {
+    if (_disposed || gen != _wsGeneration) return;
     _coreConnected = false;
     notifyListeners();
     _scheduleReconnect();
@@ -175,7 +193,7 @@ class AppController extends ChangeNotifier {
       if (_disposed) return;
       if (await _client.checkHealth()) {
         await _syncInitialData();
-        _connectWsLoop();
+        unawaited(_connectWsLoop());
       } else {
         _scheduleReconnect();
       }
@@ -226,7 +244,7 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  // ==================== Rooms (FlClash Profiles) ====================
+  // ==================== Rooms & Rich Invites ====================
 
   Future<RoomProfile> createQuickRoom({String? label, String? mode}) =>
       _client.createQuickRoom(
@@ -244,11 +262,11 @@ class AppController extends ChangeNotifier {
     required String roomSecret,
     required List<String> peerUris,
     required bool usePublicRelays,
-    required bool civ6Addon,
+    bool civ6Addon = false,
+    String? hostVirtualIp,
   }) async {
-    final RoomProfile saved;
     if (id != null && id.isNotEmpty) {
-      saved = await _client.updateRoom(
+      return _client.updateRoom(
         id: id,
         label: label,
         role: role,
@@ -258,20 +276,20 @@ class AppController extends ChangeNotifier {
         peerUris: peerUris,
         usePublicRelays: usePublicRelays,
         civ6Addon: civ6Addon,
-      );
-    } else {
-      saved = await _client.createRoom(
-        label: label,
-        role: role,
-        mode: mode,
-        roomName: roomName,
-        roomSecret: roomSecret,
-        peerUris: peerUris,
-        usePublicRelays: usePublicRelays,
-        civ6Addon: civ6Addon,
+        hostVirtualIp: hostVirtualIp,
       );
     }
-    return saved;
+    return _client.createRoom(
+      label: label,
+      role: role,
+      mode: mode,
+      roomName: roomName,
+      roomSecret: roomSecret,
+      peerUris: peerUris,
+      usePublicRelays: usePublicRelays,
+      civ6Addon: civ6Addon,
+      hostVirtualIp: hostVirtualIp,
+    );
   }
 
   Future<void> selectRoom(String id) => _client.selectRoom(id);
@@ -281,18 +299,22 @@ class AppController extends ChangeNotifier {
   Future<String> generateInvite({
     required bool includeSecret,
     required bool includeRelays,
-  }) =>
-      _client.generateInvite(
-        includeSecret: includeSecret,
-        includeRelays: includeRelays,
-      );
+  }) async {
+    final code = await _client.generateInvite(
+      includeSecret: includeSecret,
+      includeRelays: includeRelays,
+    );
+    lastSelfGeneratedInvite = code;
+    return code;
+  }
 
   Future<InvitePayload> parseInvite(String code) => _client.parseInvite(code);
 
+  /// Imports a rich invite link: creates the room profile AND syncs bundled game presets,
+  /// broadcast relay, host IP, and optional add-ons automatically.
   Future<RoomProfile> importInviteAsRoom(
     InvitePayload payload, {
     required String secretOverride,
-    bool autoConnect = false,
   }) async {
     final secret = (payload.roomSecret?.isNotEmpty ?? false)
         ? payload.roomSecret!
@@ -306,10 +328,21 @@ class AppController extends ChangeNotifier {
       peerUris: payload.peerUris,
       usePublicRelays: payload.peerUris.isEmpty,
       civ6Addon: payload.civ6AddonSuggested,
+      hostVirtualIp: payload.hostVirtualIp,
     );
-    if (autoConnect) {
-      await startActiveRoom(roomId: room.id);
+
+    for (final presetId in payload.gamePresets) {
+      try {
+        await _client.toggleGamePreset(presetId: presetId, enable: true);
+      } catch (_) {}
     }
+
+    if (payload.broadcastRelay && !_snapshot.broadcastRelay.enabled) {
+      try {
+        await _client.toggleBroadcastRelay(enable: true);
+      } catch (_) {}
+    }
+
     return room;
   }
 
@@ -323,6 +356,9 @@ class AppController extends ChangeNotifier {
       _client.addRelay(name: name, uri: uri, notes: notes);
 
   Future<void> removeRelay(String id) => _client.removeRelay(id);
+
+  Future<RelayNode> toggleRelay(String id, bool enabled) =>
+      _client.toggleRelay(id, enabled);
 
   Future<RelayNode> pingRelay(String id) => _client.pingRelay(id);
 
@@ -379,29 +415,39 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> updateSettings(UserSettings next) async {
-    _snapshot = AppSnapshot(
-      coreVersion: _snapshot.coreVersion,
-      session: _snapshot.session,
-      peers: _snapshot.peers,
-      relays: _snapshot.relays,
-      rooms: _snapshot.rooms,
-      activeRoomId: _snapshot.activeRoomId,
-      portForwards: _snapshot.portForwards,
-      broadcastRelay: _snapshot.broadcastRelay,
-      civ6: _snapshot.civ6,
-      diagnostics: _snapshot.diagnostics,
-      settings: next,
-      recentLogs: _logs,
-    );
+    _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
     notifyListeners();
     if (_coreConnected) {
       await _client.updateSettings(next);
     }
   }
 
+  /// Build a sanitized plain-text diagnostics report for quick troubleshooting.
+  String buildSanitizedDiagnosticLog() {
+    final diag = _snapshot.diagnostics;
+    final sess = _snapshot.session;
+    final buf = StringBuffer()
+      ..writeln('=== LanLink v${_snapshot.coreVersion} 诊断报告 ===')
+      ..writeln(
+        '模式: ${sess.mode} | 状态: ${sess.status} | 角色: ${sess.role} | 管理员权限: ${diag.isElevatedAdmin}',
+      )
+      ..writeln(
+        'EasyTier: ${diag.easytierFound} | IPv6: ${diag.hasPublicIpv6} | NAT: ${diag.natHint}',
+      )
+      ..writeln(
+        '启用节点数: ${_snapshot.relays.where((r) => r.enabled).length}/${_snapshot.relays.length}',
+      )
+      ..writeln('--- 最近日志 (${_logs.length} 条) ---');
+    for (final l in _logs.reversed.take(60).toList().reversed) {
+      buf.writeln('[${l.level.toUpperCase()}][${l.source}] ${l.message}');
+    }
+    return buf.toString();
+  }
+
   @override
   void dispose() {
     _disposed = true;
+    _wsGeneration++;
     _reconnectTimer?.cancel();
     _wsSub?.cancel();
     _client.dispose();

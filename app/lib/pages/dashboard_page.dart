@@ -6,12 +6,15 @@ import 'package:flutter/services.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
+import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 
-/// FlClash 0.8.x-inspired MD3 Bento Grid Dashboard:
-/// Full readable typography, aligned 2-column cards, one-click TUN switch, and single primary FAB.
+/// Streamlined MD3 Connect Dashboard:
+/// - Row 1 (Compact Hero): Connection status + Role-aware IP + inline TUN switch | Active Room + 1-click Invite/Join
+/// - Row 2 (Center Stage, Above the Fold): Connected Room Members list visible without scrolling
+/// - Row 3 (Secondary Strip): Network/Traffic summary + Active Game Add-ons (zero hardcoded Civ6 clutter)
 class DashboardPage extends StatefulWidget {
   const DashboardPage({
     super.key,
@@ -46,11 +49,6 @@ class _DashboardPageState extends State<DashboardPage> {
     super.dispose();
   }
 
-  void _toast(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-  }
-
   String _formatUptime(String? startedAtIso) {
     if (startedAtIso == null) return '00:00:00';
     final started = DateTime.tryParse(startedAtIso);
@@ -70,7 +68,7 @@ class _DashboardPageState extends State<DashboardPage> {
     final session = snap.session;
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(18, 6, 18, 90),
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 88),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1020),
@@ -79,41 +77,25 @@ class _DashboardPageState extends State<DashboardPage> {
             children: [
               if (session.isError && session.errorMessage != null) ...[
                 _buildErrorBanner(context, session.errorMessage!),
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
               ],
+
+              // Row 1: Compact Hero Row (Status + TUN | Active Room + Quick Actions)
               LayoutBuilder(
                 builder: (ctx, box) {
                   final wide = box.maxWidth >= 640;
-                  final statusCard = _buildStatusCard(context, snap);
-                  final roomCard = _buildActiveRoomCard(context, snap);
-                  final tunNetCard = _buildTunAndTrafficCard(context, snap);
-                  final gameCard = _buildGameQuickCard(context, snap);
-
+                  final statusCard = _buildStatusHeroCard(context, snap);
+                  final roomCard = _buildRoomHeroCard(context, snap);
                   if (wide) {
-                    return Column(
-                      children: [
-                        IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Expanded(child: statusCard),
-                              const SizedBox(width: 14),
-                              Expanded(child: roomCard),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Expanded(child: tunNetCard),
-                              const SizedBox(width: 14),
-                              Expanded(child: gameCard),
-                            ],
-                          ),
-                        ),
-                      ],
+                    return IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: statusCard),
+                          const SizedBox(width: 14),
+                          Expanded(child: roomCard),
+                        ],
+                      ),
                     );
                   }
                   return Column(
@@ -122,16 +104,44 @@ class _DashboardPageState extends State<DashboardPage> {
                       statusCard,
                       const SizedBox(height: 12),
                       roomCard,
-                      const SizedBox(height: 12),
-                      tunNetCard,
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 14),
+
+              // Row 2: Connected Squad Members — CENTER STAGE, visible immediately without scrolling!
+              _buildPeersCard(context, snap),
+              const SizedBox(height: 14),
+
+              // Row 3: Secondary Details (Network & Traffic | Active Game Enhancements)
+              LayoutBuilder(
+                builder: (ctx, box) {
+                  final wide = box.maxWidth >= 640;
+                  final netCard = _buildNetworkCard(context, snap);
+                  final gameCard = _buildGameQuickCard(context, snap);
+                  if (wide) {
+                    return IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(child: netCard),
+                          const SizedBox(width: 14),
+                          Expanded(child: gameCard),
+                        ],
+                      ),
+                    );
+                  }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      netCard,
                       const SizedBox(height: 12),
                       gameCard,
                     ],
                   );
                 },
               ),
-              const SizedBox(height: 14),
-              _buildPeersAndGuideCard(context, snap),
             ],
           ),
         ),
@@ -143,11 +153,15 @@ class _DashboardPageState extends State<DashboardPage> {
     final cs = Theme.of(context).colorScheme;
     return CommonCard(
       color: cs.errorContainer,
-      borderColor: cs.error.withValues(alpha: 0.4),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      borderColor: cs.error.withValues(alpha: 0.45),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: [
-          Icon(Icons.error_outline_rounded, size: 20, color: cs.onErrorContainer),
+          Icon(
+            Icons.error_outline_rounded,
+            size: 20,
+            color: cs.onErrorContainer,
+          ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
@@ -163,12 +177,18 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  /// Bento Card 1: Connection Status, Virtual IP, Uptime, and Relay Handshake.
-  Widget _buildStatusCard(BuildContext context, AppSnapshot snap) {
-    final s = widget.controller.strings;
+  /// Hero Card Left: Connection status, Role-aware game IP (Host IP for Clients!), and 1-click TUN switch.
+  Widget _buildStatusHeroCard(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final session = snap.session;
+    final tunOn = c.isTunEnabled;
+    final isClient = (session.isActive
+            ? session.role
+            : (snap.activeRoom?.role ?? 'host')) ==
+        'client';
 
     final statusLabel = switch (session.status) {
       'connected' => s.statusConnected,
@@ -188,40 +208,90 @@ class _DashboardPageState extends State<DashboardPage> {
             ? cs.onErrorContainer
             : cs.onSurfaceVariant;
 
-    final displayIp = session.isConnected
-        ? session.virtualIp
-        : (snap.activeRoom?.role == 'host' ? '10.144.144.1' : '10.144.144.x');
+    // Show the EXACT IP the user needs to enter in-game:
+    // - Client in TUN mode -> Host virtual IP (10.144.144.1)
+    // - Client in No-TUN mode -> 127.0.0.1
+    // - Host -> Host virtual IP (10.144.144.1)
+    final primaryIpLabel = isClient
+        ? (tunOn
+            ? s.t('进游戏请填房主 IP', 'Host IP (enter in game)')
+            : s.t('进游戏请填本机映射地址', 'Local Mapped Address'))
+        : s.t('本机虚拟 IP（房主）', 'Host Virtual IP');
+
+    final primaryIpValue = isClient
+        ? (tunOn ? session.hostVirtualIp : '127.0.0.1')
+        : (session.isConnected ? session.virtualIp : '10.144.144.1');
 
     return CommonCard(
       selected: session.isConnected,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          CardHeader(
-            icon: session.isConnected
-                ? Icons.wifi_tethering_rounded
-                : Icons.hub_outlined,
-            title: s.t('联机状态', 'Connection'),
-            trailing: TonalBadge(
-              label: statusLabel,
-              backgroundColor: statusBg,
-              foregroundColor: statusFg,
-            ),
-          ),
-          const SizedBox(height: 14),
           Row(
+            children: [
+              Icon(
+                session.isConnected
+                    ? Icons.wifi_tethering_rounded
+                    : Icons.hub_outlined,
+                size: 20,
+                color: cs.primary,
+              ),
+              const SizedBox(width: 8),
+              TonalBadge(
+                label: statusLabel,
+                backgroundColor: statusBg,
+                foregroundColor: statusFg,
+              ),
+              const Spacer(),
+              Tooltip(
+                message: tunOn
+                    ? s.t('虚拟局域网 (TUN) 已开启，所有游戏直连虚拟 IP', 'TUN active')
+                    : s.t('一键开启虚拟局域网 (TUN)，免配端口通吃局域网游戏', 'One-click TUN'),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'TUN',
+                      style: tt.labelLarge?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: tunOn ? cs.primary : cs.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    SizedBox(
+                      height: 30,
+                      child: FittedBox(
+                        fit: BoxFit.contain,
+                        child: Switch(
+                          value: tunOn,
+                          onChanged: (!c.coreConnected || c.busy)
+                              ? null
+                              : (v) => handleTunToggle(context, c, v),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      s.t('本机虚拟 IP', 'Virtual IP'),
-                      style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant),
+                      primaryIpLabel,
+                      style: tt.labelMedium?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                     const SizedBox(height: 2),
                     SelectableText(
-                      displayIp,
+                      primaryIpValue,
                       style: tt.headlineSmall?.copyWith(
                         fontWeight: FontWeight.w700,
                         fontFeatures: kTabularFigures,
@@ -230,24 +300,39 @@ class _DashboardPageState extends State<DashboardPage> {
                             : cs.onSurfaceVariant,
                       ),
                     ),
+                    if (isClient && session.isConnected)
+                      Text(
+                        '${s.t('本机 IP', 'My IP')}: ${session.virtualIp}',
+                        style: tt.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
                   ],
                 ),
               ),
-              if (session.isConnected)
-                FilledButton.tonalIcon(
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: displayIp));
-                    _toast(s.t('已复制虚拟 IP: $displayIp', 'Copied $displayIp'));
-                  },
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  label: Text(s.t('复制 IP', 'Copy IP')),
+              FilledButton.tonalIcon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: primaryIpValue));
+                  if (context.mounted) {
+                    context.showToast(
+                      s.t('已复制 $primaryIpValue', 'Copied $primaryIpValue'),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy_rounded, size: 16),
+                label: Text(
+                  isClient
+                      ? s.t('复制房主 IP', 'Copy Host')
+                      : s.t('复制 IP', 'Copy IP'),
                 ),
+              ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           Wrap(
-            spacing: 8,
-            runSpacing: 8,
+            spacing: 6,
+            runSpacing: 6,
             children: [
               if (session.isConnected)
                 TonalBadge(
@@ -260,18 +345,26 @@ class _DashboardPageState extends State<DashboardPage> {
                   backgroundColor: cs.primaryContainer,
                   foregroundColor: cs.onPrimaryContainer,
                   label: session.connectedRelayRttMs != null
-                      ? '${s.t('公益/中继已连通', 'Relay OK')} · ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
-                      : s.t('公益/中继已连通', 'Relay OK'),
+                      ? '${s.t('节点已连通', 'Node OK')} · ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
+                      : s.t('节点已连通', 'Node OK'),
                 )
               else if (session.isConnected)
                 TonalBadge(
                   icon: Icons.sync_rounded,
-                  label: s.t('正在接入中继...', 'Joining mesh...'),
+                  label: s.t('正在接入节点...', 'Joining mesh...'),
                 )
               else
                 TonalBadge(
-                  icon: Icons.play_circle_outline_rounded,
-                  label: s.t('点右下角一键启动', 'Click Start below'),
+                  icon: tunOn
+                      ? Icons.router_outlined
+                      : Icons.swap_horiz_rounded,
+                  label: tunOn ? s.modeTunShort : s.modeNoTunShort,
+                ),
+              if (session.isConnected)
+                TonalBadge(
+                  icon: Icons.swap_vert_rounded,
+                  label:
+                      '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
                 ),
             ],
           ),
@@ -280,8 +373,8 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  /// Bento Card 2: Active Room Profile & Prominent Copy Invite Button.
-  Widget _buildActiveRoomCard(BuildContext context, AppSnapshot snap) {
+  /// Hero Card Right: Streamlined Room Card with 1-click Share / Quick New Room / Paste Link / Saved Switcher.
+  Widget _buildRoomHeroCard(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
@@ -289,19 +382,18 @@ class _DashboardPageState extends State<DashboardPage> {
     final room = snap.activeRoom;
 
     return CommonCard(
-      onTap: () => widget.onNavigate(1),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           CardHeader(
             icon: Icons.meeting_room_outlined,
-            title: s.t('当前房间', 'Active Room'),
+            title: s.t('当前开黑房间', 'Active Room'),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (room != null)
                   IconButton(
-                    tooltip: s.t('编辑房间', 'Edit Room'),
+                    tooltip: s.t('编辑当前房间', 'Edit Room'),
                     visualDensity: VisualDensity.compact,
                     onPressed: snap.session.isActive
                         ? null
@@ -310,47 +402,37 @@ class _DashboardPageState extends State<DashboardPage> {
                               c,
                               existing: room,
                             ),
-                    icon: const Icon(Icons.edit_outlined, size: 19),
+                    icon: const Icon(Icons.edit_outlined, size: 18),
                   ),
-                const SizedBox(width: 4),
-                FilledButton.tonalIcon(
-                  onPressed: room == null
-                      ? null
-                      : () => showShareInviteDialog(context, c),
-                  icon: const Icon(Icons.link_rounded, size: 17),
-                  label: Text(s.t('复制邀请码', 'Invite')),
+                IconButton(
+                  tooltip: s.t('切换 / 管理常用房间 (${snap.rooms.length})', 'Saved Rooms'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: c.coreConnected
+                      ? () => showSavedRoomsDialog(context, c)
+                      : null,
+                  icon: const Icon(Icons.bookmarks_outlined, size: 18),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           if (room == null)
             Text(
-              s.t('点此前往「房间」新建或导入邀请码', 'No room selected'),
+              s.t('点击下方创建随机房或粘贴好友链接加入', 'Create a room or paste an invite link'),
               style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
             )
           else ...[
-            Text(
-              room.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tt.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '${s.t('房间号', 'Room')}: ${room.roomName}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tt.bodyMedium?.copyWith(
-                color: cs.onSurfaceVariant,
-                fontFamily: 'monospace',
-              ),
-            ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            Row(
               children: [
+                Expanded(
+                  child: Text(
+                    room.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                const SizedBox(width: 8),
                 TonalBadge(
                   icon: room.role == 'host'
                       ? Icons.flag_rounded
@@ -361,160 +443,53 @@ class _DashboardPageState extends State<DashboardPage> {
                       ? s.t('房主', 'Host')
                       : s.t('加入者', 'Client'),
                 ),
-                TonalBadge(
-                  icon: c.isTunEnabled
-                      ? Icons.router_outlined
-                      : Icons.swap_horiz_rounded,
-                  backgroundColor: c.isTunEnabled
-                      ? cs.primaryContainer
-                      : cs.surfaceContainerHighest,
-                  foregroundColor: c.isTunEnabled
-                      ? cs.onPrimaryContainer
-                      : cs.onSurfaceVariant,
-                  label: c.isTunEnabled ? s.modeTunShort : s.modeNoTunShort,
-                ),
-                if (room.usePublicRelays)
-                  TonalBadge(
-                    icon: Icons.public_rounded,
-                    label: s.t('公益节点', 'Public'),
-                  ),
               ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${s.t('房间号', 'Room')}: ${room.roomName}',
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                fontFamily: 'monospace',
+              ),
             ),
           ],
-        ],
-      ),
-    );
-  }
-
-  /// Bento Card 3: FlClash-style One-Click TUN Switch + Live Traffic & Network Health.
-  Widget _buildTunAndTrafficCard(BuildContext context, AppSnapshot snap) {
-    final c = widget.controller;
-    final s = c.strings;
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final diag = snap.diagnostics;
-    final session = snap.session;
-    final tunOn = c.isTunEnabled;
-
-    final livePublicCount =
-        snap.relays.where((r) => r.isPublic && r.reachable == true).length;
-
-    return CommonCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CardHeader(
-            icon: Icons.router_outlined,
-            title: s.t('虚拟网卡 (TUN) 与流量', 'TUN & Traffic'),
-            trailing: IconButton(
-              tooltip: s.t('刷新网络体检', 'Refresh'),
-              visualDensity: VisualDensity.compact,
-              onPressed: c.busy ? null : () => c.runDiagnostics(),
-              icon: const Icon(Icons.refresh_rounded, size: 19),
-            ),
-          ),
-          const SizedBox(height: 10),
-          // FlClash-style prominent TUN toggle container
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: tunOn
-                  ? cs.primaryContainer.withValues(alpha: 0.55)
-                  : cs.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        s.t('虚拟局域网模式 (TUN)', 'Virtual LAN (TUN)'),
-                        style: tt.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: tunOn ? cs.onPrimaryContainer : cs.onSurface,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        tunOn
-                            ? s.t('已开启 · 免配端口通吃所有游戏（切换自动重连）',
-                                'ON · Zero port config (auto-restarts)')
-                            : diag.isElevatedAdmin
-                                ? s.t('已授权 · 打开即可免配端口直接联机',
-                                    'Authorized · Turn on for zero port config')
-                                : s.t('一键授权开启 · 无需右键管理员运行',
-                                    'One-click UAC enable · No restart needed'),
-                        style: tt.bodySmall?.copyWith(
-                          color: tunOn
-                              ? cs.onPrimaryContainer.withValues(alpha: 0.85)
-                              : cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Switch(
-                  value: tunOn,
-                  onChanged: (!c.coreConnected || c.busy)
-                      ? null
-                      : (v) => handleTunToggle(context, c, v),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: _metricTile(
-                  context,
-                  icon: Icons.arrow_upward_rounded,
-                  label: s.t('上传', 'TX'),
-                  value: formatBytes(session.totalTxBytes),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _metricTile(
-                  context,
-                  icon: Icons.arrow_downward_rounded,
-                  label: s.t('下载', 'RX'),
-                  value: formatBytes(session.totalRxBytes),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 14),
           Wrap(
             spacing: 8,
-            runSpacing: 6,
+            runSpacing: 8,
             children: [
-              TonalBadge(
-                icon: diag.hasPublicIpv6
-                    ? Icons.check_circle_outline_rounded
-                    : Icons.language_rounded,
-                backgroundColor: diag.hasPublicIpv6
-                    ? cs.primaryContainer
-                    : cs.surfaceContainerHighest,
-                foregroundColor: diag.hasPublicIpv6
-                    ? cs.onPrimaryContainer
-                    : cs.onSurfaceVariant,
-                label: diag.hasPublicIpv6 ? 'IPv6' : 'IPv4 NAT',
+              FilledButton.tonalIcon(
+                onPressed: (!c.coreConnected || room == null)
+                    ? null
+                    : () => showShareInviteDialog(context, c),
+                icon: const Icon(Icons.link_rounded, size: 17),
+                label: Text(s.t('复制邀请链接', 'Share Link')),
               ),
-              TonalBadge(
-                icon: Icons.dns_outlined,
-                label: s.t('可用公益: $livePublicCount', 'Public: $livePublicCount'),
+              OutlinedButton.icon(
+                onPressed: (!c.coreConnected || snap.session.isActive)
+                    ? null
+                    : () async {
+                        try {
+                          final r = await c.createQuickRoom();
+                          if (context.mounted) {
+                            context.showToast(
+                              s.t('已生成新房间「${r.label}」', 'Created "${r.label}"'),
+                            );
+                          }
+                        } catch (e) {
+                          if (context.mounted) context.showToast(e.toString());
+                        }
+                      },
+                icon: const Icon(Icons.casino_outlined, size: 17),
+                label: Text(s.t('换新房', 'New Room')),
               ),
-              TonalBadge(
-                icon: diag.isElevatedAdmin
-                    ? Icons.verified_user_outlined
-                    : Icons.shield_outlined,
-                label: diag.isElevatedAdmin
-                    ? s.t('核心已授权', 'Elevated')
-                    : s.t('标准权限', 'Standard'),
+              OutlinedButton.icon(
+                onPressed: !c.coreConnected
+                    ? null
+                    : () => showImportInviteDialog(context, c),
+                icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+                label: Text(s.t('粘贴加入', 'Join')),
               ),
             ],
           ),
@@ -523,228 +498,13 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _metricTile(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    required String value,
-  }) {
+  /// Center Stage Card: Connected Squad Members — prominently placed right below Hero row!
+  Widget _buildPeersCard(BuildContext context, AppSnapshot snap) {
+    final s = widget.controller.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, size: 17, color: cs.primary),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  label,
-                  style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-                ),
-                Text(
-                  value,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// Bento Card 4: Game Add-ons Quick Switches & Active Linked Game Summary.
-  Widget _buildGameQuickCard(BuildContext context, AppSnapshot snap) {
-    final c = widget.controller;
-    final s = c.strings;
-    final cs = Theme.of(context).colorScheme;
-    final civ6 = snap.civ6;
-    final activePresets =
-        c.presets.where((p) => !p.requiresSpecialAdapter && c.isPresetEnabled(p)).toList();
-
-    return CommonCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CardHeader(
-            icon: Icons.sports_esports_outlined,
-            title: s.t('游戏增强', 'Game Add-ons'),
-            trailing: TextButton(
-              onPressed: () => widget.onNavigate(2),
-              child: Text(s.t('游戏预设', 'Presets')),
-            ),
-          ),
-          const SizedBox(height: 6),
-          _switchRow(
-            context,
-            title: s.t('局域网广播转发', 'LAN Broadcast Relay'),
-            subtitle: s.t('MC 4445/19132 等自动搜房', 'MC 4445/19132 auto-discovery'),
-            value: snap.broadcastRelay.enabled,
-            onChanged: c.coreConnected
-                ? (v) => c.toggleBroadcastRelay(v)
-                : null,
-          ),
-          const Divider(),
-          _switchRow(
-            context,
-            title: s.t('文明 6 专属增强（可选）', 'Civ VI Add-on'),
-            subtitle: civ6.enabled
-                ? (civ6.gameRunning
-                    ? s.t('文明6 运行中 · 已托管 62900/62056', 'Civ VI running · bridged')
-                    : civ6.lastActivity)
-                : s.t('62900 发现与 62056 会话桥接', '62900 discovery & 62056 bridge'),
-            value: civ6.enabled,
-            onChanged: c.coreConnected
-                ? (v) async {
-                    try {
-                      await c.toggleCiv6Addon(v);
-                    } catch (e) {
-                      _toast(e.toString());
-                    }
-                  }
-                : null,
-          ),
-          if (civ6.enabled) ...[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.tonalIcon(
-                onPressed: _probingCiv6
-                    ? null
-                    : () async {
-                        setState(() => _probingCiv6 = true);
-                        try {
-                          final msg = await c.probeCiv6();
-                          _toast(msg);
-                        } catch (e) {
-                          _toast(e.toString());
-                        } finally {
-                          if (mounted) setState(() => _probingCiv6 = false);
-                        }
-                      },
-                icon: _probingCiv6
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.wifi_find_rounded, size: 17),
-                label: Text(s.t('探测文明6 房间', 'Probe Civ VI')),
-              ),
-            ),
-          ],
-          if (!c.isTunEnabled && activePresets.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: activePresets
-                  .map(
-                    (p) => TonalBadge(
-                      icon: Icons.link_rounded,
-                      backgroundColor: cs.secondaryContainer,
-                      foregroundColor: cs.onSecondaryContainer,
-                      label: s.isZh ? p.nameZh : p.nameEn,
-                    ),
-                  )
-                  .toList(),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _switchRow(
-    BuildContext context, {
-    required String title,
-    required String subtitle,
-    required bool value,
-    required ValueChanged<bool>? onChanged,
-  }) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Switch(value: value, onChanged: onChanged),
-        ],
-      ),
-    );
-  }
-
-  /// Bottom Card: Connected Friends + Context-Aware Next-Step Hint.
-  Widget _buildPeersAndGuideCard(BuildContext context, AppSnapshot snap) {
-    final c = widget.controller;
-    final s = c.strings;
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final session = snap.session;
     final players = snap.playerPeers;
-    final remoteCount = players.where((p) => !p.isSelf).length;
-
-    final String guideText;
-    if (!session.isConnected) {
-      guideText = s.t(
-        '快速开黑：点右下角「启动联机」→ 点上方「复制邀请码」发给好友；推荐打开「虚拟局域网 (TUN)」免配端口通吃所有游戏！',
-        'Quick Start: Click Start LAN -> Copy Invite -> Send to friends. Enable TUN for zero port configuration!',
-      );
-    } else if (session.role == 'host') {
-      guideText = session.mode == 'tun'
-          ? s.t(
-              '你已成为 TUN 房主（${session.virtualIp}）：直接进游戏开局域网房间，把「复制邀请码」发给好友即可。',
-              'Host ready in TUN (${session.virtualIp}): Open LAN in game and send Invite to friends.',
-            )
-          : s.t(
-              '你已成为免权限房主（${session.virtualIp}）：如遇游戏连不上，可直接打开上方「TUN 虚拟局域网」或在「游戏」页勾选对应游戏开关。',
-              'Host ready (${session.virtualIp}): Enable TUN above or toggle your game in Games tab.',
-            );
-    } else {
-      guideText = session.mode == 'tun'
-          ? s.t(
-              '已接入 TUN 虚拟局域网！游戏内直接填房主 IP ${session.hostVirtualIp} 加入（文明6 点上方「探测文明6 房间」）。',
-              'Connected via TUN! Join host IP ${session.hostVirtualIp} in game.',
-            )
-          : s.t(
-              '已接入免权限隧道！请在「游戏」页开启对应游戏开关后填 127.0.0.1 加入，或直接打开上方「TUN 虚拟局域网」免配端口。',
-              'Connected in No-TUN! Enable your game in Games tab and join 127.0.0.1, or enable TUN above.',
-            );
-    }
+    final session = snap.session;
 
     return CommonCard(
       child: Column(
@@ -752,57 +512,61 @@ class _DashboardPageState extends State<DashboardPage> {
         children: [
           CardHeader(
             icon: Icons.groups_outlined,
-            title: s.t('房间在线成员', 'Online Peers'),
-            trailing: TonalBadge(
-              backgroundColor: remoteCount > 0
-                  ? cs.primaryContainer
-                  : cs.surfaceContainerHighest,
-              foregroundColor: remoteCount > 0
-                  ? cs.onPrimaryContainer
-                  : cs.onSurfaceVariant,
-              label: s.t('$remoteCount 位好友在线', '$remoteCount friends'),
+            title: s.t(
+              '已连接成员 (${players.length})',
+              'Connected Squad (${players.length})',
             ),
-          ),
-          const SizedBox(height: 10),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: cs.secondaryContainer.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.tips_and_updates_outlined,
-                  size: 18,
-                  color: cs.onSecondaryContainer,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    guideText,
-                    style: tt.bodyMedium?.copyWith(
-                      color: cs.onSecondaryContainer,
-                      fontWeight: FontWeight.w500,
-                    ),
+            trailing: session.isConnected
+                ? TonalBadge(
+                    icon: Icons.sports_esports_outlined,
+                    backgroundColor: cs.primaryContainer,
+                    foregroundColor: cs.onPrimaryContainer,
+                    label: session.mode == 'tun'
+                        ? s.t(
+                            '游戏直连 ${session.hostVirtualIp}',
+                            'Join ${session.hostVirtualIp}',
+                          )
+                        : s.t('免权限：连 127.0.0.1:端口', 'No-TUN: 127.0.0.1:port'),
+                  )
+                : TonalBadge(
+                    label: s.t('点右下角「启动联机」开始', 'Click FAB to start'),
                   ),
-                ),
-              ],
-            ),
           ),
           const SizedBox(height: 10),
-          if (players.isEmpty)
+          if (!session.isConnected)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.info_outline_rounded,
+                    size: 20,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      s.t(
+                        '房主点「复制邀请链接」发给好友，好友复制链接后打开 LanLink 会自动弹窗一键连接；启动联机后这里会实时显示所有成员、P2P 直连状态与延迟。',
+                        'Share the invite link with friends; once connected, all players, P2P status, and live ping appear here.',
+                      ),
+                      style: tt.bodyMedium?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (players.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
               child: Center(
                 child: Text(
-                  session.isConnected
-                      ? s.t('等待好友通过房间号或邀请码加入...', 'Waiting for friends to join...')
-                      : s.t(
-                          '启动联机后，所有队友的虚拟 IP、P2P/中继链路与实时延迟将显示在此。',
-                          'Connected friends will appear here.',
-                        ),
+                  s.t(
+                    '房间已开启！把右上角链接发给好友，好友加入后会立刻出现在这里。',
+                    'Room is live! Share the invite link so friends appear here.',
+                  ),
                   style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 ),
               ),
@@ -833,6 +597,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         : s.t('中继转发', 'Relayed');
 
                 return ListTile(
+                  dense: true,
                   contentPadding: const EdgeInsets.symmetric(vertical: 2),
                   leading: CircleAvatar(
                     radius: 18,
@@ -888,15 +653,207 @@ class _DashboardPageState extends State<DashboardPage> {
                           await Clipboard.setData(
                             ClipboardData(text: p.virtualIp),
                           );
-                          _toast(s.t('已复制 ${p.virtualIp}', 'Copied ${p.virtualIp}'));
+                          if (context.mounted) {
+                            context.showToast(
+                              s.t('已复制 ${p.virtualIp}', 'Copied ${p.virtualIp}'),
+                            );
+                          }
                         },
-                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        icon: const Icon(Icons.copy_rounded, size: 17),
                       ),
                     ],
                   ),
                 );
               },
             ),
+        ],
+      ),
+    );
+  }
+
+  /// Secondary Left Card: Network environment & node overview.
+  Widget _buildNetworkCard(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final diag = snap.diagnostics;
+    final enabledNodes = snap.relays.where((r) => r.enabled).length;
+    final reachableNodes =
+        snap.relays.where((r) => r.enabled && r.reachable == true).length;
+
+    return CommonCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CardHeader(
+            icon: Icons.speed_rounded,
+            title: s.t('网络环境', 'Network'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed: () => widget.onNavigate(2),
+                  child: Text(s.t('管理节点', 'Nodes')),
+                ),
+                IconButton(
+                  tooltip: s.t('重新体检', 'Refresh'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: c.busy ? null : () => c.runDiagnostics(),
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              TonalBadge(
+                icon: diag.hasPublicIpv6
+                    ? Icons.check_circle_outline_rounded
+                    : Icons.language_rounded,
+                backgroundColor: diag.hasPublicIpv6
+                    ? cs.primaryContainer
+                    : cs.surfaceContainerHighest,
+                foregroundColor: diag.hasPublicIpv6
+                    ? cs.onPrimaryContainer
+                    : cs.onSurfaceVariant,
+                label: diag.hasPublicIpv6 ? 'IPv6 直连可用' : 'IPv4 NAT',
+              ),
+              TonalBadge(
+                icon: Icons.dns_outlined,
+                label: s.t(
+                  '已启用节点: $enabledNodes (可用 $reachableNodes)',
+                  'Nodes: $enabledNodes ($reachableNodes OK)',
+                ),
+              ),
+              TonalBadge(
+                icon: diag.isElevatedAdmin
+                    ? Icons.verified_user_outlined
+                    : Icons.shield_outlined,
+                label: diag.isElevatedAdmin
+                    ? s.t('TUN 已授权', 'TUN Ready')
+                    : s.t('标准权限', 'Standard'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Secondary Right Card: Generic Game Enhancements (zero hardcoded Civ6 unless explicitly enabled!).
+  Widget _buildGameQuickCard(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final activePresets = c.activeGenericPresets;
+    final civ6 = snap.civ6;
+
+    return CommonCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CardHeader(
+            icon: Icons.sports_esports_outlined,
+            title: s.t('游戏增强', 'Game Add-ons'),
+            trailing: TextButton(
+              onPressed: () => widget.onNavigate(1),
+              child: Text(s.t('游戏预设', 'Presets')),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t('通用局域网广播转发', 'LAN Broadcast Relay'),
+                      style:
+                          tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    Text(
+                      s.t(
+                        '帮助 Minecraft 等游戏自动搜出局域网房间',
+                        'Helps LAN games auto-discover rooms',
+                      ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                value: snap.broadcastRelay.enabled,
+                onChanged: c.coreConnected
+                    ? (v) => c.toggleBroadcastRelay(v)
+                    : null,
+              ),
+            ],
+          ),
+          if (activePresets.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: activePresets
+                  .map(
+                    (p) => TonalBadge(
+                      icon: Icons.check_circle_outline_rounded,
+                      backgroundColor: cs.primaryContainer,
+                      foregroundColor: cs.onPrimaryContainer,
+                      label: s.isZh ? p.nameZh : p.nameEn,
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+          // Only surface the optional Civ6 plugin probe bar if the user explicitly enabled it!
+          if (civ6.enabled) ...[
+            const SizedBox(height: 10),
+            const Divider(),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Icon(Icons.extension_outlined, size: 17, color: cs.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    civ6.gameRunning
+                        ? s.t('文明 6 插件运行中', 'Civ VI plugin active')
+                        : s.t('文明 6 可选插件已开启', 'Civ VI plugin enabled'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.bodySmall?.copyWith(
+                      color: cs.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                FilledButton.tonal(
+                  onPressed: _probingCiv6
+                      ? null
+                      : () async {
+                          setState(() => _probingCiv6 = true);
+                          try {
+                            final msg = await c.probeCiv6();
+                            if (context.mounted) context.showToast(msg);
+                          } catch (e) {
+                            if (context.mounted) context.showToast(e.toString());
+                          } finally {
+                            if (mounted) setState(() => _probingCiv6 = false);
+                          }
+                        },
+                  child: Text(
+                    _probingCiv6 ? '...' : s.t('探测房间', 'Probe'),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );

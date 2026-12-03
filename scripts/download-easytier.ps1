@@ -8,7 +8,7 @@
     .\scripts\download-easytier.ps1 -Version "v2.6.4" -OutDir ".\bin"
 #>
 param(
-    [string]$Version = "latest",
+    [string]$Version = "v2.6.4",
     [string]$OutDir = "$PSScriptRoot\..\bin",
     [string]$GithubMirror = ""
 )

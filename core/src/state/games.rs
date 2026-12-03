@@ -1,0 +1,279 @@
+use std::sync::Arc;
+
+use crate::adapters::presets::builtin_game_presets;
+use crate::easytier::HOST_DEFAULT_VIP;
+use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
+use crate::models::{AddPortForwardRequest, NetworkMode, PortForwardRule, RoomRole, SessionStatus};
+
+use super::AppState;
+
+impl AppState {
+    /// Atomically enable or disable a built-in game preset:
+    /// - Adds/removes all linked port forwards for No-TUN mode in one step
+    /// - Optionally enables LAN broadcast relay when the game uses LAN discovery
+    /// - Performs a single seamless hot-reload if currently connected in No-TUN mode.
+    pub async fn toggle_game_preset(
+        self: &Arc<Self>,
+        preset_id: &str,
+        enable: bool,
+    ) -> Result<bool, String> {
+        let presets = builtin_game_presets();
+        let preset = presets
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| format!("未找到游戏预设: {preset_id}"))?;
+
+        let (changed, cfg_to_save) = {
+            let mut cfg = self.persisted.write().await;
+            if enable {
+                let mut added = false;
+                for port in &preset.ports {
+                    let exists = cfg.port_forwards.iter().any(|r| {
+                        r.preset_id.as_deref() == Some(preset_id)
+                            && r.remote_port == port.port
+                            && r.protocol == port.protocol
+                    });
+                    if !exists {
+                        cfg.port_forwards.push(PortForwardRule {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: format!("{} ({})", preset.name_zh, port.label),
+                            protocol: port.protocol,
+                            local_port: port.port,
+                            remote_port: port.port,
+                            enabled: true,
+                            preset_id: Some(preset.id.clone()),
+                        });
+                        added = true;
+                    }
+                }
+                (added, added.then(|| cfg.clone()))
+            } else {
+                let before = cfg.port_forwards.len();
+                cfg.port_forwards.retain(|r| {
+                    if r.preset_id.as_deref() == Some(preset_id) {
+                        return false;
+                    }
+                    !preset.ports.iter().any(|p| {
+                        r.remote_port == p.port
+                            && r.protocol == p.protocol
+                            && r.name.starts_with(&preset.name_zh)
+                    })
+                });
+                let removed = cfg.port_forwards.len() != before;
+                (removed, removed.then(|| cfg.clone()))
+            }
+        };
+
+        if let Some(cfg_clone) = cfg_to_save {
+            self.save_config_snapshot(cfg_clone).await?;
+        }
+
+        if enable {
+            if let Some(bport) = preset.broadcast_port {
+                let already_has = {
+                    let guard = self.broadcast_relay.lock().await;
+                    guard.as_ref().is_some_and(|r| r.ports.contains(&bport))
+                };
+                if !already_has {
+                    let mut ports = {
+                        let guard = self.broadcast_relay.lock().await;
+                        guard
+                            .as_ref()
+                            .map(|r| r.ports.clone())
+                            .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec())
+                    };
+                    if !ports.contains(&bport) {
+                        ports.push(bport);
+                    }
+                    self.toggle_broadcast_relay(true, Some(ports)).await;
+                }
+            }
+            self.append_log(
+                "ok",
+                "games",
+                format!("已启用游戏预设「{}」并联动端口转发", preset.name_zh),
+            )
+            .await;
+        } else {
+            self.append_log(
+                "info",
+                "games",
+                format!("已关闭游戏预设「{}」并清理联动端口", preset.name_zh),
+            )
+            .await;
+        }
+
+        self.broadcast_snapshot().await;
+        if changed {
+            self.hot_reload_if_notun(&format!(
+                "{}游戏预设「{}」",
+                if enable { "开启" } else { "关闭" },
+                preset.name_zh
+            ))
+            .await;
+        }
+        Ok(changed)
+    }
+
+    pub async fn add_port_forward(
+        self: &Arc<Self>,
+        req: AddPortForwardRequest,
+    ) -> Result<PortForwardRule, String> {
+        if req.local_port == 0 || req.remote_port == 0 {
+            return Err("端口号必须在 1~65535 之间".into());
+        }
+        let rule = PortForwardRule {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: if req.name.trim().is_empty() {
+                format!("Port {}", req.remote_port)
+            } else {
+                req.name.trim().to_string()
+            },
+            protocol: req.protocol,
+            local_port: req.local_port,
+            remote_port: req.remote_port,
+            enabled: true,
+            preset_id: req.preset_id,
+        };
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.port_forwards.push(rule.clone());
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.broadcast_snapshot().await;
+        self.hot_reload_if_notun("新增端口映射规则").await;
+        Ok(rule)
+    }
+
+    pub async fn remove_port_forward(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.port_forwards.retain(|r| r.id != id);
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.broadcast_snapshot().await;
+        self.hot_reload_if_notun("删除端口映射规则").await;
+        Ok(())
+    }
+
+    pub async fn toggle_broadcast_relay(&self, enable: bool, custom_ports: Option<Vec<u16>>) {
+        let mut guard = self.broadcast_relay.lock().await;
+        if let Some(mut existing) = guard.take() {
+            existing.stop();
+        }
+        if enable {
+            let ports = custom_ports
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
+            let relay = LanBroadcastRelay::start(ports.clone(), self.peer_vips_shared.clone());
+            *guard = Some(relay);
+            drop(guard);
+            self.append_log(
+                "ok",
+                "broadcast",
+                format!("已开启通用局域网广播转发 (端口: {:?})", ports),
+            )
+            .await;
+        } else {
+            drop(guard);
+            self.append_log("info", "broadcast", "已关闭通用局域网广播转发")
+                .await;
+        }
+        self.broadcast_snapshot().await;
+    }
+
+    pub async fn toggle_civ6_addon(
+        self: &Arc<Self>,
+        enable: bool,
+        target_host_ip: Option<String>,
+    ) -> Result<(), String> {
+        if !enable {
+            self.civ6.lock().await.disable();
+            self.append_log("info", "civ6", "已关闭文明 6 可选适配插件")
+                .await;
+            self.broadcast_snapshot().await;
+            return Ok(());
+        }
+
+        let session = self.session.read().await.clone();
+        let notun_port = *self.civ6_notun_tunnel_port.read().await;
+        let host_ip = target_host_ip
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if session.host_virtual_ip.is_empty() {
+                    HOST_DEFAULT_VIP.to_string()
+                } else {
+                    session.host_virtual_ip.clone()
+                }
+            });
+
+        let local_ip = if session.virtual_ip.is_empty() {
+            "10.144.144.2".to_string()
+        } else {
+            session.virtual_ip.clone()
+        };
+
+        // If already connected in No-TUN Client mode without 38669 mapped yet, hot-reload seamlessly
+        if session.status == SessionStatus::Connected
+            && session.mode == NetworkMode::NoTun
+            && session.role == RoomRole::Client
+            && notun_port.is_none()
+        {
+            {
+                let mut civ6 = self.civ6.lock().await;
+                civ6.set_target_host_ip(host_ip.clone());
+                let _ = civ6
+                    .enable(NetworkMode::Tun, RoomRole::Host, &local_ip, &host_ip, None)
+                    .await;
+            }
+            self.hot_reload_if_notun("启用文明 6 插件").await;
+            return Ok(());
+        }
+
+        let mut civ6 = self.civ6.lock().await;
+        civ6.set_target_host_ip(host_ip.clone());
+        if session.status == SessionStatus::Connected {
+            civ6.enable(session.mode, session.role, &local_ip, &host_ip, notun_port)
+                .await?;
+        } else {
+            civ6.enable(NetworkMode::Tun, RoomRole::Host, &local_ip, &host_ip, None)
+                .await?;
+        }
+        drop(civ6);
+
+        self.append_log(
+            "ok",
+            "civ6",
+            format!("已启用文明 6 可选适配插件（目标房主 IP: {host_ip}）"),
+        )
+        .await;
+        self.broadcast_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn probe_civ6(&self, target_ip: Option<String>) -> Result<String, String> {
+        let res = self
+            .civ6
+            .lock()
+            .await
+            .probe_room(target_ip.as_deref())
+            .await;
+        match res {
+            Ok((pkts, bytes)) => {
+                let msg = format!(
+                    "探测成功！收到房主房间响应 {pkts} 包（共 {bytes} 字节），可切回游戏刷新局域网。"
+                );
+                self.append_log("ok", "civ6", &msg).await;
+                self.broadcast_snapshot().await;
+                Ok(msg)
+            }
+            Err(e) => {
+                self.append_log("warn", "civ6", &e).await;
+                self.broadcast_snapshot().await;
+                Err(e)
+            }
+        }
+    }
+}

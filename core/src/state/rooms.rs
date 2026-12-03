@@ -1,0 +1,272 @@
+use std::collections::HashSet;
+
+use chrono::Utc;
+
+use crate::adapters::presets::builtin_game_presets;
+use crate::config::{encode_invite, generate_random_room_credentials, normalize_easytier_uri};
+use crate::easytier::HOST_DEFAULT_VIP;
+use crate::models::{
+    GenerateInviteRequest, GenerateInviteResponse, InvitePayload, NetworkMode, RelayNode,
+    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StoredRoomProfile,
+};
+
+use super::AppState;
+
+impl AppState {
+    pub async fn create_random_room(
+        &self,
+        label: Option<String>,
+        mode: Option<NetworkMode>,
+    ) -> Result<RoomProfile, String> {
+        let (room_name, room_secret) = generate_random_room_credentials();
+        let preferred_mode = mode.unwrap_or(NetworkMode::NoTun);
+        let label = label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("开黑房 · {}", &room_name[4..]));
+        self.upsert_room(
+            None,
+            RoomProfileInput {
+                label,
+                role: RoomRole::Host,
+                mode: preferred_mode,
+                room_name,
+                room_secret,
+                peer_uris: Vec::new(),
+                use_public_relays: true,
+                civ6_addon: false,
+                host_virtual_ip: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn upsert_room(
+        &self,
+        existing_id: Option<String>,
+        input: RoomProfileInput,
+    ) -> Result<RoomProfile, String> {
+        let room_name = input.room_name.trim().to_string();
+        let room_secret = input.room_secret.trim().to_string();
+        if room_name.is_empty() {
+            return Err("房间名称不能为空".into());
+        }
+        if room_secret.is_empty() {
+            return Err("房间密码不能为空".into());
+        }
+        let label = if input.label.trim().is_empty() {
+            room_name.clone()
+        } else {
+            input.label.trim().to_string()
+        };
+
+        let mut normalized_peers = Vec::new();
+        for raw in &input.peer_uris {
+            if !raw.trim().is_empty() {
+                normalized_peers.push(normalize_easytier_uri(raw).map_err(|e| e.to_string())?);
+            }
+        }
+
+        let host_virtual_ip = input
+            .host_virtual_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            .map(|ip| ip.to_string());
+
+        let encrypted_secret = self
+            .store
+            .encrypt_secret(&room_secret)
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now();
+        let id = existing_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        let stored = StoredRoomProfile {
+            id: id.clone(),
+            label: label.clone(),
+            role: input.role,
+            mode: input.mode,
+            room_name: room_name.clone(),
+            encrypted_secret,
+            peer_uris: normalized_peers.clone(),
+            use_public_relays: input.use_public_relays,
+            civ6_addon: input.civ6_addon,
+            host_virtual_ip: host_virtual_ip.clone(),
+            updated_at: now,
+        };
+
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            if let Some(slot) = cfg.rooms.iter_mut().find(|r| r.id == id) {
+                *slot = stored;
+            } else {
+                cfg.rooms.push(stored);
+            }
+            cfg.active_room_id = Some(id.clone());
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.broadcast_snapshot().await;
+
+        Ok(RoomProfile {
+            id,
+            label,
+            role: input.role,
+            mode: input.mode,
+            room_name,
+            room_secret,
+            peer_uris: normalized_peers,
+            use_public_relays: input.use_public_relays,
+            civ6_addon: input.civ6_addon,
+            host_virtual_ip,
+            updated_at: now,
+        })
+    }
+
+    pub async fn select_room(&self, id: &str) -> Result<(), String> {
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            if !cfg.rooms.iter().any(|r| r.id == id) {
+                return Err("未找到对应的房间配置".into());
+            }
+            cfg.active_room_id = Some(id.to_string());
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.broadcast_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn delete_room(&self, id: &str) -> Result<(), String> {
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.rooms.retain(|r| r.id != id);
+            if cfg.active_room_id.as_deref() == Some(id) {
+                cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
+            }
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.broadcast_snapshot().await;
+        Ok(())
+    }
+
+    /// Generate a shareable `lanlink://v1/...` invite link.
+    /// Packs mode (TUN/No-TUN), active game presets, broadcast relay state, optional Civ6 state,
+    /// and the fastest/currently connected relay nodes so friends align in one click.
+    pub async fn generate_invite(
+        &self,
+        req: GenerateInviteRequest,
+    ) -> Result<GenerateInviteResponse, String> {
+        let session = self.session.read().await.clone();
+        let broadcast_enabled = self.broadcast_relay.lock().await.is_some();
+        let civ6_active = self.civ6.lock().await.is_enabled();
+
+        let active_presets = {
+            let cfg = self.persisted.read().await;
+            let all_presets = builtin_game_presets();
+            let active_ids: HashSet<String> = cfg
+                .port_forwards
+                .iter()
+                .filter(|r| r.enabled)
+                .filter_map(|r| r.preset_id.clone())
+                .collect();
+            all_presets
+                .into_iter()
+                .filter(|p| !p.requires_special_adapter && active_ids.contains(&p.id))
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+        };
+
+        let (room_name, room_secret, mode, host_vip, peer_uris, civ6_suggested) =
+            if !session.room_name.is_empty() && session.status == SessionStatus::Connected {
+                let secret = self.active_room_secret.read().await.clone();
+                (
+                    session.room_name,
+                    secret,
+                    session.mode,
+                    session.host_virtual_ip,
+                    session.peer_uris,
+                    civ6_active,
+                )
+            } else {
+                let cfg = self.persisted.read().await;
+                let active_id = cfg
+                    .active_room_id
+                    .as_deref()
+                    .ok_or_else(|| "请先创建或选择一个房间".to_string())?;
+                let stored = cfg
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == active_id)
+                    .ok_or_else(|| "未找到当前房间配置".to_string())?;
+                let sec = self.store.decrypt_secret(&stored.encrypted_secret).ok();
+                let mut uris = stored.peer_uris.clone();
+
+                // Append enabled custom relays first
+                for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
+                    if !uris.contains(&r.uri) {
+                        uris.push(r.uri.clone());
+                    }
+                }
+                // Append fastest reachable (or untested) enabled public relays (up to 3)
+                if stored.use_public_relays {
+                    let mut pubs: Vec<&RelayNode> = cfg
+                        .relays
+                        .iter()
+                        .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
+                        .collect();
+                    pubs.sort_by(|a, b| {
+                        a.last_rtt_ms
+                            .unwrap_or(500.0)
+                            .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for r in pubs.into_iter().take(3) {
+                        if !uris.contains(&r.uri) {
+                            uris.push(r.uri.clone());
+                        }
+                    }
+                }
+                (
+                    stored.room_name.clone(),
+                    sec,
+                    stored.mode,
+                    stored
+                        .host_virtual_ip
+                        .clone()
+                        .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string()),
+                    uris,
+                    civ6_active || stored.civ6_addon,
+                )
+            };
+
+        let payload = InvitePayload {
+            version: 1,
+            room_name,
+            room_secret: if req.include_secret {
+                room_secret
+            } else {
+                None
+            },
+            peer_uris: if req.include_relays {
+                peer_uris
+            } else {
+                Vec::new()
+            },
+            recommended_mode: mode,
+            host_virtual_ip: host_vip,
+            game_presets: active_presets,
+            broadcast_relay: broadcast_enabled,
+            civ6_addon_suggested: civ6_suggested,
+        };
+        let invite_code = encode_invite(&payload).map_err(|e| e.to_string())?;
+        Ok(GenerateInviteResponse {
+            invite_code,
+            payload,
+        })
+    }
+}

@@ -1,0 +1,191 @@
+mod games;
+mod relays;
+mod rooms;
+mod session;
+
+use std::collections::VecDeque;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use chrono::Utc;
+use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::task::JoinHandle;
+
+use crate::adapters::civ6::Civ6AddonManager;
+use crate::config::{ConfigStore, PersistedConfig};
+use crate::easytier::{discover_easytier_binaries, EasyTierRunner};
+use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
+use crate::models::{
+    ActiveSessionInfo, AppSnapshot, BroadcastRelayStatus, DiagnosticReport, LogEntry, PeerInfo,
+    StartSessionRequest, UserSettings, WsEvent,
+};
+use crate::network::{is_elevated_admin, run_diagnostics};
+
+const MAX_RECENT_LOGS: usize = 200;
+
+pub struct AppState {
+    pub store: Arc<ConfigStore>,
+    pub easytier_dir: Option<PathBuf>,
+    pub persisted: RwLock<PersistedConfig>,
+    pub session: RwLock<ActiveSessionInfo>,
+    pub active_room_secret: RwLock<Option<String>>,
+    pub last_session_req: RwLock<Option<StartSessionRequest>>,
+    pub peers: RwLock<Vec<PeerInfo>>,
+    pub peer_vips_shared: Arc<RwLock<Vec<Ipv4Addr>>>,
+    pub diagnostics: RwLock<DiagnosticReport>,
+    pub runner: Mutex<Option<EasyTierRunner>>,
+    pub poller_task: Mutex<Option<JoinHandle<()>>>,
+    pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
+    pub civ6: Mutex<Civ6AddonManager>,
+    pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
+    pub logs: RwLock<VecDeque<LogEntry>>,
+    log_seq: AtomicU64,
+    pub ws_tx: broadcast::Sender<WsEvent>,
+    pub shutdown_notify: Arc<Notify>,
+}
+
+impl AppState {
+    pub fn new(
+        data_dir: PathBuf,
+        easytier_dir: Option<PathBuf>,
+        shutdown_notify: Arc<Notify>,
+    ) -> Result<Arc<Self>, String> {
+        let store =
+            Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
+        let persisted = store.load().unwrap_or_default();
+        let (ws_tx, _) = broadcast::channel(128);
+        let init_bins = discover_easytier_binaries(easytier_dir.as_deref());
+        let init_diag = DiagnosticReport {
+            is_elevated_admin: is_elevated_admin(),
+            easytier_found: init_bins.core_path.is_some(),
+            easytier_path: init_bins.core_path.map(|p| p.display().to_string()),
+            easytier_cli_found: init_bins.cli_path.is_some(),
+            ..DiagnosticReport::default()
+        };
+
+        Ok(Arc::new(Self {
+            store,
+            easytier_dir,
+            persisted: RwLock::new(persisted),
+            session: RwLock::new(ActiveSessionInfo::default()),
+            active_room_secret: RwLock::new(None),
+            last_session_req: RwLock::new(None),
+            peers: RwLock::new(Vec::new()),
+            peer_vips_shared: Arc::new(RwLock::new(Vec::new())),
+            diagnostics: RwLock::new(init_diag),
+            runner: Mutex::new(None),
+            poller_task: Mutex::new(None),
+            broadcast_relay: Mutex::new(None),
+            civ6: Mutex::new(Civ6AddonManager::default()),
+            civ6_notun_tunnel_port: RwLock::new(None),
+            logs: RwLock::new(VecDeque::with_capacity(MAX_RECENT_LOGS)),
+            log_seq: AtomicU64::new(1),
+            ws_tx,
+            shutdown_notify,
+        }))
+    }
+
+    /// Persist a cloned config snapshot off the async worker thread (never holds `persisted` lock during disk I/O).
+    pub(crate) async fn save_config_snapshot(&self, cfg: PersistedConfig) -> Result<(), String> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.save(&cfg))
+            .await
+            .map_err(|e| format!("后台写盘任务异常: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn append_log(&self, level: &str, source: &str, message: impl Into<String>) {
+        let entry = LogEntry {
+            id: self.log_seq.fetch_add(1, Ordering::Relaxed),
+            timestamp: Utc::now(),
+            level: level.to_string(),
+            source: source.to_string(),
+            message: message.into(),
+        };
+        {
+            let mut q = self.logs.write().await;
+            if q.len() >= MAX_RECENT_LOGS {
+                q.pop_front();
+            }
+            q.push_back(entry.clone());
+        }
+        let _ = self.ws_tx.send(WsEvent::Log { entry });
+    }
+
+    pub async fn snapshot(&self) -> AppSnapshot {
+        let persisted = self.persisted.read().await.clone();
+        let rooms = self.store.decrypt_rooms(&persisted.rooms);
+        let session = self.session.read().await.clone();
+        let peers = self.peers.read().await.clone();
+        let diagnostics = self.diagnostics.read().await.clone();
+        let recent_logs = self.logs.read().await.iter().cloned().collect();
+        let civ6 = self.civ6.lock().await.snapshot().await;
+        let broadcast_relay = {
+            let guard = self.broadcast_relay.lock().await;
+            if let Some(ref relay) = *guard {
+                let count = relay.forwarded_packets.load(Ordering::Relaxed);
+                BroadcastRelayStatus {
+                    enabled: true,
+                    ports: relay.ports.clone(),
+                    forwarded_packets: count,
+                    last_activity: format!("正在转发局域网广播（已转发 {count} 包）"),
+                }
+            } else {
+                BroadcastRelayStatus {
+                    enabled: false,
+                    ports: DEFAULT_BROADCAST_PORTS.to_vec(),
+                    forwarded_packets: 0,
+                    last_activity: "未启用".to_string(),
+                }
+            }
+        };
+
+        AppSnapshot {
+            core_version: env!("CARGO_PKG_VERSION").to_string(),
+            session,
+            peers,
+            relays: persisted.relays,
+            rooms,
+            active_room_id: persisted.active_room_id,
+            port_forwards: persisted.port_forwards,
+            broadcast_relay,
+            civ6,
+            diagnostics,
+            settings: persisted.settings,
+            recent_logs,
+        }
+    }
+
+    pub async fn broadcast_snapshot(&self) {
+        let snap = self.snapshot().await;
+        let _ = self.ws_tx.send(WsEvent::Snapshot {
+            data: Box::new(snap),
+        });
+    }
+
+    pub async fn refresh_diagnostics(&self) -> DiagnosticReport {
+        let report = run_diagnostics(self.easytier_dir.as_deref()).await;
+        *self.diagnostics.write().await = report.clone();
+        self.append_log("info", "diagnostics", "已完成网络与运行环境体检")
+            .await;
+        self.broadcast_snapshot().await;
+        report
+    }
+
+    pub async fn update_settings(&self, new_settings: UserSettings) -> Result<(), String> {
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.settings = new_settings;
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.broadcast_snapshot().await;
+        Ok(())
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_notify.notify_one();
+    }
+}

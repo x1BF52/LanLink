@@ -4,15 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
-
-void _toast(BuildContext context, String msg) {
-  if (!context.mounted) return;
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-}
+import '../utils/ui_helpers.dart';
 
 /// FlClash-style one-click TUN mode switcher:
 /// - On Windows without admin rights, shows a short friendly prompt and elevates ONLY
-///   the background `lanlink-core.exe` in-place via native UAC (the window stays open!).
+///   the background `lanlink-core.exe` in-place via native UAC (the window stays open).
 /// - Automatically restarts EasyTier if currently connected so TUN <-> No-TUN takes effect immediately.
 Future<void> handleTunToggle(
   BuildContext context,
@@ -24,8 +20,7 @@ Future<void> handleTunToggle(
     if (!enable) {
       final restarted = await controller.switchNetworkMode('no_tun');
       if (context.mounted) {
-        _toast(
-          context,
+        context.showToast(
           restarted
               ? s.t('已切回免权限隧道，并已自动重连生效', 'Switched to No-TUN & reconnected')
               : s.t('已切回免权限隧道模式', 'Switched to No-TUN mode'),
@@ -69,8 +64,7 @@ Future<void> handleTunToggle(
       final elevated = await controller.elevateCoreInPlaceWindows();
       if (!elevated) {
         if (context.mounted) {
-          _toast(
-            context,
+          context.showToast(
             s.t('已取消系统授权，保持免权限隧道模式', 'UAC cancelled; staying in No-TUN mode'),
           );
         }
@@ -80,15 +74,14 @@ Future<void> handleTunToggle(
 
     final restarted = await controller.switchNetworkMode('tun');
     if (context.mounted) {
-      _toast(
-        context,
+      context.showToast(
         restarted
             ? s.t('已开启虚拟局域网 (TUN)，并已自动重连生效！', 'TUN enabled & reconnected!')
             : s.t('已开启虚拟局域网 (TUN) 模式，点右下角启动联机即可生效', 'TUN mode enabled'),
       );
     }
   } catch (e) {
-    if (context.mounted) _toast(context, e.toString());
+    if (context.mounted) context.showToast(e.toString());
   }
 }
 
@@ -147,7 +140,7 @@ Future<bool> ensureCoreElevatedForRoom(
 
   final ok = await controller.elevateCoreInPlaceWindows();
   if (!ok && context.mounted) {
-    _toast(context, s.t('未完成系统授权，已取消启动', 'UAC authorization cancelled'));
+    context.showToast(s.t('未完成系统授权，已取消启动', 'UAC authorization cancelled'));
   }
   return ok;
 }

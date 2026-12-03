@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::adapters::presets::builtin_game_presets;
 use crate::config::decode_invite;
@@ -27,8 +27,16 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Api
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    // Only allow localhost origins for browser requests (native Flutter HttpClient sends no Origin).
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            origin.to_str().is_ok_and(|o| {
+                o.starts_with("http://127.0.0.1")
+                    || o.starts_with("http://localhost")
+                    || o.starts_with("https://127.0.0.1")
+                    || o.starts_with("https://localhost")
+            })
+        }))
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -51,6 +59,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/relays/sync-public", post(sync_public_relays))
         .route("/api/v1/relays/:id", delete(delete_relay))
         .route("/api/v1/relays/:id/ping", post(ping_relay))
+        .route("/api/v1/relays/:id/toggle", post(toggle_relay))
         .route("/api/v1/games/presets", get(get_game_presets))
         .route("/api/v1/games/presets/toggle", post(toggle_game_preset))
         .route("/api/v1/games/forwards", post(add_port_forward))
@@ -75,7 +84,7 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn shutdown_daemon(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.stop_session().await;
+    // Graceful shutdown hook in main.rs performs the single clean stop_session().
     state.request_shutdown();
     Json(serde_json::json!({"ok": true}))
 }
@@ -285,6 +294,22 @@ async fn toggle_game_preset(
     }
 }
 
+#[derive(Deserialize)]
+struct ToggleRelayRequest {
+    enabled: bool,
+}
+
+async fn toggle_relay(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleRelayRequest>,
+) -> impl IntoResponse {
+    match state.toggle_relay_enabled(&id, req.enabled).await {
+        Ok(node) => (StatusCode::OK, Json(node)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 async fn delete_port_forward(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -437,17 +462,20 @@ mod tests {
         assert_eq!(quick.label, "周五开黑");
         assert_eq!(state.snapshot().await.rooms.len(), 2);
 
-        // 2. Add and remove a custom VPS relay node
+        // 2. Add, toggle, and remove a custom relay node
         let relay = state
             .add_relay(RelayNodeInput {
-                name: "My VPS".into(),
-                uri: "vps.example.com".into(),
+                name: "My Node".into(),
+                uri: "node.example.com".into(),
                 notes: "Tokyo".into(),
             })
             .await
             .unwrap();
-        assert_eq!(relay.uri, "tcp://vps.example.com:11010");
+        assert_eq!(relay.uri, "tcp://node.example.com:11010");
         assert!(!relay.is_public);
+        assert!(relay.enabled);
+        let toggled = state.toggle_relay_enabled(&relay.id, false).await.unwrap();
+        assert!(!toggled.enabled);
 
         // 3. Add a generic game port forward (Minecraft)
         let rule = state
@@ -462,14 +490,16 @@ mod tests {
             .unwrap();
         assert_eq!(rule.remote_port, 25565);
 
-        // 4. Toggle game preset atomically (adds & removes linked ports + broadcast relay)
+        // 4. Toggle game preset atomically & verify invite packs active presets + broadcast relay
         assert!(state.toggle_game_preset("terraria", true).await.unwrap());
-        assert!(state
-            .snapshot()
+        let inv = state
+            .generate_invite(GenerateInviteRequest {
+                include_secret: true,
+                include_relays: true,
+            })
             .await
-            .port_forwards
-            .iter()
-            .any(|r| r.preset_id.as_deref() == Some("terraria") && r.remote_port == 7777));
+            .unwrap();
+        assert!(inv.payload.game_presets.contains(&"terraria".to_string()));
         assert!(state.toggle_game_preset("terraria", false).await.unwrap());
         assert!(!state
             .snapshot()

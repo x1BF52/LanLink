@@ -111,7 +111,9 @@ impl Civ6AddonManager {
 
     pub async fn snapshot(&self) -> Civ6AdapterState {
         let insp = if self.enabled {
-            inspect_local_civ6()
+            tokio::task::spawn_blocking(inspect_local_civ6)
+                .await
+                .unwrap_or_default()
         } else {
             Default::default()
         };

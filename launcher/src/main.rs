@@ -8,6 +8,32 @@ use std::process::Command;
 const PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 const PAYLOAD_HASH: &str = env!("LANLINK_PAYLOAD_HASH");
 
+/// On Windows, check if an existing LanLink window is already running.
+/// If found, restore & focus it instead of spawning a competing second window.
+#[cfg(windows)]
+fn focus_existing_window_if_running() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let title: Vec<u16> = "LanLink\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn focus_existing_window_if_running() -> bool {
+    false
+}
+
 fn runtime_root() -> PathBuf {
     #[cfg(windows)]
     {
@@ -56,8 +82,8 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
         let path = entry.path();
         if path.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name != keep_dir_name {
-                    // Best-effort cleanup; ignore if another older instance is running.
+                if name != keep_dir_name && !name.starts_with(".staging-") {
+                    // Best-effort cleanup; Windows naturally refuses removal if files are in use.
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -89,8 +115,12 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
         let _ = fs::remove_dir_all(&target_dir);
     }
     if fs::rename(&staging, &target_dir).is_err() {
-        // Fallback if another simultaneous launch raced and created target_dir
         let _ = fs::remove_dir_all(&staging);
+        if !app_exe.is_file() {
+            return Err(io::Error::other(
+                "concurrent extraction failed to produce lanlink_app executable",
+            ));
+        }
     }
 
     cleanup_old_versions(root, PAYLOAD_HASH);
@@ -98,6 +128,10 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn main() {
+    if focus_existing_window_if_running() {
+        return;
+    }
+
     let root = runtime_root();
     let app_exe = match ensure_extracted(&root) {
         Ok(p) => p,

@@ -1,4 +1,4 @@
-// Strongly typed Dart models mirroring `lanlink-core` v0.2 JSON schema.
+// Strongly typed Dart models mirroring `lanlink-core` v0.3 JSON schema.
 
 class ActiveSessionInfo {
   const ActiveSessionInfo({
@@ -74,6 +74,7 @@ class RoomProfile {
     this.peerUris = const [],
     this.usePublicRelays = true,
     this.civ6Addon = false,
+    this.hostVirtualIp,
     this.updatedAt = '',
   });
 
@@ -86,6 +87,7 @@ class RoomProfile {
   final List<String> peerUris;
   final bool usePublicRelays;
   final bool civ6Addon;
+  final String? hostVirtualIp;
   final String updatedAt;
 
   factory RoomProfile.fromJson(Map<String, dynamic> json) {
@@ -101,6 +103,7 @@ class RoomProfile {
           .toList(),
       usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
       civ6Addon: (json['civ6_addon'] as bool?) ?? false,
+      hostVirtualIp: json['host_virtual_ip'] as String?,
       updatedAt: (json['updated_at'] as String?) ?? '',
     );
   }
@@ -161,6 +164,7 @@ class RelayNode {
     this.notes = '',
     this.isPublic = false,
     this.isBuiltin = false,
+    this.enabled = true,
     this.lastRttMs,
     this.reachable,
   });
@@ -171,8 +175,16 @@ class RelayNode {
   final String notes;
   final bool isPublic;
   final bool isBuiltin;
+  final bool enabled;
   final double? lastRttMs;
   final bool? reachable;
+
+  bool get isUdpLike {
+    final lower = uri.toLowerCase();
+    return lower.startsWith('udp://') ||
+        lower.startsWith('wg://') ||
+        lower.startsWith('quic://');
+  }
 
   factory RelayNode.fromJson(Map<String, dynamic> json) {
     return RelayNode(
@@ -182,6 +194,7 @@ class RelayNode {
       notes: (json['notes'] as String?) ?? '',
       isPublic: (json['is_public'] as bool?) ?? false,
       isBuiltin: (json['is_builtin'] as bool?) ?? false,
+      enabled: (json['enabled'] as bool?) ?? true,
       lastRttMs: (json['last_rtt_ms'] as num?)?.toDouble(),
       reachable: json['reachable'] as bool?,
     );
@@ -299,7 +312,8 @@ class BroadcastRelayStatus {
     return BroadcastRelayStatus(
       enabled: (json['enabled'] as bool?) ?? false,
       ports: ((json['ports'] as List?) ?? const [4445, 19132])
-          .map((e) => (e as num).toInt())
+          .whereType<num>()
+          .map((e) => e.toInt())
           .toList(),
       forwardedPackets: (json['forwarded_packets'] as num?)?.toInt() ?? 0,
       lastActivity: (json['last_activity'] as String?) ?? '',
@@ -322,7 +336,7 @@ class Civ6AdapterState {
     this.discoveryResponses = 0,
     this.sessionTxPackets = 0,
     this.sessionRxPackets = 0,
-    this.lastActivity = '未启用（可选游戏增强模块）',
+    this.lastActivity = '未启用（可选插件）',
   });
 
   final bool enabled;
@@ -421,6 +435,7 @@ class UserSettings {
     this.themeMode = 'system',
     this.seedColorHex = '#1A73E8',
     this.language = 'zh',
+    this.relayFeedUrl = '',
   });
 
   final String nickname;
@@ -429,6 +444,7 @@ class UserSettings {
   final String themeMode;
   final String seedColorHex;
   final String language;
+  final String relayFeedUrl;
 
   UserSettings copyWith({
     String? nickname,
@@ -437,6 +453,7 @@ class UserSettings {
     String? themeMode,
     String? seedColorHex,
     String? language,
+    String? relayFeedUrl,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -445,6 +462,7 @@ class UserSettings {
       themeMode: themeMode ?? this.themeMode,
       seedColorHex: seedColorHex ?? this.seedColorHex,
       language: language ?? this.language,
+      relayFeedUrl: relayFeedUrl ?? this.relayFeedUrl,
     );
   }
 
@@ -455,6 +473,7 @@ class UserSettings {
         'theme_mode': themeMode,
         'seed_color_hex': seedColorHex,
         'language': language,
+        'relay_feed_url': relayFeedUrl,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -465,6 +484,7 @@ class UserSettings {
       themeMode: (json['theme_mode'] as String?) ?? 'system',
       seedColorHex: (json['seed_color_hex'] as String?) ?? '#1A73E8',
       language: (json['language'] as String?) ?? 'zh',
+      relayFeedUrl: (json['relay_feed_url'] as String?) ?? '',
     );
   }
 }
@@ -497,23 +517,30 @@ class LogEntry {
 
 class InvitePayload {
   const InvitePayload({
+    this.version = 1,
     required this.roomName,
     this.roomSecret,
     this.peerUris = const [],
     this.recommendedMode = 'no_tun',
     this.hostVirtualIp = '10.144.144.1',
+    this.gamePresets = const [],
+    this.broadcastRelay = false,
     this.civ6AddonSuggested = false,
   });
 
+  final int version;
   final String roomName;
   final String? roomSecret;
   final List<String> peerUris;
   final String recommendedMode;
   final String hostVirtualIp;
+  final List<String> gamePresets;
+  final bool broadcastRelay;
   final bool civ6AddonSuggested;
 
   factory InvitePayload.fromJson(Map<String, dynamic> json) {
     return InvitePayload(
+      version: (json['version'] as num?)?.toInt() ?? 1,
       roomName: (json['room_name'] as String?) ?? '',
       roomSecret: json['room_secret'] as String?,
       peerUris: ((json['peer_uris'] as List?) ?? const [])
@@ -521,6 +548,10 @@ class InvitePayload {
           .toList(),
       recommendedMode: (json['recommended_mode'] as String?) ?? 'no_tun',
       hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
+      gamePresets: ((json['game_presets'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
       civ6AddonSuggested: (json['civ6_addon_suggested'] as bool?) ?? false,
     );
   }
@@ -528,7 +559,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.2.0',
+    this.coreVersion = '0.3.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -565,15 +596,43 @@ class AppSnapshot {
     return rooms.first;
   }
 
+  /// Actual human players in the virtual room (filters out EasyTier PublicServer_* relays).
   List<PeerInfo> get playerPeers =>
       peers.where((p) => !p.isPublicServer).toList();
 
-  List<PeerInfo> get publicServerPeers =>
-      peers.where((p) => p.isPublicServer).toList();
+  AppSnapshot copyWith({
+    String? coreVersion,
+    ActiveSessionInfo? session,
+    List<PeerInfo>? peers,
+    List<RelayNode>? relays,
+    List<RoomProfile>? rooms,
+    String? activeRoomId,
+    List<PortForwardRule>? portForwards,
+    BroadcastRelayStatus? broadcastRelay,
+    Civ6AdapterState? civ6,
+    DiagnosticReport? diagnostics,
+    UserSettings? settings,
+    List<LogEntry>? recentLogs,
+  }) {
+    return AppSnapshot(
+      coreVersion: coreVersion ?? this.coreVersion,
+      session: session ?? this.session,
+      peers: peers ?? this.peers,
+      relays: relays ?? this.relays,
+      rooms: rooms ?? this.rooms,
+      activeRoomId: activeRoomId ?? this.activeRoomId,
+      portForwards: portForwards ?? this.portForwards,
+      broadcastRelay: broadcastRelay ?? this.broadcastRelay,
+      civ6: civ6 ?? this.civ6,
+      diagnostics: diagnostics ?? this.diagnostics,
+      settings: settings ?? this.settings,
+      recentLogs: recentLogs ?? this.recentLogs,
+    );
+  }
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.2.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.3.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),
@@ -618,11 +677,12 @@ class AppSnapshot {
   }
 }
 
+/// Legacy alias kept so any existing helper call continues working cleanly.
 String formatBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
   if (bytes < 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }

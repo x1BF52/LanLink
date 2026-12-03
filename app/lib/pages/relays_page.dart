@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
+import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
 
 class RelaysPage extends StatefulWidget {
@@ -24,11 +25,6 @@ class _RelaysPageState extends State<RelaysPage> {
       'docker run -d --name easytier --restart always --network host '
       'easytier/easytier:latest --no-tun -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010';
 
-  void _toast(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-  }
-
   Future<void> _showAddRelayDialog() async {
     final c = widget.controller;
     final s = c.strings;
@@ -36,75 +32,79 @@ class _RelaysPageState extends State<RelaysPage> {
     final uriCtrl = TextEditingController();
     final notesCtrl = TextEditingController();
 
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.dns_rounded),
-        title: Text(s.t('添加自建 EasyTier VPS 节点', 'Add Custom EasyTier VPS')),
-        content: SizedBox(
-          width: 440,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                decoration: InputDecoration(
-                  labelText: s.t('节点别名', 'Node Name'),
-                  hintText: s.t('例如：腾讯云上海 / 阿里云北京', 'e.g. Shanghai VPS'),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: uriCtrl,
-                decoration: InputDecoration(
-                  labelText: s.t('节点地址 (默认端口 11010)', 'EasyTier URI'),
-                  hintText: 'tcp://your-vps.com:11010',
-                  helperText: s.t(
-                    '支持 tcp://、udp://、wss://、wg:// 或直接填 IP/域名',
-                    'Supports tcp://, udp://, wss://, wg:// or bare host',
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: const Icon(Icons.dns_rounded),
+          title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  decoration: InputDecoration(
+                    labelText: s.t('节点名称', 'Node Name'),
+                    hintText: s.t('例如：上海节点 / 朋友中继', 'e.g. Shanghai Node'),
                   ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: notesCtrl,
-                decoration: InputDecoration(
-                  labelText: s.t('备注（可选）', 'Notes (Optional)'),
-                  hintText: s.t('带宽、地区等', 'Region / bandwidth'),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: uriCtrl,
+                  decoration: InputDecoration(
+                    labelText: s.t('节点地址 (默认端口 11010)', 'Node URI'),
+                    hintText: 'tcp://example.com:11010',
+                    helperText: s.t(
+                      '支持 tcp://、udp://、wss://、wg:// 或直接填 IP/域名',
+                      'Supports tcp://, udp://, wss://, wg:// or bare host',
+                    ),
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 12),
+                TextField(
+                  controller: notesCtrl,
+                  decoration: InputDecoration(
+                    labelText: s.t('备注（可选）', 'Notes (Optional)'),
+                    hintText: s.t('地区或线路说明', 'Region / ISP notes'),
+                  ),
+                ),
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.t('保存节点', 'Save')),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(s.t('取消', 'Cancel')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(s.t('保存节点', 'Save')),
-          ),
-        ],
-      ),
-    );
+      );
 
-    if (ok == true && uriCtrl.text.trim().isNotEmpty) {
-      try {
-        await c.addRelay(
-          name: nameCtrl.text.trim(),
-          uri: uriCtrl.text.trim(),
-          notes: notesCtrl.text.trim(),
-        );
-        _toast(s.t('已保存自建中继节点', 'Relay node saved'));
-      } catch (e) {
-        _toast(e.toString());
+      if (ok == true && uriCtrl.text.trim().isNotEmpty) {
+        try {
+          await c.addRelay(
+            name: nameCtrl.text.trim(),
+            uri: uriCtrl.text.trim(),
+            notes: notesCtrl.text.trim(),
+          );
+          if (mounted) {
+            context.showToast(s.t('已添加节点', 'Node saved'));
+          }
+        } catch (e) {
+          if (mounted) context.showToast(e.toString());
+        }
       }
+    } finally {
+      nameCtrl.dispose();
+      uriCtrl.dispose();
+      notesCtrl.dispose();
     }
-
-    nameCtrl.dispose();
-    uriCtrl.dispose();
-    notesCtrl.dispose();
   }
 
   @override
@@ -116,9 +116,11 @@ class _RelaysPageState extends State<RelaysPage> {
     final relays = c.snapshot.relays;
     final publicRelays = relays.where((r) => r.isPublic).toList();
     final customRelays = relays.where((r) => !r.isPublic).toList();
+    final enabledCount = relays.where((r) => r.enabled).length;
+    final customFeed = c.settings.relayFeedUrl.trim();
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 36),
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1020),
@@ -129,11 +131,12 @@ class _RelaysPageState extends State<RelaysPage> {
               Wrap(
                 spacing: 10,
                 runSpacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   FilledButton.icon(
                     onPressed: c.coreConnected ? _showAddRelayDialog : null,
                     icon: const Icon(Icons.add_rounded, size: 18),
-                    label: Text(s.t('添加自建 VPS', 'Add Custom VPS')),
+                    label: Text(s.t('添加节点', 'Add Node')),
                   ),
                   FilledButton.tonalIcon(
                     onPressed: (_pingingAll || !c.coreConnected)
@@ -142,21 +145,25 @@ class _RelaysPageState extends State<RelaysPage> {
                             setState(() => _pingingAll = true);
                             try {
                               await c.pingAllRelays();
-                              _toast(s.t('全部节点测速完成', 'Finished pinging all nodes'));
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t('全部节点测速完成', 'Finished probing all nodes'),
+                                );
+                              }
                             } catch (e) {
-                              _toast(e.toString());
+                              if (context.mounted) context.showToast(e.toString());
                             } finally {
                               if (mounted) setState(() => _pingingAll = false);
                             }
                           },
                     icon: _pingingAll
                         ? const SizedBox(
-                            width: 15,
-                            height: 15,
+                            width: 16,
+                            height: 16,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.speed_rounded, size: 18),
-                    label: Text(s.t('全部测速', 'Ping All')),
+                    label: Text(s.t('一键测速', 'Ping All')),
                   ),
                   OutlinedButton.icon(
                     onPressed: (_syncingPublic || !c.coreConnected)
@@ -165,58 +172,91 @@ class _RelaysPageState extends State<RelaysPage> {
                             setState(() => _syncingPublic = true);
                             try {
                               await c.syncPublicRelays();
-                              _toast(s.t('已同步并测速社区公益节点', 'Synced public relays'));
-                            } catch (e) {
-                              _toast(e.toString());
-                            } finally {
-                              if (mounted) {
-                                setState(() => _syncingPublic = false);
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t('已同步节点列表并完成测速', 'Synced nodes & probed'),
+                                );
                               }
+                            } catch (e) {
+                              if (context.mounted) context.showToast(e.toString());
+                            } finally {
+                              if (mounted) setState(() => _syncingPublic = false);
                             }
                           },
                     icon: _syncingPublic
                         ? const SizedBox(
-                            width: 15,
-                            height: 15,
+                            width: 16,
+                            height: 16,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.cloud_sync_outlined, size: 18),
-                    label: Text(s.t('同步社区公益节点', 'Sync Public Nodes')),
+                    label: Text(
+                      customFeed.isEmpty
+                          ? s.t('同步社区节点', 'Sync Public')
+                          : s.t('同步订阅源', 'Sync Feed'),
+                    ),
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
 
-              // Section 1: Verified Public EasyTier Nodes
+              // Multi-node simultaneous connection explainer strip
+              CommonCard(
+                color: cs.surfaceContainerLow,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                child: Row(
+                  children: [
+                    Icon(Icons.hub_outlined, size: 20, color: cs.primary),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '支持同时连接多个节点（当前已启用 $enabledCount 个）：EasyTier 会并联接入已开启的节点，自动尝试 P2P 直连并在多节点间择优与容灾。',
+                          'Multi-node parallel connection ($enabledCount enabled): EasyTier connects simultaneously for auto-P2P and failover.',
+                        ),
+                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // Section 1: Community Public Nodes
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     CardHeader(
                       icon: Icons.public_rounded,
-                      title: s.t('内置公益 EasyTier 节点（已实测握手可用）', 'Verified Public EasyTier Nodes'),
+                      title: s.t('社区公共节点', 'Community Public Nodes'),
                       trailing: TonalBadge(
-                        label: '${publicRelays.length}',
                         backgroundColor: cs.primaryContainer,
                         foregroundColor: cs.onPrimaryContainer,
+                        label: s.t(
+                          '启用 ${publicRelays.where((r) => r.enabled).length}/${publicRelays.length}',
+                          '${publicRelays.where((r) => r.enabled).length}/${publicRelays.length} On',
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 4),
                     Text(
-                      s.t(
-                        '所有节点均已通过 EasyTier 协议实测握手，默认用于协助双方 P2P 打洞并在严格 NAT 下自动中继（全程端到端加密，节点无法窥探游戏流量）。',
-                        'Verified with real EasyTier handshake. Used for P2P hole-punching and encrypted relay fallback.',
-                      ),
+                      customFeed.isEmpty
+                          ? s.t(
+                              '内置 4 个实测可用节点（首项支持从社区动态接口同步最新地址，也可在「设置」中填入自建订阅 API）。',
+                              '4 pre-verified community nodes (supports custom node feed API in Settings).',
+                            )
+                          : s.t(
+                              '当前订阅源：$customFeed（可在「设置」中修改或留空恢复默认）',
+                              'Custom feed: $customFeed',
+                            ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                     const SizedBox(height: 10),
                     if (publicRelays.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: Text(
-                          s.t('暂无公益节点，点击上方「同步社区公益节点」即可恢复。', 'Click Sync Public Nodes to restore.'),
-                          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                        ),
+                      Text(
+                        s.t('点击上方「同步社区节点」获取最新列表', 'Click Sync Public above'),
+                        style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                       )
                     else
                       ..._buildRelayList(context, publicRelays),
@@ -225,27 +265,26 @@ class _RelaysPageState extends State<RelaysPage> {
               ),
               const SizedBox(height: 14),
 
-              // Section 2: Custom Self-Hosted VPS Nodes
+              // Section 2: Custom Nodes
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     CardHeader(
                       icon: Icons.dns_outlined,
-                      title: s.t('我的自建 VPS 节点', 'Custom Self-Hosted VPS'),
-                      trailing: TonalBadge(label: '${customRelays.length}'),
+                      title: s.t('自定义节点', 'Custom Nodes'),
+                      trailing: TonalBadge(
+                        label: '${customRelays.length}',
+                      ),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 8),
                     if (customRelays.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: Text(
-                          s.t(
-                            '未添加自建节点。如果你自己有云服务器，可点击上方「添加自建 VPS」获得更稳定的专属带宽。',
-                            'No custom VPS added yet. Built-in public nodes already work out of the box.',
-                          ),
-                          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      Text(
+                        s.t(
+                          '暂无自定义节点。可点上方「添加节点」加入朋友分享的节点或自有中继。',
+                          'No custom nodes yet. Click "Add Node" above to add any EasyTier node.',
                         ),
+                        style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                       )
                     else
                       ..._buildRelayList(context, customRelays),
@@ -254,57 +293,80 @@ class _RelaysPageState extends State<RelaysPage> {
               ),
               const SizedBox(height: 14),
 
-              // Section 3: 30s Docker Deployment Guide
+              // Section 3: Collapsible Self-host Docker Guide (unobtrusive)
               CommonCard(
+                padding: EdgeInsets.zero,
                 color: cs.surfaceContainerLow,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    CardHeader(
-                      icon: Icons.terminal_rounded,
-                      title: s.t('30 秒自建专属 EasyTier 中继 (Docker)', '30s Self-Hosted EasyTier VPS'),
-                      trailing: FilledButton.tonalIcon(
-                        style: FilledButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        onPressed: () async {
-                          await Clipboard.setData(
-                            const ClipboardData(text: _dockerOpenCmd),
-                          );
-                          _toast(s.t('部署命令已复制', 'Docker command copied'));
-                        },
-                        icon: const Icon(Icons.copy_rounded, size: 16),
-                        label: Text(s.t('复制命令', 'Copy')),
-                      ),
+                child: Theme(
+                  data: Theme.of(context).copyWith(
+                    dividerColor: cs.surface.withValues(alpha: 0),
+                  ),
+                  child: ExpansionTile(
+                    tilePadding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 4,
                     ),
-                    const SizedBox(height: 8),
-                    Text(
-                      s.t(
-                        '在任意放行 TCP/UDP 11010 端口的 Linux 云服务器执行下面命令即可拥有私人低延迟中继：',
-                        'Run on any Linux VPS with TCP/UDP 11010 open:',
-                      ),
+                    childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    leading: Icon(Icons.terminal_rounded, color: cs.primary),
+                    title: Text(
+                      s.t('进阶：在自己的服务器部署私有节点 (Docker)', 'Advanced: Self-Host a Node (Docker)'),
+                      style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      s.t('可选，有云服务器时 30 秒搭建独享低延迟中继', 'Optional 30s Docker command'),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
-                    const SizedBox(height: 10),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: cs.surfaceContainerLowest,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: cs.outlineVariant.withValues(alpha: 0.6),
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              s.t(
+                                '在放行 TCP/UDP 11010 端口的 Linux 服务器运行：',
+                                'Run on a Linux server with TCP/UDP 11010 open:',
+                              ),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                          FilledButton.tonalIcon(
+                            onPressed: () async {
+                              await Clipboard.setData(
+                                const ClipboardData(text: _dockerOpenCmd),
+                              );
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t('部署命令已复制', 'Docker command copied'),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.copy_rounded, size: 16),
+                            label: Text(s.t('复制命令', 'Copy')),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerLowest,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: cs.outlineVariant.withValues(alpha: 0.6),
+                          ),
+                        ),
+                        child: const SelectableText(
+                          _dockerOpenCmd,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 12,
+                          ),
                         ),
                       ),
-                      child: const SelectableText(
-                        _dockerOpenCmd,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -330,20 +392,23 @@ class _RelaysPageState extends State<RelaysPage> {
       if (i > 0) items.add(const Divider());
       items.add(
         ListTile(
-          dense: true,
           contentPadding: const EdgeInsets.symmetric(vertical: 2),
           leading: CircleAvatar(
             radius: 18,
-            backgroundColor: ok
-                ? cs.primaryContainer
-                : failed
-                    ? cs.errorContainer
-                    : cs.surfaceContainerHighest,
-            foregroundColor: ok
-                ? cs.onPrimaryContainer
-                : failed
-                    ? cs.onErrorContainer
-                    : cs.onSurfaceVariant,
+            backgroundColor: !node.enabled
+                ? cs.surfaceContainerHighest
+                : ok
+                    ? cs.primaryContainer
+                    : failed
+                        ? cs.errorContainer
+                        : cs.surfaceContainerHighest,
+            foregroundColor: !node.enabled
+                ? cs.onSurfaceVariant
+                : ok
+                    ? cs.onPrimaryContainer
+                    : failed
+                        ? cs.onErrorContainer
+                        : cs.onSurfaceVariant,
             child: Icon(
               node.isPublic ? Icons.public_rounded : Icons.dns_rounded,
               size: 18,
@@ -356,7 +421,10 @@ class _RelaysPageState extends State<RelaysPage> {
                   node.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                  style: tt.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: node.enabled ? cs.onSurface : cs.onSurfaceVariant,
+                  ),
                 ),
               ),
               const SizedBox(width: 8),
@@ -366,55 +434,81 @@ class _RelaysPageState extends State<RelaysPage> {
                   foregroundColor: cs.onPrimaryContainer,
                   label: '${node.lastRttMs!.toStringAsFixed(0)} ms',
                 )
+              else if (ok && node.isUdpLike)
+                TonalBadge(
+                  backgroundColor: cs.secondaryContainer,
+                  foregroundColor: cs.onSecondaryContainer,
+                  label: s.t('UDP 就绪', 'UDP Ready'),
+                )
               else if (failed)
                 TonalBadge(
                   backgroundColor: cs.errorContainer,
                   foregroundColor: cs.onErrorContainer,
-                  label: s.t('不可达', 'Unreachable'),
+                  label: s.t('不可达', 'Offline'),
                 ),
             ],
           ),
           subtitle: Text(
-            node.notes.isEmpty ? node.uri : '${node.uri}  ·  ${node.notes}',
+            node.notes.isNotEmpty ? '${node.uri}  ·  ${node.notes}' : node.uri,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: tt.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
-              fontFeatures: kTabularFigures,
+              fontFamily: 'monospace',
             ),
           ),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextButton(
+              IconButton(
+                tooltip: s.t('测速', 'Ping'),
                 onPressed: isPinging
                     ? null
                     : () async {
                         setState(() => _pingingIds.add(node.id));
                         try {
                           final res = await c.pingRelay(node.id);
-                          _toast(
-                            res.reachable == true
-                                ? s.t(
-                                    '${res.name}: 连通 (${res.lastRttMs?.toStringAsFixed(0) ?? '-'} ms)',
-                                    '${res.name}: OK (${res.lastRttMs?.toStringAsFixed(0) ?? '-'} ms)',
-                                  )
-                                : s.t('${res.name}: 无法连通', '${res.name}: unreachable'),
-                          );
+                          if (context.mounted) {
+                            final msg = res.reachable == true
+                                ? (res.lastRttMs != null
+                                    ? '${res.name}: ${res.lastRttMs!.toStringAsFixed(0)} ms'
+                                    : '${res.name}: ${s.t('UDP 解析正常', 'UDP ready')}')
+                                : '${res.name}: ${s.t('连接超时', 'Timeout')}';
+                            context.showToast(msg);
+                          }
                         } catch (e) {
-                          _toast(e.toString());
+                          if (context.mounted) context.showToast(e.toString());
                         } finally {
                           if (mounted) {
                             setState(() => _pingingIds.remove(node.id));
                           }
                         }
                       },
-                child: Text(isPinging ? '...' : s.t('测速', 'Ping')),
+                icon: isPinging
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.network_ping_rounded, size: 18),
               ),
-              IconButton(
-                tooltip: s.t('删除', 'Delete'),
-                onPressed: () => c.removeRelay(node.id),
-                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+              if (!node.isBuiltin)
+                IconButton(
+                  tooltip: s.t('删除', 'Delete'),
+                  onPressed: () => c.removeRelay(node.id),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                ),
+              SizedBox(
+                height: 30,
+                child: FittedBox(
+                  fit: BoxFit.contain,
+                  child: Switch(
+                    value: node.enabled,
+                    onChanged: c.coreConnected
+                        ? (v) => c.toggleRelay(node.id, v)
+                        : null,
+                  ),
+                ),
               ),
             ],
           ),

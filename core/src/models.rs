@@ -19,7 +19,7 @@ pub enum NetworkMode {
     #[default]
     Tun,
     /// Driver-free port forwarding mode (`--no-tun`). Zero admin rights required.
-    /// Maps selected game ports (or Civ VI bridge) to 127.0.0.1 / 127.0.127.x.
+    /// Maps selected game ports to localhost.
     NoTun,
 }
 
@@ -44,28 +44,35 @@ pub enum PortProtocol {
     Both,
 }
 
-/// A saved EasyTier relay/coordination node (either verified community public node or custom VPS).
+fn default_true() -> bool {
+    true
+}
+
+/// A saved EasyTier relay/coordination node (either community public node or custom node).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayNode {
     pub id: String,
     pub name: String,
-    /// EasyTier peer URI, e.g. `tcp://my.vps.com:11010` or `udp://1.2.3.4:11010`
+    /// EasyTier peer URI, e.g. `tcp://my.server.com:11010` or `udp://1.2.3.4:11010`
     pub uri: String,
     #[serde(default)]
     pub notes: String,
-    /// True if pre-seeded as a verified public EasyTier relay node.
+    /// True if pre-seeded as a community public EasyTier relay node.
     #[serde(default)]
     pub is_public: bool,
-    /// True if built-in default node (can still be unchecked or deleted by user).
+    /// True if built-in default node.
     #[serde(default)]
     pub is_builtin: bool,
-    /// Optional latency from last probe (milliseconds)
+    /// Whether this node participates when connecting (EasyTier supports connecting multiple nodes simultaneously).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional latency from last TCP probe (milliseconds); None for UDP/untested/unreachable.
     pub last_rtt_ms: Option<f64>,
     pub reachable: Option<bool>,
     pub created_at: DateTime<Utc>,
 }
 
-/// Payload used when creating or updating a relay node via API.
+/// Payload used when creating a relay node via API.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RelayNodeInput {
     pub name: String,
@@ -74,7 +81,7 @@ pub struct RelayNodeInput {
     pub notes: String,
 }
 
-/// A saved Room Profile (FlClash-style Profile card: select a room card and click Start FAB).
+/// A saved Room Profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomProfile {
     pub id: String,
@@ -86,14 +93,16 @@ pub struct RoomProfile {
     pub room_secret: String,
     #[serde(default)]
     pub peer_uris: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub use_public_relays: bool,
     #[serde(default)]
     pub civ6_addon: bool,
+    #[serde(default)]
+    pub host_virtual_ip: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
-/// Disk representation of RoomProfile (secret is always ChaCha20-Poly1305 encrypted).
+/// Disk representation of RoomProfile (secret is ChaCha20-Poly1305 encrypted).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredRoomProfile {
     pub id: String,
@@ -104,10 +113,12 @@ pub struct StoredRoomProfile {
     pub encrypted_secret: String,
     #[serde(default)]
     pub peer_uris: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub use_public_relays: bool,
     #[serde(default)]
     pub civ6_addon: bool,
+    #[serde(default)]
+    pub host_virtual_ip: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -124,6 +135,8 @@ pub struct RoomProfileInput {
     pub use_public_relays: bool,
     #[serde(default)]
     pub civ6_addon: bool,
+    #[serde(default)]
+    pub host_virtual_ip: Option<String>,
 }
 
 /// Request to start a room session directly (or from an active RoomProfile).
@@ -134,18 +147,17 @@ pub struct StartSessionRequest {
     pub room_name: String,
     pub room_secret: String,
     pub mode: NetworkMode,
-    /// Relay URIs to connect to (selected public/VPS nodes or direct P2P URIs).
+    /// Relay URIs to connect to simultaneously.
     #[serde(default)]
     pub peer_uris: Vec<String>,
-    /// Optional KCP proxy for lossy networks (helps Civ VI & RTS games avoid desync).
+    /// Optional KCP proxy for lossy networks.
     #[serde(default = "default_true")]
     pub enable_kcp: bool,
     /// Optional fixed virtual IPv4 override (e.g. "10.144.144.1").
     pub virtual_ip_override: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
+    /// Optional host virtual IPv4 override for clients (defaults to 10.144.144.1).
+    #[serde(default)]
+    pub host_virtual_ip_override: Option<String>,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -219,7 +231,7 @@ pub struct BroadcastRelayStatus {
     pub last_activity: String,
 }
 
-/// Civilization VI optional add-on status.
+/// Optional Civilization VI adapter status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Civ6AdapterState {
     pub enabled: bool,
@@ -254,21 +266,37 @@ impl Default for Civ6AdapterState {
             discovery_responses: 0,
             session_tx_packets: 0,
             session_rx_packets: 0,
-            last_activity: "未启用（可选游戏增强模块）".to_string(),
+            last_activity: "未启用（可选插件）".to_string(),
         }
     }
 }
 
 /// Invite link payload encoded inside `lanlink://v1/<base64url>`.
+/// Backward-compatible with v0.2 invite codes via `#[serde(default)]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvitePayload {
     pub version: u8,
     pub room_name: String,
     pub room_secret: Option<String>,
+    #[serde(default)]
     pub peer_uris: Vec<String>,
+    #[serde(default)]
     pub recommended_mode: NetworkMode,
+    #[serde(default = "default_host_vip")]
     pub host_virtual_ip: String,
+    /// Enabled built-in game preset IDs to sync on join (e.g. `["minecraft_java", "terraria"]`).
+    #[serde(default)]
+    pub game_presets: Vec<String>,
+    /// Whether LAN broadcast relay should be enabled on join.
+    #[serde(default)]
+    pub broadcast_relay: bool,
+    /// Optional Civilization VI adapter flag.
+    #[serde(default)]
     pub civ6_addon_suggested: bool,
+}
+
+fn default_host_vip() -> String {
+    "10.144.144.1".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -325,6 +353,9 @@ pub struct UserSettings {
     pub theme_mode: String,
     pub seed_color_hex: String,
     pub language: String,
+    /// Optional custom HTTP/HTTPS URL returning newline-separated EasyTier URIs or JSON list.
+    #[serde(default)]
+    pub relay_feed_url: String,
 }
 
 impl Default for UserSettings {
@@ -336,6 +367,7 @@ impl Default for UserSettings {
             theme_mode: "system".to_string(),
             seed_color_hex: "#1A73E8".to_string(),
             language: "zh".to_string(),
+            relay_feed_url: String::new(),
         }
     }
 }

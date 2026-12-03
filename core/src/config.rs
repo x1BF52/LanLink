@@ -43,55 +43,59 @@ pub struct PersistedConfig {
     pub active_room_id: Option<String>,
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRule>,
-    /// Encrypted room secret cache (legacy fallback, never written in plaintext).
+    /// Per-machine random salt to prevent client virtual IP collisions across identical nicknames.
     #[serde(default)]
-    pub encrypted_last_room_secret: Option<String>,
+    pub machine_salt: String,
 }
 
-/// Verified community public EasyTier relay nodes (all verified via real EasyTier v2.6.4 handshake).
+/// Verified community public EasyTier relay nodes.
 pub fn default_verified_public_relays() -> Vec<RelayNode> {
     let now = Utc::now();
     vec![
         RelayNode {
             id: "pub-zkitefly".into(),
-            name: "公益 · 重庆电信 (Zkitefly)".into(),
+            name: "社区 · 重庆电信 (Zkitefly)".into(),
             uri: "tcp://183.66.27.22:39409".into(),
-            notes: "EasyTier 社区动态公益节点（已实测握手可用，支持一键同步）".into(),
+            notes: "EasyTier 社区动态节点（支持同步更新）".into(),
             is_public: true,
             is_builtin: true,
+            enabled: true,
             last_rtt_ms: None,
             reachable: None,
             created_at: now,
         },
         RelayNode {
             id: "pub-murphy".into(),
-            name: "公益 · 国内低延迟 (Murphy)".into(),
+            name: "社区 · 国内低延迟 (Murphy)".into(),
             uri: "tcp://183.230.36.171:11010".into(),
-            notes: "国内高可用社区公益节点（已实测握手可用）".into(),
+            notes: "国内高可用社区公共节点".into(),
             is_public: true,
             is_builtin: true,
+            enabled: true,
             last_rtt_ms: None,
             reachable: None,
             created_at: now,
         },
         RelayNode {
             id: "pub-weiai".into(),
-            name: "公益 · 国内域名 (Weiai)".into(),
+            name: "社区 · 国内域名 (Weiai)".into(),
             uri: "tcp://easytier.weiai.org.cn:11010".into(),
-            notes: "社区长期公益域名节点（已实测握手可用）".into(),
+            notes: "社区长期公益域名节点".into(),
             is_public: true,
             is_builtin: true,
+            enabled: true,
             last_rtt_ms: None,
             reachable: None,
             created_at: now,
         },
         RelayNode {
             id: "pub-225284".into(),
-            name: "公益 · 海外备用 (225284)".into(),
+            name: "社区 · 海外备用 (225284)".into(),
             uri: "tcp://225284.xyz:11010".into(),
-            notes: "海外兜底公益节点（跨区联机备用）".into(),
+            notes: "海外兜底节点（跨区联机备用）".into(),
             is_public: true,
             is_builtin: true,
+            enabled: true,
             last_rtt_ms: None,
             reachable: None,
             created_at: now,
@@ -200,20 +204,27 @@ impl ConfigStore {
 
         let mut dirty = false;
 
+        if cfg.machine_salt.trim().is_empty() {
+            let mut salt = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut salt);
+            cfg.machine_salt = hex::encode(salt);
+            dirty = true;
+        }
+
         // Pre-seed verified public EasyTier nodes on first launch so beginners can connect immediately.
         if cfg.relays.is_empty() {
             cfg.relays = default_verified_public_relays();
             dirty = true;
         }
 
-        // Pre-seed a ready-to-use default room profile on first launch (FlClash Profiles UX).
+        // Pre-seed a ready-to-use default room profile on first launch.
         if cfg.rooms.is_empty() {
             let (room_name, secret) = generate_random_room_credentials();
-            let enc = self.encrypt_secret(&secret).unwrap_or_default();
+            let enc = self.encrypt_secret(&secret)?;
             let id = "default-room".to_string();
             cfg.rooms.push(StoredRoomProfile {
                 id: id.clone(),
-                label: "我的开黑房间".into(),
+                label: "默认开黑房间".into(),
                 role: RoomRole::Host,
                 mode: NetworkMode::NoTun,
                 room_name,
@@ -221,6 +232,7 @@ impl ConfigStore {
                 peer_uris: Vec::new(),
                 use_public_relays: true,
                 civ6_addon: false,
+                host_virtual_ip: None,
                 updated_at: Utc::now(),
             });
             cfg.active_room_id = Some(id);
@@ -233,7 +245,9 @@ impl ConfigStore {
         }
 
         if dirty {
-            let _ = self.save(&cfg);
+            if let Err(e) = self.save(&cfg) {
+                tracing::warn!("failed to persist initial config: {e}");
+            }
         }
 
         Ok(cfg)
@@ -248,10 +262,17 @@ impl ConfigStore {
                 role: r.role,
                 mode: r.mode,
                 room_name: r.room_name.clone(),
-                room_secret: self.decrypt_secret(&r.encrypted_secret).unwrap_or_default(),
+                room_secret: match self.decrypt_secret(&r.encrypted_secret) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("failed to decrypt room `{}` secret: {e}", r.room_name);
+                        String::new()
+                    }
+                },
                 peer_uris: r.peer_uris.clone(),
                 use_public_relays: r.use_public_relays,
                 civ6_addon: r.civ6_addon,
+                host_virtual_ip: r.host_virtual_ip.clone(),
                 updated_at: r.updated_at,
             })
             .collect()
@@ -403,12 +424,16 @@ mod tests {
             peer_uris: vec!["tcp://1.2.3.4:11010".into()],
             recommended_mode: NetworkMode::Tun,
             host_virtual_ip: "10.144.144.1".into(),
+            game_presets: vec!["minecraft_java".into()],
+            broadcast_relay: true,
             civ6_addon_suggested: true,
         };
         let code = encode_invite(&payload).unwrap();
         let decoded = decode_invite(&code).unwrap();
         assert_eq!(decoded.room_name, "weekend-lan");
         assert_eq!(decoded.room_secret.as_deref(), Some("pass123"));
+        assert_eq!(decoded.game_presets, vec!["minecraft_java"]);
+        assert!(decoded.broadcast_relay);
         assert!(decoded.civ6_addon_suggested);
 
         assert!(decode_invite("c6vps://legacy").is_err());

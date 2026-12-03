@@ -176,42 +176,77 @@ pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
     (v4, v6, has_public_v6)
 }
 
-/// Probe reachability and RTT (in ms) of an EasyTier relay URI.
+/// Probe reachability and real RTT (in ms) of an EasyTier relay URI.
+/// - Separates DNS resolution from transport handshake timing.
+/// - For TCP/WS/WSS: takes the median of up to 3 TCP handshakes to the resolved endpoint to eliminate jitter.
+/// - For UDP/WG/QUIC: verifies DNS resolution cleanly without reporting a fake 0ms local `connect()` latency.
 pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
     let Some((scheme, host_port)) = uri.split_once("://") else {
         return (false, None);
     };
     let scheme = scheme.to_ascii_lowercase();
-    let start = Instant::now();
+
+    // 1. Resolve DNS asynchronously first so lookup time never pollutes handshake RTT
+    let addrs: Vec<SocketAddr> =
+        match timeout(Duration::from_secs(3), tokio::net::lookup_host(host_port)).await {
+            Ok(Ok(iter)) => iter.collect(),
+            _ => return (false, None),
+        };
+    if addrs.is_empty() {
+        return (false, None);
+    }
 
     if matches!(scheme.as_str(), "tcp" | "ws" | "wss") {
-        match timeout(Duration::from_secs(3), TcpStream::connect(host_port)).await {
-            Ok(Ok(_)) => {
+        // Prefer first reachable address (try IPv4 first when dual-stack so RTT reflects common route)
+        let mut ordered = addrs;
+        ordered.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+
+        let mut target: Option<SocketAddr> = None;
+        let mut samples = Vec::with_capacity(3);
+
+        for addr in &ordered {
+            let start = Instant::now();
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_millis(2500), TcpStream::connect(addr)).await
+            {
                 let rtt = start.elapsed().as_secs_f64() * 1000.0;
-                (true, Some((rtt * 10.0).round() / 10.0))
+                drop(stream);
+                target = Some(*addr);
+                samples.push(rtt);
+                break;
             }
-            _ => (false, None),
         }
-    } else {
-        // For UDP / WG / QUIC relays, verify DNS resolution + socket connect
-        let Ok(mut addrs) = host_port.to_socket_addrs() else {
+
+        let Some(chosen) = target else {
             return (false, None);
         };
-        let Some(target) = addrs.next() else {
-            return (false, None);
-        };
-        let bind_addr = if target.is_ipv6() {
-            "[::]:0"
+
+        // Take 2 more quick samples against the winning address and return the median
+        for _ in 0..2 {
+            let start = Instant::now();
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_millis(2000), TcpStream::connect(chosen)).await
+            {
+                let rtt = start.elapsed().as_secs_f64() * 1000.0;
+                drop(stream);
+                samples.push(rtt);
+            }
+        }
+
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = samples[samples.len() / 2];
+        // Guard against rounded 0.0ms display for real remote hops
+        let rounded = (median * 10.0).round() / 10.0;
+        let clean = if !chosen.ip().is_loopback() && rounded < 1.0 {
+            1.0
         } else {
-            "0.0.0.0:0"
+            rounded
         };
-        if let Ok(sock) = UdpSocket::bind(bind_addr).await {
-            if sock.connect(target).await.is_ok() {
-                let rtt = start.elapsed().as_secs_f64() * 1000.0;
-                return (true, Some((rtt * 10.0).round() / 10.0));
-            }
-        }
-        (false, None)
+        (true, Some(clean))
+    } else {
+        // UDP/WG/QUIC cannot be accurately RTT-probed via UdpSocket::connect (sends zero packets).
+        // Mark as resolved/ready with `None` RTT so UI shows "UDP 就绪" instead of a fake 0ms reading.
+        (true, None)
     }
 }
 
@@ -263,7 +298,7 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         notes.push("未检测到 easytier-core 二进制文件，请将 easytier-core.exe 放入 bin/ 目录或运行 scripts/download-easytier.ps1。".to_string());
     }
     if !admin {
-        notes.push("当前未以管理员身份运行：若使用「虚拟局域网 (TUN)」模式需右键以管理员身份启动；若无管理员权限可直接切换「免权限端口隧道 (No-TUN)」模式。".to_string());
+        notes.push("当前为标准权限：免权限模式可直接使用；如需「虚拟局域网 (TUN)」模式，在联机页打开 TUN 开关并确认授权即可。".to_string());
     }
     if has_public_ipv6 {
         notes.push("检测到公网 IPv6，EasyTier 将优先尝试超低延迟 IPv6 直连。".to_string());

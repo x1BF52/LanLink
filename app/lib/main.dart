@@ -1,15 +1,17 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'pages/dashboard_page.dart';
 import 'pages/games_page.dart';
 import 'pages/relays_page.dart';
-import 'pages/rooms_page.dart';
 import 'pages/settings_page.dart';
 import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
+import 'utils/ui_helpers.dart';
 import 'utils/win_titlebar.dart';
 import 'widgets/room_dialogs.dart';
 import 'widgets/tun_helper.dart';
@@ -27,8 +29,10 @@ class LanLinkApp extends StatefulWidget {
 }
 
 class _LanLinkAppState extends State<LanLinkApp> {
+  final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   late final AppController _controller;
   late final AppLifecycleListener _lifecycleListener;
+  bool _exitDialogOpen = false;
 
   @override
   void initState() {
@@ -36,11 +40,47 @@ class _LanLinkAppState extends State<LanLinkApp> {
     _controller = AppController();
     _controller.init();
     _lifecycleListener = AppLifecycleListener(
-      onExitRequested: () async {
-        await _controller.shutdownCleanly();
-        return AppExitResponse.exit;
-      },
+      onExitRequested: _handleExitRequested,
     );
+  }
+
+  Future<AppExitResponse> _handleExitRequested() async {
+    if (_controller.snapshot.session.isActive) {
+      final ctx = _navKey.currentContext;
+      if (ctx != null && ctx.mounted && !_exitDialogOpen) {
+        _exitDialogOpen = true;
+        final s = _controller.strings;
+        final confirm = await showDialog<bool>(
+          context: ctx,
+          builder: (dCtx) => AlertDialog(
+            icon: const Icon(Icons.power_settings_new_rounded),
+            title: Text(s.t('正在联机中，确认退出？', 'Active Connection — Exit?')),
+            content: Text(
+              s.t(
+                '关闭 LanLink 将断开当前虚拟局域网并清理后台进程，队友将立即掉线。',
+                'Closing LanLink will disconnect your active room and stop background processes.',
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dCtx, false),
+                child: Text(s.t('保持联机', 'Stay Connected')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dCtx, true),
+                child: Text(s.t('断开并退出', 'Disconnect & Exit')),
+              ),
+            ],
+          ),
+        );
+        _exitDialogOpen = false;
+        if (confirm != true) {
+          return AppExitResponse.cancel;
+        }
+      }
+    }
+    await _controller.shutdownCleanly();
+    return AppExitResponse.exit;
   }
 
   @override
@@ -58,6 +98,7 @@ class _LanLinkAppState extends State<LanLinkApp> {
         final seed = parseSeedColor(_controller.settings.seedColorHex);
         final mode = parseThemeMode(_controller.settings.themeMode);
         return MaterialApp(
+          navigatorKey: _navKey,
           title: 'LanLink',
           debugShowCheckedModeBanner: false,
           themeMode: mode,
@@ -76,9 +117,10 @@ class _LanLinkAppState extends State<LanLinkApp> {
   }
 }
 
-/// FlClash 0.8.x-inspired MD3 Desktop Shell:
-/// Native Windows dark title bar sync, scroll-safe responsive rail, in-place TUN UAC elevation,
-/// and a single dominant primary FAB.
+/// Streamlined 4-tab MD3 Desktop Shell:
+/// - Native Windows dark title bar sync
+/// - Auto-clipboard invite link detection on launch & window focus (zero self-prompting)
+/// - Scroll-safe responsive rail + single dominant primary FAB
 class LanLinkShell extends StatefulWidget {
   const LanLinkShell({super.key, required this.controller});
 
@@ -88,10 +130,86 @@ class LanLinkShell extends StatefulWidget {
   State<LanLinkShell> createState() => _LanLinkShellState();
 }
 
-class _LanLinkShellState extends State<LanLinkShell> {
+class _LanLinkShellState extends State<LanLinkShell>
+    with WidgetsBindingObserver {
   int _selectedIndex = 0;
   Brightness? _lastSyncedBrightness;
   int? _lastSyncedSurfaceArgb;
+
+  bool _didInitialClipboardCheck = false;
+  bool _checkingClipboard = false;
+  bool _clipboardDialogOpen = false;
+  String? _lastPromptedClipboardCode;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.controller.addListener(_onControllerUpdated);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerUpdated);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  void _onControllerUpdated() {
+    if (!_didInitialClipboardCheck && widget.controller.coreConnected) {
+      _didInitialClipboardCheck = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_checkClipboardForInvite());
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_checkClipboardForInvite());
+    }
+  }
+
+  /// Automatically checks clipboard for a fresh `lanlink://v1/...` invite link when
+  /// LanLink launches or regains window focus, and prompts the user to connect in 1 click.
+  Future<void> _checkClipboardForInvite() async {
+    final c = widget.controller;
+    if (!mounted ||
+        !c.coreConnected ||
+        _checkingClipboard ||
+        _clipboardDialogOpen) {
+      return;
+    }
+    _checkingClipboard = true;
+    try {
+      final clip = await Clipboard.getData(Clipboard.kTextPlain);
+      final code = extractInviteCode(clip?.text);
+      if (code == null) return;
+      if (code == c.lastSelfGeneratedInvite) return;
+      if (code == _lastPromptedClipboardCode) return;
+
+      final payload = await c.parseInvite(code);
+      if (!mounted) return;
+      if (c.snapshot.session.isConnected &&
+          c.snapshot.session.roomName == payload.roomName) {
+        _lastPromptedClipboardCode = code;
+        return;
+      }
+
+      _lastPromptedClipboardCode = code;
+      _clipboardDialogOpen = true;
+      try {
+        await showClipboardInvitePromptDialog(context, c, payload);
+      } finally {
+        _clipboardDialogOpen = false;
+      }
+    } catch (_) {
+      // Ignore non-invite clipboard contents silently.
+    } finally {
+      _checkingClipboard = false;
+    }
+  }
 
   void _goTo(int index) {
     if (_selectedIndex != index) {
@@ -126,10 +244,7 @@ class _LanLinkShellState extends State<LanLinkShell> {
       }
       await c.toggleConnection();
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString())),
-      );
+      if (mounted) context.showToast(e.toString());
     }
   }
 
@@ -142,22 +257,20 @@ class _LanLinkShellState extends State<LanLinkShell> {
     final s = c.strings;
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
-    final size = MediaQuery.sizeOf(context);
-    final isCompactWidth = size.width < 620;
-    final showActionLabels = size.width >= 780;
     final session = c.snapshot.session;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final isCompactWidth = screenWidth < 660;
+    final showActionLabels = screenWidth >= 820;
 
-    final navItems = [
-      (Icons.dashboard_outlined, Icons.dashboard_rounded, s.navDashboard),
-      (Icons.meeting_room_outlined, Icons.meeting_room_rounded, s.navRooms),
+    final navItems = <(IconData, IconData, String)>[
+      (Icons.hub_outlined, Icons.hub_rounded, s.navConnect),
       (Icons.sports_esports_outlined, Icons.sports_esports_rounded, s.navGames),
       (Icons.dns_outlined, Icons.dns_rounded, s.navRelays),
       (Icons.settings_outlined, Icons.settings_rounded, s.navSettings),
     ];
 
     final pageTitles = [
-      s.navDashboard,
-      s.navRooms,
+      s.navConnect,
       s.navGames,
       s.navRelays,
       s.navSettings,
@@ -172,17 +285,11 @@ class _LanLinkShellState extends State<LanLinkShell> {
             onNavigate: _goTo,
           );
         case 1:
-          return RoomsPage(
-            key: const ValueKey(1),
-            controller: c,
-            onConnectedGoDashboard: () => _goTo(0),
-          );
+          return GamesPage(key: const ValueKey(1), controller: c);
         case 2:
-          return GamesPage(key: const ValueKey(2), controller: c);
-        case 3:
-          return RelaysPage(key: const ValueKey(3), controller: c);
+          return RelaysPage(key: const ValueKey(2), controller: c);
         default:
-          return SettingsPage(key: const ValueKey(4), controller: c);
+          return SettingsPage(key: const ValueKey(3), controller: c);
       }
     }
 
@@ -193,31 +300,31 @@ class _LanLinkShellState extends State<LanLinkShell> {
               ? () => showShareInviteDialog(context, c)
               : null,
           icon: const Icon(Icons.share_rounded, size: 18),
-          label: Text(s.t('分享邀请码', 'Share')),
+          label: Text(s.t('分享链接', 'Share')),
         )
       else
         IconButton(
-          tooltip: s.t('分享/复制邀请码', 'Share Invite'),
+          tooltip: s.t('分享联机链接', 'Share Invite'),
           onPressed: c.coreConnected && c.activeRoom != null
               ? () => showShareInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.share_rounded, size: 21),
+          icon: const Icon(Icons.share_rounded, size: 20),
         ),
       if (showActionLabels)
         TextButton.icon(
           onPressed: c.coreConnected
               ? () => showImportInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
-          label: Text(s.t('粘贴邀请码', 'Join')),
+          icon: const Icon(Icons.content_paste_go_rounded, size: 18),
+          label: Text(s.t('粘贴链接', 'Join')),
         )
       else
         IconButton(
-          tooltip: s.t('粘贴邀请码加入', 'Join via Invite'),
+          tooltip: s.t('粘贴链接加入', 'Join via Invite'),
           onPressed: c.coreConnected
               ? () => showImportInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.qr_code_scanner_rounded, size: 21),
+          icon: const Icon(Icons.content_paste_go_rounded, size: 20),
         ),
       IconButton(
         tooltip: isDark
@@ -226,13 +333,13 @@ class _LanLinkShellState extends State<LanLinkShell> {
         onPressed: () => c.toggleQuickBrightness(isDark),
         icon: Icon(
           isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-          size: 21,
+          size: 20,
         ),
       ),
       const SizedBox(width: 8),
     ];
 
-    final showFab = _selectedIndex == 0 || _selectedIndex == 1;
+    final showFab = _selectedIndex == 0;
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
@@ -259,11 +366,11 @@ class _LanLinkShellState extends State<LanLinkShell> {
                         : Icons.play_arrow_rounded,
                   ),
             label: Text(
-              (c.busy || session.isStarting)
-                  ? s.t('处理中...', 'Working...')
-                  : session.isConnected
-                      ? s.t('断开联机', 'Disconnect')
-                      : s.t('启动联机', 'Start LAN'),
+              session.isConnected
+                  ? s.t('停止联机', 'Stop')
+                  : session.isStarting
+                      ? s.t('连接中...', 'Starting...')
+                      : s.t('启动联机', 'Start'),
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
           )
@@ -271,30 +378,28 @@ class _LanLinkShellState extends State<LanLinkShell> {
 
     final bodyContent = Column(
       children: [
-        if (!c.coreConnected && c.connectionBannerError != null)
+        if (!c.coreConnected)
           MaterialBanner(
             backgroundColor: cs.errorContainer,
-            leading: Icon(Icons.link_off_rounded, color: cs.onErrorContainer),
             content: Text(
-              c.connectionBannerError!,
+              c.connectionBannerError ??
+                  s.t('正在连接本地核心引擎...', 'Connecting to core...'),
               style: TextStyle(color: cs.onErrorContainer),
+            ),
+            leading: Icon(
+              Icons.warning_amber_rounded,
+              color: cs.onErrorContainer,
             ),
             actions: [
               TextButton(
-                onPressed: c.retryConnect,
-                child: Text(s.t('重试连接', 'Retry')),
+                onPressed: c.busy ? null : c.retryConnect,
+                child: Text(s.t('重试', 'Retry')),
               ),
             ],
           ),
         Expanded(
           child: AnimatedSwitcher(
             duration: const Duration(milliseconds: 180),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            transitionBuilder: (child, anim) => FadeTransition(
-              opacity: anim,
-              child: child,
-            ),
             child: currentPage(),
           ),
         ),

@@ -1,0 +1,539 @@
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use tokio::sync::mpsc;
+
+use crate::config::normalize_easytier_uri;
+use crate::easytier::{
+    assign_virtual_ip, discover_easytier_binaries, pick_free_local_tcp_port, query_peers_json_from,
+    EasyTierRunner, HOST_DEFAULT_VIP,
+};
+use crate::lan_broadcast::LanBroadcastRelay;
+use crate::models::{
+    ActiveSessionInfo, NetworkMode, PeerInfo, RelayNode, RoomProfile, RoomRole, SessionStatus,
+    StartSessionRequest,
+};
+
+use super::AppState;
+
+impl AppState {
+    pub async fn start_active_room(self: &Arc<Self>, room_id: Option<&str>) -> Result<(), String> {
+        let (profile, nickname, enable_kcp, selected_relays) = {
+            let cfg = self.persisted.read().await;
+            let target_id = room_id
+                .map(|s| s.to_string())
+                .or_else(|| cfg.active_room_id.clone())
+                .ok_or_else(|| "请先创建或选择一个房间".to_string())?;
+            let stored = cfg
+                .rooms
+                .iter()
+                .find(|r| r.id == target_id)
+                .ok_or_else(|| "选中的房间配置不存在".to_string())?;
+            let secret = self
+                .store
+                .decrypt_secret(&stored.encrypted_secret)
+                .map_err(|_| "解密房间口令失败，请重新编辑保存房间".to_string())?;
+            let profile = RoomProfile {
+                id: stored.id.clone(),
+                label: stored.label.clone(),
+                role: stored.role,
+                mode: stored.mode,
+                room_name: stored.room_name.clone(),
+                room_secret: secret,
+                peer_uris: stored.peer_uris.clone(),
+                use_public_relays: stored.use_public_relays,
+                civ6_addon: stored.civ6_addon,
+                host_virtual_ip: stored.host_virtual_ip.clone(),
+                updated_at: stored.updated_at,
+            };
+
+            // EasyTier natively connects to multiple [[peer]] nodes simultaneously for failover & best-route selection.
+            let mut relay_uris: Vec<String> = Vec::new();
+            // 1. Always include enabled custom nodes
+            for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
+                if !relay_uris.contains(&r.uri) {
+                    relay_uris.push(r.uri.clone());
+                }
+            }
+            // 2. Include enabled reachable (or untested) community public nodes sorted by latency
+            if profile.use_public_relays {
+                let mut pub_relays: Vec<&RelayNode> = cfg
+                    .relays
+                    .iter()
+                    .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
+                    .collect();
+                pub_relays.sort_by(|a, b| {
+                    a.last_rtt_ms
+                        .unwrap_or(500.0)
+                        .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for r in pub_relays.into_iter().take(4) {
+                    if !relay_uris.contains(&r.uri) {
+                        relay_uris.push(r.uri.clone());
+                    }
+                }
+            }
+
+            (
+                profile,
+                cfg.settings.nickname.clone(),
+                cfg.settings.enable_kcp,
+                relay_uris,
+            )
+        };
+
+        let mut peer_uris = profile.peer_uris.clone();
+        for u in selected_relays {
+            if !peer_uris.contains(&u) {
+                peer_uris.push(u);
+            }
+        }
+
+        // Sync room's optional Civ6 preference before spawning so No-TUN maps 38669 cleanly
+        if profile.civ6_addon {
+            let mut civ6 = self.civ6.lock().await;
+            if !civ6.is_enabled() {
+                let target_host = profile
+                    .host_virtual_ip
+                    .as_deref()
+                    .unwrap_or(HOST_DEFAULT_VIP);
+                if let Err(e) = civ6
+                    .enable(
+                        NetworkMode::Tun,
+                        RoomRole::Host,
+                        HOST_DEFAULT_VIP,
+                        target_host,
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!("failed to pre-enable civ6 adapter: {e}");
+                }
+            }
+        }
+
+        self.start_session(StartSessionRequest {
+            role: profile.role,
+            nickname,
+            room_name: profile.room_name,
+            room_secret: profile.room_secret,
+            mode: profile.mode,
+            peer_uris,
+            enable_kcp,
+            virtual_ip_override: None,
+            host_virtual_ip_override: profile.host_virtual_ip,
+        })
+        .await
+    }
+
+    pub async fn start_session(self: &Arc<Self>, req: StartSessionRequest) -> Result<(), String> {
+        if req.room_name.trim().is_empty() {
+            return Err("房间名称不能为空".into());
+        }
+        if req.room_secret.trim().is_empty() {
+            return Err("房间密码不能为空（EasyTier 将使用密码进行端到端加密）".into());
+        }
+
+        // Preserve active add-ons across restarts / mode switches / hot-reloads
+        let was_civ6_enabled = self.civ6.lock().await.is_enabled();
+        let was_broadcast_ports: Option<Vec<u16>> = {
+            let guard = self.broadcast_relay.lock().await;
+            guard.as_ref().map(|r| r.ports.clone())
+        };
+
+        // Only run teardown if a previous session/runner was actually active
+        let had_active = self.runner.lock().await.is_some()
+            || self.poller_task.lock().await.is_some()
+            || self.session.read().await.status != SessionStatus::Disconnected;
+        if had_active {
+            self.stop_session().await;
+        }
+
+        let (nickname, machine_salt) = {
+            let cfg = self.persisted.read().await;
+            let nick = if req.nickname.trim().is_empty() {
+                cfg.settings.nickname.clone()
+            } else {
+                req.nickname.trim().to_string()
+            };
+            (nick, cfg.machine_salt.clone())
+        };
+
+        let mut normalized_peers = Vec::new();
+        for raw in &req.peer_uris {
+            if !raw.trim().is_empty() {
+                let norm = normalize_easytier_uri(raw).map_err(|e| e.to_string())?;
+                if !normalized_peers.contains(&norm) {
+                    normalized_peers.push(norm);
+                }
+            }
+        }
+
+        let seed = format!(
+            "{}:{}",
+            self.store.data_dir().to_string_lossy(),
+            machine_salt
+        );
+        let virtual_ip = assign_virtual_ip(
+            req.role,
+            &nickname,
+            &seed,
+            req.virtual_ip_override.as_deref(),
+        );
+        let host_virtual_ip = if req.role == RoomRole::Host {
+            virtual_ip.clone()
+        } else {
+            req.host_virtual_ip_override
+                .as_deref()
+                .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string())
+        };
+
+        let civ6_enabled = was_civ6_enabled;
+        let civ6_tunnel_port =
+            if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client && civ6_enabled {
+                let p = pick_free_local_tcp_port();
+                *self.civ6_notun_tunnel_port.write().await = Some(p);
+                Some(p)
+            } else {
+                *self.civ6_notun_tunnel_port.write().await = None;
+                None
+            };
+
+        {
+            let mut s = self.session.write().await;
+            *s = ActiveSessionInfo {
+                status: SessionStatus::Starting,
+                role: req.role,
+                mode: req.mode,
+                nickname: nickname.clone(),
+                room_name: req.room_name.trim().to_string(),
+                virtual_ip: virtual_ip.clone(),
+                host_virtual_ip: host_virtual_ip.clone(),
+                peer_uris: normalized_peers.clone(),
+                enable_kcp: req.enable_kcp,
+                started_at: Some(Utc::now()),
+                error_message: None,
+                connected_relay_name: None,
+                connected_relay_rtt_ms: None,
+                total_rx_bytes: 0,
+                total_tx_bytes: 0,
+            };
+        }
+        *self.active_room_secret.write().await = Some(req.room_secret.clone());
+
+        let normalized_req = StartSessionRequest {
+            nickname: nickname.clone(),
+            room_name: req.room_name.trim().to_string(),
+            peer_uris: normalized_peers,
+            ..req
+        };
+        *self.last_session_req.write().await = Some(normalized_req.clone());
+
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.settings.nickname = nickname.clone();
+            cfg.settings.preferred_mode = normalized_req.mode;
+            cfg.settings.enable_kcp = normalized_req.enable_kcp;
+            cfg.clone()
+        };
+        if let Err(e) = self.save_config_snapshot(cfg_clone).await {
+            tracing::warn!("failed to save settings on start_session: {e}");
+        }
+
+        self.broadcast_snapshot().await;
+
+        let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
+        let port_forwards = self.persisted.read().await.port_forwards.clone();
+
+        let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let state_for_logs = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some((level, line)) = log_rx.recv().await {
+                state_for_logs.append_log(&level, "easytier", line).await;
+            }
+        });
+
+        let mut runner = match EasyTierRunner::spawn(
+            &bins,
+            self.store.data_dir(),
+            &normalized_req,
+            virtual_ip.clone(),
+            &host_virtual_ip,
+            &port_forwards,
+            civ6_tunnel_port,
+            log_tx,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                {
+                    let mut s = self.session.write().await;
+                    s.status = SessionStatus::Error;
+                    s.error_message = Some(err.clone());
+                }
+                self.append_log("error", "session", &err).await;
+                self.broadcast_snapshot().await;
+                return Err(err);
+            }
+        };
+
+        // Startup verification: wait up to 2.2s checking that easytier-core stays alive
+        // and its RPC portal responds before flipping UI to Connected.
+        let mut initial_peers: Option<Vec<PeerInfo>> = None;
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(exit_err) = runner.try_check_exited() {
+                runner.stop().await;
+                let friendly = if normalized_req.mode == NetworkMode::Tun
+                    && !self.diagnostics.read().await.is_elevated_admin
+                    && !exit_err.contains("0xc0000135")
+                {
+                    format!("{exit_err}（虚拟局域网 TUN 模式需要授权，可在联机页打开 TUN 开关完成授权或改用免权限模式）")
+                } else {
+                    exit_err
+                };
+                {
+                    let mut s = self.session.write().await;
+                    s.status = SessionStatus::Error;
+                    s.error_message = Some(friendly.clone());
+                }
+                self.append_log("error", "easytier", &friendly).await;
+                self.broadcast_snapshot().await;
+                return Err(friendly);
+            }
+            if let Some(p) = runner.query_peers_json().await {
+                initial_peers = Some(p);
+                break;
+            }
+        }
+
+        let rpc_port = runner.rpc_port;
+        *self.runner.lock().await = Some(runner);
+
+        {
+            let mut s = self.session.write().await;
+            s.status = SessionStatus::Connected;
+        }
+        if let Some(peers) = initial_peers {
+            self.apply_peers_update(peers).await;
+        }
+        self.append_log(
+            "ok",
+            "session",
+            format!(
+                "房间 `{}` 已就绪（虚拟 IP: {}，模式: {:?}，节点数: {}，RPC: 127.0.0.1:{}）",
+                normalized_req.room_name,
+                virtual_ip,
+                normalized_req.mode,
+                normalized_req.peer_uris.len(),
+                rpc_port
+            ),
+        )
+        .await;
+
+        if civ6_enabled {
+            let mut civ6 = self.civ6.lock().await;
+            if let Err(e) = civ6
+                .enable(
+                    normalized_req.mode,
+                    normalized_req.role,
+                    &virtual_ip,
+                    &host_virtual_ip,
+                    civ6_tunnel_port,
+                )
+                .await
+            {
+                self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
+                    .await;
+            }
+        }
+
+        if let Some(ports) = was_broadcast_ports {
+            let relay = LanBroadcastRelay::start(ports, self.peer_vips_shared.clone());
+            *self.broadcast_relay.lock().await = Some(relay);
+        }
+
+        // Background RPC peer poller (every 1.5s) — NEVER holds `runner` Mutex across `easytier-cli` await!
+        let state_poll = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let check_res = {
+                    let mut guard = state_poll.runner.lock().await;
+                    let Some(ref mut r) = *guard else {
+                        break;
+                    };
+                    if let Some(exit_err) = r.try_check_exited() {
+                        Err(exit_err)
+                    } else {
+                        Ok(r.rpc_target())
+                    }
+                };
+
+                match check_res {
+                    Err(err) => {
+                        {
+                            let mut s = state_poll.session.write().await;
+                            s.status = SessionStatus::Error;
+                            s.error_message = Some(err.clone());
+                        }
+                        state_poll.append_log("error", "easytier", err).await;
+                        state_poll.broadcast_snapshot().await;
+                        break;
+                    }
+                    Ok(rpc_target) => {
+                        if let Some(peers) = query_peers_json_from(&rpc_target).await {
+                            state_poll.apply_peers_update(peers).await;
+                            state_poll.broadcast_snapshot().await;
+                        }
+                    }
+                }
+            }
+        });
+        *self.poller_task.lock().await = Some(handle);
+
+        self.broadcast_snapshot().await;
+        Ok(())
+    }
+
+    async fn apply_peers_update(&self, peers: Vec<PeerInfo>) {
+        let vips: Vec<Ipv4Addr> = peers
+            .iter()
+            .filter(|p| !p.is_self && !p.is_public_server)
+            .filter_map(|p| p.virtual_ip.parse::<Ipv4Addr>().ok())
+            .collect();
+        *self.peer_vips_shared.write().await = vips;
+
+        let pub_srv = peers.iter().find(|p| p.is_public_server);
+        let total_rx: u64 = peers
+            .iter()
+            .filter(|p| !p.is_self)
+            .map(|p| p.rx_bytes)
+            .sum();
+        let total_tx: u64 = peers
+            .iter()
+            .filter(|p| !p.is_self)
+            .map(|p| p.tx_bytes)
+            .sum();
+
+        {
+            let mut s = self.session.write().await;
+            s.connected_relay_name = pub_srv.map(|p| p.hostname.clone());
+            s.connected_relay_rtt_ms = pub_srv.and_then(|p| p.latency_ms);
+            s.total_rx_bytes = total_rx;
+            s.total_tx_bytes = total_tx;
+        }
+        *self.peers.write().await = peers;
+    }
+
+    pub async fn stop_session(&self) {
+        let had_poller = self.poller_task.lock().await.take();
+        if let Some(handle) = had_poller {
+            handle.abort();
+        }
+        let had_runner = self.runner.lock().await.take();
+        let was_running =
+            had_runner.is_some() || self.session.read().await.status != SessionStatus::Disconnected;
+        if let Some(mut runner) = had_runner {
+            runner.stop().await;
+        }
+        self.civ6.lock().await.disable();
+        if let Some(mut relay) = self.broadcast_relay.lock().await.take() {
+            relay.stop();
+        }
+        *self.peers.write().await = Vec::new();
+        *self.peer_vips_shared.write().await = Vec::new();
+        *self.civ6_notun_tunnel_port.write().await = None;
+
+        {
+            let mut s = self.session.write().await;
+            s.status = SessionStatus::Disconnected;
+            s.error_message = None;
+            s.connected_relay_name = None;
+            s.connected_relay_rtt_ms = None;
+            s.total_rx_bytes = 0;
+            s.total_tx_bytes = 0;
+        }
+        if was_running {
+            self.append_log("info", "session", "已断开当前联机并清理后台进程")
+                .await;
+            self.broadcast_snapshot().await;
+        }
+    }
+
+    /// Switch the active room's network mode (`tun` <-> `no_tun`).
+    /// If a session is currently running, automatically restarts EasyTier so the mode takes effect immediately.
+    pub async fn switch_network_mode(self: &Arc<Self>, mode: NetworkMode) -> Result<bool, String> {
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.settings.preferred_mode = mode;
+            if let Some(active_id) = cfg.active_room_id.clone() {
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                    room.mode = mode;
+                    room.updated_at = Utc::now();
+                }
+            } else if let Some(first) = cfg.rooms.first_mut() {
+                first.mode = mode;
+                first.updated_at = Utc::now();
+            }
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+
+        let is_running = {
+            let s = self.session.read().await;
+            matches!(s.status, SessionStatus::Connected | SessionStatus::Starting)
+        };
+
+        let mode_label = match mode {
+            NetworkMode::Tun => "虚拟局域网 (TUN)",
+            NetworkMode::NoTun => "免权限端口隧道 (No-TUN)",
+        };
+
+        if is_running {
+            self.append_log(
+                "info",
+                "session",
+                format!("已切换为 {mode_label}，正在自动重启联机引擎使其生效..."),
+            )
+            .await;
+            self.start_active_room(None).await?;
+            Ok(true)
+        } else {
+            self.append_log("info", "session", format!("已切换联机模式为 {mode_label}"))
+                .await;
+            self.broadcast_snapshot().await;
+            Ok(false)
+        }
+    }
+
+    /// Seamlessly reload EasyTier when No-TUN port forwards or add-on tunnels change mid-session.
+    pub(crate) async fn hot_reload_if_notun(self: &Arc<Self>, reason: &str) {
+        let should_reload = {
+            let s = self.session.read().await;
+            s.status == SessionStatus::Connected && s.mode == NetworkMode::NoTun
+        };
+        if !should_reload {
+            return;
+        }
+        let Some(req) = self.last_session_req.read().await.clone() else {
+            return;
+        };
+        self.append_log(
+            "info",
+            "session",
+            format!("检测到{reason}，正在自动热重载免权限端口隧道..."),
+        )
+        .await;
+        if let Err(e) = self.start_session(req).await {
+            self.append_log("error", "session", format!("免权限隧道热重载失败: {e}"))
+                .await;
+        }
+    }
+}

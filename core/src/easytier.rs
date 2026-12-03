@@ -79,8 +79,8 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
     }
 }
 
-/// Deterministically choose a clean RFC1918 private virtual IP in `10.144.144.0/24`.
-/// Host gets `10.144.144.1`; Clients get `10.144.144.2..250` derived from nickname + machine seed.
+/// Deterministically choose a clean RFC198 private virtual IP in `10.144.144.0/24`.
+/// Host gets `10.144.144.1`; Clients get `10.144.144.2..249` derived from nickname + per-machine salt.
 pub fn assign_virtual_ip(
     role: RoomRole,
     nickname: &str,
@@ -89,8 +89,10 @@ pub fn assign_virtual_ip(
 ) -> String {
     if let Some(ip) = override_ip {
         let trimmed = ip.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+        if let Ok(parsed) = trimmed.parse::<std::net::Ipv4Addr>() {
+            if !parsed.is_unspecified() && !parsed.is_loopback() && !parsed.is_multicast() {
+                return parsed.to_string();
+            }
         }
     }
     match role {
@@ -189,6 +191,13 @@ pub fn build_easytier_toml(
     lines.join("\n")
 }
 
+/// Lightweight cloneable handle for querying EasyTier RPC without holding the runner Mutex.
+#[derive(Debug, Clone)]
+pub struct EasyTierRpcTarget {
+    pub cli_path: Option<PathBuf>,
+    pub rpc_port: u16,
+}
+
 /// Active running EasyTier child process handle.
 pub struct EasyTierRunner {
     child: Child,
@@ -202,6 +211,12 @@ pub struct EasyTierRunner {
 }
 
 impl EasyTierRunner {
+    pub fn rpc_target(&self) -> EasyTierRpcTarget {
+        EasyTierRpcTarget {
+            cli_path: self.cli_path.clone(),
+            rpc_port: self.rpc_port,
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         bins: &EasyTierBinaries,
@@ -330,32 +345,37 @@ impl EasyTierRunner {
 
     /// Query structured peer info from `easytier-cli -p 127.0.0.1:<rpc_port> -o json peer`.
     pub async fn query_peers_json(&self) -> Option<Vec<PeerInfo>> {
-        let cli_path = self.cli_path.as_ref()?;
-        let mut cmd = Command::new(cli_path);
-        cmd.arg("-p")
-            .arg(format!("127.0.0.1:{}", self.rpc_port))
-            .arg("-o")
-            .arg("json")
-            .arg("peer")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x0800_0000);
-        }
-
-        let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
-            .await
-            .ok()?
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_easytier_cli_peers(&stdout)
+        query_peers_json_from(&self.rpc_target()).await
     }
+}
+
+/// Lock-free peer query helper so callers never hold a Mutex across child process I/O.
+pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<PeerInfo>> {
+    let cli_path = target.cli_path.as_ref()?;
+    let mut cmd = Command::new(cli_path);
+    cmd.arg("-p")
+        .arg(format!("127.0.0.1:{}", target.rpc_port))
+        .arg("-o")
+        .arg("json")
+        .arg("peer")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_easytier_cli_peers(&stdout)
 }
 
 impl Drop for EasyTierRunner {
@@ -494,6 +514,7 @@ mod tests {
             peer_uris: vec!["tcp://1.2.3.4:11010".into()],
             enable_kcp: true,
             virtual_ip_override: None,
+            host_virtual_ip_override: None,
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
