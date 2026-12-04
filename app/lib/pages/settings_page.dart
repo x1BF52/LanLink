@@ -8,6 +8,7 @@ import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
+import '../widgets/room_dialogs.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.controller});
@@ -19,18 +20,23 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  late final TextEditingController _nicknameCtrl;
   late final TextEditingController _feedUrlCtrl;
+  String _syncedNickname = '';
   String _syncedFeedValue = '';
 
   @override
   void initState() {
     super.initState();
+    _syncedNickname = widget.controller.settings.nickname;
     _syncedFeedValue = widget.controller.settings.relayFeedUrl;
+    _nicknameCtrl = TextEditingController(text: _syncedNickname);
     _feedUrlCtrl = TextEditingController(text: _syncedFeedValue);
   }
 
   @override
   void dispose() {
+    _nicknameCtrl.dispose();
     _feedUrlCtrl.dispose();
     super.dispose();
   }
@@ -45,6 +51,11 @@ class _SettingsPageState extends State<SettingsPage> {
     final settings = snap.settings;
     final diag = snap.diagnostics;
 
+    if (settings.nickname != _syncedNickname &&
+        !FocusScope.of(context).hasFocus) {
+      _syncedNickname = settings.nickname;
+      _nicknameCtrl.text = _syncedNickname;
+    }
     if (settings.relayFeedUrl != _syncedFeedValue &&
         !FocusScope.of(context).hasFocus) {
       _syncedFeedValue = settings.relayFeedUrl;
@@ -171,16 +182,85 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               const SizedBox(height: 14),
 
-              // 2. Engine & Node Feed Preferences
+              // 2. Profile, Engine & Node Feed Preferences
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     CardHeader(
                       icon: Icons.tune_rounded,
-                      title: s.t('联机引擎与节点订阅', 'Engine & Node Feed'),
+                      title: s.t('联机昵称与引擎偏好', 'Nickname & Engine'),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _nicknameCtrl,
+                            maxLength: 24,
+                            decoration: InputDecoration(
+                              labelText: s.t(
+                                '房间内显示的联机昵称（好友看到的名称）',
+                                'Display Nickname in Rooms',
+                              ),
+                              hintText: s.t('例如：小明 / 老王', 'e.g. Alex'),
+                              prefixIcon: const Icon(
+                                Icons.badge_outlined,
+                                size: 18,
+                              ),
+                              counterText: '',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton.filledTonal(
+                          tooltip: s.t('随机昵称', 'Random'),
+                          onPressed: () {
+                            _nicknameCtrl.text =
+                                pickRandomFriendlyNickname(s.isZh);
+                          },
+                          icon: const Icon(Icons.casino_outlined, size: 18),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonal(
+                          onPressed: !controller.coreConnected
+                              ? null
+                              : () async {
+                                  final name = _nicknameCtrl.text.trim();
+                                  if (name.isEmpty) {
+                                    context.showToast(
+                                      s.t('昵称不能为空', 'Nickname cannot be empty'),
+                                    );
+                                    return;
+                                  }
+                                  _syncedNickname = name;
+                                  await controller.updateSettings(
+                                    settings.copyWith(
+                                      nickname: name,
+                                      nicknameCustomized: true,
+                                    ),
+                                  );
+                                  if (context.mounted) {
+                                    context.showToast(
+                                      snap.session.isActive
+                                          ? s.t(
+                                              '昵称已保存为「$name」（下次重连生效）',
+                                              'Saved "$name" (applies on reconnect)',
+                                            )
+                                          : s.t(
+                                              '昵称已更新为「$name」',
+                                              'Nickname saved: $name',
+                                            ),
+                                    );
+                                  }
+                                },
+                          child: Text(s.t('保存', 'Save')),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    const Divider(),
+                    const SizedBox(height: 4),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       value: settings.enableKcp,

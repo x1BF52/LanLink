@@ -300,155 +300,134 @@ Future<void> showRoomEditorDialog(
   }
 }
 
-/// Lightweight saved-room switcher modal (replaces the awkward standalone Rooms page).
-Future<void> showSavedRoomsDialog(
+const List<String> _funNicknamesZh = [
+  '夜猫探险家',
+  '方块建筑师',
+  '摸鱼指挥官',
+  '星海领航员',
+  '局域网老司机',
+  '像素开拓者',
+  '周末开黑王',
+  '光速打洞侠',
+];
+
+const List<String> _funNicknamesEn = [
+  'NightOwl',
+  'BlockBuilder',
+  'StarCommander',
+  'LanVoyager',
+  'PixelPioneer',
+  'TurboHost',
+];
+
+String pickRandomFriendlyNickname(bool isZh) {
+  final pool = isZh ? _funNicknamesZh : _funNicknamesEn;
+  final rng = Random.secure();
+  final base = pool[rng.nextInt(pool.length)];
+  final suffix = 10 + rng.nextInt(90);
+  return '$base$suffix';
+}
+
+/// Clean MD3 dialog for customizing the player's visible room nickname (replaces `DESKTOP-XXX`).
+Future<void> showNicknameDialog(
   BuildContext context,
   AppController controller,
 ) async {
   final s = controller.strings;
-  await showDialog<void>(
-    context: context,
-    builder: (ctx) => ListenableBuilder(
-      listenable: controller,
-      builder: (ctx, _) {
-        final cs = Theme.of(ctx).colorScheme;
-        final tt = Theme.of(ctx).textTheme;
-        final rooms = controller.snapshot.rooms;
-        final activeId = controller.activeRoom?.id;
-        final isConnected = controller.snapshot.session.isConnected;
+  final ctrl = TextEditingController(text: controller.settings.nickname);
 
-        return AlertDialog(
-          icon: const Icon(Icons.meeting_room_outlined),
-          title: Text(s.t('常用房间列表', 'Saved Rooms')),
-          content: SizedBox(
-            width: 480,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+  try {
+    final saved = await showMd3Dialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.badge_outlined),
+        title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.t(
+                  '这是好友在房间成员列表里看到的名字，建议改成好认的昵称（告别 DESKTOP-XXX）：',
+                  'This is the name friends see in the room member list:',
+                ),
+                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
+              ),
+              const SizedBox(height: 12),
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      FilledButton.tonalIcon(
-                        onPressed: () async {
-                          try {
-                            await controller.createQuickRoom();
-                          } catch (e) {
-                            if (ctx.mounted) ctx.showToast(e.toString());
-                          }
-                        },
-                        icon: const Icon(Icons.auto_awesome_rounded, size: 16),
-                        label: Text(s.t('新建随机房', 'Quick Room')),
-                      ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: () {
-                          Navigator.pop(ctx);
-                          showRoomEditorDialog(context, controller);
-                        },
-                        icon: const Icon(Icons.add_rounded, size: 16),
-                        label: Text(s.t('自定义房间', 'Custom')),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  for (final r in rooms) ...[
-                    CommonCard(
-                      selected: r.id == activeId,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      onTap: () => controller.selectRoom(r.id),
-                      child: Row(
-                        children: [
-                          Icon(
-                            r.id == activeId
-                                ? Icons.radio_button_checked_rounded
-                                : Icons.radio_button_unchecked_rounded,
-                            size: 18,
-                            color: r.id == activeId
-                                ? cs.primary
-                                : cs.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        r.label,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: tt.titleSmall?.copyWith(
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                    ),
-                                    if (r.id == activeId && isConnected) ...[
-                                      const SizedBox(width: 6),
-                                      TonalBadge(
-                                        label: s.t('运行中', 'Live'),
-                                        backgroundColor: cs.primaryContainer,
-                                        foregroundColor: cs.onPrimaryContainer,
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  '${r.roomName} · ${r.role == 'host' ? s.t('房主', 'Host') : s.t('加入者', 'Client')} · ${r.mode == 'tun' ? 'TUN' : s.t('免权限', 'No-TUN')}',
-                                  style: tt.bodySmall?.copyWith(
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: s.t('编辑', 'Edit'),
-                            onPressed: () {
-                              Navigator.pop(ctx);
-                              showRoomEditorDialog(
-                                context,
-                                controller,
-                                existing: r,
-                              );
-                            },
-                            icon: const Icon(Icons.edit_outlined, size: 18),
-                          ),
-                          IconButton(
-                            tooltip: s.t('删除', 'Delete'),
-                            onPressed: rooms.length <= 1
-                                ? null
-                                : () => controller.deleteRoom(r.id),
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              size: 18,
-                            ),
-                          ),
-                        ],
+                  Expanded(
+                    child: TextField(
+                      controller: ctrl,
+                      autofocus: true,
+                      maxLength: 24,
+                      decoration: InputDecoration(
+                        labelText: s.t('你的昵称', 'Nickname'),
+                        hintText: s.t('例如：小明 / 老王', 'e.g. Alex'),
+                        prefixIcon: const Icon(Icons.person_outline_rounded),
+                        counterText: '',
                       ),
                     ),
-                    const SizedBox(height: 8),
-                  ],
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filledTonal(
+                    tooltip: s.t('随机起个名字', 'Random nickname'),
+                    onPressed: () {
+                      ctrl.text = pickRandomFriendlyNickname(s.isZh);
+                    },
+                    icon: const Icon(Icons.casino_outlined),
+                  ),
                 ],
               ),
-            ),
+              if (controller.snapshot.session.isActive) ...[
+                const SizedBox(height: 8),
+                Text(
+                  s.t(
+                    '提示：当前已联机，新昵称将在下次重连时同步给房间内队友。',
+                    'Note: takes effect on next reconnect.',
+                  ),
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(ctx).colorScheme.primary,
+                      ),
+                ),
+              ],
+            ],
           ),
-          actions: [
-            FilledButton.tonal(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(s.t('完成', 'Done')),
-            ),
-          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(s.t('保存昵称', 'Save')),
+          ),
+        ],
+      ),
+    );
+
+    if (saved == true) {
+      final next = ctrl.text.trim();
+      if (next.isNotEmpty) {
+        await controller.updateSettings(
+          controller.settings.copyWith(
+            nickname: next,
+            nicknameCustomized: true,
+          ),
         );
-      },
-    ),
-  );
+        if (context.mounted) {
+          context.showToast(s.t('昵称已更新为「$next」', 'Nickname saved: $next'));
+        }
+      }
+    }
+  } finally {
+    ctrl.dispose();
+  }
 }
 
 Widget _buildInvitePreviewCard(

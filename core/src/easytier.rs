@@ -467,7 +467,48 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
         });
     }
 
-    Some(peers)
+    Some(dedupe_player_peers(peers))
+}
+
+/// Deduplicate stale/zombie player entries that share the same `virtual_ip` when a user
+/// rapidly disconnects/reconnects or switches TUN <-> No-TUN before EasyTier expires the old peer_id.
+fn dedupe_player_peers(peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
+    let mut result: Vec<PeerInfo> = Vec::with_capacity(peers.len());
+    let mut vip_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for peer in peers {
+        if peer.is_public_server || peer.virtual_ip.is_empty() {
+            result.push(peer);
+            continue;
+        }
+        if let Some(&idx) = vip_index.get(&peer.virtual_ip) {
+            if is_healthier_peer(&peer, &result[idx]) {
+                result[idx] = peer;
+            }
+        } else {
+            vip_index.insert(peer.virtual_ip.clone(), result.len());
+            result.push(peer);
+        }
+    }
+    result
+}
+
+fn is_healthier_peer(candidate: &PeerInfo, existing: &PeerInfo) -> bool {
+    if candidate.is_self != existing.is_self {
+        return candidate.is_self;
+    }
+    let cand_p2p = candidate.route_type == "p2p";
+    let exist_p2p = existing.route_type == "p2p";
+    if cand_p2p != exist_p2p {
+        return cand_p2p;
+    }
+    match (candidate.latency_ms, existing.latency_ms) {
+        (Some(c), Some(e)) if (c - e).abs() > 0.1 => return c < e,
+        (Some(_), None) => return true,
+        (None, Some(_)) => return false,
+        _ => {}
+    }
+    (candidate.rx_bytes + candidate.tx_bytes) > (existing.rx_bytes + existing.tx_bytes)
 }
 
 fn parse_human_or_u64(v: Option<&serde_json::Value>) -> u64 {
@@ -558,5 +599,18 @@ mod tests {
         assert_eq!(peers[1].route_type, "p2p");
         assert_eq!(peers[1].latency_ms, Some(18.4));
         assert!(peers[1].rx_bytes > 1_000_000);
+    }
+
+    #[test]
+    fn test_parse_easytier_cli_peers_dedupes_zombie_reconnects() {
+        let sample = r#"[
+          {"id":"old-zombie","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"relay","lat_ms":"-","loss_rate":"100%","rx_bytes":"0 B","tx_bytes":"0 B","tunnel_proto":"-","nat_type":"Unknown"},
+          {"id":"fresh-live","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"p2p","lat_ms":"16.2","loss_rate":"0.0%","rx_bytes":"64 KB","tx_bytes":"32 KB","tunnel_proto":"udp","nat_type":"FullCone"}
+        ]"#;
+        let peers = parse_easytier_cli_peers(sample).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, "fresh-live");
+        assert_eq!(peers[0].route_type, "p2p");
+        assert_eq!(peers[0].latency_ms, Some(16.2));
     }
 }

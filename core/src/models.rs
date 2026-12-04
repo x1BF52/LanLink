@@ -356,6 +356,9 @@ pub struct UserSettings {
     /// Optional custom HTTP/HTTPS URL returning newline-separated EasyTier URIs or JSON list.
     #[serde(default)]
     pub relay_feed_url: String,
+    /// True once the user has explicitly customized their nickname or dismissed the onboarding nudge.
+    #[serde(default)]
+    pub nickname_customized: bool,
 }
 
 impl Default for UserSettings {
@@ -368,6 +371,7 @@ impl Default for UserSettings {
             seed_color_hex: "#1A73E8".to_string(),
             language: "zh".to_string(),
             relay_feed_url: String::new(),
+            nickname_customized: false,
         }
     }
 }

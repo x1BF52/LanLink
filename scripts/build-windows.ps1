@@ -32,6 +32,11 @@ try {
     if (-not (Test-Path (Join-Path $AppDir "windows"))) {
         flutter create --platforms=windows --project-name lanlink_app .
     }
+    $iconSrc = Join-Path $Root "assets\app_icon.ico"
+    $iconDst = Join-Path $AppDir "windows\runner\resources\app_icon.ico"
+    if (Test-Path $iconSrc) {
+        Copy-Item -Path $iconSrc -Destination $iconDst -Force
+    }
     $mainCpp = Join-Path $AppDir "windows\runner\main.cpp"
     if (Test-Path $mainCpp) {
         $cpp = Get-Content $mainCpp -Raw

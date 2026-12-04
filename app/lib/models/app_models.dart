@@ -436,6 +436,7 @@ class UserSettings {
     this.seedColorHex = '#1A73E8',
     this.language = 'zh',
     this.relayFeedUrl = '',
+    this.nicknameCustomized = false,
   });
 
   final String nickname;
@@ -445,6 +446,7 @@ class UserSettings {
   final String seedColorHex;
   final String language;
   final String relayFeedUrl;
+  final bool nicknameCustomized;
 
   UserSettings copyWith({
     String? nickname,
@@ -454,6 +456,7 @@ class UserSettings {
     String? seedColorHex,
     String? language,
     String? relayFeedUrl,
+    bool? nicknameCustomized,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -463,6 +466,7 @@ class UserSettings {
       seedColorHex: seedColorHex ?? this.seedColorHex,
       language: language ?? this.language,
       relayFeedUrl: relayFeedUrl ?? this.relayFeedUrl,
+      nicknameCustomized: nicknameCustomized ?? this.nicknameCustomized,
     );
   }
 
@@ -474,6 +478,7 @@ class UserSettings {
         'seed_color_hex': seedColorHex,
         'language': language,
         'relay_feed_url': relayFeedUrl,
+        'nickname_customized': nicknameCustomized,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -485,6 +490,7 @@ class UserSettings {
       seedColorHex: (json['seed_color_hex'] as String?) ?? '#1A73E8',
       language: (json['language'] as String?) ?? 'zh',
       relayFeedUrl: (json['relay_feed_url'] as String?) ?? '',
+      nicknameCustomized: (json['nickname_customized'] as bool?) ?? false,
     );
   }
 }
@@ -559,7 +565,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.3.0',
+    this.coreVersion = '0.3.3',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -632,7 +638,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.3.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.3.3',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

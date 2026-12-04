@@ -62,6 +62,24 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  /// Whether a nickname still looks like an auto-generated Windows hostname (`DESKTOP-XXX`, etc.).
+  static bool isDefaultMachineNickname(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    final upper = trimmed.toUpperCase();
+    return upper == 'PLAYER' ||
+        upper.startsWith('DESKTOP-') ||
+        upper.startsWith('LAPTOP-') ||
+        upper.startsWith('WIN-') ||
+        upper.startsWith('PC-');
+  }
+
+  /// Gently prompt the user to choose a friendly nickname if it's still an ugly machine hostname.
+  bool get shouldPromptNickname =>
+      _coreConnected &&
+      !settings.nicknameCustomized &&
+      isDefaultMachineNickname(settings.nickname);
+
   /// List of currently active generic game presets.
   List<GamePreset> get activeGenericPresets => _presets
       .where((p) => !p.requiresSpecialAdapter && isPresetEnabled(p))
@@ -310,8 +328,8 @@ class AppController extends ChangeNotifier {
 
   Future<InvitePayload> parseInvite(String code) => _client.parseInvite(code);
 
-  /// Imports a rich invite link: creates the room profile AND syncs bundled game presets,
-  /// broadcast relay, host IP, and optional add-ons automatically.
+  /// Imports a rich invite link: deduplicates by `roomName` (updating existing client room
+  /// instead of piling up duplicates) and syncs bundled game presets, broadcast relay, and host IP.
   Future<RoomProfile> importInviteAsRoom(
     InvitePayload payload, {
     required String secretOverride,
@@ -319,17 +337,43 @@ class AppController extends ChangeNotifier {
     final secret = (payload.roomSecret?.isNotEmpty ?? false)
         ? payload.roomSecret!
         : secretOverride;
-    final room = await _client.createRoom(
-      label: '加入 · ${payload.roomName}',
-      role: 'client',
-      mode: payload.recommendedMode,
-      roomName: payload.roomName,
-      roomSecret: secret,
-      peerUris: payload.peerUris,
-      usePublicRelays: payload.peerUris.isEmpty,
-      civ6Addon: payload.civ6AddonSuggested,
-      hostVirtualIp: payload.hostVirtualIp,
-    );
+
+    // Deduplicate: reuse existing saved client room with the same roomName
+    RoomProfile? existing;
+    for (final r in _snapshot.rooms) {
+      if (r.roomName == payload.roomName && r.role == 'client') {
+        existing = r;
+        break;
+      }
+    }
+
+    final RoomProfile room;
+    if (existing != null) {
+      room = await _client.updateRoom(
+        id: existing.id,
+        label: existing.label,
+        role: 'client',
+        mode: payload.recommendedMode,
+        roomName: payload.roomName,
+        roomSecret: secret,
+        peerUris: payload.peerUris,
+        usePublicRelays: payload.peerUris.isEmpty,
+        civ6Addon: payload.civ6AddonSuggested,
+        hostVirtualIp: payload.hostVirtualIp,
+      );
+    } else {
+      room = await _client.createRoom(
+        label: '加入 · ${payload.roomName}',
+        role: 'client',
+        mode: payload.recommendedMode,
+        roomName: payload.roomName,
+        roomSecret: secret,
+        peerUris: payload.peerUris,
+        usePublicRelays: payload.peerUris.isEmpty,
+        civ6Addon: payload.civ6AddonSuggested,
+        hostVirtualIp: payload.hostVirtualIp,
+      );
+    }
 
     for (final presetId in payload.gamePresets) {
       try {

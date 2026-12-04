@@ -571,6 +571,74 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
+  /// Calm-when-good, unmistakable-when-degraded signal quality indicator right before peer name:
+  /// - Healthy (<60ms & <2% loss, or self): subtle small 6px dot (stays quiet & unobtrusive)
+  /// - Fair (60..149ms or 2..7.9% loss): visible 2-bar signal icon in tertiary tint
+  /// - Poor (>=150ms or >=8% loss or unreachable): prominent warning signal icon in error red
+  Widget _buildSignalIndicator(BuildContext context, PeerInfo p) {
+    final s = widget.controller.strings;
+    final cs = Theme.of(context).colorScheme;
+    if (p.isSelf) {
+      return Tooltip(
+        message: s.t('本机节点', 'Local device'),
+        child: Container(
+          width: 6,
+          height: 6,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: cs.primary.withValues(alpha: 0.65),
+          ),
+        ),
+      );
+    }
+    final lat = p.latencyMs;
+    final loss = p.lossRate ?? 0.0;
+
+    if (lat == null || lat >= 150.0 || loss >= 8.0) {
+      final tip = lat == null
+          ? s.t('连接质量差（暂无延迟响应）', 'Poor signal (no latency)')
+          : s.t(
+              '信号较差：${lat.toStringAsFixed(0)} ms${loss > 0 ? ' · 丢包 ${loss.toStringAsFixed(0)}%' : ''}',
+              'Poor: ${lat.toStringAsFixed(0)} ms',
+            );
+      return Tooltip(
+        message: tip,
+        child: Icon(
+          Icons.signal_cellular_alt_1_bar_rounded,
+          size: 16,
+          color: cs.error,
+        ),
+      );
+    }
+
+    if (lat >= 60.0 || loss >= 2.0) {
+      return Tooltip(
+        message: s.t(
+          '信号一般：${lat.toStringAsFixed(0)} ms${loss > 0 ? ' · 丢包 ${loss.toStringAsFixed(1)}%' : ''}',
+          'Fair: ${lat.toStringAsFixed(0)} ms',
+        ),
+        child: Icon(
+          Icons.signal_cellular_alt_2_bar_rounded,
+          size: 15,
+          color: cs.tertiary,
+        ),
+      );
+    }
+
+    // Healthy connection: intentionally subtle 6px dot so bad links stand out immediately
+    return Tooltip(
+      message: s.t('信号良好 (${lat.toStringAsFixed(0)} ms)', 'Good (${lat.toStringAsFixed(0)} ms)'),
+      child: Container(
+        width: 6,
+        height: 6,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: cs.primary.withValues(alpha: 0.7),
+        ),
+      ),
+    );
+  }
+
   Widget _buildMemberTile(
     BuildContext context,
     PeerInfo p, {
@@ -581,6 +649,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final tt = Theme.of(context).textTheme;
     final isP2p = p.routeType == 'p2p';
     final isHostIp = p.virtualIp == hostVirtualIp;
+    final lat = p.latencyMs;
+    final loss = p.lossRate ?? 0.0;
+    final isPoor = !p.isSelf && (lat == null || lat >= 150.0 || loss >= 8.0);
+    final isFair = !p.isSelf && !isPoor && (lat >= 60.0 || loss >= 2.0);
 
     final badgeBg = p.isSelf
         ? cs.secondaryContainer
@@ -598,8 +670,15 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             ? 'P2P'
             : s.t('中继', 'Relay');
 
+    final subtitleText = (loss >= 1.0 && !p.isSelf)
+        ? '${p.virtualIp}  ·  ${p.tunnelProto.toUpperCase()}  ·  ${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%'
+        : '${p.virtualIp}  ·  ${p.tunnelProto.toUpperCase()}  ·  ${p.natType}';
+
     return CommonCard(
-      color: cs.surfaceContainerLow,
+      color: isPoor
+          ? cs.errorContainer.withValues(alpha: 0.28)
+          : cs.surfaceContainerLow,
+      borderColor: isPoor ? cs.error.withValues(alpha: 0.45) : null,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       radius: 14,
       child: Row(
@@ -621,6 +700,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               children: [
                 Row(
                   children: [
+                    _buildSignalIndicator(context, p),
+                    const SizedBox(width: 6),
                     Flexible(
                       child: Text(
                         p.hostname,
@@ -645,23 +726,27 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '${p.virtualIp}  ·  ${p.tunnelProto.toUpperCase()}  ·  ${p.natType}',
+                  subtitleText,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: tt.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
+                    color: isPoor ? cs.error : cs.onSurfaceVariant,
                     fontFeatures: kTabularFigures,
                   ),
                 ),
               ],
             ),
           ),
-          if (p.latencyMs != null) ...[
+          if (lat != null) ...[
             const SizedBox(width: 6),
             Text(
-              '${p.latencyMs!.toStringAsFixed(0)} ms',
+              '${lat.toStringAsFixed(0)} ms',
               style: tt.titleSmall?.copyWith(
-                color: cs.primary,
+                color: isPoor
+                    ? cs.error
+                    : isFair
+                        ? cs.tertiary
+                        : cs.primary,
                 fontWeight: FontWeight.w700,
                 fontFeatures: kTabularFigures,
               ),

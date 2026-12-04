@@ -372,6 +372,25 @@ class _LanLinkShellState extends State<LanLinkShell>
     final appBarActions = <Widget>[
       if (showActionLabels)
         TextButton.icon(
+          onPressed: c.coreConnected
+              ? () => showNicknameDialog(context, c)
+              : null,
+          icon: const Icon(Icons.badge_outlined, size: 18),
+          label: Text(
+            c.settings.nickname,
+            overflow: TextOverflow.ellipsis,
+          ),
+        )
+      else
+        IconButton(
+          tooltip: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
+          onPressed: c.coreConnected
+              ? () => showNicknameDialog(context, c)
+              : null,
+          icon: const Icon(Icons.badge_outlined, size: 20),
+        ),
+      if (showActionLabels)
+        TextButton.icon(
           onPressed: c.coreConnected && c.activeRoom != null
               ? () => showShareInviteDialog(context, c)
               : null,

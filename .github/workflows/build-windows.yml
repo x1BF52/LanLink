@@ -61,6 +61,9 @@ jobs:
           if (-not (Test-Path "windows")) {
             flutter create --platforms=windows --project-name lanlink_app .
           }
+          if (Test-Path "../assets/app_icon.ico") {
+            Copy-Item -Path "../assets/app_icon.ico" -Destination "windows/runner/resources/app_icon.ico" -Force
+          }
           if (Test-Path "windows/runner/main.cpp") {
             $cpp = Get-Content "windows/runner/main.cpp" -Raw
             $cpp = $cpp -replace 'L"lanlink_app"', 'L"LanLink"'

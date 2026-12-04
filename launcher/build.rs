@@ -31,4 +31,19 @@ fn main() {
 
     fs::write(&out_zip, &payload_bytes).expect("Failed to write OUT_DIR/payload.zip");
     println!("cargo:rustc-env=LANLINK_PAYLOAD_HASH={hash_prefix}");
+
+    #[cfg(target_os = "windows")]
+    {
+        let icon_path = PathBuf::from("../assets/app_icon.ico");
+        println!("cargo:rerun-if-changed={}", icon_path.display());
+        if icon_path.is_file() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon(icon_path.to_str().unwrap_or("../assets/app_icon.ico"));
+            res.set("ProductName", "LanLink");
+            res.set("FileDescription", "LanLink — Universal LAN Multiplayer Tool");
+            if let Err(e) = res.compile() {
+                println!("cargo:warning=Failed to embed Windows icon resource: {e}");
+            }
+        }
+    }
 }

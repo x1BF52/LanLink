@@ -50,6 +50,13 @@ class DashboardPage extends StatelessWidget {
                   ),
                 ),
               ),
+              Md3FadeSlideReveal(
+                visible: controller.shouldPromptNickname,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: _buildNicknameNudgeBanner(context),
+                ),
+              ),
 
               // Row 1: Compact Status + TUN | Network & Add-on Overview
               LayoutBuilder(
@@ -86,6 +93,49 @@ class DashboardPage extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildNicknameNudgeBanner(BuildContext context) {
+    final c = controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    return CommonCard(
+      color: cs.secondaryContainer.withValues(alpha: 0.55),
+      borderColor: cs.primary.withValues(alpha: 0.35),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Row(
+        children: [
+          Icon(Icons.badge_outlined, size: 20, color: cs.primary),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              s.t(
+                '当前联机昵称还是默认电脑名（${c.settings.nickname}），起个好认的昵称方便队友认出你？',
+                'Your display name is still "${c.settings.nickname}". Set a friendly nickname so friends recognize you?',
+              ),
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSecondaryContainer,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          TextButton(
+            onPressed: () => c.updateSettings(
+              c.settings.copyWith(nicknameCustomized: true),
+            ),
+            child: Text(s.t('暂不修改', 'Later')),
+          ),
+          const SizedBox(width: 4),
+          FilledButton.tonal(
+            onPressed: () => showNicknameDialog(context, c),
+            child: Text(s.t('设置昵称', 'Set Name')),
+          ),
+        ],
       ),
     );
   }
@@ -540,11 +590,21 @@ class DashboardPage extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
+    final anySessionActive = c.snapshot.session.isActive;
     return CommonCard(
       selected: isSelected,
       color: isSelected ? null : cs.surfaceContainerLow,
       padding: const EdgeInsets.all(14),
-      onTap: () => c.selectRoom(r.id),
+      onTap: anySessionActive
+          ? (isRunning
+              ? onOpenLiveRoom
+              : () => context.showToast(
+                    s.t(
+                      '正在联机中，点此卡片右下角「切换」可断开并切到该房间',
+                      'Connected — click Switch on this card to change rooms',
+                    ),
+                  ))
+          : () => c.selectRoom(r.id),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -624,15 +684,21 @@ class DashboardPage extends StatelessWidget {
                 icon: const Icon(Icons.share_outlined, size: 18),
               ),
               IconButton(
-                tooltip: s.t('编辑', 'Edit'),
+                tooltip: isRunning
+                    ? s.t('停止联机后可编辑', 'Stop to edit')
+                    : s.t('编辑', 'Edit'),
                 visualDensity: VisualDensity.compact,
-                onPressed: () => showRoomEditorDialog(context, c, existing: r),
+                onPressed: isRunning
+                    ? null
+                    : () => showRoomEditorDialog(context, c, existing: r),
                 icon: const Icon(Icons.edit_outlined, size: 18),
               ),
               IconButton(
-                tooltip: s.t('删除', 'Delete'),
+                tooltip: isRunning
+                    ? s.t('停止联机后可删除', 'Stop to delete')
+                    : s.t('删除', 'Delete'),
                 visualDensity: VisualDensity.compact,
-                onPressed: c.snapshot.rooms.length <= 1
+                onPressed: (isRunning || c.snapshot.rooms.length <= 1)
                     ? null
                     : () => c.deleteRoom(r.id),
                 icon: const Icon(Icons.delete_outline_rounded, size: 18),
@@ -645,6 +711,34 @@ class DashboardPage extends StatelessWidget {
                         if (isRunning) {
                           onOpenLiveRoom();
                           return;
+                        }
+                        if (anySessionActive) {
+                          final ok = await showMd3Dialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              icon: const Icon(Icons.swap_horiz_rounded),
+                              title: Text(
+                                s.t('切换到「${r.label}」？', 'Switch to "${r.label}"?'),
+                              ),
+                              content: Text(
+                                s.t(
+                                  '当前正在运行另一个房间，切换将会先断开当前连接再启动「${r.label}」。',
+                                  'Switching will disconnect your current room and start "${r.label}".',
+                                ),
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(ctx, false),
+                                  child: Text(s.t('取消', 'Cancel')),
+                                ),
+                                FilledButton(
+                                  onPressed: () => Navigator.pop(ctx, true),
+                                  child: Text(s.t('断开并切换', 'Switch')),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (ok != true || !context.mounted) return;
                         }
                         try {
                           await c.selectRoom(r.id);
@@ -661,7 +755,11 @@ class DashboardPage extends StatelessWidget {
                         }
                       },
                 child: Text(
-                  isRunning ? s.t('进入', 'Open') : s.t('启动', 'Start'),
+                  isRunning
+                      ? s.t('进入', 'Open')
+                      : anySessionActive
+                          ? s.t('切换', 'Switch')
+                          : s.t('启动', 'Start'),
                 ),
               ),
             ],
