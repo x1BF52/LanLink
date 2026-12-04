@@ -44,43 +44,51 @@ class DashboardPage extends StatelessWidget {
     final snap = controller.snapshot;
     final session = snap.session;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(18, 6, 18, 88),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1020),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Md3FadeSlideReveal(
-                visible: session.isError && session.errorMessage != null,
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: _buildErrorBanner(context, session.errorMessage ?? ''),
-                ),
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        // Avoid adding an artificial 88px empty scroll tail when 1-2 rooms already fit cleanly above the FAB.
+        final needsFabClearance =
+            snap.rooms.length > 2 || box.maxWidth < 620 || box.maxHeight < 520;
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(18, 6, 18, needsFabClearance ? 84 : 20),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1020),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Md3FadeSlideReveal(
+                    visible: session.isError && session.errorMessage != null,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child:
+                          _buildErrorBanner(context, session.errorMessage ?? ''),
+                    ),
+                  ),
+                  Md3FadeSlideReveal(
+                    visible: controller.shouldPromptNickname,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: _buildNicknameNudgeBanner(context),
+                    ),
+                  ),
+
+                  // Row 1: Single-line readiness strip + TUN toggle
+                  _buildCompactStatusStrip(context, snap),
+                  const SizedBox(height: 14),
+
+                  // Row 2: Idle 2-column Hero (Room + Join) or Connected full-width Live Card
+                  _buildUpperHeroRow(context, snap),
+                  const SizedBox(height: 16),
+
+                  // Row 3: Saved Rooms grid
+                  _buildSavedRoomsSection(context, snap),
+                ],
               ),
-              Md3FadeSlideReveal(
-                visible: controller.shouldPromptNickname,
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: _buildNicknameNudgeBanner(context),
-                ),
-              ),
-
-              // Row 1: Single-line readiness strip + TUN toggle
-              _buildCompactStatusStrip(context, snap),
-              const SizedBox(height: 14),
-
-              // Row 2: Balanced 2-column Hero (steady height whether idle or live)
-              _buildUpperHeroRow(context, snap),
-              const SizedBox(height: 16),
-
-              // Row 3: Saved Rooms grid
-              _buildSavedRoomsSection(context, snap),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -270,13 +278,15 @@ class DashboardPage extends StatelessWidget {
     );
   }
 
-  /// Balanced 2-column upper hero:
-  /// - Left: Active Room Overview (when idle) or Live Room Status (when connected)
-  /// - Right: 1-Click Join Friend via Invite Link (always handy & keeps steady visual weight)
+  /// Upper hero section:
+  /// - When disconnected: balanced 2-column row (Selected Room on left, Join Friend on right)
+  /// - When connected: clean full-width Live Overview card (no redundant half-screen Join card!)
   Widget _buildUpperHeroRow(BuildContext context, AppSnapshot snap) {
-    final leftCard = snap.session.isConnected
-        ? _buildLiveOverviewCard(context, snap)
-        : _buildSelectedRoomCard(context, snap);
+    if (snap.session.isConnected) {
+      return _buildLiveOverviewCard(context, snap);
+    }
+
+    final leftCard = _buildSelectedRoomCard(context, snap);
     final rightCard = _buildJoinFriendCard(context);
 
     return LayoutBuilder(
@@ -689,6 +699,20 @@ class DashboardPage extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
+                  if (snap.session.isConnected)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: c.coreConnected
+                          ? () => joinFriendOneClick(context, c)
+                          : null,
+                      icon: const Icon(
+                        Icons.content_paste_go_rounded,
+                        size: 16,
+                      ),
+                      label: Text(s.t('粘贴口令', 'Paste Invite')),
+                    ),
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(
                       visualDensity: VisualDensity.compact,

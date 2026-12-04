@@ -54,8 +54,8 @@ class DesktopWindowService with TrayListener, WindowListener {
           final sw = (raw['width'] as num?)?.toDouble();
           final sh = (raw['height'] as num?)?.toDouble();
           if (sw != null && sw.isFinite && sh != null && sh.isFinite) {
-            w = sw.clamp(560.0, 1600.0);
-            h = sh.clamp(420.0, 1080.0);
+            w = sw.clamp(400.0, 1600.0);
+            h = sh.clamp(480.0, 1080.0);
           }
         }
       } catch (_) {}
@@ -68,14 +68,35 @@ class DesktopWindowService with TrayListener, WindowListener {
         final dpr = d.devicePixelRatio > 0 ? d.devicePixelRatio : 1.0;
         final logicalW = d.size.width / dpr;
         final logicalH = d.size.height / dpr;
-        if (logicalW >= 600 && logicalH >= 480) {
-          w = w.clamp(560.0, (logicalW * 0.90).clamp(560.0, 1600.0));
-          h = h.clamp(420.0, (logicalH * 0.88).clamp(420.0, 1080.0));
+        if (logicalW >= 480 && logicalH >= 480) {
+          w = w.clamp(400.0, (logicalW * 0.90).clamp(400.0, 1600.0));
+          h = h.clamp(480.0, (logicalH * 0.88).clamp(480.0, 1080.0));
         }
       }
     } catch (_) {}
 
     return Size(w, h);
+  }
+
+  /// Resets the Windows window back to the default size (clamped to current display), centered,
+  /// and deletes saved window geometry so the actual applied size is returned accurately.
+  Future<Size> resetWindowSize() async {
+    try {
+      final file = _windowStateFile();
+      if (file != null && file.existsSync()) {
+        await file.delete();
+      }
+    } catch (_) {}
+    final target = _resolveInitialWindowSize();
+    if (!isDesktopWindowActive) return target;
+    try {
+      if (await windowManager.isMaximized()) {
+        await windowManager.unmaximize();
+      }
+      await windowManager.setSize(target);
+      await windowManager.center();
+    } catch (_) {}
+    return target;
   }
 
   void _scheduleSaveWindowSize() {
@@ -89,7 +110,7 @@ class DesktopWindowService with TrayListener, WindowListener {
           return;
         }
         final size = await windowManager.getSize();
-        if (size.width < 560 || size.height < 420) return;
+        if (size.width < 400 || size.height < 480) return;
         final file = _windowStateFile();
         if (file == null) return;
         await file.parent.create(recursive: true);
@@ -111,7 +132,7 @@ class DesktopWindowService with TrayListener, WindowListener {
       final initialSize = _resolveInitialWindowSize();
       final options = WindowOptions(
         size: initialSize,
-        minimumSize: const Size(560, 420),
+        minimumSize: const Size(400, 480),
         center: true,
         title: 'LanLink',
         titleBarStyle: TitleBarStyle.hidden,
@@ -171,7 +192,6 @@ class DesktopWindowService with TrayListener, WindowListener {
     if (!_trayReady) return;
     final sig = '$isConnected|${roomLabel ?? ""}|$playerCount|$isZh';
     if (sig == _lastMenuSignature) return;
-    _lastMenuSignature = sig;
 
     final statusText = isConnected
         ? (isZh
@@ -207,6 +227,7 @@ class DesktopWindowService with TrayListener, WindowListener {
           ],
         ),
       );
+      _lastMenuSignature = sig;
     } catch (_) {}
   }
 

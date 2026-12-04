@@ -33,13 +33,27 @@ Future<void> handleTunToggle(
 
     // Remember whether a session was running BEFORE UAC restarts the core daemon!
     final wasActive = controller.snapshot.session.isActive;
-    final wasSavedRoom = controller.snapshot.runningSavedRoom != null;
+    final wasTempRoom = controller.snapshot.isRunningTemporaryRoom;
+    final prevRole = controller.snapshot.session.role;
+    InvitePayload? tempRecoveryPayload;
     var elevatedNow = false;
 
     // If currently connected on Windows without admin rights, elevate directly via native UAC
     if (wasActive &&
         Platform.isWindows &&
         !controller.snapshot.diagnostics.isElevatedAdmin) {
+      // Snapshot ephemeral room credentials BEFORE UAC restarts the core daemon so we can
+      // seamlessly reconnect the same temporary room in TUN mode afterwards!
+      if (wasTempRoom) {
+        try {
+          final code = await controller.generateInvite(
+            includeSecret: true,
+            includeRelays: true,
+          );
+          tempRecoveryPayload = await controller.parseInvite(code);
+        } catch (_) {}
+      }
+
       final elevated = await controller.elevateCoreInPlaceWindows();
       if (!elevated) {
         if (context.mounted) {
@@ -54,10 +68,24 @@ Future<void> handleTunToggle(
 
     var restarted = await controller.switchNetworkMode('tun');
     // Elevating core restarted the daemon (which cleanly stopped the old No-TUN session),
-    // so reconnect automatically when running a saved room.
-    if (wasActive && wasSavedRoom && elevatedNow && !restarted) {
-      await controller.startActiveRoom();
-      restarted = true;
+    // so reconnect automatically — supporting BOTH saved rooms and temporary rooms!
+    if (wasActive && elevatedNow && !restarted) {
+      if (wasTempRoom &&
+          tempRecoveryPayload != null &&
+          (tempRecoveryPayload.roomSecret?.isNotEmpty ?? false)) {
+        await controller.startTemporarySession(
+          role: prevRole,
+          roomName: tempRecoveryPayload.roomName,
+          roomSecret: tempRecoveryPayload.roomSecret!,
+          mode: 'tun',
+          peerUris: tempRecoveryPayload.peerUris,
+          hostVirtualIp: tempRecoveryPayload.hostVirtualIp,
+        );
+        restarted = true;
+      } else if (!wasTempRoom) {
+        await controller.startActiveRoom();
+        restarted = true;
+      }
     }
     if (context.mounted) {
       context.showToast(

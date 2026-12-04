@@ -320,6 +320,10 @@ pub struct UpdateInfo {
     #[serde(default)]
     pub asset_name: String,
     #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub sha256_url: Option<String>,
+    #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
     pub checked_via: String,
@@ -467,6 +471,9 @@ pub struct UserSettings {
     /// Optional desktop UI zoom factor (0.85..=1.25, default 1.0).
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f64,
+    /// Persistent user preference for auto-starting LAN Broadcast Relay (UDP 4445) in TUN mode.
+    #[serde(default = "default_true")]
+    pub broadcast_relay_enabled: bool,
 }
 
 fn default_ui_scale() -> f64 {
@@ -486,6 +493,7 @@ impl Default for UserSettings {
             nickname_customized: false,
             close_to_tray: true,
             ui_scale: 1.0,
+            broadcast_relay_enabled: true,
         }
     }
 }

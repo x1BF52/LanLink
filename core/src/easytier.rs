@@ -128,6 +128,14 @@ pub fn pick_free_local_tcp_port() -> u16 {
         .unwrap_or(15888)
 }
 
+/// Allocate an available localhost UDP port for No-TUN UDP tunnel forwards (e.g. Civ6 bridge).
+pub fn pick_free_local_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|s| s.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(38670)
+}
+
 /// Safely escape a string for TOML basic string literals, stripping all control/newline chars
 /// so user-supplied nicknames, room names, secrets, or URIs can never inject TOML keys/tables.
 fn sanitize_toml_string(s: &str) -> String {

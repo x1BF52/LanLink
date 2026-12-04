@@ -11,7 +11,7 @@ use crate::config::{
     generate_random_room_credentials, normalize_easytier_uri, PersistedConfig,
 };
 use crate::easytier::{
-    assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_tcp_port,
+    assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_udp_port,
     query_peers_json_from, EasyTierRunner, HOST_DEFAULT_VIP,
 };
 use crate::lan_broadcast::LanBroadcastRelay;
@@ -105,51 +105,39 @@ impl AppState {
             }
         }
 
-        // Sync room's optional Civ6 preference before spawning so No-TUN maps 38669 cleanly
-        if profile.civ6_addon {
-            let mut civ6 = self.civ6.lock().await;
-            if !civ6.is_enabled() {
-                let target_host = profile
-                    .host_virtual_ip
-                    .as_deref()
-                    .unwrap_or(HOST_DEFAULT_VIP);
-                if let Err(e) = civ6
-                    .enable(
-                        NetworkMode::Tun,
-                        RoomRole::Host,
-                        HOST_DEFAULT_VIP,
-                        target_host,
-                        None,
-                    )
-                    .await
-                {
-                    tracing::warn!("failed to pre-enable civ6 adapter: {e}");
-                }
-            }
-        }
-
-        self.start_session(StartSessionRequest {
-            role: profile.role,
-            nickname,
-            room_name: profile.room_name,
-            room_secret: profile.room_secret,
-            mode: profile.mode,
-            peer_uris,
-            enable_kcp,
-            virtual_ip_override: None,
-            host_virtual_ip_override: profile.host_virtual_ip,
-        })
+        let _op_guard = self.session_op_lock.lock().await;
+        self.start_session_locked(
+            StartSessionRequest {
+                role: profile.role,
+                nickname,
+                room_name: profile.room_name,
+                room_secret: profile.room_secret,
+                mode: profile.mode,
+                peer_uris,
+                enable_kcp,
+                virtual_ip_override: None,
+                host_virtual_ip_override: profile.host_virtual_ip,
+            },
+            false,
+            profile.civ6_addon,
+        )
         .await
     }
 
     pub async fn start_session(self: &Arc<Self>, req: StartSessionRequest) -> Result<(), String> {
         let _op_guard = self.session_op_lock.lock().await;
-        self.start_session_locked(req).await
+        let has_saved = {
+            let cfg = self.persisted.read().await;
+            cfg.rooms.iter().any(|r| r.room_name == req.room_name.trim())
+        };
+        self.start_session_locked(req, !has_saved, false).await
     }
 
     async fn start_session_locked(
         self: &Arc<Self>,
         req: StartSessionRequest,
+        is_ephemeral: bool,
+        force_civ6_addon: bool,
     ) -> Result<(), String> {
         if req.room_name.trim().is_empty() {
             return Err("房间名称不能为空".into());
@@ -164,7 +152,7 @@ impl AppState {
         }
 
         // Preserve active add-ons across restarts / mode switches / hot-reloads
-        let was_civ6_enabled = self.civ6.lock().await.is_enabled();
+        let was_civ6_enabled = self.civ6.lock().await.is_enabled() || force_civ6_addon;
         let was_broadcast_ports: Option<Vec<u16>> = {
             let guard = self.broadcast_relay.lock().await;
             guard.as_ref().map(|r| r.ports.clone())
@@ -179,6 +167,9 @@ impl AppState {
         }
 
         let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.session_is_ephemeral
+            .store(is_ephemeral, Ordering::SeqCst);
+        self.traffic_tracker.write().await.reset();
 
         let (nickname, machine_salt, fallback_relays) = {
             let cfg = self.persisted.read().await;
@@ -223,6 +214,13 @@ impl AppState {
                 .host_virtual_ip_override
                 .as_deref()
                 .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                .filter(|ip| {
+                    ip.is_private()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_unspecified()
+                        && !ip.is_broadcast()
+                })
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string());
             (h, false)
@@ -250,7 +248,7 @@ impl AppState {
         let civ6_enabled = was_civ6_enabled;
         let civ6_tunnel_port =
             if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client && civ6_enabled {
-                let p = pick_free_local_tcp_port();
+                let p = pick_free_local_udp_port();
                 *self.civ6_notun_tunnel_port.write().await = Some(p);
                 Some(p)
             } else {
@@ -412,10 +410,41 @@ impl AppState {
         }
 
         if normalized_req.mode == NetworkMode::Tun {
-            let desired_ports = was_broadcast_ports.or_else(|| {
-                (!self.broadcast_auto_disabled.load(Ordering::Relaxed))
-                    .then(|| crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
-            });
+            let (broadcast_pref_enabled, preset_broadcast_ports) = {
+                let cfg = self.persisted.read().await;
+                let enabled_preset_ids: std::collections::HashSet<&str> = cfg
+                    .port_forwards
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .filter_map(|r| r.preset_id.as_deref())
+                    .collect();
+                let mut extra = Vec::new();
+                for p in self.all_game_presets() {
+                    if enabled_preset_ids.contains(p.id.as_str()) {
+                        if let Some(bp) = p.broadcast_port {
+                            if bp != 0 && !extra.contains(&bp) {
+                                extra.push(bp);
+                            }
+                        }
+                    }
+                }
+                (cfg.settings.broadcast_relay_enabled, extra)
+            };
+            let desired_ports = {
+                let mut ports = match was_broadcast_ports {
+                    Some(prev) => prev,
+                    None if broadcast_pref_enabled => {
+                        crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec()
+                    }
+                    None => Vec::new(),
+                };
+                for bp in preset_broadcast_ports {
+                    if !ports.contains(&bp) {
+                        ports.push(bp);
+                    }
+                }
+                (!ports.is_empty()).then_some(ports)
+            };
             if let Some(ports) = desired_ports {
                 let local_v4 = virtual_ip
                     .parse::<Ipv4Addr>()
@@ -482,8 +511,20 @@ impl AppState {
 
                 match check_res {
                     Err(err) => {
-                        if let Some(mut dead_runner) = state_poll.runner.lock().await.take() {
-                            dead_runner.stop().await;
+                        let dead_runner = {
+                            let mut guard = state_poll.runner.lock().await;
+                            // Re-verify generation under runner lock so a stale poller can never
+                            // tear down a newly started EasyTier runner!
+                            if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                                break;
+                            }
+                            guard.take()
+                        };
+                        if let Some(mut r) = dead_runner {
+                            r.stop().await;
+                        }
+                        if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                            break;
                         }
                         *state_poll.peers.write().await = Vec::new();
                         *state_poll.peer_vips_shared.write().await = Vec::new();
@@ -527,7 +568,7 @@ impl AppState {
         Ok(())
     }
 
-    async fn apply_peers_update(&self, peers: Vec<PeerInfo>) {
+    async fn apply_peers_update(self: &Arc<Self>, peers: Vec<PeerInfo>) {
         let (is_tun_mode, my_vip) = {
             let s = self.session.read().await;
             (s.mode == NetworkMode::Tun, s.virtual_ip.clone())
@@ -545,14 +586,7 @@ impl AppState {
         *self.peer_vips_shared.write().await = vips;
 
         let pub_srv = peers.iter().find(|p| p.is_public_server);
-        let total_rx: u64 = peers
-            .iter()
-            .filter(|p| !p.is_self)
-            .fold(0u64, |acc, p| acc.saturating_add(p.rx_bytes));
-        let total_tx: u64 = peers
-            .iter()
-            .filter(|p| !p.is_self)
-            .fold(0u64, |acc, p| acc.saturating_add(p.tx_bytes));
+        let (total_rx, total_tx) = self.traffic_tracker.write().await.update(&peers);
 
         // Detect virtual IP collisions:
         // 1. A remote peer collides with our own virtual_ip (most common: dual hosts on .1)
@@ -585,6 +619,7 @@ impl AppState {
             }
         }
 
+        let mut synced_host_vip: Option<String> = None;
         {
             let mut s = self.session.write().await;
             s.connected_relay_name = pub_srv.map(|p| p.hostname.clone());
@@ -605,11 +640,42 @@ impl AppState {
                         !p.is_self
                             && !p.is_public_server
                             && p.virtual_ip.ends_with(".1")
+                            && p.virtual_ip
+                                .parse::<Ipv4Addr>()
+                                .is_ok_and(|ip| ip.is_private())
                     })
                     .collect();
                 if dot1_remotes.len() == 1 {
-                    s.host_virtual_ip = dot1_remotes[0].virtual_ip.clone();
+                    let next_vip = dot1_remotes[0].virtual_ip.clone();
+                    s.host_virtual_ip = next_vip.clone();
+                    synced_host_vip = Some(next_vip);
                 }
+            }
+        }
+        if let Some(next_vip) = synced_host_vip {
+            if let Some(ref mut req) = *self.last_session_req.write().await {
+                req.host_virtual_ip_override = Some(next_vip.clone());
+            }
+            {
+                let mut civ6 = self.civ6.lock().await;
+                if civ6.is_enabled() {
+                    civ6.set_target_host_ip(next_vip.clone());
+                }
+            }
+            let need_tun_subnet_align = is_tun_mode
+                && (my_vip.is_empty()
+                    || parse_subnet_prefix(&my_vip) != parse_subnet_prefix(&next_vip));
+            if !is_tun_mode || need_tun_subnet_align {
+                let state_reload = Arc::clone(self);
+                let only_notun = !need_tun_subnet_align;
+                tokio::spawn(async move {
+                    state_reload
+                        .hot_reload_session_internal(
+                            &format!("自动同步房主避让网段 ({next_vip})"),
+                            only_notun,
+                        )
+                        .await;
+                });
             }
         }
         *self.peers.write().await = peers;
@@ -631,17 +697,22 @@ impl AppState {
                 collect_default_relay_uris(&cfg, true),
             )
         };
-        self.start_session(StartSessionRequest {
-            role: RoomRole::Host,
-            nickname,
-            room_name,
-            room_secret,
-            mode: preferred_mode,
-            peer_uris,
-            enable_kcp,
-            virtual_ip_override: None,
-            host_virtual_ip_override: None,
-        })
+        let _op_guard = self.session_op_lock.lock().await;
+        self.start_session_locked(
+            StartSessionRequest {
+                role: RoomRole::Host,
+                nickname,
+                room_name,
+                room_secret,
+                mode: preferred_mode,
+                peer_uris,
+                enable_kcp,
+                virtual_ip_override: None,
+                host_virtual_ip_override: None,
+            },
+            true,
+            false,
+        )
         .await
     }
 
@@ -736,6 +807,7 @@ impl AppState {
                 },
             )
             .await?;
+        self.session_is_ephemeral.store(false, Ordering::SeqCst);
         self.append_log(
             "ok",
             "rooms",
@@ -768,10 +840,13 @@ impl AppState {
             "已将本机身份切换为「加入者」并重连以消除 IP 冲突",
         )
         .await;
+        let _op_guard = self.session_op_lock.lock().await;
         if let Some(mut req) = self.last_session_req.read().await.clone() {
+            let was_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
             req.role = RoomRole::Client;
-            self.start_session(req).await
+            self.start_session_locked(req, was_ephemeral, false).await
         } else {
+            drop(_op_guard);
             self.start_active_room(None).await
         }
     }
@@ -802,6 +877,8 @@ impl AppState {
         *self.civ6_notun_tunnel_port.write().await = None;
         *self.active_room_secret.write().await = None;
         *self.last_session_req.write().await = None;
+        self.session_is_ephemeral.store(false, Ordering::SeqCst);
+        self.traffic_tracker.write().await.reset();
 
         {
             let mut s = self.session.write().await;
@@ -825,6 +902,7 @@ impl AppState {
     /// Switch network mode (`tun` <-> `no_tun`).
     /// Preserves ephemeral (temporary) sessions instead of hijacking back to a saved room.
     pub async fn switch_network_mode(self: &Arc<Self>, mode: NetworkMode) -> Result<bool, String> {
+        let _op_guard = self.session_op_lock.lock().await;
         let (is_running, running_room_name) = {
             let s = self.session.read().await;
             (
@@ -871,6 +949,7 @@ impl AppState {
             )
             .await;
             if let Some(mut req) = self.last_session_req.read().await.clone() {
+                let was_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
                 let (nick, kcp) = {
                     let cfg = self.persisted.read().await;
                     (cfg.settings.nickname.clone(), cfg.settings.enable_kcp)
@@ -880,8 +959,9 @@ impl AppState {
                 }
                 req.enable_kcp = kcp;
                 req.mode = mode;
-                self.start_session(req).await?;
+                self.start_session_locked(req, was_ephemeral, false).await?;
             } else {
+                drop(_op_guard);
                 self.start_active_room(None).await?;
             }
             Ok(true)
@@ -894,37 +974,58 @@ impl AppState {
     }
 
     /// Seamlessly reload EasyTier when No-TUN port forwards or add-on tunnels change mid-session.
+    pub(crate) fn hot_reload_if_notun<'a>(
+        self: &'a Arc<Self>,
+        reason: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        self.hot_reload_session_internal(reason, true)
+    }
+
+    /// Internal boxed session reload helper (also supports TUN subnet-alignment reloads).
     /// Acquires `session_op_lock` BEFORE checking session status so a concurrent `stop_session`
-    /// can never be resurrected by a stale hot-reload request.
-    pub(crate) async fn hot_reload_if_notun(self: &Arc<Self>, reason: &str) {
-        let _op_guard = self.session_op_lock.lock().await;
-        let should_reload = {
-            let s = self.session.read().await;
-            s.status == SessionStatus::Connected && s.mode == NetworkMode::NoTun
-        };
-        if !should_reload {
-            return;
-        }
-        let Some(mut req) = self.last_session_req.read().await.clone() else {
-            return;
-        };
-        // Refresh latest nickname & KCP preference so mid-session settings edits are never rolled back
-        {
-            let cfg = self.persisted.read().await;
-            if !cfg.settings.nickname.trim().is_empty() {
-                req.nickname = cfg.settings.nickname.clone();
+    /// can never be resurrected by a stale reload request.
+    fn hot_reload_session_internal<'a>(
+        self: &'a Arc<Self>,
+        reason: &'a str,
+        only_notun: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let _op_guard = self.session_op_lock.lock().await;
+            let should_reload = {
+                let s = self.session.read().await;
+                s.status == SessionStatus::Connected
+                    && (!only_notun || s.mode == NetworkMode::NoTun)
+            };
+            if !should_reload {
+                return;
             }
-            req.enable_kcp = cfg.settings.enable_kcp;
-        }
-        self.append_log(
-            "info",
-            "session",
-            format!("检测到{reason}，正在自动热重载免权限端口隧道..."),
-        )
-        .await;
-        if let Err(e) = self.start_session_locked(req).await {
-            self.append_log("error", "session", format!("免权限隧道热重载失败: {e}"))
-                .await;
-        }
+            let Some(mut req) = self.last_session_req.read().await.clone() else {
+                return;
+            };
+            // Refresh latest nickname & KCP preference so mid-session settings edits are never rolled back
+            {
+                let cfg = self.persisted.read().await;
+                if !cfg.settings.nickname.trim().is_empty() {
+                    req.nickname = cfg.settings.nickname.clone();
+                }
+                req.enable_kcp = cfg.settings.enable_kcp;
+            }
+            let is_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
+            let mode_desc = if only_notun {
+                "免权限端口隧道"
+            } else {
+                "联机虚拟网段"
+            };
+            self.append_log(
+                "info",
+                "session",
+                format!("检测到{reason}，正在自动热重载{mode_desc}..."),
+            )
+            .await;
+            if let Err(e) = self.start_session_locked(req, is_ephemeral, false).await {
+                self.append_log("error", "session", format!("{mode_desc}热重载失败: {e}"))
+                    .await;
+            }
+        })
     }
 }

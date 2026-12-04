@@ -1,5 +1,4 @@
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::easytier::{parse_subnet_prefix, HOST_DEFAULT_VIP};
@@ -213,15 +212,58 @@ impl AppState {
             );
         }
 
+        // Persist the user's explicit preference so turning it off (or on) survives restarts,
+        // new rooms, and temporary quick rooms without ever flipping back silently.
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.settings.broadcast_relay_enabled = enable;
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+
+        let is_session_connected = {
+            let s = self.session.read().await;
+            s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun
+        };
+
         let mut guard = self.broadcast_relay.lock().await;
         if let Some(mut existing) = guard.take() {
             existing.stop();
         }
         if enable {
-            self.broadcast_auto_disabled.store(false, Ordering::Relaxed);
-            let ports = custom_ports
+            if !is_session_connected {
+                drop(guard);
+                self.append_log(
+                    "info",
+                    "broadcast",
+                    "已开启通用局域网广播转发偏好（TUN 联机启动后自动生效）",
+                )
+                .await;
+                self.broadcast_snapshot().await;
+                return Ok(());
+            }
+            let mut ports = custom_ports
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
+            // Always merge enabled game presets' broadcast ports so re-enabling relay preserves them
+            {
+                let cfg = self.persisted.read().await;
+                let enabled_preset_ids: std::collections::HashSet<&str> = cfg
+                    .port_forwards
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .filter_map(|r| r.preset_id.as_deref())
+                    .collect();
+                for p in self.all_game_presets() {
+                    if enabled_preset_ids.contains(p.id.as_str()) {
+                        if let Some(bp) = p.broadcast_port {
+                            if bp != 0 && !ports.contains(&bp) {
+                                ports.push(bp);
+                            }
+                        }
+                    }
+                }
+            }
             let (local_vip, subnet_prefix) = {
                 let s = self.session.read().await;
                 let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
@@ -264,9 +306,8 @@ impl AppState {
                 .await;
             }
         } else {
-            self.broadcast_auto_disabled.store(true, Ordering::Relaxed);
             drop(guard);
-            self.append_log("info", "broadcast", "已关闭通用局域网广播转发")
+            self.append_log("info", "broadcast", "已关闭通用局域网广播转发（已记住设置）")
                 .await;
         }
         self.broadcast_snapshot().await;
@@ -290,7 +331,15 @@ impl AppState {
         let notun_port = *self.civ6_notun_tunnel_port.read().await;
         let host_ip = target_host_ip
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                s.parse::<Ipv4Addr>().is_ok_and(|ip| {
+                    ip.is_private()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_unspecified()
+                        && !ip.is_broadcast()
+                })
+            })
             .unwrap_or_else(|| {
                 if session.host_virtual_ip.is_empty() {
                     HOST_DEFAULT_VIP.to_string()
@@ -313,6 +362,9 @@ impl AppState {
             && session.role == RoomRole::Client
             && notun_port.is_none()
         {
+            if let Some(ref mut req) = *self.last_session_req.write().await {
+                req.host_virtual_ip_override = Some(host_ip.clone());
+            }
             {
                 let mut civ6 = self.civ6.lock().await;
                 civ6.set_target_host_ip(host_ip.clone());

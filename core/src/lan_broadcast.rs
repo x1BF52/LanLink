@@ -116,6 +116,8 @@ impl Drop for McTcpProxyEntry {
 async fn spawn_mc_local_tcp_proxy(
     remote_ip: Ipv4Addr,
     remote_port: u16,
+    local_vip: Ipv4Addr,
+    mut allowed_local_ips: Vec<Ipv4Addr>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<McTcpProxyEntry> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -131,9 +133,36 @@ async fn spawn_mc_local_tcp_proxy(
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((mut inbound, _)) = accepted else {
+                    let Ok((mut inbound, peer_addr)) = accepted else {
                         break;
                     };
+                    // Only allow connections originating from THIS machine (loopback or one of our
+                    // own local/virtual interfaces) so physical LAN neighbors cannot reach the room.
+                    // Refresh local interface list on cache miss so mid-session VPN/Wi-Fi changes never fail.
+                    let is_local_origin = match peer_addr.ip() {
+                        std::net::IpAddr::V4(v4) => {
+                            if v4.is_loopback() || v4 == local_vip || allowed_local_ips.contains(&v4) {
+                                true
+                            } else {
+                                let fresh = enumerate_local_ipv4_addrs();
+                                if fresh.contains(&v4) {
+                                    allowed_local_ips = fresh;
+                                    if !allowed_local_ips.contains(&local_vip) {
+                                        allowed_local_ips.push(local_vip);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+                    };
+                    if !is_local_origin {
+                        tracing::debug!("MC local TCP proxy rejected non-local peer {peer_addr}");
+                        drop(inbound);
+                        continue;
+                    }
                     tokio::spawn(async move {
                         if let Ok(Ok(mut outbound)) = tokio::time::timeout(
                             Duration::from_secs(5),
@@ -235,6 +264,10 @@ impl LanBroadcastRelay {
             let detected_ref = detected_games.clone();
             let mut rx = shutdown_rx.clone();
             let use_stateful_query_proxy = port != 4445;
+            let mut allowed_proxy_ips = local_ifaces.clone();
+            if !allowed_proxy_ips.contains(&local_vip) {
+                allowed_proxy_ips.push(local_vip);
+            }
 
             let handle = tokio::spawn(async move {
                 let mut recent_hashes: HashMap<[u8; 8], Instant> = HashMap::new();
@@ -305,13 +338,16 @@ impl LanBroadcastRelay {
                             let key = short_payload_hash(port, payload);
 
                             if from_virtual_subnet {
+                                // Include peer source IP in virtual-subnet dedupe so two distinct teammates
+                                // broadcasting identical payloads never shadow each other.
+                                let peer_dedupe_key = short_peer_payload_hash(src_v4, port, payload);
                                 if recent_hashes
-                                    .get(&key)
+                                    .get(&peer_dedupe_key)
                                     .is_some_and(|ts| now.duration_since(*ts) < DEDUPE_TTL)
                                 {
                                     continue;
                                 }
-                                recent_hashes.insert(key, now);
+                                recent_hashes.insert(peer_dedupe_key, now);
 
                                 if port == 4445 {
                                     // Smart MC Java announce rewrite: spin up a local TCP proxy -> peer_vip:remote_port
@@ -323,7 +359,15 @@ impl LanBroadcastRelay {
                                             entry.last_seen = now;
                                             Some(entry.local_port)
                                         } else if mc_tcp_proxies.len() < MAX_MC_TCP_PROXIES {
-                                            match spawn_mc_local_tcp_proxy(src_v4, remote_port, rx.clone()).await {
+                                            match spawn_mc_local_tcp_proxy(
+                                                src_v4,
+                                                remote_port,
+                                                local_vip,
+                                                allowed_proxy_ips.clone(),
+                                                rx.clone(),
+                                            )
+                                            .await
+                                            {
                                                 Ok(entry) => {
                                                     let lp = entry.local_port;
                                                     mc_tcp_proxies.insert(proxy_key, entry);
@@ -549,6 +593,17 @@ impl Drop for LanBroadcastRelay {
 
 fn short_payload_hash(port: u16, data: &[u8]) -> [u8; 8] {
     let mut h = Sha256::new();
+    h.update(port.to_be_bytes());
+    h.update(data);
+    let digest = h.finalize();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest[..8]);
+    out
+}
+
+fn short_peer_payload_hash(src_ip: Ipv4Addr, port: u16, data: &[u8]) -> [u8; 8] {
+    let mut h = Sha256::new();
+    h.update(src_ip.octets());
     h.update(port.to_be_bytes());
     h.update(data);
     let digest = h.finalize();

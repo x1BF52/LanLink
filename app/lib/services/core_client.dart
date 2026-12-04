@@ -48,7 +48,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.0';
+  static const String expectedCoreVersion = '0.8.1';
 
   static String _generateSessionToken() {
     final rng = Random.secure();

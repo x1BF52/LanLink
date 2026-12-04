@@ -48,7 +48,7 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
             .name("parent-pid-watchdog".to_string())
             .spawn(move || {
                 use windows_sys::Win32::Foundation::{
-                    CloseHandle, GetLastError, ERROR_ACCESS_DENIED,
+                    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER,
                 };
                 use windows_sys::Win32::System::Threading::{
                     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
@@ -57,11 +57,11 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
                     let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
                     if handle.is_null() {
                         let err = GetLastError();
-                        if err == ERROR_ACCESS_DENIED {
-                            // Rare cross-privilege restriction: fall back to ToolHelp PID polling
-                            // instead of prematurely terminating while GUI is still alive.
+                        if err != ERROR_INVALID_PARAMETER {
+                            // Cross-privilege or transient OpenProcess error: fall back to ToolHelp PID
+                            // polling instead of prematurely terminating while GUI is still alive.
                             tracing::warn!(
-                                "OpenProcess(PROCESS_SYNCHRONIZE, pid={parent_pid}) denied; falling back to PID polling"
+                                "OpenProcess(PROCESS_SYNCHRONIZE, pid={parent_pid}) failed (err={err}); falling back to PID polling"
                             );
                             while is_windows_pid_alive(parent_pid).unwrap_or(true) {
                                 std::thread::sleep(std::time::Duration::from_secs(1));

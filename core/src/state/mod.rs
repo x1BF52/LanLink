@@ -3,7 +3,7 @@ mod relays;
 mod rooms;
 mod session;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -33,6 +33,52 @@ use crate::updater::{check_for_update, download_and_apply_update, ApplyUpdateRes
 const MAX_RECENT_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
 
+/// Monotonic per-session traffic accumulator: keeps session totals monotonically increasing
+/// even when transient route changes (e.g. toggling FlClash/VPN) cause EasyTier to reconnect
+/// a tunnel and reset per-peer counters back to 0.
+#[derive(Default)]
+pub(crate) struct SessionTrafficTracker {
+    peer_last: HashMap<String, (u64, u64)>,
+    accum_rx: u64,
+    accum_tx: u64,
+}
+
+impl SessionTrafficTracker {
+    pub fn reset(&mut self) {
+        self.peer_last.clear();
+        self.accum_rx = 0;
+        self.accum_tx = 0;
+    }
+
+    pub fn update(&mut self, peers: &[PeerInfo]) -> (u64, u64) {
+        for p in peers.iter().filter(|p| !p.is_self) {
+            let key = if !p.id.is_empty() {
+                p.id.clone()
+            } else {
+                format!("{}@{}", p.hostname, p.virtual_ip)
+            };
+            let (prev_rx, prev_tx) = self.peer_last.get(&key).copied().unwrap_or((0, 0));
+            let delta_rx = if p.rx_bytes >= prev_rx {
+                p.rx_bytes - prev_rx
+            } else {
+                // Underlying EasyTier tunnel reconnected and reset from 0
+                p.rx_bytes
+            };
+            let delta_tx = if p.tx_bytes >= prev_tx {
+                p.tx_bytes - prev_tx
+            } else {
+                p.tx_bytes
+            };
+            self.accum_rx = self.accum_rx.saturating_add(delta_rx);
+            self.accum_tx = self.accum_tx.saturating_add(delta_tx);
+            if self.peer_last.len() < 512 || self.peer_last.contains_key(&key) {
+                self.peer_last.insert(key, (p.rx_bytes, p.tx_bytes));
+            }
+        }
+        (self.accum_rx, self.accum_tx)
+    }
+}
+
 pub struct AppState {
     pub store: Arc<ConfigStore>,
     pub easytier_dir: Option<PathBuf>,
@@ -46,6 +92,8 @@ pub struct AppState {
     save_mutex: Mutex<()>,
     pub(crate) session_op_lock: Mutex<()>,
     pub(crate) session_gen: AtomicU64,
+    pub(crate) session_is_ephemeral: AtomicBool,
+    pub(crate) traffic_tracker: RwLock<SessionTrafficTracker>,
     pub session: RwLock<ActiveSessionInfo>,
     pub active_room_secret: RwLock<Option<String>>,
     pub last_session_req: RwLock<Option<StartSessionRequest>>,
@@ -55,7 +103,6 @@ pub struct AppState {
     pub runner: Mutex<Option<EasyTierRunner>>,
     pub poller_task: Mutex<Option<JoinHandle<()>>>,
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
-    pub(crate) broadcast_auto_disabled: AtomicBool,
     pub civ6: Mutex<Civ6AddonManager>,
     pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
     pub update_info: RwLock<Option<UpdateInfo>>,
@@ -166,6 +213,8 @@ impl AppState {
             save_mutex: Mutex::new(()),
             session_op_lock: Mutex::new(()),
             session_gen: AtomicU64::new(0),
+            session_is_ephemeral: AtomicBool::new(false),
+            traffic_tracker: RwLock::new(SessionTrafficTracker::default()),
             session: RwLock::new(ActiveSessionInfo::default()),
             active_room_secret: RwLock::new(None),
             last_session_req: RwLock::new(None),
@@ -175,7 +224,6 @@ impl AppState {
             runner: Mutex::new(None),
             poller_task: Mutex::new(None),
             broadcast_relay: Mutex::new(None),
-            broadcast_auto_disabled: AtomicBool::new(false),
             civ6: Mutex::new(Civ6AddonManager::default()),
             civ6_notun_tunnel_port: RwLock::new(None),
             update_info: RwLock::new(None),
@@ -425,6 +473,7 @@ impl AppState {
             info,
             None,
             self.launcher_exe.clone(),
+            self.parent_pid,
         )
         .await?;
         self.append_log("ok", "update", &res.message).await;
@@ -434,5 +483,45 @@ impl AppState {
 
     pub fn request_shutdown(&self) {
         self.shutdown_notify.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_peer(id: &str, rx: u64, tx: u64, is_self: bool) -> PeerInfo {
+        PeerInfo {
+            id: id.to_string(),
+            hostname: id.to_string(),
+            virtual_ip: "10.144.144.2".to_string(),
+            route_type: if is_self { "local" } else { "p2p" }.to_string(),
+            tunnel_proto: "udp".to_string(),
+            latency_ms: Some(12.0),
+            loss_rate: Some(0.0),
+            rx_bytes: rx,
+            tx_bytes: tx,
+            nat_type: "FullCone".to_string(),
+            is_self,
+            is_public_server: false,
+        }
+    }
+
+    #[test]
+    fn test_session_traffic_tracker_monotonic_across_reconnect_resets() {
+        let mut t = SessionTrafficTracker::default();
+        assert_eq!(
+            t.update(&[mk_peer("self", 999, 999, true), mk_peer("p1", 1000, 500, false)]),
+            (1000, 500)
+        );
+        // Normal increment
+        assert_eq!(t.update(&[mk_peer("p1", 1400, 800, false)]), (1400, 800));
+        // EasyTier tunnel resets counter back to 0 (e.g. FlClash toggle) -> must NOT drop!
+        assert_eq!(t.update(&[mk_peer("p1", 200, 100, false)]), (1600, 900));
+        // New peer reconnects with a brand new peer ID
+        assert_eq!(t.update(&[mk_peer("p1_new", 300, 150, false)]), (1900, 1050));
+        // Reset on session stop
+        t.reset();
+        assert_eq!(t.update(&[mk_peer("p1_new", 50, 25, false)]), (50, 25));
     }
 }

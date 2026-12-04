@@ -10,15 +10,23 @@ import '../services/core_client.dart';
 
 /// Central reactive state controller syncing with `lanlink-core` over WebSocket.
 class AppController extends ChangeNotifier {
-  AppController({CoreClient? client}) : _client = client ?? CoreClient();
+  AppController({
+    CoreClient? client,
+    AppSnapshot? initialSnapshot,
+    List<GamePreset>? initialPresets,
+    bool initialCoreConnected = false,
+  })  : _client = client ?? CoreClient(),
+        _snapshot = initialSnapshot ?? const AppSnapshot(),
+        _presets = initialPresets ?? const [],
+        _coreConnected = initialCoreConnected;
 
   final CoreClient _client;
 
-  AppSnapshot _snapshot = const AppSnapshot();
-  List<GamePreset> _presets = const [];
+  AppSnapshot _snapshot;
+  List<GamePreset> _presets;
   List<LogEntry> _logs = const [];
 
-  bool _coreConnected = false;
+  bool _coreConnected;
   bool _busy = false;
   bool _checkingUpdate = false;
   bool _applyingUpdate = false;
@@ -28,9 +36,21 @@ class AppController extends ChangeNotifier {
   int _wsGeneration = 0;
   bool _disposed = false;
 
-  /// Tracks the most recent invite link generated/copied by THIS user so the
-  /// auto-clipboard detector never prompts about your own copied link.
+  /// Tracks invite links copied by THIS user so the auto-clipboard detector
+  /// never prompts about your own copied links.
+  final Set<String> _selfCopiedInvites = <String>{};
   String? lastSelfGeneratedInvite;
+
+  void markInviteCopied(String code) {
+    lastSelfGeneratedInvite = code;
+    _selfCopiedInvites.add(code);
+    if (_selfCopiedInvites.length > 32) {
+      _selfCopiedInvites.remove(_selfCopiedInvites.first);
+    }
+  }
+
+  bool isSelfCopiedInvite(String code) =>
+      code == lastSelfGeneratedInvite || _selfCopiedInvites.contains(code);
 
   /// Optional UI hook fired when a remote teammate joins or leaves an active room.
   void Function(String message, {required bool isJoin})? onPeerNotification;
@@ -487,22 +507,45 @@ class AppController extends ChangeNotifier {
     required bool includeRelays,
     String? roomId,
   }) async {
-    final code = await _client.generateInvite(
+    return _client.generateInvite(
       includeSecret: includeSecret,
       includeRelays: includeRelays,
       roomId: roomId,
     );
-    lastSelfGeneratedInvite = code;
-    return code;
   }
 
   Future<InvitePayload> parseInvite(String code) => _client.parseInvite(code);
 
+  /// Syncs bundled game presets, broadcast relay, and Civ6 add-on from an invite payload.
+  Future<void> syncInviteAddons(InvitePayload payload) async {
+    for (final presetId in payload.gamePresets) {
+      try {
+        await _client.toggleGamePreset(presetId: presetId, enable: true);
+      } catch (_) {}
+    }
+
+    if (payload.broadcastRelay && !_snapshot.broadcastRelay.enabled) {
+      try {
+        await _client.toggleBroadcastRelay(enable: true);
+      } catch (_) {}
+    }
+
+    if (payload.civ6AddonSuggested && !_snapshot.civ6.enabled) {
+      try {
+        await _client.toggleCiv6Addon(
+          enable: true,
+          targetHostIp: payload.hostVirtualIp,
+        );
+      } catch (_) {}
+    }
+  }
+
   /// Imports a rich invite link: deduplicates by `roomName` (updating existing client room
-  /// instead of piling up duplicates) and syncs bundled game presets, broadcast relay, and host IP.
+  /// instead of piling up duplicates) and optionally syncs bundled add-ons.
   Future<RoomProfile> importInviteAsRoom(
     InvitePayload payload, {
     required String secretOverride,
+    bool syncAddons = true,
   }) async {
     final secret = (payload.roomSecret?.isNotEmpty ?? false)
         ? payload.roomSecret!
@@ -547,19 +590,33 @@ class AppController extends ChangeNotifier {
       );
     }
 
-    for (final presetId in payload.gamePresets) {
-      try {
-        await _client.toggleGamePreset(presetId: presetId, enable: true);
-      } catch (_) {}
-    }
-
-    if (payload.broadcastRelay && !_snapshot.broadcastRelay.enabled) {
-      try {
-        await _client.toggleBroadcastRelay(enable: true);
-      } catch (_) {}
+    if (syncAddons) {
+      await syncInviteAddons(payload);
     }
 
     return room;
+  }
+
+  /// Restarts an ephemeral (temporary) session directly — used to preserve temporary rooms
+  /// seamlessly across in-place Windows UAC elevation when switching No-TUN -> TUN mid-session.
+  Future<void> startTemporarySession({
+    required String role,
+    required String roomName,
+    required String roomSecret,
+    required String mode,
+    List<String> peerUris = const [],
+    String? hostVirtualIp,
+  }) async {
+    await _client.startSession(
+      role: role,
+      nickname: settings.nickname,
+      roomName: roomName,
+      roomSecret: roomSecret,
+      mode: mode,
+      peerUris: peerUris,
+      enableKcp: settings.enableKcp,
+      hostVirtualIpOverride: hostVirtualIp,
+    );
   }
 
   /// Joins an invite link directly as a temporary (ephemeral) session WITHOUT cluttering Saved Rooms.
@@ -573,36 +630,15 @@ class AppController extends ChangeNotifier {
         : secretOverride;
     final effectiveMode = modeOverride ?? payload.recommendedMode;
 
-    for (final presetId in payload.gamePresets) {
-      try {
-        await _client.toggleGamePreset(presetId: presetId, enable: true);
-      } catch (_) {}
-    }
+    await syncInviteAddons(payload);
 
-    if (payload.broadcastRelay && !_snapshot.broadcastRelay.enabled) {
-      try {
-        await _client.toggleBroadcastRelay(enable: true);
-      } catch (_) {}
-    }
-
-    if (payload.civ6AddonSuggested && !_snapshot.civ6.enabled) {
-      try {
-        await _client.toggleCiv6Addon(
-          enable: true,
-          targetHostIp: payload.hostVirtualIp,
-        );
-      } catch (_) {}
-    }
-
-    await _client.startSession(
+    await startTemporarySession(
       role: 'client',
-      nickname: settings.nickname,
       roomName: payload.roomName,
       roomSecret: secret,
       mode: effectiveMode,
       peerUris: payload.peerUris,
-      enableKcp: settings.enableKcp,
-      hostVirtualIpOverride: payload.hostVirtualIp,
+      hostVirtualIp: payload.hostVirtualIp,
     );
   }
 

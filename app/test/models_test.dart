@@ -149,6 +149,12 @@ void main() {
     expect(ActiveSessionInfo.fromJson(const {}).mode, 'tun');
     expect(RoomProfile.fromJson(const {}).mode, 'tun');
     expect(UserSettings.fromJson(const {}).preferredMode, 'tun');
+    expect(UserSettings.fromJson(const {}).broadcastRelayEnabled, isTrue);
+    expect(
+      UserSettings.fromJson(const {'broadcast_relay_enabled': false})
+          .broadcastRelayEnabled,
+      isFalse,
+    );
     expect(const InvitePayload(roomName: 'r').recommendedMode, 'tun');
     expect(InvitePayload.fromJson(const {'room_name': 'r'}).recommendedMode, 'tun');
 

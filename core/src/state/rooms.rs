@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 
 use chrono::Utc;
 
@@ -246,9 +247,17 @@ impl AppState {
                 .collect::<Vec<_>>()
         };
 
+        let is_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
+        let broadcast_pref = self.persisted.read().await.settings.broadcast_relay_enabled;
+
         let use_live_session = req.room_id.is_none()
             && !session.room_name.is_empty()
-            && session.status == SessionStatus::Connected;
+            && (session.status == SessionStatus::Connected
+                || (is_ephemeral && session.status == SessionStatus::Starting));
+
+        if req.room_id.is_none() && is_ephemeral && !use_live_session {
+            return Err("当前临时房间尚未连接成功，请待连接就绪后再生成邀请链接".into());
+        }
 
         let (room_name, room_secret, mode, host_vip, peer_uris, civ6_suggested, room_presets) =
             if use_live_session {
@@ -264,17 +273,24 @@ impl AppState {
                 )
             } else {
                 let cfg = self.persisted.read().await;
-                let target_id = req
-                    .room_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(cfg.active_room_id.as_deref())
-                    .ok_or_else(|| "请先创建或选择一个房间".to_string())?;
-                let stored = cfg
-                    .rooms
-                    .iter()
-                    .find(|r| r.id == target_id)
-                    .ok_or_else(|| "未找到当前房间配置".to_string())?;
+                let explicit_id = req.room_id.as_deref().filter(|s| !s.trim().is_empty());
+                let stored = if let Some(id) = explicit_id {
+                    cfg.rooms.iter().find(|r| r.id == id)
+                } else if !session.room_name.is_empty() {
+                    cfg.rooms
+                        .iter()
+                        .find(|r| r.room_name == session.room_name)
+                        .or_else(|| {
+                            cfg.active_room_id
+                                .as_deref()
+                                .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
+                        })
+                } else {
+                    cfg.active_room_id
+                        .as_deref()
+                        .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
+                }
+                .ok_or_else(|| "未找到当前房间配置，请先创建或选择一个房间".to_string())?;
                 // Inherit the last avoided host_virtual_ip for this room (even right after disconnect)
                 let active_host_vip = if session.room_name == stored.room_name
                     && !session.host_virtual_ip.is_empty()
@@ -348,7 +364,11 @@ impl AppState {
             recommended_mode: mode,
             host_virtual_ip: host_vip,
             game_presets: room_presets,
-            broadcast_relay: broadcast_enabled,
+            broadcast_relay: if use_live_session {
+                broadcast_enabled
+            } else {
+                broadcast_pref && mode == NetworkMode::Tun
+            },
             civ6_addon_suggested: civ6_suggested,
         };
         let invite_code = encode_invite(&payload).map_err(|e| e.to_string())?;

@@ -314,29 +314,269 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             : '127.0.0.1')
         : (session.virtualIp.isNotEmpty ? session.virtualIp : '-');
 
+    final hostIpChip = InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () async {
+        await Clipboard.setData(ClipboardData(text: gameIpValue));
+        if (context.mounted) {
+          context.showToast(
+            s.t('已复制 $gameIpValue', 'Copied $gameIpValue'),
+          );
+        }
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: cs.primary.withValues(alpha: 0.45),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '$gameIpLabel ',
+              style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+            Text(
+              gameIpValue,
+              maxLines: 1,
+              softWrap: false,
+              style: tt.titleSmall?.copyWith(
+                color: cs.primary,
+                fontWeight: FontWeight.w700,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+            const SizedBox(width: 5),
+            Icon(Icons.copy_rounded, size: 14, color: cs.primary),
+          ],
+        ),
+      ),
+    );
+
+    final copyInviteBtn = FilledButton.icon(
+      style: FilledButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+      ),
+      onPressed: () => copyFriendlyInviteMessage(context, c),
+      icon: const Icon(Icons.copy_rounded, size: 16),
+      label: Text(s.t('复制邀请口令', 'Copy Invite')),
+    );
+
+    final shareOptionsBtn = IconButton(
+      tooltip: s.t('分享链接与选项', 'Share Link & Options'),
+      visualDensity: VisualDensity.compact,
+      onPressed: () => showShareInviteDialog(context, c),
+      icon: const Icon(Icons.share_rounded, size: 18),
+    );
+
+    final portTestBtn = IconButton.filledTonal(
+      tooltip: (!tunOn && isClient)
+          ? s.t('测试本机转发端口', 'Test Local Forwarded Port')
+          : s.t('测试游戏端口', 'Test Game Port'),
+      visualDensity: VisualDensity.compact,
+      onPressed: () => showPortTestDialog(context, c, gameIpValue),
+      icon: const Icon(Icons.troubleshoot_rounded, size: 18),
+    );
+
+    final tunToggleRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          'TUN',
+          style: tt.labelLarge?.copyWith(
+            fontWeight: FontWeight.w700,
+            color: tunOn ? cs.primary : cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(width: 2),
+        SizedBox(
+          height: 26,
+          child: FittedBox(
+            fit: BoxFit.contain,
+            child: Switch(
+              value: tunOn,
+              onChanged: (!c.coreConnected || c.busy)
+                  ? null
+                  : (v) => handleTunToggle(context, c, v),
+            ),
+          ),
+        ),
+      ],
+    );
+
+    final bookmarkTempBtn = isTempRoom
+        ? IconButton(
+            tooltip: s.t('收藏到常用房间', 'Save to Saved Rooms'),
+            visualDensity: VisualDensity.compact,
+            onPressed: (!c.coreConnected || c.busy)
+                ? null
+                : () async {
+                    try {
+                      final saved = await c.saveCurrentSessionAsRoom();
+                      if (context.mounted) {
+                        context.showToast(
+                          s.t(
+                            '已收藏为常用房间「${saved.label}」',
+                            'Saved as "${saved.label}"',
+                          ),
+                        );
+                      }
+                    } catch (e) {
+                      if (context.mounted) {
+                        context.showToast(e.toString());
+                      }
+                    }
+                  },
+            icon: Icon(
+              Icons.bookmark_add_outlined,
+              size: 18,
+              color: cs.primary,
+            ),
+          )
+        : null;
+
+    final metricsStrip = SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          TonalBadge(
+            icon: Icons.tag_rounded,
+            label: session.roomName.isEmpty ? '-' : session.roomName,
+          ),
+          const SizedBox(width: 6),
+          _LiveUptimeBadge(
+            startedAtIso: session.startedAt,
+            active: session.isConnected,
+          ),
+          const SizedBox(width: 6),
+          TonalBadge(
+            icon: Icons.swap_vert_rounded,
+            label:
+                '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
+          ),
+          const SizedBox(width: 6),
+          TonalBadge(
+            icon: Icons.cloud_done_rounded,
+            backgroundColor: session.connectedRelayRttMs != null
+                ? cs.primaryContainer
+                : cs.surfaceContainerHighest,
+            foregroundColor: session.connectedRelayRttMs != null
+                ? cs.onPrimaryContainer
+                : cs.onSurfaceVariant,
+            label: session.connectedRelayRttMs != null
+                ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
+                : s.t('节点测速中', 'Node …'),
+          ),
+          if (session.subnetAvoidedConflict) ...[
+            const SizedBox(width: 6),
+            TonalBadge(
+              icon: Icons.auto_fix_high_rounded,
+              backgroundColor: cs.tertiaryContainer,
+              foregroundColor: cs.onTertiaryContainer,
+              label: s.t('已避让冲突网段', 'Subnet adjusted'),
+            ),
+          ],
+        ],
+      ),
+    );
+
     return CommonCard(
       selected: true,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Row 1: Room title + Primary actions (never squeezes the metrics strip below)
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final isWideBar = box.maxWidth >= 580;
+
+          if (isWideBar) {
+            // Symmetric 2-row desktop header: zero 2-row <-> 3-row bounce, balanced left & right!
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Row 1: Room identity (left) + Host IP & Invite actions (right)
+                Row(
+                  children: [
+                    Md3PulseDot(
+                      active: session.isConnected || session.isStarting,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              roomTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: tt.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          TonalBadge(
+                            backgroundColor: cs.secondaryContainer,
+                            foregroundColor: cs.onSecondaryContainer,
+                            label: isClient
+                                ? s.t('加入者', 'Client')
+                                : s.t('房主', 'Host'),
+                          ),
+                          if (bookmarkTempBtn != null) ...[
+                            const SizedBox(width: 2),
+                            bookmarkTempBtn,
+                          ],
+                          if (session.isStarting || c.busy) ...[
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: cs.primary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    hostIpChip,
+                    const SizedBox(width: 8),
+                    copyInviteBtn,
+                    shareOptionsBtn,
+                  ],
+                ),
+                const SizedBox(height: 8),
+                // Row 2: Live metrics (left) + Port Test & TUN toggle (right)
+                Row(
+                  children: [
+                    Expanded(child: metricsStrip),
+                    const SizedBox(width: 10),
+                    portTestBtn,
+                    const SizedBox(width: 6),
+                    tunToggleRow,
+                  ],
+                ),
+              ],
+            );
+          }
+
+          // Narrow / vertical companion strip layout (< 580px): gracefully stacked, zero overflow!
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
-                mainAxisSize: MainAxisSize.min,
                 children: [
                   Md3PulseDot(
                     active: session.isConnected || session.isStarting,
                     color: cs.primary,
                   ),
                   const SizedBox(width: 8),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 220),
+                  Expanded(
                     child: Text(
                       roomTitle,
                       maxLines: 1,
@@ -346,7 +586,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   TonalBadge(
                     backgroundColor: cs.secondaryContainer,
                     foregroundColor: cs.onSecondaryContainer,
@@ -354,194 +594,35 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                         ? s.t('加入者', 'Client')
                         : s.t('房主', 'Host'),
                   ),
-                  if (session.isStarting || c.busy) ...[
-                    const SizedBox(width: 8),
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: cs.primary,
-                      ),
-                    ),
-                  ],
+                  if (bookmarkTempBtn != null) bookmarkTempBtn,
                 ],
               ),
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.spaceBetween,
                 children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () async {
-                      await Clipboard.setData(ClipboardData(text: gameIpValue));
-                      if (context.mounted) {
-                        context.showToast(
-                          s.t('已复制 $gameIpValue', 'Copied $gameIpValue'),
-                        );
-                      }
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: cs.surfaceContainerLowest,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: cs.primary.withValues(alpha: 0.45),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '$gameIpLabel ',
-                            style: tt.labelSmall?.copyWith(
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                          Text(
-                            gameIpValue,
-                            style: tt.titleSmall?.copyWith(
-                              color: cs.primary,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: kTabularFigures,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Icon(Icons.copy_rounded, size: 15, color: cs.primary),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
+                  hostIpChip,
+                  Wrap(
+                    spacing: 4,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Text(
-                        'TUN',
-                        style: tt.labelLarge?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: tunOn ? cs.primary : cs.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      SizedBox(
-                        height: 28,
-                        child: FittedBox(
-                          fit: BoxFit.contain,
-                          child: Switch(
-                            value: tunOn,
-                            onChanged: (!c.coreConnected || c.busy)
-                                ? null
-                                : (v) => handleTunToggle(context, c, v),
-                          ),
-                        ),
-                      ),
+                      copyInviteBtn,
+                      shareOptionsBtn,
+                      portTestBtn,
+                      tunToggleRow,
                     ],
-                  ),
-                  if (isTempRoom)
-                    IconButton.filledTonal(
-                      tooltip: s.t('收藏到常用房间', 'Save to Saved Rooms'),
-                      visualDensity: VisualDensity.compact,
-                      onPressed: (!c.coreConnected || c.busy)
-                          ? null
-                          : () async {
-                              try {
-                                final saved =
-                                    await c.saveCurrentSessionAsRoom();
-                                if (context.mounted) {
-                                  context.showToast(
-                                    s.t(
-                                      '已收藏为常用房间「${saved.label}」',
-                                      'Saved as "${saved.label}"',
-                                    ),
-                                  );
-                                }
-                              } catch (e) {
-                                if (context.mounted) {
-                                  context.showToast(e.toString());
-                                }
-                              }
-                            },
-                      icon: const Icon(Icons.bookmark_add_outlined, size: 18),
-                    ),
-                  IconButton.filledTonal(
-                    tooltip: (!tunOn && isClient)
-                        ? s.t('测试本机转发端口', 'Test Local Forwarded Port')
-                        : s.t('测试游戏端口', 'Test Game Port'),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () =>
-                        showPortTestDialog(context, c, gameIpValue),
-                    icon: const Icon(Icons.troubleshoot_rounded, size: 18),
-                  ),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: () => copyFriendlyInviteMessage(context, c),
-                    icon: const Icon(Icons.copy_rounded, size: 16),
-                    label: Text(s.t('复制邀请口令', 'Copy Invite')),
-                  ),
-                  IconButton(
-                    tooltip: s.t('分享选项', 'Share Options'),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => showShareInviteDialog(context, c),
-                    icon: const Icon(Icons.tune_rounded, size: 18),
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              metricsStrip,
             ],
-          ),
-          const SizedBox(height: 8),
-          // Row 2: Fixed single-row scrollable metrics strip (zero 1-row <-> 2-row bounce!)
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                TonalBadge(
-                  icon: Icons.tag_rounded,
-                  label: session.roomName.isEmpty ? '-' : session.roomName,
-                ),
-                const SizedBox(width: 6),
-                _LiveUptimeBadge(
-                  startedAtIso: session.startedAt,
-                  active: session.isConnected,
-                ),
-                const SizedBox(width: 6),
-                TonalBadge(
-                  icon: Icons.swap_vert_rounded,
-                  label:
-                      '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
-                ),
-                const SizedBox(width: 6),
-                TonalBadge(
-                  icon: Icons.cloud_done_rounded,
-                  backgroundColor: session.connectedRelayRttMs != null
-                      ? cs.primaryContainer
-                      : cs.surfaceContainerHighest,
-                  foregroundColor: session.connectedRelayRttMs != null
-                      ? cs.onPrimaryContainer
-                      : cs.onSurfaceVariant,
-                  label: session.connectedRelayRttMs != null
-                      ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
-                      : s.t('节点测速中', 'Node …'),
-                ),
-                if (session.subnetAvoidedConflict) ...[
-                  const SizedBox(width: 6),
-                  TonalBadge(
-                    icon: Icons.auto_fix_high_rounded,
-                    backgroundColor: cs.tertiaryContainer,
-                    foregroundColor: cs.onTertiaryContainer,
-                    label: s.t('已避让冲突网段', 'Subnet adjusted'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -610,27 +691,37 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   children: [
                     Icon(Icons.campaign_outlined, size: 17, color: cs.primary),
                     const SizedBox(width: 6),
-                    Text(
-                      relay.lastActivity,
-                      style: tt.bodySmall?.copyWith(
-                        color: cs.onSurface,
-                        fontFeatures: kTabularFigures,
+                    Flexible(
+                      child: Text(
+                        relay.lastActivity,
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurface,
+                          fontFeatures: kTabularFigures,
+                        ),
                       ),
                     ),
                   ],
                 ),
               for (final adapter in activeAdapters)
-                Row(
-                  mainAxisSize: MainAxisSize.min,
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Icon(Icons.extension_outlined, size: 17, color: cs.primary),
-                    const SizedBox(width: 6),
-                    Text(
-                      s.isZh ? adapter.nameZh : adapter.nameEn,
-                      style: tt.bodySmall?.copyWith(color: cs.primary),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.extension_outlined, size: 17, color: cs.primary),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            s.isZh ? adapter.nameZh : adapter.nameEn,
+                            style: tt.bodySmall?.copyWith(color: cs.primary),
+                          ),
+                        ),
+                      ],
                     ),
-                    for (final act in adapter.actions) ...[
-                      const SizedBox(width: 8),
+                    for (final act in adapter.actions)
                       Builder(
                         builder: (_) {
                           final actionKey = '${adapter.id}:${act.id}';
@@ -675,7 +766,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                           );
                         },
                       ),
-                    ],
                   ],
                 ),
             ],
@@ -707,30 +797,40 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       color: cs.primary.withValues(alpha: 0.35),
                     ),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Icon(
-                        Icons.sports_esports_rounded,
-                        size: 15,
-                        color: cs.primary,
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.sports_esports_rounded,
+                            size: 15,
+                            color: cs.primary,
+                          ),
+                          const SizedBox(width: 6),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 200),
+                            child: Text(
+                              '${g.motd} (:${g.remotePort})',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: tt.labelMedium?.copyWith(
+                                color: cs.onSurface,
+                                fontWeight: FontWeight.w700,
+                                fontFeatures: kTabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${g.motd} (:${g.remotePort})',
-                        style: tt.labelMedium?.copyWith(
-                          color: cs.onSurface,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
                       TonalBadge(
                         backgroundColor: cs.primaryContainer,
                         foregroundColor: cs.onPrimaryContainer,
                         label: statusHint,
                       ),
-                      const SizedBox(width: 6),
                       InkWell(
                         borderRadius: BorderRadius.circular(6),
                         onTap: () async {
@@ -811,33 +911,37 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             crossAxisAlignment: WrapCrossAlignment.center,
             alignment: WrapAlignment.spaceBetween,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Icon(Icons.groups_rounded, size: 20, color: cs.primary),
-                  const SizedBox(width: 8),
-                  Text(
-                    s.t(
-                      '房间成员 (${allPlayers.length})',
-                      'Room Members (${allPlayers.length})',
-                    ),
-                    style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.groups_rounded, size: 20, color: cs.primary),
+                      const SizedBox(width: 8),
+                      Text(
+                        s.t(
+                          '房间成员 (${allPlayers.length})',
+                          'Room Members (${allPlayers.length})',
+                        ),
+                        style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
                   if (p2pCount > 0)
                     TonalBadge(
                       backgroundColor: cs.primaryContainer,
                       foregroundColor: cs.onPrimaryContainer,
                       label: s.t('直连 $p2pCount', 'P2P $p2pCount'),
                     ),
-                  if (relayCount > 0) ...[
-                    const SizedBox(width: 6),
+                  if (relayCount > 0)
                     TonalBadge(
                       backgroundColor: cs.tertiaryContainer,
                       foregroundColor: cs.onTertiaryContainer,
                       label: s.t('中继 $relayCount', 'Relay $relayCount'),
                     ),
-                  ],
                 ],
               ),
               if (showSearchTools)
@@ -916,8 +1020,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            SizedBox(
-                              height: 74,
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 74),
                               child: _buildMemberTile(
                                 context,
                                 visiblePlayers.first,
@@ -936,6 +1040,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     : LayoutBuilder(
                         builder: (ctx, box) {
                           final cols = box.maxWidth >= 660 ? 2 : 1;
+                          final tileWidth =
+                              (box.maxWidth - (cols - 1) * 10) / cols;
+                          // Narrow cards wrap badges onto a second line and need ~96px height.
+                          final tileExtent = tileWidth < 380 ? 98.0 : 74.0;
                           return GridView.builder(
                             padding: const EdgeInsets.only(bottom: 72),
                             gridDelegate:
@@ -943,7 +1051,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                               crossAxisCount: cols,
                               crossAxisSpacing: 10,
                               mainAxisSpacing: 10,
-                              mainAxisExtent: 74,
+                              mainAxisExtent: tileExtent,
                             ),
                             itemCount: visiblePlayers.length,
                             itemBuilder: (ctx, i) {
@@ -1202,57 +1310,81 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+            child: LayoutBuilder(
+              builder: (ctx, box) {
+                final narrowTile = box.maxWidth < 210;
+                return Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: Center(child: _buildSignalIndicator(context, p)),
-                    ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        p.hostname,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: tt.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: Center(child: _buildSignalIndicator(context, p)),
                         ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            p.hostname,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (!narrowTile) ...[
+                          const SizedBox(width: 6),
+                          TonalBadge(
+                            label: routeLabel,
+                            backgroundColor: badgeBg,
+                            foregroundColor: badgeFg,
+                          ),
+                          if (isHostIp) ...[
+                            const SizedBox(width: 4),
+                            TonalBadge(label: s.t('房主', 'Host')),
+                          ],
+                        ],
+                      ],
+                    ),
+                    if (narrowTile) ...[
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 4,
+                        runSpacing: 4,
+                        children: [
+                          TonalBadge(
+                            label: routeLabel,
+                            backgroundColor: badgeBg,
+                            foregroundColor: badgeFg,
+                          ),
+                          if (isHostIp) TonalBadge(label: s.t('房主', 'Host')),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitleText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.bodySmall?.copyWith(
+                        color: isPoor ? cs.error : cs.onSurfaceVariant,
+                        fontFeatures: kTabularFigures,
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    TonalBadge(
-                      label: routeLabel,
-                      backgroundColor: badgeBg,
-                      foregroundColor: badgeFg,
-                    ),
-                    if (isHostIp) ...[
-                      const SizedBox(width: 4),
-                      TonalBadge(label: s.t('房主', 'Host')),
-                    ],
                   ],
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  subtitleText,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.bodySmall?.copyWith(
-                    color: isPoor ? cs.error : cs.onSurfaceVariant,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ],
+                );
+              },
             ),
           ),
           if (lat != null) ...[
             const SizedBox(width: 6),
             Text(
               '${lat.toStringAsFixed(0)} ms',
+              maxLines: 1,
+              softWrap: false,
               style: tt.titleSmall?.copyWith(
                 color: isPoor
                     ? cs.error

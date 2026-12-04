@@ -293,8 +293,10 @@ class _GamesPageState extends State<GamesPage> {
           CardHeader(
             icon: Icons.sports_esports_outlined,
             title: s.t('常用局域网游戏联动开关', 'LAN Game Presets'),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
+            trailing: Wrap(
+              spacing: 4,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 TextButton.icon(
                   onPressed: c.coreConnected
@@ -329,7 +331,6 @@ class _GamesPageState extends State<GamesPage> {
                       : null,
                   icon: const Icon(Icons.refresh_rounded, size: 18),
                 ),
-                const SizedBox(width: 4),
                 TonalBadge(
                   label: s.t(
                     '已开 ${presets.where(c.isPresetEnabled).length}/${presets.length}',
@@ -520,10 +521,13 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final isSessionActive = c.snapshot.session.isActive;
+    final effectiveEnabled =
+        isSessionActive ? relay.enabled : c.settings.broadcastRelayEnabled;
     final displayPorts = relay.ports.isEmpty ? const [4445] : relay.ports;
 
     return CommonCard(
-      selected: relay.enabled,
+      selected: effectiveEnabled,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -531,10 +535,10 @@ class _GamesPageState extends State<GamesPage> {
             children: [
               CircleAvatar(
                 radius: 20,
-                backgroundColor: relay.enabled
+                backgroundColor: effectiveEnabled
                     ? cs.primaryContainer
                     : cs.surfaceContainerHighest,
-                foregroundColor: relay.enabled
+                foregroundColor: effectiveEnabled
                     ? cs.onPrimaryContainer
                     : cs.onSurfaceVariant,
                 child: const Icon(Icons.campaign_outlined, size: 20),
@@ -550,21 +554,36 @@ class _GamesPageState extends State<GamesPage> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      c.isTunEnabled
+                      !c.isTunEnabled
                           ? s.t(
-                              '默认仅监听 4445（MC）防端口冲突，开预设或自定义可追加端口。',
-                              'Defaults to 4445 (MC) to avoid conflicts; add more via presets or custom port.',
-                            )
-                          : s.t(
-                              '需 TUN 模式启用。',
+                              '仅 TUN 模式生效（免权限模式不建虚拟网卡）。',
                               'Requires TUN mode.',
-                            ),
+                            )
+                          : isSessionActive
+                              ? (effectiveEnabled
+                                  ? s.t(
+                                      '运行中 · 默认仅监听 4445（MC 自动刷房），不冲突其他端口。',
+                                      'Active · listens on 4445 (MC auto-discovery) by default.',
+                                    )
+                                  : s.t(
+                                      '已关闭 · 已记住设置，下次开房不会自动开启。',
+                                      'Disabled · preference saved for future rooms.',
+                                    ))
+                              : (effectiveEnabled
+                                  ? s.t(
+                                      '已开启 · TUN 联机后自动运行（默认仅监听 4445 供 MC 刷房）。',
+                                      'Enabled · auto-starts with TUN (4445 for MC discovery).',
+                                    )
+                                  : s.t(
+                                      '已关闭 · 联机时不会自动开启（可随时重新打开）。',
+                                      'Disabled · will stay off when connecting.',
+                                    )),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                   ],
                 ),
               ),
-              if (c.isTunEnabled) ...[
+              if (c.isTunEnabled && isSessionActive) ...[
                 const SizedBox(width: 8),
                 IconButton.filledTonal(
                   tooltip: s.t('添加自定义广播端口', 'Add Broadcast Port'),
@@ -577,8 +596,8 @@ class _GamesPageState extends State<GamesPage> {
               ],
               const SizedBox(width: 8),
               Switch(
-                value: relay.enabled,
-                onChanged: (c.coreConnected && (c.isTunEnabled || relay.enabled))
+                value: effectiveEnabled,
+                onChanged: (c.coreConnected && (c.isTunEnabled || effectiveEnabled))
                     ? (v) async {
                         try {
                           await c.toggleBroadcastRelay(v);
@@ -598,20 +617,24 @@ class _GamesPageState extends State<GamesPage> {
             children: [
               for (final p in displayPorts)
                 TonalBadge(
-                  backgroundColor: relay.enabled
+                  backgroundColor: effectiveEnabled
                       ? cs.primaryContainer
                       : cs.surfaceContainerHighest,
-                  foregroundColor: relay.enabled
+                  foregroundColor: effectiveEnabled
                       ? cs.onPrimaryContainer
                       : cs.onSurfaceVariant,
                   label: p == 4445 ? 'UDP 4445 (MC)' : 'UDP $p',
                 ),
-              if (relay.enabled && relay.forwardedPackets > 0)
+              if (isSessionActive && relay.enabled && relay.forwardedPackets > 0)
                 TonalBadge(
                   label: s.t(
                     '已转发 ${relay.forwardedPackets} 包',
                     '${relay.forwardedPackets} pkts',
                   ),
+                ),
+              if (!isSessionActive && effectiveEnabled && c.isTunEnabled)
+                TonalBadge(
+                  label: s.t('待联机启动', 'Starts on connect'),
                 ),
             ],
           ),
@@ -728,20 +751,21 @@ class _GamesPageState extends State<GamesPage> {
             Icons.extension_outlined,
             color: anyEnabled ? cs.primary : cs.onSurfaceVariant,
           ),
-          title: Row(
+          title: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
                 s.t('特殊游戏协议插件（可选）', 'Special Game Plugins (Optional)'),
                 style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
               ),
-              if (activeCount > 0) ...[
-                const SizedBox(width: 8),
+              if (activeCount > 0)
                 TonalBadge(
                   backgroundColor: cs.primaryContainer,
                   foregroundColor: cs.onPrimaryContainer,
                   label: s.t('已启用 $activeCount 项', '$activeCount Active'),
                 ),
-              ],
             ],
           ),
           subtitle: Text(

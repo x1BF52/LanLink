@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lanlink_app/main.dart';
+import 'package:lanlink_app/models/app_models.dart';
+import 'package:lanlink_app/pages/games_page.dart';
 import 'package:lanlink_app/pages/live_room_page.dart';
+import 'package:lanlink_app/pages/settings_page.dart';
 import 'package:lanlink_app/state/app_controller.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 import 'package:lanlink_app/widgets/room_dialogs.dart';
@@ -19,6 +22,28 @@ void main() {
       'lanlink://v1/eyJyb29tX25hbWUiOiJ0ZXN0In0',
     );
     expect(extractInviteCode('https://example.com'), isNull);
+  });
+
+  test('nextDefaultRoomLabel auto-numbers duplicate default names', () {
+    expect(nextDefaultRoomLabel(const [], isZh: true), '新的开黑房间');
+    const r1 = RoomProfile(
+      id: '1',
+      label: '新的开黑房间',
+      role: 'host',
+      mode: 'tun',
+      roomName: 'lan-1',
+      roomSecret: 's',
+    );
+    const r2 = RoomProfile(
+      id: '2',
+      label: '新的开黑房间 2',
+      role: 'host',
+      mode: 'tun',
+      roomName: 'lan-2',
+      roomSecret: 's',
+    );
+    expect(nextDefaultRoomLabel(const [r1], isZh: true), '新的开黑房间 2');
+    expect(nextDefaultRoomLabel(const [r1, r2], isZh: true), '新的开黑房间 3');
   });
 
   testWidgets(
@@ -79,9 +104,9 @@ void main() {
     expect(find.text('复制邀请口令'), findsOneWidget);
   });
 
-  testWidgets('LanLinkShell shrinks to 520x380 without RenderFlex overflow',
+  testWidgets('LanLinkShell shrinks to 400x480 without RenderFlex overflow',
       (WidgetTester tester) async {
-    tester.view.physicalSize = const Size(520, 380);
+    tester.view.physicalSize = const Size(400, 480);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -102,5 +127,198 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.text('启动联机'), findsOneWidget);
+  });
+
+  testWidgets('LiveRoomPage renders cleanly at narrow 400x520 without overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(400, 520);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = AppController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLanLinkTheme(
+          seedColor: kSeedColorPresets.first.color,
+          brightness: Brightness.dark,
+        ),
+        home: Scaffold(body: LiveRoomPage(controller: controller)),
+      ),
+    );
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('复制邀请口令'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Connected LiveRoomPage, SettingsPage, GamesPage & RoomEditorDialog render cleanly at 320x400 (400x500 @ 125% scale)',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(320, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const richSnapshot = AppSnapshot(
+      coreVersion: '0.8.1',
+      session: ActiveSessionInfo(
+        status: 'connected',
+        role: 'host',
+        mode: 'tun',
+        nickname: '房主小明',
+        roomName: 'lan-8899aa',
+        virtualIp: '10.144.144.1',
+        hostVirtualIp: '10.144.144.1',
+        connectedRelayName: 'PublicServer_cn',
+        connectedRelayRttMs: 28,
+        totalRxBytes: 1024 * 512,
+        totalTxBytes: 1024 * 256,
+        subnetAvoidedConflict: true,
+      ),
+      peers: [
+        PeerInfo(
+          id: '1',
+          hostname: '房主小明',
+          virtualIp: '10.144.144.1',
+          routeType: 'local',
+          tunnelProto: 'local',
+          isSelf: true,
+        ),
+        PeerInfo(
+          id: '2',
+          hostname: '超长昵称队友Alpha',
+          virtualIp: '10.144.144.2',
+          routeType: 'p2p',
+          tunnelProto: 'udp',
+          latencyMs: 18,
+        ),
+        PeerInfo(
+          id: '3',
+          hostname: '中继队友Beta',
+          virtualIp: '10.144.144.3',
+          routeType: 'relay',
+          tunnelProto: 'tcp',
+          latencyMs: 65,
+        ),
+        PeerInfo(
+          id: '4',
+          hostname: '队友Gamma',
+          virtualIp: '10.144.144.4',
+          routeType: 'p2p',
+          tunnelProto: 'udp',
+          latencyMs: 24,
+        ),
+      ],
+      broadcastRelay: BroadcastRelayStatus(
+        enabled: true,
+        ports: [4445],
+        boundPorts: [4445],
+        forwardedPackets: 42,
+        lastActivity: '已发现局域网世界：周末生存服 (:51234) 已自动代理',
+        detectedGames: [
+          DetectedLanGame(
+            game: 'Minecraft Java',
+            motd: '周末生存服',
+            hostIp: '10.144.144.1',
+            remotePort: 51234,
+            localProxyPort: 54321,
+          ),
+        ],
+      ),
+      adapters: [
+        AdapterSummary(
+          id: 'civ6',
+          nameZh: '文明 6 (Civilization VI) 局域网适配',
+          nameEn: 'Civilization VI LAN Adapter',
+          descriptionZh: '托管 UDP 62900/62056 探房与桥接',
+          descriptionEn: 'Bridges UDP 62900/62056',
+          enabled: true,
+          actions: [
+            AdapterActionSpec(id: 'probe', labelZh: '探测房间', labelEn: 'Probe'),
+          ],
+        ),
+      ],
+      diagnostics: DiagnosticReport(
+        easytierFound: true,
+        proxyTunDetected: true,
+        logFilePath: 'C:/LanLink/lanlink-core.log',
+      ),
+      settings: UserSettings(uiScale: 1.25),
+    );
+
+    const samplePresets = [
+      GamePreset(
+        id: 'minecraft_java',
+        nameZh: '我的世界 Java 版',
+        nameEn: 'Minecraft Java',
+        descriptionZh: '自动嗅探随机端口',
+        descriptionEn: 'Auto-sniff random port',
+        category: 'sandbox',
+        broadcastPort: 4445,
+      ),
+    ];
+
+    final controller = AppController(
+      initialSnapshot: richSnapshot,
+      initialPresets: samplePresets,
+      initialCoreConnected: true,
+    );
+    addTearDown(controller.dispose);
+
+    final theme = buildLanLinkTheme(
+      seedColor: kSeedColorPresets.first.color,
+      brightness: Brightness.dark,
+    );
+
+    // 1. LiveRoomPage with 4 peers + MC detected game + Civ6 adapter
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(body: LiveRoomPage(controller: controller)),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    // 2. SettingsPage with proxy TUN warning + log folder + UI scale
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(body: SettingsPage(controller: controller)),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    // 3. GamesPage with preset + enabled Civ6 adapter
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(body: GamesPage(controller: controller)),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    // 4. Room Editor Dialog at 320x400
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => ElevatedButton(
+              onPressed: () => showRoomEditorDialog(ctx, controller),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 }

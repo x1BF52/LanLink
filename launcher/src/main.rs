@@ -9,18 +9,34 @@ use std::time::{Duration, SystemTime};
 const PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 const PAYLOAD_HASH: &str = env!("LANLINK_PAYLOAD_HASH");
 
+/// On Windows, check if an existing LanLink window is currently present.
+#[cfg(windows)]
+fn has_existing_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let class_name: Vec<u16> = "FLUTTER_RUNNER_WIN32_WINDOW\0".encode_utf16().collect();
+    let title: Vec<u16> = "LanLink\0".encode_utf16().collect();
+    unsafe { !FindWindowW(class_name.as_ptr(), title.as_ptr()).is_null() }
+}
+
+#[cfg(not(windows))]
+fn has_existing_window() -> bool {
+    false
+}
+
 /// On Windows, check if an existing LanLink window is already running (even if hidden in the tray).
 /// If found, show, restore & focus it instead of spawning a competing second window.
 #[cfg(windows)]
 fn focus_existing_window_if_running() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        AllowSetForegroundWindow, FindWindowW, IsIconic, SetForegroundWindow, ShowWindow,
+        ASFW_ANY, SW_RESTORE, SW_SHOW,
     };
     let class_name: Vec<u16> = "FLUTTER_RUNNER_WIN32_WINDOW\0".encode_utf16().collect();
     let title: Vec<u16> = "LanLink\0".encode_utf16().collect();
     unsafe {
         let hwnd = FindWindowW(class_name.as_ptr(), title.as_ptr());
         if !hwnd.is_null() {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -223,18 +239,38 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let after_update = raw_args.iter().any(|a| a == "--after-update");
+    let args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a| a != "--after-update")
+        .collect();
+
     #[cfg(windows)]
     let _launch_guard = NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1");
 
-    if focus_existing_window_if_running() {
-        return;
-    }
-
-    #[cfg(windows)]
-    if _launch_guard.as_ref().is_some_and(|g| g.already_existed) {
-        // Another launcher instance was already starting up; wait briefly for its window and focus it.
-        for _ in 0..10 {
+    if after_update {
+        // Wait for the previous GUI window to finish tearing down instead of focusing it & exiting!
+        for _ in 0..40 {
+            if !has_existing_window() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(150));
+        }
+    } else {
+        if focus_existing_window_if_running() {
+            return;
+        }
+
+        #[cfg(windows)]
+        if _launch_guard.as_ref().is_some_and(|g| g.already_existed) {
+            // Another launcher instance was already starting up; wait for its window and focus it.
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(150));
+                if focus_existing_window_if_running() {
+                    return;
+                }
+            }
             if focus_existing_window_if_running() {
                 return;
             }
@@ -250,7 +286,6 @@ fn main() {
         }
     };
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cmd = Command::new(&app_exe);
     if let Some(dir) = app_exe.parent() {
         cmd.current_dir(dir);

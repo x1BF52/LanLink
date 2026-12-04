@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
+import '../services/desktop_window_service.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
@@ -152,36 +153,40 @@ class _SettingsPageState extends State<SettingsPage> {
                               style: tt.labelLarge,
                             ),
                             const SizedBox(height: 8),
-                            SegmentedButton<String>(
-                              segments: [
-                                ButtonSegment(
-                                  value: 'system',
-                                  icon: const Icon(
-                                    Icons.brightness_auto_rounded,
-                                    size: 17,
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: SegmentedButton<String>(
+                                showSelectedIcon: false,
+                                segments: [
+                                  ButtonSegment(
+                                    value: 'system',
+                                    icon: const Icon(
+                                      Icons.brightness_auto_rounded,
+                                      size: 16,
+                                    ),
+                                    label: Text(s.t('自动', 'Auto')),
                                   ),
-                                  label: Text(s.t('自动', 'Auto')),
-                                ),
-                                ButtonSegment(
-                                  value: 'light',
-                                  icon: const Icon(
-                                    Icons.light_mode_outlined,
-                                    size: 17,
+                                  ButtonSegment(
+                                    value: 'light',
+                                    icon: const Icon(
+                                      Icons.light_mode_outlined,
+                                      size: 16,
+                                    ),
+                                    label: Text(s.t('浅色', 'Light')),
                                   ),
-                                  label: Text(s.t('浅色', 'Light')),
-                                ),
-                                ButtonSegment(
-                                  value: 'dark',
-                                  icon: const Icon(
-                                    Icons.dark_mode_outlined,
-                                    size: 17,
+                                  ButtonSegment(
+                                    value: 'dark',
+                                    icon: const Icon(
+                                      Icons.dark_mode_outlined,
+                                      size: 16,
+                                    ),
+                                    label: Text(s.t('深色', 'Dark')),
                                   ),
-                                  label: Text(s.t('深色', 'Dark')),
+                                ],
+                                selected: {settings.themeMode},
+                                onSelectionChanged: (v) => _applySettings(
+                                  settings.copyWith(themeMode: v.first),
                                 ),
-                              ],
-                              selected: {settings.themeMode},
-                              onSelectionChanged: (v) => _applySettings(
-                                settings.copyWith(themeMode: v.first),
                               ),
                             ),
                           ],
@@ -194,14 +199,18 @@ class _SettingsPageState extends State<SettingsPage> {
                               style: tt.labelLarge,
                             ),
                             const SizedBox(height: 8),
-                            SegmentedButton<String>(
-                              segments: const [
-                                ButtonSegment(value: 'zh', label: Text('简体中文')),
-                                ButtonSegment(value: 'en', label: Text('English')),
-                              ],
-                              selected: {settings.language},
-                              onSelectionChanged: (v) => _applySettings(
-                                settings.copyWith(language: v.first),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: SegmentedButton<String>(
+                                showSelectedIcon: false,
+                                segments: const [
+                                  ButtonSegment(value: 'zh', label: Text('简体中文')),
+                                  ButtonSegment(value: 'en', label: Text('English')),
+                                ],
+                                selected: {settings.language},
+                                onSelectionChanged: (v) => _applySettings(
+                                  settings.copyWith(language: v.first),
+                                ),
                               ),
                             ),
                           ],
@@ -214,18 +223,58 @@ class _SettingsPageState extends State<SettingsPage> {
                               style: tt.labelLarge,
                             ),
                             const SizedBox(height: 8),
-                            SegmentedButton<double>(
-                              showSelectedIcon: false,
-                              segments: const [
-                                ButtonSegment(value: 0.9, label: Text('90%')),
-                                ButtonSegment(value: 1.0, label: Text('100%')),
-                                ButtonSegment(value: 1.1, label: Text('110%')),
-                                ButtonSegment(value: 1.25, label: Text('125%')),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: SegmentedButton<double>(
+                                    showSelectedIcon: false,
+                                    segments: const [
+                                      ButtonSegment(value: 0.9, label: Text('90%')),
+                                      ButtonSegment(value: 1.0, label: Text('100%')),
+                                      ButtonSegment(value: 1.1, label: Text('110%')),
+                                      ButtonSegment(value: 1.25, label: Text('125%')),
+                                    ],
+                                    selected: {
+                                      _nearestUiScaleOption(settings.uiScale),
+                                    },
+                                    onSelectionChanged: (v) => _applySettings(
+                                      settings.copyWith(uiScale: v.first),
+                                    ),
+                                  ),
+                                ),
+                                if (Platform.isWindows)
+                                  OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () async {
+                                      final sz = await DesktopWindowService
+                                          .instance
+                                          .resetWindowSize();
+                                      if (context.mounted) {
+                                        final w = sz.width.round();
+                                        final h = sz.height.round();
+                                        context.showToast(
+                                          s.t(
+                                            '已还原默认窗口大小 ($w×$h)',
+                                            'Window size reset to $w×$h',
+                                          ),
+                                        );
+                                      }
+                                    },
+                                    icon: const Icon(
+                                      Icons.aspect_ratio_rounded,
+                                      size: 16,
+                                    ),
+                                    label: Text(
+                                      s.t('重置窗口大小', 'Reset Window'),
+                                    ),
+                                  ),
                               ],
-                              selected: {_nearestUiScaleOption(settings.uiScale)},
-                              onSelectionChanged: (v) => _applySettings(
-                                settings.copyWith(uiScale: v.first),
-                              ),
                             ),
                           ],
                         ),
@@ -432,10 +481,12 @@ class _SettingsPageState extends State<SettingsPage> {
                     CardHeader(
                       icon: Icons.health_and_safety_outlined,
                       title: s.t('网络与运行环境体检', 'Network & Environment Check'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
+                      trailing: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          if (Platform.isWindows && !diag.isElevatedAdmin) ...[
+                          if (Platform.isWindows && !diag.isElevatedAdmin)
                             OutlinedButton.icon(
                               onPressed: controller.busy
                                   ? null
@@ -444,9 +495,7 @@ class _SettingsPageState extends State<SettingsPage> {
                               icon: const Icon(Icons.shield_outlined, size: 17),
                               label: Text(s.t('授权 TUN 权限', 'Authorize TUN')),
                             ),
-                            const SizedBox(width: 8),
-                          ],
-                          if (Platform.isWindows && diag.isElevatedAdmin) ...[
+                          if (Platform.isWindows && diag.isElevatedAdmin)
                             OutlinedButton.icon(
                               onPressed: (_fixingFirewall || controller.busy)
                                   ? null
@@ -484,8 +533,6 @@ class _SettingsPageState extends State<SettingsPage> {
                                     ),
                               label: Text(s.t('一键修复防火墙', 'Fix Firewall')),
                             ),
-                            const SizedBox(width: 8),
-                          ],
                           FilledButton.tonalIcon(
                             onPressed: controller.busy
                                 ? null
@@ -583,12 +630,13 @@ class _SettingsPageState extends State<SettingsPage> {
                     CardHeader(
                       icon: Icons.receipt_long_outlined,
                       title: s.t('实时引擎日志', 'Live Core Logs'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
+                      trailing: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           TonalBadge(label: 'Core v${snap.coreVersion}'),
-                          const SizedBox(width: 8),
-                          if (diag.logFilePath != null) ...[
+                          if (diag.logFilePath != null)
                             OutlinedButton.icon(
                               onPressed: () => controller.openLogsDirectory(),
                               icon: const Icon(
@@ -597,8 +645,6 @@ class _SettingsPageState extends State<SettingsPage> {
                               ),
                               label: Text(s.t('日志目录', 'Log Folder')),
                             ),
-                            const SizedBox(width: 8),
-                          ],
                           OutlinedButton.icon(
                             onPressed: () async {
                               final report =
@@ -884,40 +930,80 @@ class _SettingsPageState extends State<SettingsPage> {
     Widget? trailing,
   }) {
     final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 7),
-      child: Row(
-        children: [
-          Icon(
-            ok ? Icons.check_circle_rounded : Icons.info_outline_rounded,
-            size: 17,
-            color: ok ? cs.primary : cs.onSurfaceVariant,
-          ),
-          const SizedBox(width: 10),
-          SizedBox(
-            width: 175,
-            child: Text(
-              title,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodySmall
-                  ?.copyWith(fontWeight: FontWeight.w600),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final isNarrow = box.maxWidth < 440;
+          if (isNarrow) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      ok ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+                      size: 17,
+                      color: ok ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (trailing != null) ...[
+                      const SizedBox(width: 6),
+                      trailing,
+                    ],
+                  ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 25, top: 3),
+                  child: Text(
+                    value,
+                    style: tt.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Icon(
+                ok ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+                size: 17,
+                color: ok ? cs.primary : cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 155,
+                child: Text(
+                  title,
+                  style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+              Expanded(
+                child: Text(
+                  value,
+                  style: tt.bodySmall?.copyWith(
                     color: cs.onSurfaceVariant,
                     fontFeatures: kTabularFigures,
                   ),
-            ),
-          ),
-          if (trailing != null) ...[
-            const SizedBox(width: 8),
-            trailing,
-          ],
-        ],
+                ),
+              ),
+              if (trailing != null) ...[
+                const SizedBox(width: 8),
+                trailing,
+              ],
+            ],
+          );
+        },
       ),
     );
   }

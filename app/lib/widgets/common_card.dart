@@ -140,7 +140,8 @@ class TonalBadge extends StatelessWidget {
   }
 }
 
-/// Standard card header row with comfortable readable title.
+/// Standard card header with responsive wrapping so multi-button trailing toolbars
+/// never cause RenderFlex overflow on narrow (400px) or 125%-scaled viewports.
 class CardHeader extends StatelessWidget {
   const CardHeader({
     super.key,
@@ -159,11 +160,12 @@ class CardHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Row(
+    final titleRow = Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Icon(icon, size: 20, color: iconColor ?? cs.primary),
         const SizedBox(width: 8),
-        Expanded(
+        Flexible(
           child: Text(
             title,
             style: tt.titleMedium?.copyWith(
@@ -174,8 +176,21 @@ class CardHeader extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
         ),
-        if (trailing != null) trailing!,
       ],
+    );
+    if (trailing == null) return titleRow;
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          titleRow,
+          trailing!,
+        ],
+      ),
     );
   }
 }

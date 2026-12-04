@@ -469,13 +469,14 @@ class BroadcastRelayStatus {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.8.0',
-    this.latestVersion = '0.8.0',
+    this.currentVersion = '0.8.1',
+    this.latestVersion = '0.8.1',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
     this.releaseUrl = '',
     this.assetName = 'LanLink.exe',
+    this.sha256,
     this.publishedAt,
     this.checkedVia = '',
   });
@@ -487,18 +488,20 @@ class UpdateInfo {
   final String downloadUrl;
   final String releaseUrl;
   final String assetName;
+  final String? sha256;
   final String? publishedAt;
   final String checkedVia;
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: (json['current_version'] as String?) ?? '0.8.0',
-      latestVersion: (json['latest_version'] as String?) ?? '0.8.0',
+      currentVersion: (json['current_version'] as String?) ?? '0.8.1',
+      latestVersion: (json['latest_version'] as String?) ?? '0.8.1',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes: (json['release_notes'] as String?) ?? '',
       downloadUrl: (json['download_url'] as String?) ?? '',
       releaseUrl: (json['release_url'] as String?) ?? '',
       assetName: (json['asset_name'] as String?) ?? 'LanLink.exe',
+      sha256: json['sha256'] as String?,
       publishedAt: json['published_at'] as String?,
       checkedVia: (json['checked_via'] as String?) ?? '',
     );
@@ -660,6 +663,7 @@ class UserSettings {
     this.nicknameCustomized = false,
     this.closeToTray = true,
     this.uiScale = 1.0,
+    this.broadcastRelayEnabled = true,
   });
 
   final String nickname;
@@ -672,6 +676,7 @@ class UserSettings {
   final bool nicknameCustomized;
   final bool closeToTray;
   final double uiScale;
+  final bool broadcastRelayEnabled;
 
   UserSettings copyWith({
     String? nickname,
@@ -684,6 +689,7 @@ class UserSettings {
     bool? nicknameCustomized,
     bool? closeToTray,
     double? uiScale,
+    bool? broadcastRelayEnabled,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -696,6 +702,8 @@ class UserSettings {
       nicknameCustomized: nicknameCustomized ?? this.nicknameCustomized,
       closeToTray: closeToTray ?? this.closeToTray,
       uiScale: uiScale ?? this.uiScale,
+      broadcastRelayEnabled:
+          broadcastRelayEnabled ?? this.broadcastRelayEnabled,
     );
   }
 
@@ -710,6 +718,7 @@ class UserSettings {
         'nickname_customized': nicknameCustomized,
         'close_to_tray': closeToTray,
         'ui_scale': uiScale,
+        'broadcast_relay_enabled': broadcastRelayEnabled,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -725,6 +734,7 @@ class UserSettings {
       nicknameCustomized: (json['nickname_customized'] as bool?) ?? false,
       closeToTray: (json['close_to_tray'] as bool?) ?? true,
       uiScale: rawScale.clamp(0.85, 1.25),
+      broadcastRelayEnabled: (json['broadcast_relay_enabled'] as bool?) ?? true,
     );
   }
 }
@@ -799,7 +809,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.8.0',
+    this.coreVersion = '0.8.1',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -893,7 +903,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.8.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.8.1',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

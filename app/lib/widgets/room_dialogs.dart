@@ -38,6 +38,42 @@ String buildFriendlyInviteMessage(
   return '$header\n$code';
 }
 
+/// Resolves the friendly room label for invite messages (respecting temporary rooms!).
+String? resolveInviteRoomLabel(
+  AppController controller, {
+  String? roomId,
+}) {
+  final snap = controller.snapshot;
+  final s = controller.strings;
+  if (roomId != null) {
+    for (final r in snap.rooms) {
+      if (r.id == roomId) return r.label;
+    }
+  }
+  if (snap.isRunningTemporaryRoom) {
+    return s.t(
+      '临时房间 · ${snap.session.roomName}',
+      'Temp Room · ${snap.session.roomName}',
+    );
+  }
+  return snap.runningSavedRoom?.label ?? controller.activeRoom?.label;
+}
+
+/// Auto-numbers newly created rooms like desktop folders (`新的开黑房间`, `新的开黑房间 2`, ...).
+String nextDefaultRoomLabel(
+  List<RoomProfile> existingRooms, {
+  required bool isZh,
+}) {
+  final base = isZh ? '新的开黑房间' : 'New LAN Room';
+  final labels = existingRooms.map((r) => r.label.trim()).toSet();
+  if (!labels.contains(base)) return base;
+  var n = 2;
+  while (labels.contains('$base $n')) {
+    n++;
+  }
+  return '$base $n';
+}
+
 /// 1-click generate & copy a friendly WeChat/QQ invitation message without modal friction.
 Future<void> copyFriendlyInviteMessage(
   BuildContext context,
@@ -51,17 +87,8 @@ Future<void> copyFriendlyInviteMessage(
       includeRelays: true,
       roomId: roomId,
     );
-    String? label;
-    if (roomId != null) {
-      for (final r in controller.snapshot.rooms) {
-        if (r.id == roomId) {
-          label = r.label;
-          break;
-        }
-      }
-    } else {
-      label = controller.activeRoom?.label;
-    }
+    controller.markInviteCopied(code);
+    final label = resolveInviteRoomLabel(controller, roomId: roomId);
     final msg = buildFriendlyInviteMessage(
       code,
       isZh: s.isZh,
@@ -90,7 +117,7 @@ Future<void> joinFriendOneClick(
   try {
     final clip = await Clipboard.getData(Clipboard.kTextPlain);
     final extracted = extractInviteCode(clip?.text);
-    if (extracted != null && extracted != controller.lastSelfGeneratedInvite) {
+    if (extracted != null && !controller.isSelfCopiedInvite(extracted)) {
       final payload = await controller.parseInvite(extracted);
       if (context.mounted) {
         await showClipboardInvitePromptDialog(context, controller, payload);
@@ -128,7 +155,8 @@ Future<void> showRoomEditorDialog(
   final isEdit = existing != null;
 
   final labelCtrl = TextEditingController(
-    text: existing?.label ?? s.t('新的开黑房间', 'New LAN Room'),
+    text: existing?.label ??
+        nextDefaultRoomLabel(controller.snapshot.rooms, isZh: s.isZh),
   );
   final roomNameCtrl = TextEditingController(
     text: existing?.roomName ?? 'lan-${_randomHex(6)}',
@@ -194,7 +222,7 @@ Future<void> showRoomEditorDialog(
                           ButtonSegment(
                             value: 'host',
                             icon: const Icon(Icons.star_outline_rounded, size: 17),
-                            label: Text(s.t('我是房主（我建房邀请人）', 'Host')),
+                            label: Text(s.t('我是房主', 'Host')),
                           ),
                           ButtonSegment(
                             value: 'client',
@@ -206,6 +234,15 @@ Future<void> showRoomEditorDialog(
                         onSelectionChanged: (v) =>
                             setState(() => role = v.first),
                       ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      role == 'host'
+                          ? s.t('房主负责开房并分享邀请口令，默认分配房主 IP (.1)', 'Hosts the game and shares invite links (.1)')
+                          : s.t('加入者连入房主虚拟局域网，在游戏内连接房主 IP', 'Joins the host virtual LAN room'),
+                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          ),
                     ),
                     const SizedBox(height: 12),
                     Theme(
@@ -251,11 +288,11 @@ Future<void> showRoomEditorDialog(
                               segments: [
                                 ButtonSegment(
                                   value: 'tun',
-                                  label: Text(s.t('虚拟局域网 TUN（推荐）', 'TUN (Recommended)')),
+                                  label: Text(s.t('TUN 虚拟网', 'TUN')),
                                 ),
                                 ButtonSegment(
                                   value: 'no_tun',
-                                  label: Text(s.t('免权限端口隧道', 'No-TUN')),
+                                  label: Text(s.t('免权限隧道', 'No-TUN')),
                                 ),
                               ],
                               selected: {mode},
@@ -688,12 +725,14 @@ Future<void> _executeImportAction(
     }
 
     if (action == 'save' || saveToRooms) {
+      final isConnecting = action == 'connect';
       final room = await controller.importInviteAsRoom(
         payload,
         secretOverride: secretOverride,
+        syncAddons: !isConnecting,
       );
       var started = false;
-      if (action == 'connect' && context.mounted) {
+      if (isConnecting && context.mounted) {
         final ready = await ensureCoreElevatedForRoom(
           context,
           controller,
@@ -701,6 +740,7 @@ Future<void> _executeImportAction(
           expectedMode: room.mode,
         );
         if (!ready) return;
+        await controller.syncInviteAddons(payload);
         await controller.startActiveRoom(roomId: room.id);
         started = true;
       }
@@ -1181,11 +1221,14 @@ Future<void> showShareInviteDialog(
               onPressed: generated == null
                   ? null
                   : () async {
-                      controller.lastSelfGeneratedInvite = generated;
+                      controller.markInviteCopied(generated!);
                       final msg = buildFriendlyInviteMessage(
                         generated!,
                         isZh: s.isZh,
-                        roomLabel: controller.activeRoom?.label,
+                        roomLabel: resolveInviteRoomLabel(
+                          controller,
+                          roomId: roomId,
+                        ),
                       );
                       await Clipboard.setData(ClipboardData(text: msg));
                       if (ctx.mounted) {

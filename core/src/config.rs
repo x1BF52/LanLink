@@ -498,6 +498,22 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
         }
     }
     payload.peer_uris = clean_uris;
+    // Enforce RFC1918 private unicast IPv4 for `host_virtual_ip` so a crafted invite
+    // can never redirect No-TUN port forwards or Civ6 probes toward public/loopback hosts.
+    payload.host_virtual_ip = payload
+        .host_virtual_ip
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| {
+            ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+        })
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "10.144.144.1".to_string());
     Ok(payload)
 }
 
@@ -568,6 +584,14 @@ mod tests {
         assert_eq!(decoded.game_presets, vec!["minecraft_java"]);
         assert!(decoded.broadcast_relay);
         assert!(decoded.civ6_addon_suggested);
+
+        // Public/non-RFC1918 host_virtual_ip in crafted invite must be sanitized to default private VIP
+        let evil_payload = InvitePayload {
+            host_virtual_ip: "8.8.8.8".into(),
+            ..payload
+        };
+        let evil_decoded = decode_invite(&encode_invite(&evil_payload).unwrap()).unwrap();
+        assert_eq!(evil_decoded.host_virtual_ip, "10.144.144.1");
 
         assert!(decode_invite("c6vps://legacy").is_err());
     }
