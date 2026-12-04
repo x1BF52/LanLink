@@ -96,16 +96,28 @@ void applyWindowsTitleBarTheme({
     }
 
     // 2. Match Windows 11 caption color (DWMWA_CAPTION_COLOR = 35, COLORREF = 0x00BBGGRR)
-    //    Harmlessly ignored on Windows 10.
+    //    and remove the 1px dark U-shaped left/bottom/right frame border via DWMWA_BORDER_COLOR = 34
+    //    (0xFFFFFFFE = DWMWA_COLOR_NONE on Win11; falls back to surface COLORREF if unsupported).
     final r = (surfaceColor.r * 255).round() & 0xFF;
     final g = (surfaceColor.g * 255).round() & 0xFF;
     final b = (surfaceColor.b * 255).round() & 0xFF;
     final colorRef = (b << 16) | (g << 8) | r;
     final colorPtr = calloc<Uint32>()..value = colorRef;
+    final borderNonePtr = calloc<Uint32>()..value = 0xFFFFFFFE;
     try {
       dwmSetWindowAttribute(hwnd, 35, colorPtr, sizeOf<Uint32>());
+      final borderHr = dwmSetWindowAttribute(
+        hwnd,
+        34,
+        borderNonePtr,
+        sizeOf<Uint32>(),
+      );
+      if (borderHr != 0) {
+        dwmSetWindowAttribute(hwnd, 34, colorPtr, sizeOf<Uint32>());
+      }
     } finally {
       calloc.free(colorPtr);
+      calloc.free(borderNonePtr);
     }
   } catch (_) {
     // Non-fatal fallback if DWM API is unavailable on older Windows builds.

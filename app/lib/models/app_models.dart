@@ -464,8 +464,8 @@ class BroadcastRelayStatus {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.7.0',
-    this.latestVersion = '0.7.0',
+    this.currentVersion = '0.7.1',
+    this.latestVersion = '0.7.1',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -487,8 +487,8 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: (json['current_version'] as String?) ?? '0.7.0',
-      latestVersion: (json['latest_version'] as String?) ?? '0.7.0',
+      currentVersion: (json['current_version'] as String?) ?? '0.7.1',
+      latestVersion: (json['latest_version'] as String?) ?? '0.7.1',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes: (json['release_notes'] as String?) ?? '',
       downloadUrl: (json['download_url'] as String?) ?? '',
@@ -787,7 +787,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.7.0',
+    this.coreVersion = '0.7.1',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -868,7 +868,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.7.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.7.1',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

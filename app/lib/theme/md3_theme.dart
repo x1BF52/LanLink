@@ -126,6 +126,11 @@ ThemeData buildLanLinkTheme({
       ),
       margin: EdgeInsets.zero,
     ),
+    listTileTheme: ListTileThemeData(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+      ),
+    ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: colorScheme.surfaceContainerLow,

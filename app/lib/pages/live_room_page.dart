@@ -30,7 +30,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
   String _routeFilter = 'all'; // 'all' | 'p2p' | 'relay'
-  bool _runningAdapterAction = false;
+  String? _runningActionKey;
 
   @override
   void dispose() {
@@ -42,12 +42,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     List<PeerInfo> raw,
     String hostVirtualIp,
   ) {
+    final effectiveFilter = raw.length >= 4 ? _routeFilter : 'all';
     final q = _searchQuery.trim().toLowerCase();
     final filtered = raw.where((p) {
-      if (_routeFilter == 'p2p' && !p.isSelf && p.routeType != 'p2p') {
+      if (effectiveFilter == 'p2p' && !p.isSelf && p.routeType != 'p2p') {
         return false;
       }
-      if (_routeFilter == 'relay' && !p.isSelf && p.routeType == 'p2p') {
+      if (effectiveFilter == 'relay' && !p.isSelf && p.routeType == 'p2p') {
         return false;
       }
       if (q.isNotEmpty) {
@@ -296,9 +297,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     final gameIpLabel = isClient
         ? (tunOn
-            ? s.t('进游戏填房主 IP', 'Host IP')
-            : s.t('本机映射地址', 'Local Addr'))
-        : s.t('房主虚拟 IP', 'Host IP');
+            ? s.t('房主 IP', 'Host IP')
+            : s.t('本机地址', 'Local Addr'))
+        : s.t('房主 IP', 'Host IP');
     final gameIpValue = isClient
         ? (tunOn
             ? (session.hostVirtualIp.isNotEmpty ? session.hostVirtualIp : '-')
@@ -307,18 +308,27 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     return CommonCard(
       selected: true,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: LayoutBuilder(
-        builder: (ctx, box) {
-          final wide = box.maxWidth >= 680;
-          final roomInfo = Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Row 1: Room title + Primary actions (never squeezes the metrics strip below)
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Md3PulseDot(active: session.isConnected, color: cs.primary),
+                  Md3PulseDot(
+                    active: session.isConnected || session.isStarting,
+                    color: cs.primary,
+                  ),
                   const SizedBox(width: 8),
-                  Flexible(
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 220),
                     child: Text(
                       roomTitle,
                       maxLines: 1,
@@ -336,164 +346,180 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                         ? s.t('加入者', 'Client')
                         : s.t('房主', 'Host'),
                   ),
+                  if (session.isStarting || c.busy) ...[
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ],
                 ],
               ),
-              const SizedBox(height: 8),
               Wrap(
-                spacing: 6,
-                runSpacing: 6,
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  TonalBadge(
-                    icon: Icons.tag_rounded,
-                    label: session.roomName.isEmpty ? '-' : session.roomName,
-                  ),
-                  _LiveUptimeBadge(
-                    startedAtIso: session.startedAt,
-                    active: session.isConnected,
-                  ),
-                  TonalBadge(
-                    icon: Icons.swap_vert_rounded,
-                    label:
-                        '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
-                  ),
-                  if (session.connectedRelayRttMs != null)
-                    TonalBadge(
-                      icon: Icons.cloud_done_rounded,
-                      backgroundColor: cs.primaryContainer,
-                      foregroundColor: cs.onPrimaryContainer,
-                      label:
-                          '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms',
-                    ),
-                  if (session.subnetAvoidedConflict)
-                    TonalBadge(
-                      icon: Icons.auto_fix_high_rounded,
-                      backgroundColor: cs.tertiaryContainer,
-                      foregroundColor: cs.onTertiaryContainer,
-                      label: s.t('已自动避让冲突网段', 'Auto-avoided subnet conflict'),
-                    ),
-                ],
-              ),
-            ],
-          );
-
-          final ipAndActions = Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            alignment: wide ? WrapAlignment.end : WrapAlignment.start,
-            children: [
-              InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () async {
-                  await Clipboard.setData(ClipboardData(text: gameIpValue));
-                  if (context.mounted) {
-                    context.showToast(
-                      s.t('已复制 $gameIpValue', 'Copied $gameIpValue'),
-                    );
-                  }
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 7,
-                  ),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerLowest,
+                  InkWell(
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: cs.primary.withValues(alpha: 0.45),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                    onTap: () async {
+                      await Clipboard.setData(ClipboardData(text: gameIpValue));
+                      if (context.mounted) {
+                        context.showToast(
+                          s.t('已复制 $gameIpValue', 'Copied $gameIpValue'),
+                        );
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainerLowest,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: cs.primary.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            gameIpLabel,
+                            '$gameIpLabel ',
                             style: tt.labelSmall?.copyWith(
                               color: cs.onSurfaceVariant,
                             ),
                           ),
                           Text(
                             gameIpValue,
-                            style: tt.titleMedium?.copyWith(
+                            style: tt.titleSmall?.copyWith(
                               color: cs.primary,
                               fontWeight: FontWeight.w700,
                               fontFeatures: kTabularFigures,
                             ),
                           ),
+                          const SizedBox(width: 6),
+                          Icon(Icons.copy_rounded, size: 15, color: cs.primary),
                         ],
                       ),
-                      const SizedBox(width: 8),
-                      Icon(Icons.copy_rounded, size: 17, color: cs.primary),
+                    ),
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'TUN',
+                        style: tt.labelLarge?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: tunOn ? cs.primary : cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      SizedBox(
+                        height: 28,
+                        child: FittedBox(
+                          fit: BoxFit.contain,
+                          child: Switch(
+                            value: tunOn,
+                            onChanged: (!c.coreConnected || c.busy)
+                                ? null
+                                : (v) => handleTunToggle(context, c, v),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
-                ),
-              ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'TUN',
-                    style: tt.labelLarge?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: tunOn ? cs.primary : cs.onSurfaceVariant,
-                    ),
+                  IconButton.filledTonal(
+                    tooltip: (!tunOn && isClient)
+                        ? s.t('测试本机转发端口', 'Test Local Forwarded Port')
+                        : s.t('测试游戏端口', 'Test Game Port'),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () =>
+                        showPortTestDialog(context, c, gameIpValue),
+                    icon: const Icon(Icons.troubleshoot_rounded, size: 18),
                   ),
-                  const SizedBox(width: 2),
-                  SizedBox(
-                    height: 30,
-                    child: FittedBox(
-                      fit: BoxFit.contain,
-                      child: Switch(
-                        value: tunOn,
-                        onChanged: (!c.coreConnected || c.busy)
-                            ? null
-                            : (v) => handleTunToggle(context, c, v),
-                      ),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
                     ),
+                    onPressed: () => copyFriendlyInviteMessage(context, c),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: Text(s.t('复制邀请口令', 'Copy Invite')),
+                  ),
+                  IconButton(
+                    tooltip: s.t('分享选项', 'Share Options'),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => showShareInviteDialog(context, c),
+                    icon: const Icon(Icons.tune_rounded, size: 18),
+                  ),
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      backgroundColor: cs.errorContainer,
+                      foregroundColor: cs.onErrorContainer,
+                    ),
+                    onPressed: (!c.coreConnected || c.busy)
+                        ? null
+                        : () => c.stopSession(),
+                    icon: const Icon(Icons.stop_rounded, size: 16),
+                    label: Text(s.t('断开', 'Stop')),
                   ),
                 ],
               ),
-              IconButton.filledTonal(
-                tooltip: s.t('测试房主游戏端口是否通畅', 'Test Host Game Port'),
-                onPressed: () => showPortTestDialog(context, c, gameIpValue),
-                icon: const Icon(Icons.troubleshoot_rounded, size: 18),
-              ),
-              FilledButton.icon(
-                onPressed: () => copyFriendlyInviteMessage(context, c),
-                icon: const Icon(Icons.copy_rounded, size: 17),
-                label: Text(s.t('复制邀请口令', 'Copy Invite')),
-              ),
-              IconButton(
-                tooltip: s.t('自定义分享选项（如隐藏房间密码）', 'Share Options'),
-                visualDensity: VisualDensity.compact,
-                onPressed: () => showShareInviteDialog(context, c),
-                icon: const Icon(Icons.tune_rounded, size: 18),
-              ),
             ],
-          );
-
-          if (wide) {
-            return Row(
+          ),
+          const SizedBox(height: 8),
+          // Row 2: Fixed single-row scrollable metrics strip (zero 1-row <-> 2-row bounce!)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
               children: [
-                Expanded(child: roomInfo),
-                const SizedBox(width: 14),
-                ipAndActions,
+                TonalBadge(
+                  icon: Icons.tag_rounded,
+                  label: session.roomName.isEmpty ? '-' : session.roomName,
+                ),
+                const SizedBox(width: 6),
+                _LiveUptimeBadge(
+                  startedAtIso: session.startedAt,
+                  active: session.isConnected,
+                ),
+                const SizedBox(width: 6),
+                TonalBadge(
+                  icon: Icons.swap_vert_rounded,
+                  label:
+                      '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
+                ),
+                const SizedBox(width: 6),
+                TonalBadge(
+                  icon: Icons.cloud_done_rounded,
+                  backgroundColor: session.connectedRelayRttMs != null
+                      ? cs.primaryContainer
+                      : cs.surfaceContainerHighest,
+                  foregroundColor: session.connectedRelayRttMs != null
+                      ? cs.onPrimaryContainer
+                      : cs.onSurfaceVariant,
+                  label: session.connectedRelayRttMs != null
+                      ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
+                      : s.t('节点测速中', 'Node …'),
+                ),
+                if (session.subnetAvoidedConflict) ...[
+                  const SizedBox(width: 6),
+                  TonalBadge(
+                    icon: Icons.auto_fix_high_rounded,
+                    backgroundColor: cs.tertiaryContainer,
+                    foregroundColor: cs.onTertiaryContainer,
+                    label: s.t('已避让冲突网段', 'Subnet adjusted'),
+                  ),
+                ],
               ],
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              roomInfo,
-              const SizedBox(height: 10),
-              ipAndActions,
-            ],
-          );
-        },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -514,8 +540,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           Expanded(
             child: Text(
               s.t(
-                '检测到代理 TUN 且有队友正在走中继：确认代理处于「规则模式」或查看免改订阅共存建议。',
-                'Proxy TUN detected with relayed peers: ensure Rule mode or view coexistence tips.',
+                '代理 TUN 导致部分队友走中继，可查看共存建议。',
+                'Proxy TUN may be relaying peers — view coexistence guide.',
               ),
               style: tt.bodySmall?.copyWith(
                 color: cs.onTertiaryContainer,
@@ -583,38 +609,49 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     ),
                     for (final act in adapter.actions) ...[
                       const SizedBox(width: 8),
-                      FilledButton.tonal(
-                        style: FilledButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                        ),
-                        onPressed: _runningAdapterAction
-                            ? null
-                            : () async {
-                                setState(() => _runningAdapterAction = true);
-                                try {
-                                  final msg = await c.runAdapterAction(
-                                    adapter.id,
-                                    act.id,
-                                  );
-                                  if (context.mounted) context.showToast(msg);
-                                } catch (e) {
-                                  if (context.mounted) {
-                                    context.showToast(e.toString());
-                                  }
-                                } finally {
-                                  if (mounted) {
+                      Builder(
+                        builder: (_) {
+                          final actionKey = '${adapter.id}:${act.id}';
+                          final busyThis = _runningActionKey == actionKey;
+                          return FilledButton.tonal(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                            ),
+                            onPressed: _runningActionKey != null
+                                ? null
+                                : () async {
                                     setState(
-                                      () => _runningAdapterAction = false,
+                                      () => _runningActionKey = actionKey,
                                     );
-                                  }
-                                }
-                              },
-                        child: Text(
-                          _runningAdapterAction
-                              ? '...'
-                              : (s.isZh ? act.labelZh : act.labelEn),
-                        ),
+                                    try {
+                                      final msg = await c.runAdapterAction(
+                                        adapter.id,
+                                        act.id,
+                                      );
+                                      if (context.mounted) {
+                                        context.showToast(msg);
+                                      }
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        context.showToast(e.toString());
+                                      }
+                                    } finally {
+                                      if (mounted) {
+                                        setState(
+                                          () => _runningActionKey = null,
+                                        );
+                                      }
+                                    }
+                                  },
+                            child: Text(
+                              busyThis
+                                  ? '...'
+                                  : (s.isZh ? act.labelZh : act.labelEn),
+                            ),
+                          );
+                        },
                       ),
                     ],
                   ],
@@ -975,14 +1012,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               Text(
                 isHost
                     ? s.t(
-                        '1. 点下方按钮复制邀请口令发到微信 / QQ 群，好友复制后打开 LanLink 会自动弹窗秒连；\n'
-                        '2. 进游戏开局域网房间即可 —— MC Java 好友进多人游戏自动刷出房，其他游戏填 $gameIp 直连。',
-                        '1. Click below to copy an invite message and send it to friends — LanLink auto-detects it;\n'
-                        '2. Host a LAN game inside your game — Minecraft Java auto-discovers, or share $gameIp.',
+                        '1. 复制口令发群，好友打开 LanLink 自动进房；\n'
+                        '2. 进游戏开房即可（MC 自动刷房，其他游戏填 $gameIp）。',
+                        '1. Copy invite to chat — friends join automatically;\n'
+                        '2. Host in-game (MC auto-discovers, or share $gameIp).',
                       )
                     : s.t(
-                        '房主上线后会立刻显示在上方列表。连上后 MC Java 会自动刷出房主世界，其他游戏直接输入房主 IP（$gameIp）即可加入。',
-                        'The host will appear above once online. Minecraft Java worlds auto-discover, or join via $gameIp.',
+                        '房主上线后自动显示。MC 直接刷房，其他游戏填 $gameIp。',
+                        'Host appears above once online. Join via $gameIp.',
                       ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -990,24 +1027,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ),
               ),
               if (isHost) ...[
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: () => copyFriendlyInviteMessage(context, c),
-                      icon: const Icon(Icons.copy_rounded, size: 17),
-                      label: Text(
-                        s.t('一键复制邀请口令发给好友', 'Copy Invite Message'),
-                      ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () => showShareInviteDialog(context, c),
-                      icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: Text(s.t('更多分享选项', 'More Options')),
-                    ),
-                  ],
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: () => copyFriendlyInviteMessage(context, c),
+                  icon: const Icon(Icons.copy_rounded, size: 17),
+                  label: Text(
+                    s.t('复制邀请口令发给好友', 'Copy Invite Message'),
+                  ),
                 ),
               ],
             ],

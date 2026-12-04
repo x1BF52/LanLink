@@ -36,13 +36,13 @@ class _CommonCardState extends State<CommonCard> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final interactive = widget.onTap != null;
-    final showHover = widget.enableHover && _hovered;
+    final showHover = widget.enableHover && interactive && _hovered;
 
     final baseBg = widget.color ??
         (widget.selected
             ? cs.secondaryContainer.withValues(alpha: 0.42)
             : cs.surfaceContainerLowest);
-    final bg = (showHover && interactive && !widget.selected)
+    final bg = (showHover && !widget.selected)
         ? Color.alphaBlend(cs.primary.withValues(alpha: 0.045), baseBg)
         : baseBg;
 
@@ -50,13 +50,17 @@ class _CommonCardState extends State<CommonCard> {
         (widget.selected
             ? cs.primary.withValues(alpha: showHover ? 0.92 : 0.72)
             : showHover
-                ? cs.primary.withValues(alpha: interactive ? 0.48 : 0.28)
+                ? cs.primary.withValues(alpha: 0.48)
                 : cs.outlineVariant.withValues(alpha: 0.55));
 
     return MouseRegion(
       cursor: interactive ? SystemMouseCursors.click : MouseCursor.defer,
-      onEnter: widget.enableHover ? (_) => setState(() => _hovered = true) : null,
-      onExit: widget.enableHover ? (_) => setState(() => _hovered = false) : null,
+      onEnter: (widget.enableHover && interactive)
+          ? (_) => setState(() => _hovered = true)
+          : null,
+      onExit: (widget.enableHover && interactive)
+          ? (_) => setState(() => _hovered = false)
+          : null,
       child: AnimatedContainer(
         duration: kMd3ShortDuration,
         curve: kMd3StandardCurve,
@@ -65,7 +69,7 @@ class _CommonCardState extends State<CommonCard> {
           borderRadius: BorderRadius.circular(widget.radius),
           border: Border.all(
             color: outline,
-            width: widget.selected ? 1.5 : 1.0,
+            width: 1.0,
           ),
         ),
         child: Material(

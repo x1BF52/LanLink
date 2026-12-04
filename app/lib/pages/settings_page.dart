@@ -281,39 +281,51 @@ class _SettingsPageState extends State<SettingsPage> {
                     const Divider(),
                     const SizedBox(height: 4),
                     SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 2,
+                      ),
                       value: settings.enableKcp,
                       onChanged: (v) => _applySettings(
                         settings.copyWith(enableKcp: v),
                       ),
                       title: Text(
-                        s.t('开启 KCP 弱网加速代理（推荐）', 'Enable KCP Low-Latency Proxy'),
+                        s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
                       ),
                       subtitle: Text(
                         s.t(
-                          '在跨运营商丢包环境下自动加速 TCP 流量，减少联机游戏掉线与卡顿',
-                          'Accelerates TCP over lossy networks to reduce game desyncs',
+                          '跨运营商丢包时自动加速 TCP，减少掉线卡顿',
+                          'Accelerates TCP over lossy links',
                         ),
                       ),
                     ),
                     if (Platform.isWindows) ...[
                       const Divider(),
                       SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 2,
+                        ),
                         value: settings.closeToTray,
                         onChanged: (v) => _applySettings(
                           settings.copyWith(closeToTray: v),
                         ),
                         title: Text(
                           s.t(
-                            '联机中关闭窗口时自动最小化到系统托盘（后台常驻）',
-                            'Minimize to system tray when closing while connected',
+                            '联机中关闭窗口最小化到托盘',
+                            'Minimize to tray while connected',
                           ),
                         ),
                         subtitle: Text(
                           s.t(
-                            '打游戏时点右上角 × 自动收进右下角托盘不断线；未联机时点 × 或右键托盘「彻底退出」可完全清理无残留',
-                            'Keeps your active room alive in the tray; idle close or tray Exit stops everything cleanly',
+                            '联机时点 × 后台不断线，未联机直接彻底退出',
+                            'Stays connected in tray; idle close exits cleanly',
                           ),
                         ),
                       ),
@@ -605,9 +617,110 @@ class _SettingsPageState extends State<SettingsPage> {
                   ],
                 ),
               ),
+              const SizedBox(height: 14),
+
+              // 6. About LanLink
+              _buildAboutCard(context, snap),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildAboutCard(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    return CommonCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.lan_rounded,
+                  size: 22,
+                  color: cs.onPrimaryContainer,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          'LanLink',
+                          style: tt.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TonalBadge(label: 'v${snap.coreVersion}'),
+                        const SizedBox(width: 6),
+                        const TonalBadge(label: 'MIT'),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      s.t(
+                        '开源免费的通用局域网游戏联机工具 · 基于 EasyTier 引擎',
+                        'Open-source universal LAN multiplayer tool powered by EasyTier',
+                      ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () =>
+                    c.openExternalUrl('https://github.com/x1BF52/LanLink'),
+                icon: const Icon(Icons.code_rounded, size: 16),
+                label: Text(s.t('GitHub 项目主页', 'GitHub Repo')),
+              ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => c.openExternalUrl(
+                  'https://github.com/x1BF52/LanLink/releases',
+                ),
+                icon: const Icon(Icons.new_releases_outlined, size: 16),
+                label: Text(s.t('版本发布页', 'Releases')),
+              ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () =>
+                    c.openExternalUrl('https://github.com/EasyTier/EasyTier'),
+                icon: const Icon(Icons.hub_outlined, size: 16),
+                label: Text(s.t('EasyTier 引擎', 'EasyTier')),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

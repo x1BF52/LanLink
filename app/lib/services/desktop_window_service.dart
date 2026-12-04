@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'dart:ui' show Size;
+import 'dart:ui' show PlatformDispatcher, Size;
 
 import 'package:flutter/foundation.dart';
 import 'package:tray_manager/tray_manager.dart';
@@ -27,14 +27,36 @@ class DesktopWindowService with TrayListener, WindowListener {
   bool get isTrayReady => _trayReady;
   bool get isMaximized => _isMaximized;
 
+  /// Computes a balanced initial logical window size across both large low-DPI monitors
+  /// and compact high-DPI laptop screens so the window feels consistent everywhere.
+  Size _computeAdaptiveInitialSize() {
+    try {
+      final displays = PlatformDispatcher.instance.displays;
+      if (displays.isNotEmpty) {
+        final d = displays.first;
+        final dpr = d.devicePixelRatio > 0 ? d.devicePixelRatio : 1.0;
+        final logicalW = d.size.width / dpr;
+        final logicalH = d.size.height / dpr;
+        final targetW = (logicalW * 0.56).clamp(800.0, 1100.0);
+        final targetH = (logicalH * 0.66).clamp(560.0, 760.0);
+        return Size(
+          targetW.clamp(560.0, (logicalW * 0.88).clamp(560.0, 1200.0)),
+          targetH.clamp(420.0, (logicalH * 0.86).clamp(420.0, 900.0)),
+        );
+      }
+    } catch (_) {}
+    return const Size(940, 660);
+  }
+
   /// Must be called from `main()` before `runApp()` on Windows.
   Future<void> initWindow() async {
     if (!Platform.isWindows || _initialized) return;
     try {
       await windowManager.ensureInitialized();
-      const options = WindowOptions(
-        size: Size(960, 680),
-        minimumSize: Size(560, 420),
+      final initialSize = _computeAdaptiveInitialSize();
+      final options = WindowOptions(
+        size: initialSize,
+        minimumSize: const Size(560, 420),
         center: true,
         title: 'LanLink',
         titleBarStyle: TitleBarStyle.hidden,

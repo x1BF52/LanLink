@@ -129,8 +129,8 @@ class DashboardPage extends StatelessWidget {
           Expanded(
             child: Text(
               s.t(
-                '当前联机昵称还是默认电脑名（${c.settings.nickname}），起个好认的名字方便队友认出你？',
-                'Your display name is still "${c.settings.nickname}". Set a friendly nickname so friends recognize you?',
+                '当前昵称仍是「${c.settings.nickname}」，改个好认的名字？',
+                'Display name is still "${c.settings.nickname}". Rename?',
               ),
               style: tt.bodySmall?.copyWith(
                 color: cs.onSecondaryContainer,
@@ -260,14 +260,8 @@ class DashboardPage extends StatelessWidget {
             children: [
               Tooltip(
                 message: tunOn
-                    ? s.t(
-                        '虚拟局域网 (TUN)：所有局域网游戏直接连，MC 自动刷房（推荐）',
-                        'Virtual LAN (TUN): works with almost all LAN games',
-                      )
-                    : s.t(
-                        '免权限模式：无需管理员授权，需按游戏端口转发',
-                        'Driver-free mode: no admin rights needed',
-                      ),
+                    ? s.t('TUN：直连虚拟局域网（推荐）', 'TUN: Direct virtual LAN')
+                    : s.t('免权限：免授权，按端口转发', 'No-TUN: Driver-free'),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -381,8 +375,8 @@ class DashboardPage extends StatelessWidget {
           const SizedBox(height: 12),
           Text(
             s.t(
-              '点一下开启虚拟局域网，复制邀请口令发到微信/QQ 群，进游戏开局域网即可（MC 自动刷房）。',
-              'Start your virtual LAN in 1 click, copy an invite message for friends, and host inside your game.',
+              '一键开启虚拟局域网，复制口令发给好友即玩。',
+              'Start your virtual LAN and share an invite with friends.',
             ),
             style: tt.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
@@ -472,8 +466,8 @@ class DashboardPage extends StatelessWidget {
           const SizedBox(height: 12),
           Text(
             s.t(
-              '复制好友发来的整条邀请消息（含 lanlink:// 口令），点下方按钮自动对齐模式与节点，秒连进房！',
-              'Copy your friend\'s invite message and click below to sync settings and connect immediately.',
+              '复制好友邀请消息，点下方按钮自动对齐并进房。',
+              'Copy a friend\'s invite message and click below to join.',
             ),
             style: tt.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,

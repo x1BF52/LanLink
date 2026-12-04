@@ -229,8 +229,8 @@ class _RelaysPageState extends State<RelaysPage> {
                     Expanded(
                       child: Text(
                         s.t(
-                          '支持同时连接多个节点（当前已启用 $enabledCount 个）：EasyTier 会并联接入已开启的节点，自动尝试 P2P 直连并在多节点间择优与容灾。',
-                          'Multi-node parallel connection ($enabledCount enabled): EasyTier connects simultaneously for auto-P2P and failover.',
+                          '当前已启用 $enabledCount 个节点并联：自动尝试 P2P 直连并择优容灾。',
+                          '$enabledCount nodes enabled in parallel for auto-P2P and failover.',
                         ),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
@@ -261,13 +261,10 @@ class _RelaysPageState extends State<RelaysPage> {
                     Text(
                       customFeed.isEmpty
                           ? s.t(
-                              '内置 4 个实测可用节点（首项支持从社区动态接口同步最新地址，也可在「设置」中填入自建订阅 API）。',
-                              '4 pre-verified community nodes (supports custom node feed API in Settings).',
+                              '内置 4 个社区节点，可在「设置」自定义订阅源。',
+                              '4 community nodes; custom feed available in Settings.',
                             )
-                          : s.t(
-                              '当前订阅源：$customFeed（可在「设置」中修改或留空恢复默认）',
-                              'Custom feed: $customFeed',
-                            ),
+                          : s.t('订阅源：$customFeed', 'Feed: $customFeed'),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                     const SizedBox(height: 10),

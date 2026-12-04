@@ -17,7 +17,6 @@ import 'utils/ui_helpers.dart';
 import 'utils/win_titlebar.dart';
 import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
-import 'widgets/tun_helper.dart';
 import 'widgets/update_dialog.dart';
 import 'widgets/window_title_bar.dart';
 
@@ -348,17 +347,21 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
 
     final isNowConnected = c.snapshot.session.isConnected;
+    final isTransitioning = c.snapshot.session.isStarting || c.busy;
     if (isNowConnected != _wasConnected) {
       _wasConnected = isNowConnected;
       if (mounted) {
-        setState(() {
-          if (isNowConnected) {
-            _activeTab = NavTab.liveRoom;
-          } else if (_activeTab == NavTab.liveRoom) {
-            _activeTab = NavTab.connect;
-          }
-        });
+        if (isNowConnected) {
+          setState(() => _activeTab = NavTab.liveRoom);
+        } else if (!isTransitioning && _activeTab == NavTab.liveRoom) {
+          setState(() => _activeTab = NavTab.connect);
+        }
       }
+    } else if (!isNowConnected &&
+        !isTransitioning &&
+        _activeTab == NavTab.liveRoom &&
+        mounted) {
+      setState(() => _activeTab = NavTab.connect);
     }
   }
 
@@ -415,44 +418,29 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
-  Future<void> _onToggleFab() async {
-    final c = widget.controller;
-    try {
-      if (!c.snapshot.session.isActive) {
-        final ready = await ensureCoreElevatedForRoom(context, c);
-        if (!ready) return;
-      }
-      await c.toggleConnection();
-    } catch (e) {
-      if (mounted) context.showToast(e.toString());
-    }
-  }
-
-  Widget _buildAppLogo(BuildContext context, {required double size, required bool isConnected}) {
+  /// Crisp v0.2.0 Material You vector logo (dynamically tracks seed color & dark/light theme).
+  Widget _buildAppLogo(
+    BuildContext context, {
+    required double size,
+    required bool isConnected,
+  }) {
     final cs = Theme.of(context).colorScheme;
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(size * 0.28),
-          child: Image.asset(
-            'assets/app_icon.png',
-            width: size,
-            height: size,
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => Container(
-              width: size,
-              height: size,
-              decoration: BoxDecoration(
-                color: isConnected ? cs.primary : cs.primaryContainer,
-                borderRadius: BorderRadius.circular(size * 0.28),
-              ),
-              child: Icon(
-                Icons.lan_rounded,
-                size: size * 0.56,
-                color: isConnected ? cs.onPrimary : cs.onPrimaryContainer,
-              ),
-            ),
+        AnimatedContainer(
+          duration: kMd3ShortDuration,
+          curve: kMd3StandardCurve,
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color: isConnected ? cs.primary : cs.primaryContainer,
+            borderRadius: BorderRadius.circular(size * 0.32),
+          ),
+          child: Icon(
+            Icons.lan_rounded,
+            size: size * 0.56,
+            color: isConnected ? cs.onPrimary : cs.onPrimaryContainer,
           ),
         ),
         if (isConnected)
@@ -483,9 +471,11 @@ class _LanLinkShellState extends State<LanLinkShell>
     final isCompactWidth = screenWidth < 660;
     final showActionLabels = screenWidth >= 860;
 
+    final keepLiveTab =
+        isConnected || session.isStarting || (_activeTab == NavTab.liveRoom && c.busy);
     final visibleTabs = <NavTab>[
       NavTab.connect,
-      if (isConnected) NavTab.liveRoom,
+      if (keepLiveTab) NavTab.liveRoom,
       NavTab.games,
       NavTab.relays,
       NavTab.settings,
@@ -667,61 +657,6 @@ class _LanLinkShellState extends State<LanLinkShell>
       );
     }
 
-    // Show the Stop FAB only when connected inside LiveRoom (Dashboard already has dedicated Host/Join Hero cards!).
-    final showFab = effectiveTab == NavTab.liveRoom && isConnected;
-    final Widget? primaryFab = showFab
-        ? FloatingActionButton.extended(
-            onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
-            backgroundColor: isConnected
-                ? cs.errorContainer
-                : cs.primaryContainer,
-            foregroundColor: isConnected
-                ? cs.onErrorContainer
-                : cs.onPrimaryContainer,
-            icon: AnimatedSwitcher(
-              duration: kMd3ShortDuration,
-              switchInCurve: kMd3EmphasizedDecelerate,
-              transitionBuilder: (child, anim) => FadeTransition(
-                opacity: anim,
-                child: ScaleTransition(
-                  scale: Tween<double>(begin: 0.78, end: 1.0).animate(anim),
-                  child: child,
-                ),
-              ),
-              child: (c.busy || session.isStarting)
-                  ? SizedBox(
-                      key: const ValueKey('fab-loading'),
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.2,
-                        color: isConnected
-                            ? cs.onErrorContainer
-                            : cs.onPrimaryContainer,
-                      ),
-                    )
-                  : Icon(
-                      key: ValueKey(isConnected ? 'fab-stop' : 'fab-play'),
-                      isConnected
-                          ? Icons.stop_rounded
-                          : Icons.play_arrow_rounded,
-                    ),
-            ),
-            label: AnimatedSize(
-              duration: kMd3ShortDuration,
-              curve: kMd3StandardCurve,
-              child: Text(
-                isConnected
-                    ? s.t('停止联机', 'Stop')
-                    : session.isStarting
-                        ? s.t('连接中...', 'Starting...')
-                        : s.t('启动联机', 'Start'),
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-            ),
-          )
-        : null;
-
     final bodyContent = Column(
       children: [
         if (!c.coreConnected)
@@ -780,7 +715,6 @@ class _LanLinkShellState extends State<LanLinkShell>
             Expanded(child: bodyContent),
           ],
         ),
-        floatingActionButton: primaryFab,
         bottomNavigationBar: NavigationBar(
           selectedIndex: selectedIndex,
           onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
@@ -798,7 +732,6 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
 
     return Scaffold(
-      floatingActionButton: primaryFab,
       body: Row(
         children: [
           // Full-height unified left sidebar (top-to-bottom continuous color, zero titlebar split!)

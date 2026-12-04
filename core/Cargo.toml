@@ -1,6 +1,6 @@
 [package]
 name = "lanlink-core"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "LanLink core engine: EasyTier-powered universal LAN multiplayer daemon with pluggable game adapters (including optional Civ VI add-on)"
 license = "MIT"

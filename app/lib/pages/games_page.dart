@@ -459,6 +459,59 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
+  Future<void> _showAddBroadcastPortDialog(BroadcastRelayStatus relay) async {
+    final c = widget.controller;
+    final s = c.strings;
+    final portCtrl = TextEditingController();
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: const Icon(Icons.campaign_outlined),
+          title: Text(s.t('添加局域网广播端口 (UDP)', 'Add LAN Broadcast Port')),
+          content: SizedBox(
+            width: 360,
+            child: TextField(
+              controller: portCtrl,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                labelText: s.t('UDP 端口号 (1-65535)', 'UDP Port'),
+                hintText: '19132',
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.t('添加并启用', 'Add & Enable')),
+            ),
+          ],
+        ),
+      );
+      if (ok == true) {
+        final p = int.tryParse(portCtrl.text.trim()) ?? 0;
+        if (p < 1 || p > 65535) {
+          if (mounted) context.showToast(s.t('请输入有效端口号', 'Invalid port'));
+          return;
+        }
+        final nextPorts = <int>{...relay.ports, p}.toList()..sort();
+        await c.toggleBroadcastRelay(true, ports: nextPorts);
+        if (mounted) {
+          context.showToast(s.t('已添加广播端口 UDP $p', 'Added UDP $p'));
+        }
+      }
+    } catch (e) {
+      if (mounted) context.showToast(e.toString());
+    } finally {
+      portCtrl.dispose();
+    }
+  }
+
   Widget _buildBroadcastRelayCard(
     BuildContext context,
     BroadcastRelayStatus relay,
@@ -467,68 +520,100 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final displayPorts = relay.ports.isEmpty ? const [4445] : relay.ports;
 
     return CommonCard(
       selected: relay.enabled,
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          CircleAvatar(
-            radius: 20,
-            backgroundColor: relay.enabled
-                ? cs.primaryContainer
-                : cs.surfaceContainerHighest,
-            foregroundColor:
-                relay.enabled ? cs.onPrimaryContainer : cs.onSurfaceVariant,
-            child: const Icon(Icons.campaign_outlined, size: 20),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  s.t('通用局域网广播转发器', 'Universal LAN Broadcast Relay'),
-                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  c.isTunEnabled
-                      ? s.t(
-                          'TUN 模式下转发本机局域网广播（如 Minecraft 4445 局域网公告），解决游戏内刷不出房间。',
-                          'Forwards local LAN announcements (e.g. Minecraft 4445) across TUN virtual LAN peers.',
-                        )
-                      : s.t(
-                          '需先切换为「虚拟局域网 (TUN)」模式后才能启用广播转发（免权限模式请直接使用上方端口映射）。',
-                          'Requires TUN mode. In No-TUN mode, use the port forwarding presets above instead.',
-                        ),
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                ),
-                if (relay.enabled) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    relay.lastActivity,
-                    style: tt.bodySmall?.copyWith(
-                      color: cs.primary,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: kTabularFigures,
+          Row(
+            children: [
+              CircleAvatar(
+                radius: 20,
+                backgroundColor: relay.enabled
+                    ? cs.primaryContainer
+                    : cs.surfaceContainerHighest,
+                foregroundColor: relay.enabled
+                    ? cs.onPrimaryContainer
+                    : cs.onSurfaceVariant,
+                child: const Icon(Icons.campaign_outlined, size: 20),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t('局域网广播转发', 'LAN Broadcast Relay'),
+                      style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 2),
+                    Text(
+                      c.isTunEnabled
+                          ? s.t(
+                              '默认仅监听 4445（MC）防端口冲突，开预设或自定义可追加端口。',
+                              'Defaults to 4445 (MC) to avoid conflicts; add more via presets or custom port.',
+                            )
+                          : s.t(
+                              '需 TUN 模式启用。',
+                              'Requires TUN mode.',
+                            ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              if (c.isTunEnabled) ...[
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  tooltip: s.t('添加自定义广播端口', 'Add Broadcast Port'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: c.coreConnected
+                      ? () => _showAddBroadcastPortDialog(relay)
+                      : null,
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                ),
               ],
-            ),
+              const SizedBox(width: 8),
+              Switch(
+                value: relay.enabled,
+                onChanged: (c.coreConnected && (c.isTunEnabled || relay.enabled))
+                    ? (v) async {
+                        try {
+                          await c.toggleBroadcastRelay(v);
+                        } catch (e) {
+                          if (context.mounted) context.showToast(e.toString());
+                        }
+                      }
+                    : null,
+              ),
+            ],
           ),
-          const SizedBox(width: 10),
-          Switch(
-            value: relay.enabled,
-            onChanged: (c.coreConnected && (c.isTunEnabled || relay.enabled))
-                ? (v) async {
-                    try {
-                      await c.toggleBroadcastRelay(v);
-                    } catch (e) {
-                      if (context.mounted) context.showToast(e.toString());
-                    }
-                  }
-                : null,
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              for (final p in displayPorts)
+                TonalBadge(
+                  backgroundColor: relay.enabled
+                      ? cs.primaryContainer
+                      : cs.surfaceContainerHighest,
+                  foregroundColor: relay.enabled
+                      ? cs.onPrimaryContainer
+                      : cs.onSurfaceVariant,
+                  label: p == 4445 ? 'UDP 4445 (MC)' : 'UDP $p',
+                ),
+              if (relay.enabled && relay.forwardedPackets > 0)
+                TonalBadge(
+                  label: s.t(
+                    '已转发 ${relay.forwardedPackets} 包',
+                    '${relay.forwardedPackets} pkts',
+                  ),
+                ),
+            ],
           ),
         ],
       ),
@@ -558,14 +643,11 @@ class _GamesPageState extends State<GamesPage> {
             ),
           ),
           const SizedBox(height: 10),
-          if (rules.isEmpty)
-            Text(
-              s.t(
-                '暂无端口规则。打开上方游戏开关会自动添加，或点「自定义端口」添加任意游戏端口。',
-                'No port rules yet. Toggle a game preset above or add a custom port.',
-              ),
-              style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-            )
+            if (rules.isEmpty)
+              Text(
+                s.t('暂无规则。打开上方游戏开关或点「自定义端口」添加。', 'No port rules yet.'),
+                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+              )
           else
             ListView.separated(
               shrinkWrap: true,
@@ -663,10 +745,7 @@ class _GamesPageState extends State<GamesPage> {
             ],
           ),
           subtitle: Text(
-            s.t(
-              '仅针对使用特殊局域网搜房协议的游戏（默认关闭，零后台开销）',
-              'For games with non-standard LAN discovery (off by default)',
-            ),
+            s.t('仅特殊局域网搜房协议游戏，默认关闭', 'Non-standard LAN discovery plugins'),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
           children: [
@@ -680,7 +759,7 @@ class _GamesPageState extends State<GamesPage> {
               )
             else
               for (final adapter in adapters) ...[
-                const Divider(),
+                Divider(color: cs.outlineVariant.withValues(alpha: 0.45)),
                 const SizedBox(height: 10),
                 Row(
                   children: [
@@ -763,24 +842,25 @@ class _GamesPageState extends State<GamesPage> {
                   ],
                   Row(
                     children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _civ6HostIpCtrl,
-                          decoration: InputDecoration(
-                            labelText: s.t(
-                              '目标房主虚拟 IP（留空自动跟随房间）',
-                              'Target Host Virtual IP (Auto)',
+                      if (adapter.id == 'civ6')
+                        Expanded(
+                          child: TextField(
+                            controller: _civ6HostIpCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t(
+                                '房主虚拟 IP（留空自动跟随）',
+                                'Host Virtual IP (Auto)',
+                              ),
+                              hintText: c.snapshot.session.hostVirtualIp.isNotEmpty
+                                  ? c.snapshot.session.hostVirtualIp
+                                  : civ6.targetHostIp,
+                              prefixIcon:
+                                  const Icon(Icons.radar_rounded, size: 18),
                             ),
-                            hintText: c.snapshot.session.hostVirtualIp.isNotEmpty
-                                ? c.snapshot.session.hostVirtualIp
-                                : civ6.targetHostIp,
-                            prefixIcon:
-                                const Icon(Icons.radar_rounded, size: 18),
                           ),
                         ),
-                      ),
                       for (final act in adapter.actions) ...[
-                        const SizedBox(width: 10),
+                        if (adapter.id == 'civ6') const SizedBox(width: 10),
                         FilledButton.tonalIcon(
                           onPressed: _probingCiv6
                               ? null
@@ -790,7 +870,9 @@ class _GamesPageState extends State<GamesPage> {
                                     final msg = await c.runAdapterAction(
                                       adapter.id,
                                       act.id,
-                                      targetHostIp: _civ6HostIpCtrl.text.trim(),
+                                      targetHostIp: adapter.id == 'civ6'
+                                          ? _civ6HostIpCtrl.text.trim()
+                                          : null,
                                     );
                                     if (context.mounted) context.showToast(msg);
                                   } catch (e) {

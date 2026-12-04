@@ -684,9 +684,10 @@ pub async fn fix_windows_firewall_for_lanlink(
 
             let mut actions = Vec::new();
 
-            // 1. Set EasyTier / Wintun adapters to Private network category and verify actual changes
+            // 1. Set ONLY LanLink/EasyTier virtual adapters to Private network category
+            //    (strictly avoids matching FlClash's Wintun adapter or any physical Ethernet/Wi-Fi NIC)
             let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-                Where-Object { $_.InterfaceAlias -match 'EasyTier|wintun|et_' -or $_.Name -match 'EasyTier|wintun' }; \
+                Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
                 foreach ($item in $p) { \
                     Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction Stop; \
                     Write-Output $item.InterfaceAlias \

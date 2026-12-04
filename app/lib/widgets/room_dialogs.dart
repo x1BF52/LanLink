@@ -144,7 +144,7 @@ Future<void> showRoomEditorDialog(
   var role = existing?.role ?? 'host';
   var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
-  var obscure = false;
+  var obscure = isEdit;
   final selectedCustomPeers = <String>{
     ...(existing?.peerUris ?? const <String>[]),
   };
@@ -548,20 +548,24 @@ Future<void> showNicknameDialog(
 
     if (saved == true) {
       final next = ctrl.text.trim();
-      if (next.isNotEmpty) {
-        try {
-          await controller.updateSettings(
-            controller.settings.copyWith(
-              nickname: next,
-              nicknameCustomized: true,
-            ),
-          );
-          if (context.mounted) {
-            context.showToast(s.t('昵称已更新为「$next」', 'Nickname saved: $next'));
-          }
-        } catch (e) {
-          if (context.mounted) context.showToast(e.toString());
+      if (next.isEmpty) {
+        if (context.mounted) {
+          context.showToast(s.t('昵称不能为空', 'Nickname cannot be empty'));
         }
+        return;
+      }
+      try {
+        await controller.updateSettings(
+          controller.settings.copyWith(
+            nickname: next,
+            nicknameCustomized: true,
+          ),
+        );
+        if (context.mounted) {
+          context.showToast(s.t('昵称已更新为「$next」', 'Nickname saved: $next'));
+        }
+      } catch (e) {
+        if (context.mounted) context.showToast(e.toString());
       }
     }
   } finally {
@@ -682,6 +686,7 @@ Future<void> _executeImportAction(
       payload,
       secretOverride: secretOverride,
     );
+    var started = false;
     if (action == 'connect' && context.mounted) {
       final ready = await ensureCoreElevatedForRoom(
         context,
@@ -689,15 +694,15 @@ Future<void> _executeImportAction(
         roomId: room.id,
         expectedMode: room.mode,
       );
-      if (ready) {
-        await controller.startActiveRoom(roomId: room.id);
-      }
+      if (!ready) return;
+      await controller.startActiveRoom(roomId: room.id);
+      started = true;
     }
     if (context.mounted) {
       context.showToast(
-        action == 'connect'
-            ? s.t('已同步房间与游戏配置并正在连接！', 'Room & game settings synced — connecting!')
-            : s.t('已保存好友房间到常用列表', 'Friend room saved'),
+        started
+            ? s.t('已同步房间配置并正在连接', 'Synced & connecting')
+            : s.t('已保存好友车队', 'Squad saved'),
       );
     }
   } catch (e) {
@@ -1104,23 +1109,6 @@ Future<void> showShareInviteDialog(
               onPressed: () => Navigator.pop(ctx),
               child: Text(s.t('关闭', 'Close')),
             ),
-            OutlinedButton(
-              onPressed: generated == null
-                  ? null
-                  : () async {
-                      controller.lastSelfGeneratedInvite = generated;
-                      await Clipboard.setData(ClipboardData(text: generated!));
-                      if (ctx.mounted) {
-                        Navigator.pop(ctx);
-                      }
-                      if (context.mounted) {
-                        context.showToast(
-                          s.t('已复制纯链接', 'Raw invite link copied'),
-                        );
-                      }
-                    },
-              child: Text(s.t('仅复制链接', 'Raw Link')),
-            ),
             FilledButton.icon(
               onPressed: generated == null
                   ? null
@@ -1138,8 +1126,8 @@ Future<void> showShareInviteDialog(
                       if (context.mounted) {
                         context.showToast(
                           s.t(
-                            '已复制邀请口令！直接粘贴发给微信/QQ 好友即可',
-                            'Invite message copied! Paste directly into chat',
+                            '已复制邀请口令，发给好友即可自动进房',
+                            'Invite copied — paste to chat for friends',
                           ),
                         );
                       }

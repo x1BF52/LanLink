@@ -225,6 +225,7 @@ pub fn build_easytier_toml(
     }
 
     lines.push("[flags]".to_string());
+    lines.push("dev_name = \"LanLink\"".to_string());
     lines.push(format!("no_tun = {}", req.mode == NetworkMode::NoTun));
     lines.push(format!("enable_kcp_proxy = {}", req.enable_kcp));
     lines.push("enable_encryption = true".to_string());
@@ -384,6 +385,9 @@ impl EasyTierRunner {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         let _ = std::fs::remove_file(&self.config_file);
+        // Brief settle window so Windows Wintun releases the `LanLink` adapter handle cleanly
+        #[cfg(windows)]
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     /// Query structured peer info from `easytier-cli -p 127.0.0.1:<rpc_port> -o json peer`.

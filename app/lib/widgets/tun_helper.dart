@@ -23,8 +23,8 @@ Future<void> handleTunToggle(
       if (context.mounted) {
         context.showToast(
           restarted
-              ? s.t('已切回免权限隧道，并已自动重连生效', 'Switched to No-TUN & reconnected')
-              : s.t('已切回免权限隧道模式', 'Switched to No-TUN mode'),
+              ? s.t('已切回免权限模式并重连', 'Switched to No-TUN & reconnected')
+              : s.t('已切回免权限模式', 'Switched to No-TUN'),
         );
       }
       return;
@@ -60,8 +60,8 @@ Future<void> handleTunToggle(
     if (context.mounted) {
       context.showToast(
         restarted
-            ? s.t('已开启虚拟局域网 (TUN)，并已自动重连生效！', 'TUN enabled & reconnected!')
-            : s.t('已切换为 TUN 模式，点「启动联机」时将自动请求授权', 'TUN mode selected'),
+            ? s.t('已开启 TUN 并自动重连', 'TUN enabled & reconnected')
+            : s.t('已选 TUN 模式，开房时请求授权', 'TUN selected (authorizes on start)'),
       );
     }
   } catch (e) {
@@ -104,8 +104,8 @@ Future<bool> ensureCoreElevatedForRoom(
     if (!ok && context.mounted) {
       context.showToast(
         s.t(
-          '已取消 TUN 授权（如需免权限运行，可关闭 TUN 开关后再启动）',
-          'TUN UAC cancelled (turn off TUN for driver-free mode)',
+          '已取消 TUN 授权，可关闭 TUN 用免权限模式',
+          'TUN UAC cancelled; turn off TUN for No-TUN mode',
         ),
       );
     }
