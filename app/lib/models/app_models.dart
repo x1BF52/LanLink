@@ -17,6 +17,8 @@ class ActiveSessionInfo {
     this.connectedRelayRttMs,
     this.totalRxBytes = 0,
     this.totalTxBytes = 0,
+    this.subnetAvoidedConflict = false,
+    this.configDirtyReason,
   });
 
   final String status;
@@ -34,6 +36,8 @@ class ActiveSessionInfo {
   final double? connectedRelayRttMs;
   final int totalRxBytes;
   final int totalTxBytes;
+  final bool subnetAvoidedConflict;
+  final String? configDirtyReason;
 
   bool get isConnected => status == 'connected';
   bool get isStarting => status == 'starting';
@@ -59,6 +63,9 @@ class ActiveSessionInfo {
       connectedRelayRttMs: (json['connected_relay_rtt_ms'] as num?)?.toDouble(),
       totalRxBytes: (json['total_rx_bytes'] as num?)?.toInt() ?? 0,
       totalTxBytes: (json['total_tx_bytes'] as num?)?.toInt() ?? 0,
+      subnetAvoidedConflict:
+          (json['subnet_avoided_conflict'] as bool?) ?? false,
+      configDirtyReason: json['config_dirty_reason'] as String?,
     );
   }
 }
@@ -264,6 +271,7 @@ class GamePreset {
     this.ports = const [],
     this.broadcastPort,
     this.requiresSpecialAdapter = false,
+    this.isExternalPlugin = false,
   });
 
   final String id;
@@ -275,6 +283,7 @@ class GamePreset {
   final List<PresetPort> ports;
   final int? broadcastPort;
   final bool requiresSpecialAdapter;
+  final bool isExternalPlugin;
 
   factory GamePreset.fromJson(Map<String, dynamic> json) {
     return GamePreset(
@@ -291,6 +300,27 @@ class GamePreset {
       broadcastPort: (json['broadcast_port'] as num?)?.toInt(),
       requiresSpecialAdapter:
           (json['requires_special_adapter'] as bool?) ?? false,
+      isExternalPlugin: (json['is_external_plugin'] as bool?) ?? false,
+    );
+  }
+}
+
+class PortTestResult {
+  const PortTestResult({
+    required this.reachable,
+    this.latencyMs,
+    required this.detail,
+  });
+
+  final bool reachable;
+  final double? latencyMs;
+  final String detail;
+
+  factory PortTestResult.fromJson(Map<String, dynamic> json) {
+    return PortTestResult(
+      reachable: (json['reachable'] as bool?) ?? false,
+      latencyMs: (json['latency_ms'] as num?)?.toDouble(),
+      detail: (json['detail'] as String?) ?? '',
     );
   }
 }
@@ -389,6 +419,8 @@ class DiagnosticReport {
     this.easytierPath,
     this.easytierCliFound = false,
     this.isElevatedAdmin = false,
+    this.proxyTunDetected = false,
+    this.occupiedSubnets = const [],
     this.notes = const [],
   });
 
@@ -402,6 +434,8 @@ class DiagnosticReport {
   final String? easytierPath;
   final bool easytierCliFound;
   final bool isElevatedAdmin;
+  final bool proxyTunDetected;
+  final List<String> occupiedSubnets;
   final List<String> notes;
 
   factory DiagnosticReport.fromJson(Map<String, dynamic> json) {
@@ -420,6 +454,10 @@ class DiagnosticReport {
       easytierPath: json['easytier_path'] as String?,
       easytierCliFound: (json['easytier_cli_found'] as bool?) ?? false,
       isElevatedAdmin: (json['is_elevated_admin'] as bool?) ?? false,
+      proxyTunDetected: (json['proxy_tun_detected'] as bool?) ?? false,
+      occupiedSubnets: ((json['occupied_subnets'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
       notes: ((json['notes'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
@@ -571,7 +609,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.3.4',
+    this.coreVersion = '0.4.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -644,7 +682,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.3.4',
+      coreVersion: (json['core_version'] as String?) ?? '0.4.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

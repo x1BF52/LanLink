@@ -399,6 +399,11 @@ class _GamesPageState extends State<GamesPage> {
                                     icon: Icons.campaign_outlined,
                                     label: s.t('广播联动', 'Broadcast'),
                                   ),
+                                if (p.isExternalPlugin)
+                                  TonalBadge(
+                                    icon: Icons.extension_outlined,
+                                    label: s.t('JSON 插件', 'Plugin'),
+                                  ),
                               ],
                             ),
                           ],

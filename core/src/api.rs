@@ -9,12 +9,12 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-use crate::adapters::presets::builtin_game_presets;
 use crate::config::decode_invite;
 use crate::models::{
-    AddPortForwardRequest, GenerateInviteRequest, NetworkMode, ParseInviteRequest, RelayNodeInput,
-    RoomProfileInput, StartSessionRequest, UserSettings, WsEvent,
+    AddPortForwardRequest, GenerateInviteRequest, NetworkMode, ParseInviteRequest, PortTestRequest,
+    RelayNodeInput, RoomProfileInput, StartSessionRequest, UserSettings, WsEvent,
 };
+use crate::network::test_remote_port;
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -67,7 +67,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/games/broadcast/toggle", post(toggle_broadcast))
         .route("/api/v1/adapters/civ6/toggle", post(toggle_civ6))
         .route("/api/v1/adapters/civ6/probe", post(probe_civ6))
+        .route("/api/v1/adapters/:id/toggle", post(toggle_generic_adapter))
+        .route(
+            "/api/v1/adapters/:id/action",
+            post(run_generic_adapter_action),
+        )
         .route("/api/v1/diagnostics/run", post(run_diagnostics_handler))
+        .route(
+            "/api/v1/diagnostics/fix-firewall",
+            post(fix_firewall_handler),
+        )
+        .route("/api/v1/diagnostics/test-port", post(test_port_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
         .layer(cors)
@@ -241,8 +251,8 @@ async fn sync_public_relays(State(state): State<Arc<AppState>>) -> impl IntoResp
     }
 }
 
-async fn get_game_presets() -> impl IntoResponse {
-    Json(builtin_game_presets())
+async fn get_game_presets(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.all_game_presets())
 }
 
 async fn add_port_forward(
@@ -372,9 +382,63 @@ async fn probe_civ6(
     }
 }
 
+async fn toggle_generic_adapter(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleCiv6Request>,
+) -> impl IntoResponse {
+    match state
+        .toggle_adapter(&id, req.enable, req.target_host_ip)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdapterActionRequest {
+    action: String,
+    target_host_ip: Option<String>,
+}
+
+async fn run_generic_adapter_action(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AdapterActionRequest>,
+) -> impl IntoResponse {
+    match state
+        .run_adapter_action(&id, &req.action, req.target_host_ip)
+        .await
+    {
+        Ok(msg) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "message": msg})),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 async fn run_diagnostics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let report = state.refresh_diagnostics().await;
     Json(report)
+}
+
+async fn fix_firewall_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.fix_firewall().await {
+        Ok(msg) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "message": msg})),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn test_port_handler(Json(req): Json<PortTestRequest>) -> impl IntoResponse {
+    let resp = test_remote_port(&req.target_ip, req.port, req.protocol).await;
+    Json(resp)
 }
 
 async fn update_settings(

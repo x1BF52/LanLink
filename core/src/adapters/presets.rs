@@ -1,16 +1,18 @@
+use std::fs;
+use std::path::Path;
+
 use crate::models::{GamePreset, PortProtocol, PresetPort};
 
 /// Returns the catalog of built-in LAN game presets.
-/// General-purpose games work natively in TUN mode and via one-click port rules in No-TUN mode.
-/// Civilization VI is flagged as an optional special add-on due to its custom 62900/62056 LAN discovery.
 pub fn builtin_game_presets() -> Vec<GamePreset> {
     vec![
         GamePreset {
             id: "minecraft_java".into(),
             name_zh: "Minecraft (Java 版)".into(),
             name_en: "Minecraft (Java Edition)".into(),
-            description_zh: "支持局域网开放世界（TCP 25565）与 4445 广播自动发现".into(),
-            description_en: "Supports LAN worlds (TCP 25565) and UDP 4445 auto-discovery".into(),
+            description_zh: "支持局域网开放世界（TCP 25565）与 4445 双向组播自动发现".into(),
+            description_en: "Supports LAN worlds (TCP 25565) and UDP 4445 multicast discovery"
+                .into(),
             category: "sandbox".into(),
             ports: vec![PresetPort {
                 protocol: PortProtocol::Tcp,
@@ -19,6 +21,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: Some(4445),
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "minecraft_bedrock".into(),
@@ -34,6 +37,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: Some(19132),
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "terraria".into(),
@@ -49,6 +53,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: None,
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "stardew_valley".into(),
@@ -64,6 +69,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: None,
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "palworld".into(),
@@ -79,6 +85,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: None,
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "factorio".into(),
@@ -94,6 +101,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: None,
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "source_lan".into(),
@@ -109,14 +117,15 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             }],
             broadcast_port: Some(27015),
             requires_special_adapter: false,
+            is_external_plugin: false,
         },
         GamePreset {
             id: "civ6_addon".into(),
-            name_zh: "文明 6 (可选专属增强)".into(),
-            name_en: "Civilization VI (Optional Add-on)".into(),
-            description_zh: "文明 6 局域网检测机制特殊，需启用专属模块处理 62900 发现与 62056 会话"
+            name_zh: "文明 6 (可选协议插件)".into(),
+            name_en: "Civilization VI (Optional Plugin)".into(),
+            description_zh: "文明 6 局域网检测机制特殊，需启用协议插件处理 62900 发现与 62056 会话"
                 .into(),
-            description_en: "Special add-on for Civ VI 62900 discovery & 62056 session handling"
+            description_en: "Special adapter for Civ VI 62900 discovery & 62056 session handling"
                 .into(),
             category: "strategy".into(),
             ports: vec![
@@ -133,6 +142,50 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             ],
             broadcast_port: None,
             requires_special_adapter: true,
+            is_external_plugin: false,
         },
     ]
+}
+
+/// Loads all built-in game presets PLUS any user-provided JSON game plugins in `<data_dir>/plugins/*.json`.
+/// Each JSON file may contain either a single `GamePreset` object or a JSON array of `GamePreset`s.
+pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
+    let mut presets = builtin_game_presets();
+    let plugins_dir = data_dir.join("plugins");
+    let Ok(entries) = fs::read_dir(&plugins_dir) else {
+        return presets;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let parsed_list: Vec<GamePreset> =
+            if let Ok(single) = serde_json::from_str::<GamePreset>(&raw) {
+                vec![single]
+            } else if let Ok(many) = serde_json::from_str::<Vec<GamePreset>>(&raw) {
+                many
+            } else {
+                tracing::warn!("Skipping invalid game plugin JSON: {}", path.display());
+                continue;
+            };
+
+        for mut p in parsed_list {
+            if p.id.trim().is_empty() || p.name_zh.trim().is_empty() {
+                continue;
+            }
+            p.is_external_plugin = true;
+            if let Some(slot) = presets.iter_mut().find(|existing| existing.id == p.id) {
+                *slot = p;
+            } else {
+                presets.push(p);
+            }
+        }
+    }
+
+    presets
 }

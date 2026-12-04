@@ -50,6 +50,9 @@ Future<void> showRoomEditorDialog(
     text: existing?.roomSecret ?? '${_randomHex(4)}-${_randomHex(4)}',
   );
   final extraPeerCtrl = TextEditingController();
+  final hostIpCtrl = TextEditingController(
+    text: existing?.hostVirtualIp ?? '',
+  );
 
   var role = existing?.role ?? 'host';
   var mode = existing?.mode ??
@@ -244,6 +247,18 @@ Future<void> showRoomEditorDialog(
                         prefixIcon: const Icon(Icons.dns_outlined),
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: hostIpCtrl,
+                      decoration: InputDecoration(
+                        labelText: s.t(
+                          '自定义房主虚拟 IP（可选，留空自动避让冲突）',
+                          'Custom Host Virtual IP (Optional, auto-avoids conflicts)',
+                        ),
+                        hintText: '10.144.144.1',
+                        prefixIcon: const Icon(Icons.lan_outlined),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -279,7 +294,9 @@ Future<void> showRoomEditorDialog(
           peerUris: peers,
           usePublicRelays: usePublicRelays,
           civ6Addon: existing?.civ6Addon ?? false,
-          hostVirtualIp: existing?.hostVirtualIp,
+          hostVirtualIp: hostIpCtrl.text.trim().isEmpty
+              ? null
+              : hostIpCtrl.text.trim(),
         );
         if (context.mounted) {
           context.showToast(
@@ -297,6 +314,7 @@ Future<void> showRoomEditorDialog(
     roomNameCtrl.dispose();
     secretCtrl.dispose();
     extraPeerCtrl.dispose();
+    hostIpCtrl.dispose();
   }
 }
 

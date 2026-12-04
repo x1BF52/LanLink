@@ -73,6 +73,8 @@ impl AppState {
             (node.clone(), cfg.clone())
         };
         self.save_config_snapshot(cfg_clone).await?;
+        self.mark_config_dirty_if_connected("中继节点勾选已变更")
+            .await;
         self.broadcast_snapshot().await;
         Ok(updated)
     }

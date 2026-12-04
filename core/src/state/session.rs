@@ -7,13 +7,17 @@ use tokio::sync::mpsc;
 
 use crate::config::normalize_easytier_uri;
 use crate::easytier::{
-    assign_virtual_ip, discover_easytier_binaries, pick_free_local_tcp_port, query_peers_json_from,
-    EasyTierRunner, HOST_DEFAULT_VIP,
+    assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_tcp_port,
+    query_peers_json_from, EasyTierRunner, HOST_DEFAULT_VIP,
 };
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
     ActiveSessionInfo, NetworkMode, PeerInfo, RelayNode, RoomProfile, RoomRole, SessionStatus,
     StartSessionRequest,
+};
+use crate::network::{
+    detect_occupied_ipv4_subnets, fix_windows_firewall_for_lanlink, is_elevated_admin,
+    pick_non_conflicting_host_vip,
 };
 
 use super::AppState;
@@ -177,21 +181,37 @@ impl AppState {
             self.store.data_dir().to_string_lossy(),
             machine_salt
         );
+        let (host_virtual_ip, subnet_avoided_conflict) = if req.role == RoomRole::Host {
+            let occupied = detect_occupied_ipv4_subnets();
+            pick_non_conflicting_host_vip(req.host_virtual_ip_override.as_deref(), &occupied)
+        } else {
+            let h = req
+                .host_virtual_ip_override
+                .as_deref()
+                .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string());
+            (h, false)
+        };
+        let subnet_prefix = parse_subnet_prefix(&host_virtual_ip);
         let virtual_ip = assign_virtual_ip(
             req.role,
             &nickname,
             &seed,
+            subnet_prefix,
             req.virtual_ip_override.as_deref(),
         );
-        let host_virtual_ip = if req.role == RoomRole::Host {
-            virtual_ip.clone()
-        } else {
-            req.host_virtual_ip_override
-                .as_deref()
-                .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string())
-        };
+        if subnet_avoided_conflict {
+            self.append_log(
+                "ok",
+                "session",
+                format!(
+                    "检测到默认 10.144.144.0/24 网段已被占用，已自动避让并切换为 {}.{}.{}.0/24（房主 IP: {}）",
+                    subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, host_virtual_ip
+                ),
+            )
+            .await;
+        }
 
         let civ6_enabled = was_civ6_enabled;
         let civ6_tunnel_port =
@@ -222,6 +242,8 @@ impl AppState {
                 connected_relay_rtt_ms: None,
                 total_rx_bytes: 0,
                 total_tx_bytes: 0,
+                subnet_avoided_conflict,
+                config_dirty_reason: None,
             };
         }
         *self.active_room_secret.write().await = Some(req.room_secret.clone());
@@ -355,8 +377,28 @@ impl AppState {
         }
 
         if let Some(ports) = was_broadcast_ports {
-            let relay = LanBroadcastRelay::start(ports, self.peer_vips_shared.clone());
+            let local_v4 = virtual_ip
+                .parse::<Ipv4Addr>()
+                .unwrap_or(Ipv4Addr::new(10, 144, 144, 1));
+            let relay = LanBroadcastRelay::start(
+                ports,
+                self.peer_vips_shared.clone(),
+                local_v4,
+                subnet_prefix,
+            );
             *self.broadcast_relay.lock().await = Some(relay);
+        }
+
+        // Best-effort automatic Windows Firewall private-profile setup for TUN mode when elevated
+        if normalized_req.mode == NetworkMode::Tun && is_elevated_admin() {
+            let core_bin = bins.core_path.clone();
+            let state_fw = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if let Ok(msg) = fix_windows_firewall_for_lanlink(core_bin.as_deref()).await {
+                    state_fw.append_log("info", "firewall", msg).await;
+                }
+            });
         }
 
         // Background RPC peer poller (every 1.5s) — NEVER holds `runner` Mutex across `easytier-cli` await!
@@ -459,6 +501,8 @@ impl AppState {
             s.connected_relay_rtt_ms = None;
             s.total_rx_bytes = 0;
             s.total_tx_bytes = 0;
+            s.subnet_avoided_conflict = false;
+            s.config_dirty_reason = None;
         }
         if was_running {
             self.append_log("info", "session", "已断开当前联机并清理后台进程")

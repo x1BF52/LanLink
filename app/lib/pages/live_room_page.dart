@@ -92,6 +92,186 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     return filtered;
   }
 
+  Future<void> _showPortTestDialog(BuildContext context, String defaultIp) async {
+    final c = widget.controller;
+    final s = c.strings;
+    final ipCtrl = TextEditingController(text: defaultIp);
+    final portCtrl = TextEditingController(text: '25565');
+    var proto = 'tcp';
+    bool testing = false;
+    PortTestResult? result;
+
+    try {
+      await showMd3Dialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final cs = Theme.of(ctx).colorScheme;
+            final tt = Theme.of(ctx).textTheme;
+
+            Future<void> runTest() async {
+              final p = int.tryParse(portCtrl.text.trim()) ?? 0;
+              if (p <= 0 || p > 65535) {
+                setDialogState(
+                  () => result = PortTestResult(
+                    reachable: false,
+                    detail: s.t('请输入有效端口号 (1~65535)', 'Invalid port'),
+                  ),
+                );
+                return;
+              }
+              setDialogState(() {
+                testing = true;
+                result = null;
+              });
+              try {
+                final res = await c.testRemotePort(
+                  targetIp: ipCtrl.text.trim(),
+                  port: p,
+                  protocol: proto,
+                );
+                if (!ctx.mounted) return;
+                setDialogState(() => result = res);
+              } catch (e) {
+                if (!ctx.mounted) return;
+                setDialogState(
+                  () => result = PortTestResult(
+                    reachable: false,
+                    detail: e.toString(),
+                  ),
+                );
+              } finally {
+                if (ctx.mounted) {
+                  setDialogState(() => testing = false);
+                }
+              }
+            }
+
+            return AlertDialog(
+              icon: const Icon(Icons.troubleshoot_rounded),
+              title: Text(s.t('游戏端口连通性测试', 'Game Port Connectivity Test')),
+              content: SizedBox(
+                width: 440,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t(
+                        '快速排查“联机已通但游戏里连不上”：直接测试房主游戏端口是否可达。',
+                        'Test if the host game port is reachable across the virtual LAN.',
+                      ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final preset in const [
+                          ('MC Java', '25565', 'tcp'),
+                          ('泰拉瑞亚', '7777', 'tcp'),
+                          ('星露谷', '24642', 'udp'),
+                          ('帕鲁', '8211', 'udp'),
+                        ])
+                          ActionChip(
+                            label: Text('${preset.$1} (${preset.$2})'),
+                            onPressed: () {
+                              setDialogState(() {
+                                portCtrl.text = preset.$2;
+                                proto = preset.$3;
+                              });
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 3,
+                          child: TextField(
+                            controller: ipCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t('目标虚拟 IP', 'Target IP'),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          flex: 2,
+                          child: TextField(
+                            controller: portCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(
+                              labelText: s.t('游戏端口', 'Port'),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'tcp', label: Text('TCP')),
+                        ButtonSegment(value: 'udp', label: Text('UDP')),
+                      ],
+                      selected: {proto},
+                      onSelectionChanged: (v) =>
+                          setDialogState(() => proto = v.first),
+                    ),
+                    if (result != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: result!.reachable
+                              ? cs.primaryContainer
+                              : cs.errorContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          result!.detail,
+                          style: tt.bodySmall?.copyWith(
+                            color: result!.reachable
+                                ? cs.onPrimaryContainer
+                                : cs.onErrorContainer,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text(s.t('关闭', 'Close')),
+                ),
+                FilledButton.icon(
+                  onPressed: testing ? null : runTest,
+                  icon: testing
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.radar_rounded, size: 17),
+                  label: Text(s.t('开始测试', 'Test Port')),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      ipCtrl.dispose();
+      portCtrl.dispose();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -111,6 +291,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             children: [
               _buildCompactSessionBar(context, snap),
               Md3FadeSlideReveal(
+                visible: session.configDirtyReason != null,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: _buildConfigDirtyBar(
+                    context,
+                    session.configDirtyReason ?? '',
+                  ),
+                ),
+              ),
+              Md3FadeSlideReveal(
                 visible: snap.broadcastRelay.enabled || snap.civ6.enabled,
                 child: Padding(
                   padding: const EdgeInsets.only(top: 10),
@@ -129,6 +319,55 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildConfigDirtyBar(BuildContext context, String reason) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return CommonCard(
+      color: cs.secondaryContainer.withValues(alpha: 0.65),
+      borderColor: cs.primary.withValues(alpha: 0.4),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        children: [
+          Icon(Icons.sync_problem_rounded, size: 18, color: cs.primary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              s.t(
+                '$reason，需要重连一次才能生效。',
+                '$reason — reconnect to apply changes.',
+              ),
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSecondaryContainer,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          FilledButton.tonalIcon(
+            style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+            onPressed: c.busy
+                ? null
+                : () async {
+                    try {
+                      await c.startActiveRoom();
+                      if (context.mounted) {
+                        context.showToast(
+                          s.t('已重连并应用最新配置', 'Reconnected with updated settings'),
+                        );
+                      }
+                    } catch (e) {
+                      if (context.mounted) context.showToast(e.toString());
+                    }
+                  },
+            icon: const Icon(Icons.refresh_rounded, size: 16),
+            label: Text(s.t('立即重连生效', 'Reconnect')),
+          ),
+        ],
       ),
     );
   }
@@ -211,6 +450,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       foregroundColor: cs.onPrimaryContainer,
                       label:
                           '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms',
+                    ),
+                  if (session.subnetAvoidedConflict)
+                    TonalBadge(
+                      icon: Icons.auto_fix_high_rounded,
+                      backgroundColor: cs.tertiaryContainer,
+                      foregroundColor: cs.onTertiaryContainer,
+                      label: s.t('已自动避让冲突网段', 'Auto-avoided subnet conflict'),
                     ),
                 ],
               ),
@@ -297,6 +543,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     ),
                   ),
                 ],
+              ),
+              IconButton.filledTonal(
+                tooltip: s.t('测试房主游戏端口是否通畅', 'Test Host Game Port'),
+                onPressed: () => _showPortTestDialog(context, gameIpValue),
+                icon: const Icon(Icons.troubleshoot_rounded, size: 18),
               ),
               FilledButton.tonalIcon(
                 onPressed: () => showShareInviteDialog(context, c),

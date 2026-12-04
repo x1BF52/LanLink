@@ -79,12 +79,22 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
     }
 }
 
-/// Deterministically choose a clean RFC198 private virtual IP in `10.144.144.0/24`.
-/// Host gets `10.144.144.1`; Clients get `10.144.144.2..249` derived from nickname + per-machine salt.
+/// Extract `(a, b, c)` `/24` prefix from an IPv4 string, falling back to `(10, 144, 144)`.
+pub fn parse_subnet_prefix(ip_str: &str) -> (u8, u8, u8) {
+    if let Ok(ip) = ip_str.trim().parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return (o[0], o[1], o[2]);
+    }
+    (10, 144, 144)
+}
+
+/// Deterministically choose a clean RFC1918 private virtual IP inside `subnet_prefix.0/24`.
+/// Host gets `a.b.c.1`; Clients get `a.b.c.2..249` derived from nickname + per-machine salt.
 pub fn assign_virtual_ip(
     role: RoomRole,
     nickname: &str,
     seed: &str,
+    subnet_prefix: (u8, u8, u8),
     override_ip: Option<&str>,
 ) -> String {
     if let Some(ip) = override_ip {
@@ -95,8 +105,9 @@ pub fn assign_virtual_ip(
             }
         }
     }
+    let (a, b, c) = subnet_prefix;
     match role {
-        RoomRole::Host => HOST_DEFAULT_VIP.to_string(),
+        RoomRole::Host => format!("{a}.{b}.{c}.1"),
         RoomRole::Client => {
             let mut hasher = Sha256::new();
             hasher.update(nickname.as_bytes());
@@ -104,7 +115,7 @@ pub fn assign_virtual_ip(
             hasher.update(seed.as_bytes());
             let digest = hasher.finalize();
             let octet = 2 + (digest[0] % 248);
-            format!("10.144.144.{octet}")
+            format!("{a}.{b}.{c}.{octet}")
         }
     }
 }

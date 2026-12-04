@@ -1,7 +1,7 @@
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use crate::adapters::presets::builtin_game_presets;
-use crate::easytier::HOST_DEFAULT_VIP;
+use crate::easytier::{parse_subnet_prefix, HOST_DEFAULT_VIP};
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{AddPortForwardRequest, NetworkMode, PortForwardRule, RoomRole, SessionStatus};
 
@@ -17,7 +17,7 @@ impl AppState {
         preset_id: &str,
         enable: bool,
     ) -> Result<bool, String> {
-        let presets = builtin_game_presets();
+        let presets = self.all_game_presets();
         let preset = presets
             .into_iter()
             .find(|p| p.id == preset_id)
@@ -167,7 +167,25 @@ impl AppState {
             let ports = custom_ports
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
-            let relay = LanBroadcastRelay::start(ports.clone(), self.peer_vips_shared.clone());
+            let (local_vip, subnet_prefix) = {
+                let s = self.session.read().await;
+                let vip = s
+                    .virtual_ip
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or(Ipv4Addr::new(10, 144, 144, 1));
+                let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
+                    HOST_DEFAULT_VIP
+                } else {
+                    &s.host_virtual_ip
+                });
+                (vip, prefix)
+            };
+            let relay = LanBroadcastRelay::start(
+                ports.clone(),
+                self.peer_vips_shared.clone(),
+                local_vip,
+                subnet_prefix,
+            );
             *guard = Some(relay);
             drop(guard);
             self.append_log(
@@ -251,6 +269,32 @@ impl AppState {
         .await;
         self.broadcast_snapshot().await;
         Ok(())
+    }
+
+    /// Generic adapter toggle dispatcher (foundation for pluggable game protocol adapters).
+    pub async fn toggle_adapter(
+        self: &Arc<Self>,
+        adapter_id: &str,
+        enable: bool,
+        target_host_ip: Option<String>,
+    ) -> Result<(), String> {
+        match adapter_id {
+            "civ6" => self.toggle_civ6_addon(enable, target_host_ip).await,
+            other => Err(format!("未注册的游戏适配插件: {other}")),
+        }
+    }
+
+    /// Generic adapter action dispatcher.
+    pub async fn run_adapter_action(
+        &self,
+        adapter_id: &str,
+        action: &str,
+        target_host_ip: Option<String>,
+    ) -> Result<String, String> {
+        match (adapter_id, action) {
+            ("civ6", "probe") => self.probe_civ6(target_host_ip).await,
+            _ => Err(format!("插件 `{adapter_id}` 不支持操作 `{action}`")),
+        }
     }
 
     pub async fn probe_civ6(&self, target_ip: Option<String>) -> Result<String, String> {

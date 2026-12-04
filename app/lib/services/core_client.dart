@@ -39,7 +39,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.3.4';
+  static const String expectedCoreVersion = '0.4.0';
 
   /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
   Future<CoreHealthInfo?> fetchHealthInfo() async {
@@ -493,6 +493,26 @@ class CoreClient {
 
   Future<void> runDiagnostics() async {
     await _request('POST', '/api/v1/diagnostics/run');
+  }
+
+  Future<String> fixWindowsFirewall() async {
+    final data =
+        await _request('POST', '/api/v1/diagnostics/fix-firewall')
+            as Map<String, dynamic>;
+    return (data['message'] as String?) ?? 'OK';
+  }
+
+  Future<PortTestResult> testRemotePort({
+    required String targetIp,
+    required int port,
+    String protocol = 'tcp',
+  }) async {
+    final data = await _request('POST', '/api/v1/diagnostics/test-port', body: {
+      'target_ip': targetIp,
+      'port': port,
+      'protocol': protocol,
+    }) as Map<String, dynamic>;
+    return PortTestResult.fromJson(data);
   }
 
   Future<void> updateSettings(UserSettings settings) async {

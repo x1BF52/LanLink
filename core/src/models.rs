@@ -201,7 +201,7 @@ pub struct AddPortForwardRequest {
     pub preset_id: Option<String>,
 }
 
-/// Built-in preset for common LAN games.
+/// Built-in or external JSON plugin preset for common LAN games.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GamePreset {
     pub id: String,
@@ -209,10 +209,58 @@ pub struct GamePreset {
     pub name_en: String,
     pub description_zh: String,
     pub description_en: String,
+    #[serde(default = "default_category")]
     pub category: String,
+    #[serde(default)]
     pub ports: Vec<PresetPort>,
+    #[serde(default)]
     pub broadcast_port: Option<u16>,
+    #[serde(default)]
     pub requires_special_adapter: bool,
+    #[serde(default)]
+    pub is_external_plugin: bool,
+}
+
+fn default_category() -> String {
+    "other".to_string()
+}
+
+/// Generic action exposed by a pluggable game protocol adapter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterActionSpec {
+    pub id: String,
+    pub label_zh: String,
+    pub label_en: String,
+}
+
+/// Unified status summary for any registered special game protocol adapter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterSummary {
+    pub id: String,
+    pub name_zh: String,
+    pub name_en: String,
+    pub description_zh: String,
+    pub description_en: String,
+    pub enabled: bool,
+    pub active_mode: String,
+    pub status_text: String,
+    pub actions: Vec<AdapterActionSpec>,
+}
+
+/// Request to test connectivity to a specific game port on a virtual LAN peer (usually the host).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PortTestRequest {
+    pub target_ip: String,
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: PortProtocol,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PortTestResponse {
+    pub reachable: bool,
+    pub latency_ms: Option<f64>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +379,10 @@ pub struct DiagnosticReport {
     pub easytier_path: Option<String>,
     pub easytier_cli_found: bool,
     pub is_elevated_admin: bool,
+    #[serde(default)]
+    pub proxy_tun_detected: bool,
+    #[serde(default)]
+    pub occupied_subnets: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -408,6 +460,12 @@ pub struct ActiveSessionInfo {
     pub total_rx_bytes: u64,
     #[serde(default)]
     pub total_tx_bytes: u64,
+    /// True if LanLink automatically shifted away from 10.144.144.0/24 due to an existing local subnet conflict.
+    #[serde(default)]
+    pub subnet_avoided_conflict: bool,
+    /// Non-null when settings/nodes changed mid-session and a quick reconnect is needed to apply them.
+    #[serde(default)]
+    pub config_dirty_reason: Option<String>,
 }
 
 /// Complete state snapshot sent on `/api/v1/snapshot` and pushed over `/api/v1/ws`.
@@ -422,6 +480,8 @@ pub struct AppSnapshot {
     pub port_forwards: Vec<PortForwardRule>,
     pub broadcast_relay: BroadcastRelayStatus,
     pub civ6: Civ6AdapterState,
+    #[serde(default)]
+    pub adapters: Vec<AdapterSummary>,
     pub diagnostics: DiagnosticReport,
     pub settings: UserSettings,
     pub recent_logs: Vec<LogEntry>,

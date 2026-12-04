@@ -24,6 +24,7 @@ class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _feedUrlCtrl;
   String _syncedNickname = '';
   String _syncedFeedValue = '';
+  bool _fixingFirewall = false;
 
   @override
   void initState() {
@@ -366,6 +367,46 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                             const SizedBox(width: 8),
                           ],
+                          if (Platform.isWindows && diag.isElevatedAdmin) ...[
+                            OutlinedButton.icon(
+                              onPressed: (_fixingFirewall || controller.busy)
+                                  ? null
+                                  : () async {
+                                      setState(() => _fixingFirewall = true);
+                                      try {
+                                        final msg = await controller
+                                            .fixWindowsFirewall();
+                                        if (context.mounted) {
+                                          context.showToast(msg);
+                                        }
+                                      } catch (e) {
+                                        if (context.mounted) {
+                                          context.showToast(e.toString());
+                                        }
+                                      } finally {
+                                        if (mounted) {
+                                          setState(
+                                            () => _fixingFirewall = false,
+                                          );
+                                        }
+                                      }
+                                    },
+                              icon: _fixingFirewall
+                                  ? const SizedBox(
+                                      width: 15,
+                                      height: 15,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.security_rounded,
+                                      size: 17,
+                                    ),
+                              label: Text(s.t('一键修复防火墙', 'Fix Firewall')),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
                           FilledButton.tonalIcon(
                             onPressed: controller.busy
                                 ? null
@@ -411,6 +452,26 @@ class _SettingsPageState extends State<SettingsPage> {
                           ? '${diag.stunPublicAddr}  ·  ${diag.natHint}'
                           : (diag.natHint.isEmpty ? '-' : diag.natHint),
                       ok: diag.stunPublicAddr != null,
+                    ),
+                    const Divider(),
+                    _diagRow(
+                      context,
+                      s.t('代理 TUN / 网段冲突检测', 'Proxy TUN & Subnets'),
+                      diag.proxyTunDetected
+                          ? s.t(
+                              '检测到代理 TUN (198.18.x.x)：建议将 easytier-core.exe 加入代理直连规则',
+                              'Proxy TUN (198.18.x.x) detected: add easytier-core.exe to DIRECT rules',
+                            )
+                          : diag.occupiedSubnets.contains('10.144.144.0/24')
+                              ? s.t(
+                                  '10.144.144.0/24 已被占用，开房时将自动避让至空闲网段',
+                                  '10.144.144.0/24 in use — will auto-avoid on start',
+                                )
+                              : s.t(
+                                  '未检测到代理 TUN 或网段冲突（共 ${diag.occupiedSubnets.length} 个本地网段）',
+                                  'No proxy TUN or subnet conflicts detected',
+                                ),
+                      ok: !diag.proxyTunDetected,
                     ),
                   ],
                 ),

@@ -14,14 +14,16 @@ use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::adapters::civ6::Civ6AddonManager;
+use crate::adapters::presets::load_all_game_presets;
 use crate::config::{ConfigStore, PersistedConfig};
 use crate::easytier::{discover_easytier_binaries, EasyTierRunner};
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
-    ActiveSessionInfo, AppSnapshot, BroadcastRelayStatus, DiagnosticReport, LogEntry, PeerInfo,
-    StartSessionRequest, UserSettings, WsEvent,
+    ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot, BroadcastRelayStatus,
+    DiagnosticReport, GamePreset, LogEntry, PeerInfo, SessionStatus, StartSessionRequest,
+    UserSettings, WsEvent,
 };
-use crate::network::{is_elevated_admin, run_diagnostics};
+use crate::network::{fix_windows_firewall_for_lanlink, is_elevated_admin, run_diagnostics};
 
 const MAX_RECENT_LOGS: usize = 200;
 
@@ -142,6 +144,22 @@ impl AppState {
             }
         };
 
+        let adapters = vec![AdapterSummary {
+            id: "civ6".to_string(),
+            name_zh: "文明 6 (Civilization VI) 局域网适配".to_string(),
+            name_en: "Civilization VI LAN Adapter".to_string(),
+            description_zh: "托管 UDP 62900/62056 探房与桥接，解决跨网段搜不到房间。".to_string(),
+            description_en: "Bridges UDP 62900/62056 LAN discovery across virtual LAN.".to_string(),
+            enabled: civ6.enabled,
+            active_mode: civ6.active_mode.clone(),
+            status_text: civ6.last_activity.clone(),
+            actions: vec![AdapterActionSpec {
+                id: "probe".to_string(),
+                label_zh: "探测房间".to_string(),
+                label_en: "Probe".to_string(),
+            }],
+        }];
+
         AppSnapshot {
             core_version: env!("CARGO_PKG_VERSION").to_string(),
             session,
@@ -152,6 +170,7 @@ impl AppState {
             port_forwards: persisted.port_forwards,
             broadcast_relay,
             civ6,
+            adapters,
             diagnostics,
             settings: persisted.settings,
             recent_logs,
@@ -174,13 +193,41 @@ impl AppState {
         report
     }
 
+    pub fn all_game_presets(&self) -> Vec<GamePreset> {
+        load_all_game_presets(self.store.data_dir())
+    }
+
+    pub(crate) async fn mark_config_dirty_if_connected(&self, reason: &str) {
+        let mut s = self.session.write().await;
+        if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+            s.config_dirty_reason = Some(reason.to_string());
+        }
+    }
+
+    pub async fn fix_firewall(&self) -> Result<String, String> {
+        let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
+        let msg = fix_windows_firewall_for_lanlink(bins.core_path.as_deref()).await?;
+        self.append_log("ok", "firewall", &msg).await;
+        self.broadcast_snapshot().await;
+        Ok(msg)
+    }
+
     pub async fn update_settings(&self, new_settings: UserSettings) -> Result<(), String> {
-        let cfg_clone = {
+        let (dirty_reason, cfg_clone) = {
             let mut cfg = self.persisted.write().await;
+            let mut reason: Option<&str> = None;
+            if cfg.settings.nickname != new_settings.nickname {
+                reason = Some("联机昵称已修改");
+            } else if cfg.settings.enable_kcp != new_settings.enable_kcp {
+                reason = Some("KCP 弱网加速设置已变更");
+            }
             cfg.settings = new_settings;
-            cfg.clone()
+            (reason, cfg.clone())
         };
         self.save_config_snapshot(cfg_clone).await?;
+        if let Some(r) = dirty_reason {
+            self.mark_config_dirty_if_connected(r).await;
+        }
         self.broadcast_snapshot().await;
         Ok(())
     }

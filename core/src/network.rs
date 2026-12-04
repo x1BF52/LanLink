@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -7,7 +9,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use crate::easytier::discover_easytier_binaries;
-use crate::models::DiagnosticReport;
+use crate::models::{DiagnosticReport, PortProtocol, PortTestResponse};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_SERVERS: &[&str] = &[
@@ -286,9 +288,308 @@ pub fn is_elevated_admin() -> bool {
     }
 }
 
+/// Enumerate active non-loopback local IPv4 addresses on all network adapters.
+pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRTABLE};
+
+        let mut size: u32 = 0;
+        let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+        if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+        let ok = unsafe { GetIpAddrTable(table_ptr, &mut size, 0) };
+        if ok != 0 {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        unsafe {
+            let count = (*table_ptr).dwNumEntries as usize;
+            let first_row = (*table_ptr).table.as_ptr();
+            for i in 0..count {
+                let row = &*first_row.add(i);
+                // dwAddr is in network byte order (big-endian bytes in memory)
+                let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                    out.push(ip);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut out = BTreeSet::new();
+        if let Ok(content) = std::fs::read_to_string("/proc/net/fib_trie") {
+            let mut prev_ip: Option<Ipv4Addr> = None;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("|-- ")
+                    .or_else(|| trimmed.strip_prefix("+-- "))
+                {
+                    prev_ip = rest
+                        .split('/')
+                        .next()
+                        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+                } else if trimmed.contains("host LOCAL") {
+                    if let Some(ip) = prev_ip {
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                            out.insert(ip);
+                        }
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// Return all occupied local `/24` IPv4 subnet prefixes `(a, b, c)`.
+pub fn detect_occupied_ipv4_subnets() -> Vec<(u8, u8, u8)> {
+    let mut set = BTreeSet::new();
+    for ip in enumerate_local_ipv4_addrs() {
+        let o = ip.octets();
+        set.insert((o[0], o[1], o[2]));
+    }
+    set.into_iter().collect()
+}
+
+/// Detect whether a proxy TUN adapter (e.g., Clash/FlClash/Mihomo Fake-IP `198.18.0.0/15`) is active.
+pub fn detect_proxy_tun_from_ips(ips: &[Ipv4Addr]) -> bool {
+    ips.iter().any(|ip| {
+        let o = ip.octets();
+        o[0] == 198 && (o[1] == 18 || o[1] == 19)
+    })
+}
+
+/// Pick a non-conflicting Host virtual IP (`a.b.c.1`) that does not collide with any occupied local `/24`.
+/// Returns `(host_virtual_ip, did_avoid_conflict)`.
+pub fn pick_non_conflicting_host_vip(
+    preferred_host_ip: Option<&str>,
+    occupied_subnets: &[(u8, u8, u8)],
+) -> (String, bool) {
+    if let Some(pref) = preferred_host_ip {
+        if let Ok(ip) = pref.trim().parse::<Ipv4Addr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                let o = ip.octets();
+                if !occupied_subnets.contains(&(o[0], o[1], o[2])) {
+                    return (ip.to_string(), false);
+                }
+            }
+        }
+    }
+
+    let default_prefix = (10u8, 144u8, 144u8);
+    if !occupied_subnets.contains(&default_prefix) {
+        return ("10.144.144.1".to_string(), false);
+    }
+
+    // Automatically step through clean cold RFC1918 /24 blocks inside 10.x.144.0/24
+    for second in 145u8..=220u8 {
+        if !occupied_subnets.contains(&(10, second, 144)) {
+            return (format!("10.{second}.144.1"), true);
+        }
+    }
+    ("10.144.144.1".to_string(), false)
+}
+
+/// Test reachability to a specific game port on a virtual LAN peer (usually Host).
+pub async fn test_remote_port(
+    target_ip: &str,
+    port: u16,
+    protocol: PortProtocol,
+) -> PortTestResponse {
+    if port == 0 {
+        return PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: "端口号必须在 1~65535 之间".to_string(),
+        };
+    }
+    let Ok(ip) = target_ip.trim().parse::<IpAddr>() else {
+        return PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!("无效目标 IP: {target_ip}"),
+        };
+    };
+    let addr = SocketAddr::new(ip, port);
+
+    match protocol {
+        PortProtocol::Tcp | PortProtocol::Both => {
+            let start = Instant::now();
+            match timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+                Ok(Ok(_)) => {
+                    let rtt = (start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+                    PortTestResponse {
+                        reachable: true,
+                        latency_ms: Some(rtt),
+                        detail: format!(
+                            "TCP {addr} 连接成功（{rtt:.1} ms）！网络与房主游戏端口均畅通。"
+                        ),
+                    }
+                }
+                Ok(Err(e)) => PortTestResponse {
+                    reachable: false,
+                    latency_ms: None,
+                    detail: format!(
+                        "TCP {addr} 被拒绝或不可达（{e}）：请确认房主已在游戏内开启房间，或检查房主 Windows 防火墙是否拦截。"
+                    ),
+                },
+                Err(_) => PortTestResponse {
+                    reachable: false,
+                    latency_ms: None,
+                    detail: format!(
+                        "TCP {addr} 连接超时（3s）：常见原因是房主防火墙拦截了虚拟网卡入站，建议房主在「设置 → 一键修复防火墙」。"
+                    ),
+                },
+            }
+        }
+        PortProtocol::Udp => {
+            let bind_addr = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+                return PortTestResponse {
+                    reachable: false,
+                    latency_ms: None,
+                    detail: "无法绑定本机 UDP 测试端口".to_string(),
+                };
+            };
+            if let Err(e) = sock.connect(addr).await {
+                return PortTestResponse {
+                    reachable: false,
+                    latency_ms: None,
+                    detail: format!("UDP 路由不可达（{e}）：请确认双方已进入 TUN 虚拟局域网"),
+                };
+            }
+            let _ = sock.send(&[0u8; 4]).await;
+            let mut buf = [0u8; 256];
+            match timeout(Duration::from_millis(800), sock.recv(&mut buf)).await {
+                Ok(Ok(_)) => PortTestResponse {
+                    reachable: true,
+                    latency_ms: None,
+                    detail: format!("UDP {addr} 收到远端响应，通路畅通！"),
+                },
+                Ok(Err(e)) => PortTestResponse {
+                    reachable: false,
+                    latency_ms: None,
+                    detail: format!(
+                        "UDP {addr} 返回端口不可达（{e}）：房主游戏可能尚未在该端口开房。"
+                    ),
+                },
+                Err(_) => PortTestResponse {
+                    reachable: true,
+                    latency_ms: None,
+                    detail: format!(
+                        "UDP {addr} 发包未被拒绝（大多数 UDP 游戏会静默丢弃探测包，路由已可达；若进游戏仍搜不到房请房主点「一键修复防火墙」）。"
+                    ),
+                },
+            }
+        }
+    }
+}
+
+/// On Windows (when elevated), sets EasyTier/Wintun adapters to `Private` network profile
+/// and creates idempotent Windows Firewall allow rules for `easytier-core.exe`.
+pub async fn fix_windows_firewall_for_lanlink(
+    easytier_core_path: Option<&Path>,
+) -> Result<String, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = easytier_core_path;
+        Ok("非 Windows 系统无需配置 Windows 防火墙。".to_string())
+    }
+
+    #[cfg(windows)]
+    {
+        if !is_elevated_admin() {
+            return Err(
+                "修复 Windows 防火墙需要管理员权限（请先开启一次 TUN 授权或点「授权 TUN 权限」）。"
+                    .to_string(),
+            );
+        }
+
+        let core_path_owned = easytier_core_path.map(|p| p.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let mut actions = Vec::new();
+
+            // 1. Set EasyTier / Wintun adapters to Private network category so Windows Firewall stops blocking LAN games
+            let ps_script = "Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+                Where-Object { $_.InterfaceAlias -match 'EasyTier|wintun|et_' -or $_.Name -match 'EasyTier|wintun' } | \
+                ForEach-Object { Set-NetConnectionProfile -InterfaceIndex $_.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue }";
+            if let Ok(st) = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+            {
+                if st.success() {
+                    actions.push("已将虚拟网卡网络类型设为「专用网络」");
+                }
+            }
+
+            // 2. Add idempotent Windows Firewall allow rule for easytier-core.exe
+            if let Some(ref exe) = core_path_owned {
+                let exe_str = exe.to_string_lossy().to_string();
+                let _ = Command::new("netsh")
+                    .args(["advfirewall", "firewall", "delete", "rule", "name=LanLink EasyTier"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                if let Ok(st) = Command::new("netsh")
+                    .args([
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        "name=LanLink EasyTier",
+                        "dir=in",
+                        "action=allow",
+                        &format!("program={exe_str}"),
+                        "enable=yes",
+                        "profile=any",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                {
+                    if st.success() {
+                        actions.push("已放行 easytier-core 入站防火墙规则");
+                    }
+                }
+            }
+
+            if actions.is_empty() {
+                Ok("已尝试应用防火墙配置（请确保安全软件未拦截）。".to_string())
+            } else {
+                Ok(actions.join("，"))
+            }
+        })
+        .await
+        .map_err(|e| format!("防火墙修复任务异常: {e}"))?
+    }
+}
+
 /// Run a complete network & environment self-check.
 pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> DiagnosticReport {
     let (local_ipv4s, local_ipv6s, has_public_ipv6) = detect_local_ips().await;
+    let all_v4 = enumerate_local_ipv4_addrs();
+    let proxy_tun_detected = detect_proxy_tun_from_ips(&all_v4);
+    let occupied_subnets: Vec<String> = detect_occupied_ipv4_subnets()
+        .into_iter()
+        .map(|(a, b, c)| format!("{a}.{b}.{c}.0/24"))
+        .collect();
     let (stun_public_addr, nat_hint) = probe_stun_nat().await;
     let bins = discover_easytier_binaries(custom_easytier_dir);
     let admin = is_elevated_admin();
@@ -299,6 +600,9 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
     }
     if !admin {
         notes.push("当前为标准权限：免权限模式可直接使用；如需「虚拟局域网 (TUN)」模式，在联机页打开 TUN 开关并确认授权即可。".to_string());
+    }
+    if proxy_tun_detected {
+        notes.push("检测到本机存在代理 TUN 虚拟网卡（198.18.x.x Fake-IP）：若联机打洞失败或延迟异常，请关闭代理 TUN 或将 easytier-core.exe 加入直连规则。".to_string());
     }
     if has_public_ipv6 {
         notes.push("检测到公网 IPv6，EasyTier 将优先尝试超低延迟 IPv6 直连。".to_string());
@@ -315,6 +619,8 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         easytier_path: bins.core_path.map(|p| p.display().to_string()),
         easytier_cli_found: bins.cli_path.is_some(),
         is_elevated_admin: admin,
+        proxy_tun_detected,
+        occupied_subnets,
         notes,
     }
 }
@@ -346,5 +652,21 @@ mod tests {
 
         let parsed = parse_stun_binding_response(&resp, &tx_id).unwrap();
         assert_eq!(parsed, "114.114.114.114:54321".parse().unwrap());
+    }
+
+    #[test]
+    fn test_subnet_conflict_avoidance_and_proxy_tun_detection() {
+        let occupied = vec![(192, 168, 1), (10, 144, 144), (10, 145, 144)];
+        let (vip, avoided) = pick_non_conflicting_host_vip(None, &occupied);
+        assert!(avoided);
+        assert_eq!(vip, "10.146.144.1");
+
+        let clean = vec![(192, 168, 1)];
+        let (vip2, avoided2) = pick_non_conflicting_host_vip(None, &clean);
+        assert!(!avoided2);
+        assert_eq!(vip2, "10.144.144.1");
+
+        assert!(detect_proxy_tun_from_ips(&[Ipv4Addr::new(198, 18, 0, 1)]));
+        assert!(!detect_proxy_tun_from_ips(&[Ipv4Addr::new(192, 168, 1, 5)]));
     }
 }

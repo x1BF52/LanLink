@@ -453,6 +453,25 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<String> fixWindowsFirewall() => _client.fixWindowsFirewall();
+
+  Future<PortTestResult> testRemotePort({
+    required String targetIp,
+    required int port,
+    String protocol = 'tcp',
+  }) =>
+      _client.testRemotePort(
+        targetIp: targetIp,
+        port: port,
+        protocol: protocol,
+      );
+
+  Future<void> reloadGamePresets() async {
+    if (!_coreConnected) return;
+    _presets = await _client.fetchGamePresets();
+    notifyListeners();
+  }
+
   Future<void> toggleQuickBrightness(bool currentlyDark) async {
     final nextMode = currentlyDark ? 'light' : 'dark';
     await updateSettings(settings.copyWith(themeMode: nextMode));
