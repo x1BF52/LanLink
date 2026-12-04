@@ -5,12 +5,12 @@ import 'package:flutter/material.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
-import 'md3_motion.dart';
 
-/// FlClash-style one-click TUN mode switcher:
-/// - On Windows without admin rights, shows a short friendly prompt and elevates ONLY
-///   the background `lanlink-core.exe` in-place via native UAC (the window stays open).
-/// - Automatically restarts EasyTier if currently connected so TUN <-> No-TUN takes effect immediately.
+/// Direct one-click TUN mode switcher (no redundant extra confirmation dialog before Windows UAC):
+/// - While disconnected: toggles the room to TUN immediately without nagging; UAC is requested
+///   automatically the moment the user clicks "启动联机".
+/// - While connected: triggers in-place Windows UAC directly if not yet elevated, then restarts
+///   EasyTier seamlessly so TUN <-> No-TUN takes effect right away.
 Future<void> handleTunToggle(
   BuildContext context,
   AppController controller,
@@ -30,38 +30,10 @@ Future<void> handleTunToggle(
       return;
     }
 
-    if (Platform.isWindows && !controller.snapshot.diagnostics.isElevatedAdmin) {
-      final confirmed = await showMd3Dialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.verified_user_outlined),
-          title: Text(s.t('一键开启虚拟局域网 (TUN)', 'Enable Virtual LAN (TUN)')),
-          content: SizedBox(
-            width: 420,
-            child: Text(
-              s.t(
-                '开启 TUN 虚拟网卡后，所有局域网游戏均可直接联机，无需配置端口转发。\n\n'
-                'Windows 创建虚拟网卡需要授权一次后台核心进程：点下方按钮后，在系统弹窗点「是」即可（本窗口不会关闭，关闭软件后仍会自动彻底清理无残留）。',
-                'TUN creates a virtual LAN adapter so almost all LAN games work with zero port forwarding.\n\n'
-                'Windows requires a one-time UAC approval for the background core (this window stays open and cleans up automatically on exit).',
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(s.t('暂不开启', 'Cancel')),
-            ),
-            FilledButton.icon(
-              onPressed: () => Navigator.pop(ctx, true),
-              icon: const Icon(Icons.shield_outlined, size: 18),
-              label: Text(s.t('授权并开启 TUN', 'Authorize & Enable')),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-
+    // If currently connected on Windows without admin rights, elevate directly via native UAC
+    if (controller.snapshot.session.isActive &&
+        Platform.isWindows &&
+        !controller.snapshot.diagnostics.isElevatedAdmin) {
       final elevated = await controller.elevateCoreInPlaceWindows();
       if (!elevated) {
         if (context.mounted) {
@@ -78,7 +50,7 @@ Future<void> handleTunToggle(
       context.showToast(
         restarted
             ? s.t('已开启虚拟局域网 (TUN)，并已自动重连生效！', 'TUN enabled & reconnected!')
-            : s.t('已开启虚拟局域网 (TUN) 模式，点右下角启动联机即可生效', 'TUN mode enabled'),
+            : s.t('已切换为 TUN 模式，点「启动联机」时将自动请求授权', 'TUN mode selected'),
       );
     }
   } catch (e) {
@@ -86,7 +58,8 @@ Future<void> handleTunToggle(
   }
 }
 
-/// Ensures the background core is elevated if the room being started uses TUN mode on Windows.
+/// Automatically requests Windows in-place UAC elevation when starting a TUN room
+/// (zero intermediate dialog — goes straight to native UAC prompt once per app session).
 /// Returns `true` if caller should proceed to start the room, `false` if user cancelled UAC.
 Future<bool> ensureCoreElevatedForRoom(
   BuildContext context,
@@ -110,38 +83,19 @@ Future<bool> ensureCoreElevatedForRoom(
   }
 
   final s = controller.strings;
-  final confirmed = await showMd3Dialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      icon: const Icon(Icons.shield_outlined),
-      title: Text(s.t('当前房间使用 TUN 模式', 'Room Uses TUN Mode')),
-      content: SizedBox(
-        width: 420,
-        child: Text(
-          s.t(
-            '该房间配置为虚拟局域网 (TUN) 模式，需要授权后台核心一次才能创建虚拟网卡。\n'
-            '点「授权并启动」后在系统弹窗点「是」即可直接开玩！',
-            'This room uses Virtual LAN (TUN) mode. Approve the one-time UAC prompt to start immediately.',
-          ),
+  try {
+    final ok = await controller.elevateCoreInPlaceWindows();
+    if (!ok && context.mounted) {
+      context.showToast(
+        s.t(
+          '已取消 TUN 授权（如需免权限运行，可关闭 TUN 开关后再启动）',
+          'TUN UAC cancelled (turn off TUN for driver-free mode)',
         ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: Text(s.t('取消', 'Cancel')),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: Text(s.t('授权并启动', 'Authorize & Start')),
-        ),
-      ],
-    ),
-  );
-  if (confirmed != true) return false;
-
-  final ok = await controller.elevateCoreInPlaceWindows();
-  if (!ok && context.mounted) {
-    context.showToast(s.t('未完成系统授权，已取消启动', 'UAC authorization cancelled'));
+      );
+    }
+    return ok;
+  } catch (e) {
+    if (context.mounted) context.showToast(e.toString());
+    return false;
   }
-  return ok;
 }
