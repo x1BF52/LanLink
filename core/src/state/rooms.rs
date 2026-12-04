@@ -221,9 +221,8 @@ impl AppState {
                 .iter()
                 .find(|r| r.id == target_id)
                 .ok_or_else(|| "未找到当前房间配置".to_string())?;
-            // If the requested room happens to be the currently running session, inherit its real avoided host IP!
-            let active_host_vip = if session.status == SessionStatus::Connected
-                && session.room_name == stored.room_name
+            // Inherit the last avoided host_virtual_ip for this room (even right after disconnect)
+            let active_host_vip = if session.room_name == stored.room_name
                 && !session.host_virtual_ip.is_empty()
             {
                 session.host_virtual_ip.clone()

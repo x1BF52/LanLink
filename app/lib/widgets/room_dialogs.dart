@@ -431,14 +431,18 @@ Future<void> showNicknameDialog(
     if (saved == true) {
       final next = ctrl.text.trim();
       if (next.isNotEmpty) {
-        await controller.updateSettings(
-          controller.settings.copyWith(
-            nickname: next,
-            nicknameCustomized: true,
-          ),
-        );
-        if (context.mounted) {
-          context.showToast(s.t('昵称已更新为「$next」', 'Nickname saved: $next'));
+        try {
+          await controller.updateSettings(
+            controller.settings.copyWith(
+              nickname: next,
+              nicknameCustomized: true,
+            ),
+          );
+          if (context.mounted) {
+            context.showToast(s.t('昵称已更新为「$next」', 'Nickname saved: $next'));
+          }
+        } catch (e) {
+          if (context.mounted) context.showToast(e.toString());
         }
       }
     }

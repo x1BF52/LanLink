@@ -18,8 +18,8 @@ use crate::network::enumerate_local_ipv4_addrs;
 /// - 27015: Source engine / Valve LAN broadcast
 pub const DEFAULT_BROADCAST_PORTS: &[u16] = &[4445, 19132, 27015];
 
-const ECHO_SUPPRESS_TTL: Duration = Duration::from_millis(1500);
-const DEDUPE_TTL: Duration = Duration::from_millis(600);
+const ECHO_SUPPRESS_TTL: Duration = Duration::from_millis(500);
+const DEDUPE_TTL: Duration = Duration::from_millis(500);
 const MAX_DEDUPE_ENTRIES: usize = 256;
 
 /// Closed-loop bidirectional LAN broadcast / multicast relay (TUN mode only):
@@ -110,7 +110,14 @@ impl LanBroadcastRelay {
                             }
                         }
                         res = sock.recv_from(&mut buf) => {
-                            let Ok((n, src)) = res else { continue };
+                            let (n, src) = match res {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    // Brief backoff prevents busy-spinning on transient Windows WSAECONNRESET errors
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                            };
                             if n == 0 { continue; }
                             if n >= buf.len() {
                                 tracing::warn!("LAN broadcast packet on UDP :{port} hit {}B buffer cap and may be truncated", buf.len());

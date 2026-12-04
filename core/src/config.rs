@@ -164,9 +164,11 @@ impl ConfigStore {
                 return Ok(key);
             }
             // Preserve corrupted key file instead of silently overwriting it
-            let backup = self
-                .data_dir
-                .join(format!(".secret.key.corrupt.{}", Utc::now().timestamp()));
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let backup = self.data_dir.join(format!(
+                ".secret.key.corrupt.{}-{suffix}",
+                Utc::now().timestamp()
+            ));
             let _ = fs::rename(&self.key_path, &backup);
             tracing::error!(
                 "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
@@ -244,17 +246,23 @@ impl ConfigStore {
         let mut cfg = if !self.config_path.exists() {
             PersistedConfig::default()
         } else {
-            let raw = fs::read_to_string(&self.config_path)?;
-            match serde_json::from_str::<PersistedConfig>(&raw) {
+            let parsed_res = fs::read_to_string(&self.config_path)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| serde_json::from_str::<PersistedConfig>(&raw).map_err(|e| e.to_string()));
+            match parsed_res {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    let backup = self
-                        .data_dir
-                        .join(format!("config.json.corrupt.{}", Utc::now().timestamp()));
-                    let _ = fs::copy(&self.config_path, &backup);
+                    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                    let backup = self.data_dir.join(format!(
+                        "config.json.corrupt.{}-{suffix}",
+                        Utc::now().timestamp()
+                    ));
+                    let backup_note = match fs::copy(&self.config_path, &backup) {
+                        Ok(_) => format!("已备份至 {}", backup.display()),
+                        Err(be) => format!("备份失败 ({be})"),
+                    };
                     warning = Some(format!(
-                        "本地配置文件损坏 ({err})，已备份至 {} 并重置为默认配置",
-                        backup.display()
+                        "本地配置文件损坏 ({err})，{backup_note}，已重置为默认配置"
                     ));
                     PersistedConfig::default()
                 }

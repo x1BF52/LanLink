@@ -120,12 +120,13 @@ async fn main() {
                 _ = shutdown_notify.notified() => {}
             }
             tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");
-            shutdown_state.stop_session().await;
-            // Ensure hung WebSocket clients can never wedge daemon exit beyond 3 seconds
+            // Spawn hard-exit watchdog BEFORE stop_session() so an in-flight start_session
+            // holding session_op_lock or a hung WebSocket can never wedge daemon exit.
             tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 std::process::exit(0);
             });
+            shutdown_state.stop_session().await;
         })
         .await
         .expect("Axum server exited with error");

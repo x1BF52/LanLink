@@ -687,7 +687,10 @@ impl AppState {
     }
 
     /// Seamlessly reload EasyTier when No-TUN port forwards or add-on tunnels change mid-session.
+    /// Acquires `session_op_lock` BEFORE checking session status so a concurrent `stop_session`
+    /// can never be resurrected by a stale hot-reload request.
     pub(crate) async fn hot_reload_if_notun(self: &Arc<Self>, reason: &str) {
+        let _op_guard = self.session_op_lock.lock().await;
         let should_reload = {
             let s = self.session.read().await;
             s.status == SessionStatus::Connected && s.mode == NetworkMode::NoTun
@@ -712,7 +715,7 @@ impl AppState {
             format!("检测到{reason}，正在自动热重载免权限端口隧道..."),
         )
         .await;
-        if let Err(e) = self.start_session(req).await {
+        if let Err(e) = self.start_session_locked(req).await {
             self.append_log("error", "session", format!("免权限隧道热重载失败: {e}"))
                 .await;
         }

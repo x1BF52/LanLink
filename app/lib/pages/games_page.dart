@@ -44,7 +44,7 @@ class _GamesPageState extends State<GamesPage> {
         context.showToast(
           enable
               ? s.t(
-                  '已开启「${preset.nameZh}」联动转发${preset.broadcastPort != null ? '与局域网广播' : ''}',
+                  '已开启「${preset.nameZh}」联动转发${(c.isTunEnabled && preset.broadcastPort != null) ? '与局域网广播' : ''}',
                   'Enabled ${preset.nameEn} forwarding',
                 )
               : s.t(

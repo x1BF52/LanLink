@@ -128,6 +128,7 @@ class CoreClient {
     final running = await fetchHealthInfo();
     if (running != null) {
       if (running.version == expectedCoreVersion &&
+          running.authRequired &&
           await _verifyAuthenticatedAccess()) {
         return true;
       }
