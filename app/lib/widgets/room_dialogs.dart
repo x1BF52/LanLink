@@ -55,8 +55,7 @@ Future<void> showRoomEditorDialog(
   );
 
   var role = existing?.role ?? 'host';
-  var mode = existing?.mode ??
-      (controller.snapshot.diagnostics.isElevatedAdmin ? 'tun' : 'no_tun');
+  var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
   var obscure = false;
   final selectedCustomPeers = <String>{

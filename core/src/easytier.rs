@@ -481,23 +481,27 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
     Some(dedupe_player_peers(peers))
 }
 
-/// Deduplicate stale/zombie player entries that share the same `virtual_ip` when a user
+/// Deduplicate stale/zombie player entries that share the same `(virtual_ip, hostname)` when a user
 /// rapidly disconnects/reconnects or switches TUN <-> No-TUN before EasyTier expires the old peer_id.
+/// Entries with DIFFERENT hostnames on the same virtual_ip are intentionally preserved so dual-host
+/// IP collisions can be surfaced and resolved cleanly in the UI.
 fn dedupe_player_peers(peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
     let mut result: Vec<PeerInfo> = Vec::with_capacity(peers.len());
-    let mut vip_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut key_index: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
 
     for peer in peers {
         if peer.is_public_server || peer.virtual_ip.is_empty() {
             result.push(peer);
             continue;
         }
-        if let Some(&idx) = vip_index.get(&peer.virtual_ip) {
+        let key = (peer.virtual_ip.clone(), peer.hostname.to_ascii_lowercase());
+        if let Some(&idx) = key_index.get(&key) {
             if is_healthier_peer(&peer, &result[idx]) {
                 result[idx] = peer;
             }
         } else {
-            vip_index.insert(peer.virtual_ip.clone(), result.len());
+            key_index.insert(key, result.len());
             result.push(peer);
         }
     }
@@ -616,12 +620,13 @@ mod tests {
     fn test_parse_easytier_cli_peers_dedupes_zombie_reconnects() {
         let sample = r#"[
           {"id":"old-zombie","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"relay","lat_ms":"-","loss_rate":"100%","rx_bytes":"0 B","tx_bytes":"0 B","tunnel_proto":"-","nat_type":"Unknown"},
-          {"id":"fresh-live","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"p2p","lat_ms":"16.2","loss_rate":"0.0%","rx_bytes":"64 KB","tx_bytes":"32 KB","tunnel_proto":"udp","nat_type":"FullCone"}
+          {"id":"fresh-live","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"p2p","lat_ms":"16.2","loss_rate":"0.0%","rx_bytes":"64 KB","tx_bytes":"32 KB","tunnel_proto":"udp","nat_type":"FullCone"},
+          {"id":"other-host","ipv4":"10.144.144.23/24","hostname":"SecondHost","cost":"p2p","lat_ms":"22.0","loss_rate":"0.0%","rx_bytes":"12 KB","tx_bytes":"12 KB","tunnel_proto":"udp","nat_type":"FullCone"}
         ]"#;
         let peers = parse_easytier_cli_peers(sample).unwrap();
-        assert_eq!(peers.len(), 1);
+        // Same-name zombie was deduped, while distinct-name IP conflict was preserved for detection
+        assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].id, "fresh-live");
-        assert_eq!(peers[0].route_type, "p2p");
-        assert_eq!(peers[0].latency_ms, Some(16.2));
+        assert_eq!(peers[1].hostname, "SecondHost");
     }
 }

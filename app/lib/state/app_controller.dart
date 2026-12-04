@@ -267,9 +267,70 @@ class AppController extends ChangeNotifier {
   Future<RoomProfile> createQuickRoom({String? label, String? mode}) =>
       _client.createQuickRoom(
         label: label,
-        mode: mode ??
-            (_snapshot.diagnostics.isElevatedAdmin ? 'tun' : 'no_tun'),
+        mode: mode ?? 'tun',
       );
+
+  Future<void> switchActiveRoleToClient() async {
+    _busy = true;
+    notifyListeners();
+    try {
+      await _client.switchActiveRoleToClient();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> toggleAdapter(
+    String adapterId,
+    bool enable, {
+    String? targetHostIp,
+  }) =>
+      _client.toggleAdapter(
+        adapterId: adapterId,
+        enable: enable,
+        targetHostIp: targetHostIp,
+      );
+
+  Future<String> runAdapterAction(
+    String adapterId,
+    String action, {
+    String? targetHostIp,
+  }) =>
+      _client.runAdapterAction(
+        adapterId: adapterId,
+        action: action,
+        targetHostIp: targetHostIp,
+      );
+
+  /// Opens `<data_dir>/plugins` in the OS file manager so users can drop JSON game preset plugins.
+  Future<String> openPluginsDirectory() async {
+    final path = await _client.fetchPluginsDir();
+    if (path.isNotEmpty) {
+      await _openDirectoryInOs(path);
+    }
+    return path;
+  }
+
+  /// Opens the rolling log file directory in the OS file manager.
+  Future<void> openLogsDirectory() async {
+    final logFile = _snapshot.diagnostics.logFilePath;
+    if (logFile == null || logFile.isEmpty) return;
+    final dir = File(logFile).parent.path;
+    await _openDirectoryInOs(dir);
+  }
+
+  Future<void> _openDirectoryInOs(String dirPath) async {
+    try {
+      if (Platform.isWindows) {
+        await Process.start('explorer.exe', [dirPath], runInShell: false);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [dirPath], runInShell: false);
+      } else if (Platform.isLinux) {
+        await Process.start('xdg-open', [dirPath], runInShell: false);
+      }
+    } catch (_) {}
+  }
 
   Future<RoomProfile> saveRoom({
     String? id,

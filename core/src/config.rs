@@ -226,7 +226,7 @@ impl ConfigStore {
                 id: id.clone(),
                 label: "默认开黑房间".into(),
                 role: RoomRole::Host,
-                mode: NetworkMode::NoTun,
+                mode: NetworkMode::Tun,
                 room_name,
                 encrypted_secret: enc,
                 peer_uris: Vec::new(),

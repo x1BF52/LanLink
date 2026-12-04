@@ -39,7 +39,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.4.0';
+  static const String expectedCoreVersion = '0.4.1';
 
   /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
   Future<CoreHealthInfo?> fetchHealthInfo() async {
@@ -371,6 +371,45 @@ class CoreClient {
       'mode': mode,
     }) as Map<String, dynamic>;
     return (data['restarted'] as bool?) ?? false;
+  }
+
+  Future<void> switchActiveRoleToClient() async {
+    await _request('POST', '/api/v1/session/switch-to-client');
+  }
+
+  Future<String> fetchPluginsDir() async {
+    final data =
+        await _request('GET', '/api/v1/games/plugins-dir') as Map<String, dynamic>;
+    return (data['path'] as String?) ?? '';
+  }
+
+  Future<void> toggleAdapter({
+    required String adapterId,
+    required bool enable,
+    String? targetHostIp,
+  }) async {
+    await _request('POST', '/api/v1/adapters/$adapterId/toggle', body: {
+      'enable': enable,
+      if (targetHostIp != null && targetHostIp.isNotEmpty)
+        'target_host_ip': targetHostIp,
+    });
+  }
+
+  Future<String> runAdapterAction({
+    required String adapterId,
+    required String action,
+    String? targetHostIp,
+  }) async {
+    final data = await _request(
+      'POST',
+      '/api/v1/adapters/$adapterId/action',
+      body: {
+        'action': action,
+        if (targetHostIp != null && targetHostIp.isNotEmpty)
+          'target_host_ip': targetHostIp,
+      },
+    ) as Map<String, dynamic>;
+    return (data['message'] as String?) ?? 'OK';
   }
 
   Future<String> generateInvite({

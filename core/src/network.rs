@@ -621,6 +621,7 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         is_elevated_admin: admin,
         proxy_tun_detected,
         occupied_subnets,
+        log_file_path: None,
         notes,
     }
 }

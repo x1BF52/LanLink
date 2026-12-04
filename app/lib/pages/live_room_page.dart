@@ -291,6 +291,17 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             children: [
               _buildCompactSessionBar(context, snap),
               Md3FadeSlideReveal(
+                visible: session.ipConflictWarning != null,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: _buildIpConflictBar(
+                    context,
+                    session.ipConflictWarning ?? '',
+                    isHost: session.role == 'host',
+                  ),
+                ),
+              ),
+              Md3FadeSlideReveal(
                 visible: session.configDirtyReason != null,
                 child: Padding(
                   padding: const EdgeInsets.only(top: 10),
@@ -301,7 +312,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ),
               ),
               Md3FadeSlideReveal(
-                visible: snap.broadcastRelay.enabled || snap.civ6.enabled,
+                visible: snap.broadcastRelay.enabled ||
+                    snap.adapters.any((a) => a.enabled),
                 child: Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: _buildActiveAddonStrip(context, snap),
@@ -319,6 +331,63 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildIpConflictBar(
+    BuildContext context,
+    String warning, {
+    required bool isHost,
+  }) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return CommonCard(
+      color: cs.errorContainer,
+      borderColor: cs.error.withValues(alpha: 0.5),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Row(
+        children: [
+          Icon(
+            Icons.warning_amber_rounded,
+            size: 20,
+            color: cs.onErrorContainer,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              warning,
+              style: tt.bodySmall?.copyWith(
+                color: cs.onErrorContainer,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (isHost) ...[
+            const SizedBox(width: 10),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+              onPressed: c.busy
+                  ? null
+                  : () async {
+                      try {
+                        await c.switchActiveRoleToClient();
+                        if (context.mounted) {
+                          context.showToast(
+                            s.t('已切为加入者并重新分配虚拟 IP', 'Switched to Client & reconnected'),
+                          );
+                        }
+                      } catch (e) {
+                        if (context.mounted) context.showToast(e.toString());
+                      }
+                    },
+              icon: const Icon(Icons.person_add_alt_1_rounded, size: 16),
+              label: Text(s.t('切为加入者重连', 'Switch to Client')),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -579,14 +648,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
-  /// Slim 1-line strip shown ONLY when LAN Broadcast Relay or optional Civ6 plugin is active.
+  /// Slim 1-line strip shown ONLY when LAN Broadcast Relay or any optional game adapter is active.
   Widget _buildActiveAddonStrip(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final relay = snap.broadcastRelay;
-    final civ6 = snap.civ6;
+    final activeAdapters = snap.adapters.where((a) => a.enabled).toList();
 
     return CommonCard(
       color: cs.surfaceContainerLow,
@@ -611,39 +680,50 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ),
               ],
             ),
-          if (civ6.enabled)
+          for (final adapter in activeAdapters)
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(Icons.extension_outlined, size: 17, color: cs.primary),
                 const SizedBox(width: 6),
                 Text(
-                  civ6.gameRunning
-                      ? s.t('文明 6 插件运行中', 'Civ VI plugin running')
-                      : s.t('文明 6 插件已就绪', 'Civ VI plugin ready'),
+                  s.isZh ? adapter.nameZh : adapter.nameEn,
                   style: tt.bodySmall?.copyWith(color: cs.primary),
                 ),
-                const SizedBox(width: 8),
-                FilledButton.tonal(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                for (final act in adapter.actions) ...[
+                  const SizedBox(width: 8),
+                  FilledButton.tonal(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: _probingCiv6
+                        ? null
+                        : () async {
+                            setState(() => _probingCiv6 = true);
+                            try {
+                              final msg = await c.runAdapterAction(
+                                adapter.id,
+                                act.id,
+                              );
+                              if (context.mounted) context.showToast(msg);
+                            } catch (e) {
+                              if (context.mounted) {
+                                context.showToast(e.toString());
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _probingCiv6 = false);
+                              }
+                            }
+                          },
+                    child: Text(
+                      _probingCiv6
+                          ? '...'
+                          : (s.isZh ? act.labelZh : act.labelEn),
+                    ),
                   ),
-                  onPressed: _probingCiv6
-                      ? null
-                      : () async {
-                          setState(() => _probingCiv6 = true);
-                          try {
-                            final msg = await c.probeCiv6();
-                            if (context.mounted) context.showToast(msg);
-                          } catch (e) {
-                            if (context.mounted) context.showToast(e.toString());
-                          } finally {
-                            if (mounted) setState(() => _probingCiv6 = false);
-                          }
-                        },
-                  child: Text(_probingCiv6 ? '...' : s.t('探测房间', 'Probe')),
-                ),
+                ],
               ],
             ),
         ],

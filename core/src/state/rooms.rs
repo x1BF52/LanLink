@@ -19,7 +19,7 @@ impl AppState {
         mode: Option<NetworkMode>,
     ) -> Result<RoomProfile, String> {
         let (room_name, room_secret) = generate_random_room_credentials();
-        let preferred_mode = mode.unwrap_or(NetworkMode::NoTun);
+        let preferred_mode = mode.unwrap_or(NetworkMode::Tun);
         let label = label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())

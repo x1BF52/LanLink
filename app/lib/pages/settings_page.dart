@@ -491,6 +491,17 @@ class _SettingsPageState extends State<SettingsPage> {
                         children: [
                           TonalBadge(label: 'Core v${snap.coreVersion}'),
                           const SizedBox(width: 8),
+                          if (diag.logFilePath != null) ...[
+                            OutlinedButton.icon(
+                              onPressed: () => controller.openLogsDirectory(),
+                              icon: const Icon(
+                                Icons.folder_open_rounded,
+                                size: 16,
+                              ),
+                              label: Text(s.t('日志目录', 'Log Folder')),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
                           OutlinedButton.icon(
                             onPressed: () async {
                               final report =

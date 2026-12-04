@@ -1,7 +1,33 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::models::{GamePreset, PortProtocol, PresetPort};
+
+/// Ensures `<data_dir>/plugins/` exists and writes a non-active `.sample` template file so users
+/// can easily drop custom JSON game presets without recompiling LanLink.
+pub fn ensure_plugins_dir(data_dir: &Path) -> PathBuf {
+    let dir = data_dir.join("plugins");
+    let _ = fs::create_dir_all(&dir);
+    let sample = dir.join("example_game.json.sample");
+    if !sample.exists() {
+        let tpl = r#"{
+  "id": "my_custom_game",
+  "name_zh": "我的自定义游戏（改后缀为 .json 生效）",
+  "name_en": "My Custom Game",
+  "description_zh": "将此文件重命名为 my_game.json 并在游戏页点刷新即可加载",
+  "description_en": "Rename to .json and click Refresh in Games page to load",
+  "category": "coop",
+  "ports": [
+    { "protocol": "udp", "port": 27015, "label": "Game Port" }
+  ],
+  "broadcast_port": null,
+  "requires_special_adapter": false
+}
+"#;
+        let _ = fs::write(sample, tpl);
+    }
+    dir
+}
 
 /// Returns the catalog of built-in LAN game presets.
 pub fn builtin_game_presets() -> Vec<GamePreset> {

@@ -4,17 +4,19 @@ mod rooms;
 mod session;
 
 use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::adapters::civ6::Civ6AddonManager;
-use crate::adapters::presets::load_all_game_presets;
+use crate::adapters::presets::{ensure_plugins_dir, load_all_game_presets};
 use crate::config::{ConfigStore, PersistedConfig};
 use crate::easytier::{discover_easytier_binaries, EasyTierRunner};
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
@@ -26,10 +28,13 @@ use crate::models::{
 use crate::network::{fix_windows_firewall_for_lanlink, is_elevated_admin, run_diagnostics};
 
 const MAX_RECENT_LOGS: usize = 200;
+const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
 
 pub struct AppState {
     pub store: Arc<ConfigStore>,
     pub easytier_dir: Option<PathBuf>,
+    pub log_file_path: PathBuf,
+    log_file_tx: mpsc::UnboundedSender<String>,
     pub persisted: RwLock<PersistedConfig>,
     pub session: RwLock<ActiveSessionInfo>,
     pub active_room_secret: RwLock<Option<String>>,
@@ -58,18 +63,50 @@ impl AppState {
             Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
         let persisted = store.load().unwrap_or_default();
         let (ws_tx, _) = broadcast::channel(128);
+        let logs_dir = store.data_dir().join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let log_file_path = logs_dir.join("lanlink-core.log");
+        let (log_file_tx, mut log_file_rx) = mpsc::unbounded_channel::<String>();
+
+        // Lightweight background rolling file logger (non-blocking, auto-rotates at 1 MB)
+        let writer_path = log_file_path.clone();
+        std::thread::Builder::new()
+            .name("lanlink-log-writer".to_string())
+            .spawn(move || {
+                while let Some(line) = log_file_rx.blocking_recv() {
+                    if let Ok(meta) = fs::metadata(&writer_path) {
+                        if meta.len() >= MAX_LOG_FILE_BYTES {
+                            let prev = writer_path.with_extension("prev.log");
+                            let _ = fs::remove_file(&prev);
+                            let _ = fs::rename(&writer_path, &prev);
+                        }
+                    }
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&writer_path)
+                    {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+            })
+            .ok();
+
         let init_bins = discover_easytier_binaries(easytier_dir.as_deref());
         let init_diag = DiagnosticReport {
             is_elevated_admin: is_elevated_admin(),
             easytier_found: init_bins.core_path.is_some(),
             easytier_path: init_bins.core_path.map(|p| p.display().to_string()),
             easytier_cli_found: init_bins.cli_path.is_some(),
+            log_file_path: Some(log_file_path.display().to_string()),
             ..DiagnosticReport::default()
         };
 
         Ok(Arc::new(Self {
             store,
             easytier_dir,
+            log_file_path,
+            log_file_tx,
             persisted: RwLock::new(persisted),
             session: RwLock::new(ActiveSessionInfo::default()),
             active_room_secret: RwLock::new(None),
@@ -99,12 +136,21 @@ impl AppState {
     }
 
     pub async fn append_log(&self, level: &str, source: &str, message: impl Into<String>) {
+        let msg = message.into();
+        let now = Utc::now();
+        let _ = self.log_file_tx.send(format!(
+            "{} [{}][{}] {}",
+            now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            level.to_ascii_uppercase(),
+            source,
+            msg
+        ));
         let entry = LogEntry {
             id: self.log_seq.fetch_add(1, Ordering::Relaxed),
-            timestamp: Utc::now(),
+            timestamp: now,
             level: level.to_string(),
             source: source.to_string(),
-            message: message.into(),
+            message: msg,
         };
         {
             let mut q = self.logs.write().await;
@@ -185,12 +231,17 @@ impl AppState {
     }
 
     pub async fn refresh_diagnostics(&self) -> DiagnosticReport {
-        let report = run_diagnostics(self.easytier_dir.as_deref()).await;
+        let mut report = run_diagnostics(self.easytier_dir.as_deref()).await;
+        report.log_file_path = Some(self.log_file_path.display().to_string());
         *self.diagnostics.write().await = report.clone();
         self.append_log("info", "diagnostics", "已完成网络与运行环境体检")
             .await;
         self.broadcast_snapshot().await;
         report
+    }
+
+    pub fn ensure_plugins_dir(&self) -> PathBuf {
+        ensure_plugins_dir(self.store.data_dir())
     }
 
     pub fn all_game_presets(&self) -> Vec<GamePreset> {

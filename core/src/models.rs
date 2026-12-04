@@ -383,6 +383,8 @@ pub struct DiagnosticReport {
     pub proxy_tun_detected: bool,
     #[serde(default)]
     pub occupied_subnets: Vec<String>,
+    #[serde(default)]
+    pub log_file_path: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -466,6 +468,9 @@ pub struct ActiveSessionInfo {
     /// Non-null when settings/nodes changed mid-session and a quick reconnect is needed to apply them.
     #[serde(default)]
     pub config_dirty_reason: Option<String>,
+    /// Non-null when another player in the room has the same virtual IP (e.g. two hosts both on .1).
+    #[serde(default)]
+    pub ip_conflict_warning: Option<String>,
 }
 
 /// Complete state snapshot sent on `/api/v1/snapshot` and pushed over `/api/v1/ws`.

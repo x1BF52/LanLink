@@ -19,6 +19,7 @@ class ActiveSessionInfo {
     this.totalTxBytes = 0,
     this.subnetAvoidedConflict = false,
     this.configDirtyReason,
+    this.ipConflictWarning,
   });
 
   final String status;
@@ -38,6 +39,7 @@ class ActiveSessionInfo {
   final int totalTxBytes;
   final bool subnetAvoidedConflict;
   final String? configDirtyReason;
+  final String? ipConflictWarning;
 
   bool get isConnected => status == 'connected';
   bool get isStarting => status == 'starting';
@@ -66,6 +68,7 @@ class ActiveSessionInfo {
       subnetAvoidedConflict:
           (json['subnet_avoided_conflict'] as bool?) ?? false,
       configDirtyReason: json['config_dirty_reason'] as String?,
+      ipConflictWarning: json['ip_conflict_warning'] as String?,
     );
   }
 }
@@ -305,6 +308,67 @@ class GamePreset {
   }
 }
 
+class AdapterActionSpec {
+  const AdapterActionSpec({
+    required this.id,
+    required this.labelZh,
+    required this.labelEn,
+  });
+
+  final String id;
+  final String labelZh;
+  final String labelEn;
+
+  factory AdapterActionSpec.fromJson(Map<String, dynamic> json) {
+    return AdapterActionSpec(
+      id: (json['id'] as String?) ?? '',
+      labelZh: (json['label_zh'] as String?) ?? '',
+      labelEn: (json['label_en'] as String?) ?? '',
+    );
+  }
+}
+
+class AdapterSummary {
+  const AdapterSummary({
+    required this.id,
+    required this.nameZh,
+    required this.nameEn,
+    required this.descriptionZh,
+    required this.descriptionEn,
+    this.enabled = false,
+    this.activeMode = 'inactive',
+    this.statusText = '',
+    this.actions = const [],
+  });
+
+  final String id;
+  final String nameZh;
+  final String nameEn;
+  final String descriptionZh;
+  final String descriptionEn;
+  final bool enabled;
+  final String activeMode;
+  final String statusText;
+  final List<AdapterActionSpec> actions;
+
+  factory AdapterSummary.fromJson(Map<String, dynamic> json) {
+    return AdapterSummary(
+      id: (json['id'] as String?) ?? '',
+      nameZh: (json['name_zh'] as String?) ?? '',
+      nameEn: (json['name_en'] as String?) ?? '',
+      descriptionZh: (json['description_zh'] as String?) ?? '',
+      descriptionEn: (json['description_en'] as String?) ?? '',
+      enabled: (json['enabled'] as bool?) ?? false,
+      activeMode: (json['active_mode'] as String?) ?? 'inactive',
+      statusText: (json['status_text'] as String?) ?? '',
+      actions: ((json['actions'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(AdapterActionSpec.fromJson)
+          .toList(),
+    );
+  }
+}
+
 class PortTestResult {
   const PortTestResult({
     required this.reachable,
@@ -421,6 +485,7 @@ class DiagnosticReport {
     this.isElevatedAdmin = false,
     this.proxyTunDetected = false,
     this.occupiedSubnets = const [],
+    this.logFilePath,
     this.notes = const [],
   });
 
@@ -436,6 +501,7 @@ class DiagnosticReport {
   final bool isElevatedAdmin;
   final bool proxyTunDetected;
   final List<String> occupiedSubnets;
+  final String? logFilePath;
   final List<String> notes;
 
   factory DiagnosticReport.fromJson(Map<String, dynamic> json) {
@@ -458,6 +524,7 @@ class DiagnosticReport {
       occupiedSubnets: ((json['occupied_subnets'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
+      logFilePath: json['log_file_path'] as String?,
       notes: ((json['notes'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
@@ -468,7 +535,7 @@ class DiagnosticReport {
 class UserSettings {
   const UserSettings({
     this.nickname = 'Player',
-    this.preferredMode = 'no_tun',
+    this.preferredMode = 'tun',
     this.enableKcp = true,
     this.themeMode = 'system',
     this.seedColorHex = '#1A73E8',
@@ -609,7 +676,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.4.0',
+    this.coreVersion = '0.4.1',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -618,6 +685,7 @@ class AppSnapshot {
     this.portForwards = const [],
     this.broadcastRelay = const BroadcastRelayStatus(),
     this.civ6 = const Civ6AdapterState(),
+    this.adapters = const [],
     this.diagnostics = const DiagnosticReport(),
     this.settings = const UserSettings(),
     this.recentLogs = const [],
@@ -632,6 +700,7 @@ class AppSnapshot {
   final List<PortForwardRule> portForwards;
   final BroadcastRelayStatus broadcastRelay;
   final Civ6AdapterState civ6;
+  final List<AdapterSummary> adapters;
   final DiagnosticReport diagnostics;
   final UserSettings settings;
   final List<LogEntry> recentLogs;
@@ -660,6 +729,7 @@ class AppSnapshot {
     List<PortForwardRule>? portForwards,
     BroadcastRelayStatus? broadcastRelay,
     Civ6AdapterState? civ6,
+    List<AdapterSummary>? adapters,
     DiagnosticReport? diagnostics,
     UserSettings? settings,
     List<LogEntry>? recentLogs,
@@ -674,6 +744,7 @@ class AppSnapshot {
       portForwards: portForwards ?? this.portForwards,
       broadcastRelay: broadcastRelay ?? this.broadcastRelay,
       civ6: civ6 ?? this.civ6,
+      adapters: adapters ?? this.adapters,
       diagnostics: diagnostics ?? this.diagnostics,
       settings: settings ?? this.settings,
       recentLogs: recentLogs ?? this.recentLogs,
@@ -682,7 +753,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.4.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.4.1',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),
@@ -711,6 +782,10 @@ class AppSnapshot {
       civ6: json['civ6'] is Map<String, dynamic>
           ? Civ6AdapterState.fromJson(json['civ6'] as Map<String, dynamic>)
           : const Civ6AdapterState(),
+      adapters: ((json['adapters'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(AdapterSummary.fromJson)
+          .toList(),
       diagnostics: json['diagnostics'] is Map<String, dynamic>
           ? DiagnosticReport.fromJson(
               json['diagnostics'] as Map<String, dynamic>,

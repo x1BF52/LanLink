@@ -244,6 +244,7 @@ impl AppState {
                 total_tx_bytes: 0,
                 subnet_avoided_conflict,
                 config_dirty_reason: None,
+                ip_conflict_warning: None,
             };
         }
         *self.active_room_secret.write().await = Some(req.room_secret.clone());
@@ -464,14 +465,49 @@ impl AppState {
             .map(|p| p.tx_bytes)
             .sum();
 
+        // Detect virtual IP collisions (most commonly two players both starting as Host on .1)
+        let my_vip = self.session.read().await.virtual_ip.clone();
+        let conflict_warning = peers
+            .iter()
+            .find(|p| !p.is_self && !p.is_public_server && !my_vip.is_empty() && p.virtual_ip == my_vip)
+            .map(|other| {
+                format!(
+                    "检测到虚拟 IP 冲突 ({my_vip})：你与队友「{}」分配了相同 IP（通常是因为双方均以「房主」身份启动了同名房）。请其中一方切换为「加入者」重连！",
+                    other.hostname
+                )
+            });
+
         {
             let mut s = self.session.write().await;
             s.connected_relay_name = pub_srv.map(|p| p.hostname.clone());
             s.connected_relay_rtt_ms = pub_srv.and_then(|p| p.latency_ms);
             s.total_rx_bytes = total_rx;
             s.total_tx_bytes = total_tx;
+            s.ip_conflict_warning = conflict_warning;
         }
         *self.peers.write().await = peers;
+    }
+
+    /// One-click fix for dual-host IP collisions: switches active room role to Client and reconnects.
+    pub async fn switch_active_role_to_client(self: &Arc<Self>) -> Result<(), String> {
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            if let Some(active_id) = cfg.active_room_id.clone() {
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                    room.role = RoomRole::Client;
+                    room.updated_at = Utc::now();
+                }
+            }
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        self.append_log(
+            "info",
+            "session",
+            "已将本机身份切换为「加入者」并重连以消除 IP 冲突",
+        )
+        .await;
+        self.start_active_room(None).await
     }
 
     pub async fn stop_session(&self) {
@@ -503,6 +539,7 @@ impl AppState {
             s.total_tx_bytes = 0;
             s.subnet_avoided_conflict = false;
             s.config_dirty_reason = None;
+            s.ip_conflict_warning = None;
         }
         if was_running {
             self.append_log("info", "session", "已断开当前联机并清理后台进程")

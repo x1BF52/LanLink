@@ -52,6 +52,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/session/start", post(start_session))
         .route("/api/v1/session/stop", post(stop_session))
         .route("/api/v1/session/mode", post(switch_session_mode))
+        .route("/api/v1/session/switch-to-client", post(switch_to_client))
         .route("/api/v1/invite/generate", post(generate_invite))
         .route("/api/v1/invite/parse", post(parse_invite))
         .route("/api/v1/relays", post(add_relay))
@@ -61,6 +62,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/relays/:id/ping", post(ping_relay))
         .route("/api/v1/relays/:id/toggle", post(toggle_relay))
         .route("/api/v1/games/presets", get(get_game_presets))
+        .route("/api/v1/games/plugins-dir", get(get_plugins_dir))
         .route("/api/v1/games/presets/toggle", post(toggle_game_preset))
         .route("/api/v1/games/forwards", post(add_port_forward))
         .route("/api/v1/games/forwards/:id", delete(delete_port_forward))
@@ -253,6 +255,18 @@ async fn sync_public_relays(State(state): State<Arc<AppState>>) -> impl IntoResp
 
 async fn get_game_presets(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.all_game_presets())
+}
+
+async fn get_plugins_dir(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let dir = state.ensure_plugins_dir();
+    Json(serde_json::json!({ "path": dir.display().to_string() }))
+}
+
+async fn switch_to_client(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.switch_active_role_to_client().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 async fn add_port_forward(
