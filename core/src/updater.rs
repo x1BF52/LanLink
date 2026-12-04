@@ -341,6 +341,7 @@ fn download_and_apply_blocking(
                      Start-Process -FilePath $src\n\
                  }}\n"
             );
+            let script_arg = script_path.to_string_lossy().into_owned();
             if fs::write(&script_path, script).is_ok()
                 && Command::new("powershell")
                     .args([
@@ -351,51 +352,54 @@ fn download_and_apply_blocking(
                         "-ExecutionPolicy",
                         "Bypass",
                         "-File",
-                        &script_path.to_string_lossy(),
+                        script_arg.as_str(),
                     ])
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
                     .is_ok()
             {
+                let message = format!(
+                    "已通过 {used_mirror} 下载 v{}，正在自动替换原 LanLink.exe 并重启...",
+                    info.latest_version
+                );
                 return Ok(ApplyUpdateResponse {
                     ok: true,
                     will_restart: true,
                     downloaded_path: final_path.display().to_string(),
-                    mirror_used: used_mirror.clone(),
-                    message: format!(
-                        "已通过 {used_mirror} 下载 v{}，正在自动替换原 LanLink.exe 并重启...",
-                        info.latest_version
-                    ),
+                    mirror_used: used_mirror,
+                    message,
                 });
             }
         }
 
         // Portable ZIP launch or read-only folder: launch downloaded single-file EXE directly
         let _ = Command::new(&final_path).spawn();
-        return Ok(ApplyUpdateResponse {
+        let message = format!(
+            "已通过 {used_mirror} 下载新版至 {} 并启动新版！",
+            final_path.display()
+        );
+        Ok(ApplyUpdateResponse {
             ok: true,
             will_restart: true,
             downloaded_path: final_path.display().to_string(),
-            mirror_used: used_mirror.clone(),
-            message: format!(
-                "已通过 {used_mirror} 下载新版至 {} 并启动新版！",
-                final_path.display()
-            ),
-        });
+            mirror_used: used_mirror,
+            message,
+        })
     }
 
     #[cfg(not(windows))]
     {
         let _ = launcher_exe_override;
+        let message = format!(
+            "已通过 {used_mirror} 下载新版至 {}",
+            final_path.display()
+        );
         Ok(ApplyUpdateResponse {
             ok: true,
             will_restart: false,
             downloaded_path: final_path.display().to_string(),
-            mirror_used: used_mirror.clone(),
-            message: format!(
-                "已通过 {used_mirror} 下载新版至 {}",
-                final_path.display()
-            ),
+            mirror_used: used_mirror,
+            message,
         })
     }
 }
