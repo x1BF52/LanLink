@@ -12,6 +12,7 @@ import '../widgets/md3_motion.dart';
 import '../widgets/port_test_dialog.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
+import '../widgets/update_dialog.dart';
 
 /// Dedicated full-viewport Live Room page — appears dynamically in the nav bar ONLY while connected.
 /// Keeps a compact top session bar pinned while giving ~80% of the screen to a searchable,
@@ -114,6 +115,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       context,
                       session.configDirtyReason ?? '',
                     ),
+                  ),
+                ),
+                Md3FadeSlideReveal(
+                  visible: snap.diagnostics.proxyTunDetected &&
+                      allPlayers.any((p) => !p.isSelf && p.routeType != 'p2p'),
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _buildProxyTunRelayTip(context),
                   ),
                 ),
                 Md3FadeSlideReveal(
@@ -483,7 +492,45 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
-  /// Slim 1-line strip shown ONLY when LAN Broadcast Relay or any optional game adapter is active.
+  Widget _buildProxyTunRelayTip(BuildContext context) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return CommonCard(
+      color: cs.tertiaryContainer.withValues(alpha: 0.45),
+      borderColor: cs.tertiary.withValues(alpha: 0.35),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        children: [
+          Icon(Icons.alt_route_rounded, size: 18, color: cs.tertiary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              s.t(
+                '检测到代理 TUN 且有队友正在走中继：确认代理处于「规则模式」或查看免改订阅共存建议。',
+                'Proxy TUN detected with relayed peers: ensure Rule mode or view coexistence tips.',
+              ),
+              style: tt.bodySmall?.copyWith(
+                color: cs.onTertiaryContainer,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton.icon(
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+            onPressed: () => showProxyTunGuideDialog(context, c),
+            icon: const Icon(Icons.help_outline_rounded, size: 16),
+            label: Text(s.t('共存指南', 'Guide')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Slim strip shown ONLY when LAN Broadcast Relay or any optional game adapter is active.
+  /// Displays auto-sniffed Minecraft Java random-port LAN worlds with 1-click copy fallback!
   Widget _buildActiveAddonStrip(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
@@ -495,72 +542,177 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     return CommonCard(
       color: cs.surfaceContainerLow,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      child: Wrap(
-        spacing: 12,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (relay.enabled)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.campaign_outlined, size: 17, color: cs.primary),
-                const SizedBox(width: 6),
-                Text(
-                  relay.lastActivity,
-                  style: tt.bodySmall?.copyWith(
-                    color: cs.onSurface,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
-              ],
-            ),
-          for (final adapter in activeAdapters)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.extension_outlined, size: 17, color: cs.primary),
-                const SizedBox(width: 6),
-                Text(
-                  s.isZh ? adapter.nameZh : adapter.nameEn,
-                  style: tt.bodySmall?.copyWith(color: cs.primary),
-                ),
-                for (final act in adapter.actions) ...[
-                  const SizedBox(width: 8),
-                  FilledButton.tonal(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (relay.enabled)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.campaign_outlined, size: 17, color: cs.primary),
+                    const SizedBox(width: 6),
+                    Text(
+                      relay.lastActivity,
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurface,
+                        fontFeatures: kTabularFigures,
+                      ),
                     ),
-                    onPressed: _runningAdapterAction
-                        ? null
-                        : () async {
-                            setState(() => _runningAdapterAction = true);
-                            try {
-                              final msg = await c.runAdapterAction(
-                                adapter.id,
-                                act.id,
-                              );
-                              if (context.mounted) context.showToast(msg);
-                            } catch (e) {
-                              if (context.mounted) {
-                                context.showToast(e.toString());
-                              }
-                            } finally {
-                              if (mounted) {
-                                setState(() => _runningAdapterAction = false);
-                              }
-                            }
-                          },
-                    child: Text(
-                      _runningAdapterAction
-                          ? '...'
-                          : (s.isZh ? act.labelZh : act.labelEn),
+                  ],
+                ),
+              for (final adapter in activeAdapters)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.extension_outlined, size: 17, color: cs.primary),
+                    const SizedBox(width: 6),
+                    Text(
+                      s.isZh ? adapter.nameZh : adapter.nameEn,
+                      style: tt.bodySmall?.copyWith(color: cs.primary),
+                    ),
+                    for (final act in adapter.actions) ...[
+                      const SizedBox(width: 8),
+                      FilledButton.tonal(
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        onPressed: _runningAdapterAction
+                            ? null
+                            : () async {
+                                setState(() => _runningAdapterAction = true);
+                                try {
+                                  final msg = await c.runAdapterAction(
+                                    adapter.id,
+                                    act.id,
+                                  );
+                                  if (context.mounted) context.showToast(msg);
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    context.showToast(e.toString());
+                                  }
+                                } finally {
+                                  if (mounted) {
+                                    setState(
+                                      () => _runningAdapterAction = false,
+                                    );
+                                  }
+                                }
+                              },
+                        child: Text(
+                          _runningAdapterAction
+                              ? '...'
+                              : (s.isZh ? act.labelZh : act.labelEn),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+            ],
+          ),
+          if (relay.detectedGames.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: relay.detectedGames.map((g) {
+                final directAddr = '${g.hostIp}:${g.remotePort}';
+                final statusHint = g.isLocal
+                    ? s.t('本机开放 · 已广播给队友', 'Local Host · Broadcasted')
+                    : (g.localProxyPort != null
+                        ? s.t(
+                            '已自动刷入游戏多人列表',
+                            'Auto-injected to LAN list',
+                          )
+                        : s.t('可复制直连', 'Copy to Join'));
+                return Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: cs.primary.withValues(alpha: 0.35),
                     ),
                   ),
-                ],
-              ],
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.sports_esports_rounded,
+                        size: 15,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '${g.motd} (:${g.remotePort})',
+                        style: tt.labelMedium?.copyWith(
+                          color: cs.onSurface,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      TonalBadge(
+                        backgroundColor: cs.primaryContainer,
+                        foregroundColor: cs.onPrimaryContainer,
+                        label: statusHint,
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: directAddr),
+                          );
+                          if (context.mounted) {
+                            context.showToast(
+                              s.t(
+                                '已复制直连地址 $directAddr',
+                                'Copied $directAddr',
+                              ),
+                            );
+                          }
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.copy_rounded,
+                                size: 13,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                directAddr,
+                                style: tt.labelSmall?.copyWith(
+                                  color: cs.primary,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
             ),
+          ],
         ],
       ),
     );

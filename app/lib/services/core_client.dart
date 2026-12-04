@@ -48,7 +48,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.5.1';
+  static const String expectedCoreVersion = '0.6.0';
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -110,6 +110,7 @@ class CoreClient {
     final coreDir = File(coreExePath).parent.path;
     final binDir = '$coreDir${sep}bin';
     final dataDir = _resolveDataDir();
+    final launcherExe = Platform.environment['LANLINK_LAUNCHER_EXE'];
     return <String>[
       '--port',
       '$port',
@@ -119,6 +120,10 @@ class CoreClient {
       _authToken,
       if (dataDir != null) ...['--data-dir', dataDir],
       if (Directory(binDir).existsSync()) ...['--easytier-dir', binDir],
+      if (launcherExe != null && launcherExe.trim().isNotEmpty) ...[
+        '--launcher-exe',
+        launcherExe.trim(),
+      ],
     ];
   }
 
@@ -331,6 +336,7 @@ class CoreClient {
     String method,
     String path, {
     Object? body,
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final uri = Uri.parse('$baseUrl$path');
     final req = await _http.openUrl(method, uri);
@@ -339,7 +345,7 @@ class CoreClient {
     if (body != null) {
       req.write(jsonEncode(body));
     }
-    final resp = await req.close().timeout(const Duration(seconds: 15));
+    final resp = await req.close().timeout(timeout);
     final raw = await utf8.decodeStream(resp);
     dynamic decoded;
     if (raw.isNotEmpty) {
@@ -643,6 +649,24 @@ class CoreClient {
       'protocol': protocol,
     }) as Map<String, dynamic>;
     return PortTestResult.fromJson(data);
+  }
+
+  Future<UpdateInfo> checkUpdate() async {
+    final data = await _request(
+      'GET',
+      '/api/v1/update/check',
+      timeout: const Duration(seconds: 25),
+    ) as Map<String, dynamic>;
+    return UpdateInfo.fromJson(data);
+  }
+
+  Future<ApplyUpdateResponse> applyUpdate() async {
+    final data = await _request(
+      'POST',
+      '/api/v1/update/apply',
+      timeout: const Duration(seconds: 180),
+    ) as Map<String, dynamic>;
+    return ApplyUpdateResponse.fromJson(data);
   }
 
   Future<void> updateSettings(UserSettings settings) async {

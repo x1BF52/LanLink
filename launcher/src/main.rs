@@ -255,6 +255,9 @@ fn main() {
     if let Some(dir) = app_exe.parent() {
         cmd.current_dir(dir);
     }
+    if let Ok(self_exe) = std::env::current_exe() {
+        cmd.env("LANLINK_LAUNCHER_EXE", self_exe);
+    }
     cmd.args(args);
 
     if let Err(e) = cmd.spawn() {

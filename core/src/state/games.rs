@@ -1,4 +1,5 @@
 use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::easytier::{parse_subnet_prefix, HOST_DEFAULT_VIP};
@@ -199,6 +200,7 @@ impl AppState {
             existing.stop();
         }
         if enable {
+            self.broadcast_auto_disabled.store(false, Ordering::Relaxed);
             let ports = custom_ports
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
@@ -244,6 +246,7 @@ impl AppState {
                 .await;
             }
         } else {
+            self.broadcast_auto_disabled.store(true, Ordering::Relaxed);
             drop(guard);
             self.append_log("info", "broadcast", "已关闭通用局域网广播转发")
                 .await;

@@ -9,11 +9,17 @@ import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
 import '../widgets/room_dialogs.dart';
+import '../widgets/update_dialog.dart';
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, required this.controller});
+  const SettingsPage({
+    super.key,
+    required this.controller,
+    this.onExitForUpdate,
+  });
 
   final AppController controller;
+  final Future<void> Function()? onExitForUpdate;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -477,8 +483,8 @@ class _SettingsPageState extends State<SettingsPage> {
                       s.t('代理 TUN / 网段冲突检测', 'Proxy TUN & Subnets'),
                       diag.proxyTunDetected
                           ? s.t(
-                              '检测到代理 TUN (198.18.x.x)：建议将 easytier-core.exe 加入代理直连规则',
-                              'Proxy TUN (198.18.x.x) detected: add easytier-core.exe to DIRECT rules',
+                              '检测到代理 TUN（规则模式下通常可直接联机，无需改订阅文件；若持续中继可点右侧看建议）',
+                              'Proxy TUN detected (usually works in Rule mode without editing subscription YAML)',
                             )
                           : diag.occupiedSubnets.contains('10.144.144.0/24')
                               ? s.t(
@@ -490,13 +496,31 @@ class _SettingsPageState extends State<SettingsPage> {
                                   'No proxy TUN or subnet conflicts detected',
                                 ),
                       ok: !diag.proxyTunDetected,
+                      trailing: diag.proxyTunDetected
+                          ? TextButton.icon(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () =>
+                                  showProxyTunGuideDialog(context, controller),
+                              icon: const Icon(
+                                Icons.alt_route_rounded,
+                                size: 16,
+                              ),
+                              label: Text(s.t('共存指南', 'Guide')),
+                            )
+                          : null,
                     ),
                   ],
                 ),
               ),
               const SizedBox(height: 14),
 
-              // 4. Live Core Logs with 1-click Copy Sanitized Diagnostics
+              // 4. Software Update (Domestic Mirror Accelerated)
+              _buildUpdateCard(context, snap),
+              const SizedBox(height: 14),
+
+              // 5. Live Core Logs with 1-click Copy Sanitized Diagnostics
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -588,11 +612,120 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _buildUpdateCard(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final info = snap.updateInfo;
+    final hasUpdate = info != null && info.hasUpdate;
+
+    final statusDesc = info == null
+        ? s.t(
+            '当前版本 v${snap.coreVersion}（支持国内加速镜像一键更新，无需梯子）',
+            'Current v${snap.coreVersion} (supports 1-click mirror-accelerated updates)',
+          )
+        : hasUpdate
+            ? s.t(
+                '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}，检测源：${info.checkedVia}）',
+                'Update available: v${info.latestVersion} (current v${info.currentVersion}, via ${info.checkedVia})',
+              )
+            : s.t(
+                '已是最新版本 v${info.currentVersion}（检测源：${info.checkedVia}）',
+                'Up to date: v${info.currentVersion} (via ${info.checkedVia})',
+              );
+
+    return CommonCard(
+      selected: hasUpdate,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CardHeader(
+            icon: hasUpdate
+                ? Icons.system_update_alt_rounded
+                : Icons.verified_outlined,
+            title: s.t('软件更新与版本', 'App Updates'),
+            trailing: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: (!c.coreConnected || c.checkingUpdate)
+                      ? null
+                      : () async {
+                          try {
+                            final latest = await c.checkUpdate();
+                            if (!context.mounted) return;
+                            if (latest.hasUpdate) {
+                              await showUpdateDialog(
+                                context,
+                                c,
+                                onExitForUpdate: widget.onExitForUpdate,
+                              );
+                            } else {
+                              context.showToast(
+                                s.t(
+                                  '当前已是最新版本 v${latest.currentVersion}',
+                                  'Already on latest v${latest.currentVersion}',
+                                ),
+                              );
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                          }
+                        },
+                  icon: c.checkingUpdate
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 16),
+                  label: Text(
+                    c.checkingUpdate
+                        ? s.t('检查中...', 'Checking...')
+                        : s.t('检查更新', 'Check Update'),
+                  ),
+                ),
+                if (info != null && info.hasUpdate)
+                  FilledButton.icon(
+                    onPressed: () => showUpdateDialog(
+                      context,
+                      c,
+                      onExitForUpdate: widget.onExitForUpdate,
+                    ),
+                    icon: const Icon(Icons.download_rounded, size: 17),
+                    label: Text(
+                      s.t(
+                        '一键加速更新 v${info.latestVersion}',
+                        'Update to v${info.latestVersion}',
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            statusDesc,
+            style: tt.bodySmall?.copyWith(
+              color: hasUpdate ? cs.primary : cs.onSurfaceVariant,
+              fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.w400,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _diagRow(
     BuildContext context,
     String title,
     String value, {
     required bool ok,
+    Widget? trailing,
   }) {
     final cs = Theme.of(context).colorScheme;
     return Padding(
@@ -624,6 +757,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
             ),
           ),
+          if (trailing != null) ...[
+            const SizedBox(width: 8),
+            trailing,
+          ],
         ],
       ),
     );

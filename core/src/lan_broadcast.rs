@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::models::DetectedLanGame;
 use crate::network::enumerate_local_ipv4_addrs;
 
 /// Default generic LAN discovery port:
-/// - 4445: Minecraft Java LAN multicast announce (`224.0.2.60:4445`)
+/// - 4445: Minecraft Java LAN multicast announce (`224.0.2.60:4445`) with automatic random-port
+///   local TCP proxy rewriting so remote worlds appear directly in Minecraft's Multiplayer LAN list!
 ///
 /// Bedrock (19132) / Source (27015) are bound on demand only when their game preset is toggled
 /// so we never contend with local game server ports via Windows `SO_REUSEADDR` unless requested.
@@ -24,16 +26,59 @@ const DEDUPE_TTL: Duration = Duration::from_millis(500);
 const MAX_DEDUPE_ENTRIES: usize = 256;
 const QUERY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUERY_SESSIONS: usize = 64;
+const MC_PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_MC_TCP_PROXIES: usize = 16;
 
-/// Dual-mode universal LAN discovery relay (TUN mode only):
-/// 1. **Announce mode** (e.g. Minecraft Java UDP 4445): joins `224.0.2.60` across all local IPv4
-///    interfaces, forwards local announcements to virtual peers, and re-injects incoming peer
-///    announcements with `IP_MULTICAST_LOOP=0`, echo suppression, and virtual-subnet directed
-///    broadcast (never spraying `255.255.255.255` onto physical Wi-Fi).
-/// 2. **Stateful Query-Response NAT proxy** (e.g. Bedrock 19132, Source 27015): when a local game
-///    client broadcasts a discovery query from an ephemeral source port, fans out the query to all
-///    virtual LAN peers via per-`(client_addr, peer_vip)` proxy sockets and routes every peer's
-///    unicast response straight back to the querying client's exact ephemeral socket!
+/// Parse a Minecraft Java LAN multicast payload:
+/// `[MOTD]Alice's World[/MOTD][AD]54321[/AD]` -> `Some(("Alice's World", 54321))`.
+pub fn parse_mc_java_announce(payload: &[u8]) -> Option<(String, u16)> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let ad_start = text.find("[AD]")? + 4;
+    let ad_end = text[ad_start..].find("[/AD]")? + ad_start;
+    let port = text[ad_start..ad_end].trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let motd = if let Some(m_start) = text.find("[MOTD]") {
+        let content_start = m_start + 6;
+        if let Some(m_rel_end) = text[content_start..].find("[/MOTD]") {
+            text[content_start..content_start + m_rel_end]
+                .trim()
+                .to_string()
+        } else {
+            "Minecraft LAN".to_string()
+        }
+    } else {
+        "Minecraft LAN".to_string()
+    };
+    Some((motd, port))
+}
+
+/// Rewrite `[AD]<old_port>[/AD]` inside a Minecraft Java LAN announce to `[AD]<new_port>[/AD]`,
+/// preserving the original MOTD bytes cleanly.
+pub fn rewrite_mc_java_announce_port(payload: &[u8], new_port: u16) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let ad_start = text.find("[AD]")? + 4;
+    let ad_end = text[ad_start..].find("[/AD]")? + ad_start;
+    let mut out = String::with_capacity(text.len() + 8);
+    out.push_str(&text[..ad_start]);
+    out.push_str(&new_port.to_string());
+    out.push_str(&text[ad_end..]);
+    Some(out.into_bytes())
+}
+
+/// Dual-mode universal LAN discovery relay (TUN mode):
+/// 1. **Minecraft Java Smart LAN Relay (UDP 4445)**:
+///    - On Host: sniffs local `[MOTD]...[/MOTD][AD]<random_port>[/AD]` announces (regardless of
+///      random port like `54321`), exposes them in the UI, and forwards to all virtual LAN peers.
+///    - On Client: spawns a lightweight local TCP proxy (`0.0.0.0:<ephem>` -> `peer_vip:<random_port>`),
+///      rewrites `[AD]<random_port>[/AD]` to `[AD]<ephem>[/AD]`, and re-injects to `224.0.2.60:4445`
+///      with explicit echo suppression so remote worlds appear directly in Minecraft's Multiplayer
+///      LAN browser and connect with zero manual IP/port entry!
+/// 2. **Stateful Query-Response NAT proxy** (e.g. Bedrock 19132, Source 27015): preserves local
+///    client ephemeral ports so remote servers' unicast replies route straight back.
+type DetectedGamesMap = Arc<RwLock<HashMap<(Ipv4Addr, u16), (DetectedLanGame, Instant)>>>;
+
 pub struct LanBroadcastRelay {
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -41,6 +86,7 @@ pub struct LanBroadcastRelay {
     pub ports: Vec<u16>,
     pub bound_ports: Vec<u16>,
     pub failed_ports: Vec<u16>,
+    detected_games: DetectedGamesMap,
 }
 
 struct QueryProxySession {
@@ -55,6 +101,59 @@ impl Drop for QueryProxySession {
     }
 }
 
+struct McTcpProxyEntry {
+    local_port: u16,
+    last_seen: Instant,
+    accept_task: JoinHandle<()>,
+}
+
+impl Drop for McTcpProxyEntry {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn spawn_mc_local_tcp_proxy(
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<McTcpProxyEntry> {
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let local_port = listener.local_addr()?.port();
+    let target = SocketAddrV4::new(remote_ip, remote_port);
+
+    let accept_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        if let Ok(Ok(mut outbound)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            TcpStream::connect(target),
+                        ).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(McTcpProxyEntry {
+        local_port,
+        last_seen: Instant::now(),
+        accept_task,
+    })
+}
+
 impl LanBroadcastRelay {
     pub fn start(
         ports: Vec<u16>,
@@ -64,6 +163,7 @@ impl LanBroadcastRelay {
     ) -> Result<Self, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let forwarded_packets = Arc::new(AtomicU64::new(0));
+        let detected_games: DetectedGamesMap = Arc::new(RwLock::new(HashMap::new()));
         let mut tasks = Vec::new();
         let mut bound_ports = Vec::new();
         let mut failed_ports = Vec::new();
@@ -92,7 +192,7 @@ impl LanBroadcastRelay {
                 }
             };
 
-            let send_sock = match bind_sender_udp(Some(local_vip)) {
+            let send_sock = match bind_sender_udp(None, false) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::warn!(
@@ -101,6 +201,15 @@ impl LanBroadcastRelay {
                     failed_ports.push(port);
                     continue;
                 }
+            };
+
+            // Dedicated local multicast re-injection socket with `IP_MULTICAST_LOOP=true` & `TTL=1`
+            // so Minecraft Java's LanServerDetector on the SAME machine actually receives the
+            // rewritten `[AD]<local_proxy_port>[/AD]` announce (echo is filtered via `injected_echoes`).
+            let local_mc_inject_sock = if port == 4445 {
+                bind_sender_udp(None, true).ok().map(Arc::new)
+            } else {
+                None
             };
 
             if port == 4445 {
@@ -123,6 +232,7 @@ impl LanBroadcastRelay {
             bound_ports.push(port);
             let peers_ref = peer_ips_rx.clone();
             let counter = forwarded_packets.clone();
+            let detected_ref = detected_games.clone();
             let mut rx = shutdown_rx.clone();
             let use_stateful_query_proxy = port != 4445;
 
@@ -131,6 +241,7 @@ impl LanBroadcastRelay {
                 let mut injected_echoes: HashMap<[u8; 8], Instant> = HashMap::new();
                 let mut query_sessions: HashMap<(SocketAddrV4, Ipv4Addr), QueryProxySession> =
                     HashMap::new();
+                let mut mc_tcp_proxies: HashMap<(Ipv4Addr, u16), McTcpProxyEntry> = HashMap::new();
                 let mut buf = [0u8; 4096];
 
                 loop {
@@ -144,7 +255,6 @@ impl LanBroadcastRelay {
                             let (n, src) = match res {
                                 Ok(v) => v,
                                 Err(_) => {
-                                    // Brief backoff prevents busy-spinning on transient Windows WSAECONNRESET errors
                                     tokio::time::sleep(Duration::from_millis(50)).await;
                                     continue;
                                 }
@@ -169,6 +279,12 @@ impl LanBroadcastRelay {
                                             < QUERY_SESSION_IDLE_TIMEOUT
                                 });
                             }
+                            if !mc_tcp_proxies.is_empty() {
+                                mc_tcp_proxies.retain(|_, p| {
+                                    !p.accept_task.is_finished()
+                                        && now.duration_since(p.last_seen) < MC_PROXY_IDLE_TIMEOUT
+                                });
+                            }
 
                             let src_v4_addr = match src {
                                 SocketAddr::V4(v4) => v4,
@@ -189,7 +305,6 @@ impl LanBroadcastRelay {
                             let key = short_payload_hash(port, payload);
 
                             if from_virtual_subnet {
-                                // Incoming packet from a virtual LAN teammate -> dedupe & re-inject locally
                                 if recent_hashes
                                     .get(&key)
                                     .is_some_and(|ts| now.duration_since(*ts) < DEDUPE_TTL)
@@ -197,19 +312,73 @@ impl LanBroadcastRelay {
                                     continue;
                                 }
                                 recent_hashes.insert(key, now);
-                                // Mark payload as locally injected so any OS loopback echo is dropped immediately
-                                injected_echoes.insert(key, now);
 
                                 if port == 4445 {
-                                    let _ = send_sock
-                                        .send_to(
-                                            payload,
-                                            SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, 60), 4445),
-                                        )
-                                        .await;
+                                    // Smart MC Java announce rewrite: spin up a local TCP proxy -> peer_vip:remote_port
+                                    // and rewrite `[AD]remote_port[/AD]` -> `[AD]local_proxy_port[/AD]` so the game
+                                    // client's LanServerDetector connects cleanly without raw socket IP spoofing!
+                                    if let Some((motd, remote_port)) = parse_mc_java_announce(payload) {
+                                        let proxy_key = (src_v4, remote_port);
+                                        let local_proxy_port = if let Some(entry) = mc_tcp_proxies.get_mut(&proxy_key) {
+                                            entry.last_seen = now;
+                                            Some(entry.local_port)
+                                        } else if mc_tcp_proxies.len() < MAX_MC_TCP_PROXIES {
+                                            match spawn_mc_local_tcp_proxy(src_v4, remote_port, rx.clone()).await {
+                                                Ok(entry) => {
+                                                    let lp = entry.local_port;
+                                                    mc_tcp_proxies.insert(proxy_key, entry);
+                                                    Some(lp)
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!("MC local TCP proxy failed for {src_v4}:{remote_port}: {e}");
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        };
+
+                                        {
+                                            let mut map = detected_ref.write().await;
+                                            map.retain(|_, (_, ts)| now.duration_since(*ts) < MC_PROXY_IDLE_TIMEOUT);
+                                            map.insert(
+                                                proxy_key,
+                                                (
+                                                    DetectedLanGame {
+                                                        game: "Minecraft Java".to_string(),
+                                                        motd,
+                                                        host_ip: src_v4.to_string(),
+                                                        remote_port,
+                                                        local_proxy_port,
+                                                        is_local: false,
+                                                    },
+                                                    now,
+                                                ),
+                                            );
+                                        }
+
+                                        let inject_bytes = local_proxy_port
+                                            .and_then(|lp| rewrite_mc_java_announce_port(payload, lp))
+                                            .unwrap_or_else(|| payload.to_vec());
+                                        let inject_key = short_payload_hash(port, &inject_bytes);
+                                        injected_echoes.insert(key, now);
+                                        injected_echoes.insert(inject_key, now);
+
+                                        if let Some(ref mc_sock) = local_mc_inject_sock {
+                                            let _ = mc_sock
+                                                .send_to(
+                                                    &inject_bytes,
+                                                    SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, 60), 4445),
+                                                )
+                                                .await;
+                                        }
+                                        counter.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
                                 }
-                                // Send to virtual-subnet directed broadcast instead of global 255.255.255.255
-                                // to avoid leaking game discovery packets onto physical Wi-Fi / LANs.
+
+                                // Generic non-MC virtual peer packet -> re-inject on virtual-subnet directed broadcast
+                                injected_echoes.insert(key, now);
                                 let _ = send_sock
                                     .send_to(
                                         payload,
@@ -233,14 +402,33 @@ impl LanBroadcastRelay {
                                 }
                                 recent_hashes.insert(key, now);
 
+                                // Record local MC Java "Open to LAN" world so UI displays its random port!
+                                if port == 4445 {
+                                    if let Some((motd, local_game_port)) = parse_mc_java_announce(payload) {
+                                        let mut map = detected_ref.write().await;
+                                        map.retain(|_, (_, ts)| now.duration_since(*ts) < MC_PROXY_IDLE_TIMEOUT);
+                                        map.insert(
+                                            (local_vip, local_game_port),
+                                            (
+                                                DetectedLanGame {
+                                                    game: "Minecraft Java".to_string(),
+                                                    motd,
+                                                    host_ip: local_vip.to_string(),
+                                                    remote_port: local_game_port,
+                                                    local_proxy_port: None,
+                                                    is_local: true,
+                                                },
+                                                now,
+                                            ),
+                                        );
+                                    }
+                                }
+
                                 // Local game broadcast/query -> forward to all connected virtual LAN peers
                                 let targets = peers_ref.read().await.clone();
                                 for peer_ip in targets {
                                     let dst = SocketAddrV4::new(peer_ip, port);
                                     if use_stateful_query_proxy && src_v4_addr.port() != port {
-                                        // Stateful query-response NAT proxy: preserves the local client's
-                                        // ephemeral port so Bedrock (19132) / Source (27015) unicast replies
-                                        // route straight back to the querying game client!
                                         let sess_key = (src_v4_addr, peer_ip);
                                         let reuse_alive = query_sessions
                                             .get(&sess_key)
@@ -255,7 +443,7 @@ impl LanBroadcastRelay {
                                         } else {
                                             query_sessions.remove(&sess_key);
                                             if query_sessions.len() < MAX_QUERY_SESSIONS {
-                                                if let Ok(psock) = bind_sender_udp(None) {
+                                                if let Ok(psock) = bind_sender_udp(None, false) {
                                                     let psock = Arc::new(psock);
                                                     let reply_sock = psock.clone();
                                                     let main_sock = sock.clone();
@@ -329,7 +517,20 @@ impl LanBroadcastRelay {
             ports: clean_ports,
             bound_ports,
             failed_ports,
+            detected_games,
         })
+    }
+
+    pub async fn snapshot_detected_games(&self) -> Vec<DetectedLanGame> {
+        let now = Instant::now();
+        let guard = self.detected_games.read().await;
+        let mut list: Vec<DetectedLanGame> = guard
+            .values()
+            .filter(|(_, ts)| now.duration_since(*ts) < MC_PROXY_IDLE_TIMEOUT)
+            .map(|(g, _)| g.clone())
+            .collect();
+        list.sort_by(|a, b| a.remote_port.cmp(&b.remote_port).then(a.host_ip.cmp(&b.host_ip)));
+        list
     }
 
     pub fn stop(&mut self) {
@@ -371,10 +572,14 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(std_sock)
 }
 
-fn bind_sender_udp(multicast_iface: Option<Ipv4Addr>) -> std::io::Result<UdpSocket> {
+fn bind_sender_udp(
+    multicast_iface: Option<Ipv4Addr>,
+    multicast_loop: bool,
+) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_broadcast(true)?;
-    let _ = sock.set_multicast_loop_v4(false);
+    let _ = sock.set_multicast_loop_v4(multicast_loop);
+    let _ = sock.set_multicast_ttl_v4(1);
     if let Some(iface) = multicast_iface {
         let _ = sock.set_multicast_if_v4(&iface);
     }
@@ -383,4 +588,26 @@ fn bind_sender_udp(multicast_iface: Option<Ipv4Addr>) -> std::io::Result<UdpSock
     sock.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_sock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mc_java_announce_parse_and_rewrite() {
+        let sample = b"[MOTD]Alex - Survival World[/MOTD][AD]54321[/AD]";
+        let (motd, port) = parse_mc_java_announce(sample).unwrap();
+        assert_eq!(motd, "Alex - Survival World");
+        assert_eq!(port, 54321);
+
+        let rewritten = rewrite_mc_java_announce_port(sample, 49812).unwrap();
+        assert_eq!(
+            String::from_utf8(rewritten).unwrap(),
+            "[MOTD]Alex - Survival World[/MOTD][AD]49812[/AD]"
+        );
+
+        assert!(parse_mc_java_announce(b"[MOTD]Bad[/MOTD][AD]0[/AD]").is_none());
+        assert!(parse_mc_java_announce(b"random udp noise").is_none());
+    }
 }

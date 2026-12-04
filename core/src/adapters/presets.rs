@@ -34,10 +34,10 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
     vec![
         GamePreset {
             id: "minecraft_java".into(),
-            name_zh: "Minecraft (Java 版)".into(),
-            name_en: "Minecraft (Java Edition)".into(),
-            description_zh: "支持局域网开放世界（TCP 25565）与 4445 双向组播自动发现".into(),
-            description_en: "Supports LAN worlds (TCP 25565) and UDP 4445 multicast discovery"
+            name_zh: "Minecraft (Java 版 · 自动识别随机端口)".into(),
+            name_en: "Minecraft (Java · Auto LAN Port)".into(),
+            description_zh: "TUN 模式下自动识别「对局域网开放」随机端口并本地代理刷房（免填 IP/端口）；免权限模式映射 25565 兼容独立服。".into(),
+            description_en: "Auto-sniffs random Open-to-LAN ports & proxies directly into Multiplayer LAN list in TUN mode; maps 25565 for dedicated servers."
                 .into(),
             category: "sandbox".into(),
             ports: vec![PresetPort {

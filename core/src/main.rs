@@ -9,6 +9,7 @@ mod models;
 mod network;
 mod process_guard;
 mod state;
+mod updater;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -44,6 +45,10 @@ struct Cli {
     /// Optional per-session authentication token required on all API/WS requests (except /health)
     #[arg(long)]
     auth_token: Option<String>,
+
+    /// Optional path to the single-file LanLink.exe launcher (survives UAC elevation for self-update)
+    #[arg(long)]
+    launcher_exe: Option<PathBuf>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -81,6 +86,7 @@ async fn main() {
         shutdown_notify.clone(),
         cli.auth_token,
         cli.parent_pid,
+        cli.launcher_exe,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -89,11 +95,12 @@ async fn main() {
         }
     };
 
-    // Run initial non-blocking environment check + public relay latency probe in background
+    // Run initial non-blocking environment check, public relay latency probe & silent update check in background
     let init_state = state.clone();
     tokio::spawn(async move {
         init_state.refresh_diagnostics().await;
         init_state.ping_all_relays().await;
+        let _ = init_state.check_update().await;
     });
 
     let router = build_router(state.clone());

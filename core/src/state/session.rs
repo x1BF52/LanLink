@@ -394,8 +394,12 @@ impl AppState {
             }
         }
 
-        if let Some(ports) = was_broadcast_ports {
-            if normalized_req.mode == NetworkMode::Tun {
+        if normalized_req.mode == NetworkMode::Tun {
+            let desired_ports = was_broadcast_ports.or_else(|| {
+                (!self.broadcast_auto_disabled.load(Ordering::Relaxed))
+                    .then(|| crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
+            });
+            if let Some(ports) = desired_ports {
                 let local_v4 = virtual_ip
                     .parse::<Ipv4Addr>()
                     .unwrap_or(Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 1));
@@ -409,7 +413,7 @@ impl AppState {
                         *self.broadcast_relay.lock().await = Some(relay);
                     }
                     Err(e) => {
-                        self.append_log("warn", "broadcast", format!("广播转发自动恢复失败: {e}"))
+                        self.append_log("warn", "broadcast", format!("广播转发自动启动跳过: {e}"))
                             .await;
                     }
                 }

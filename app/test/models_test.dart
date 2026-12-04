@@ -159,8 +159,37 @@ void main() {
       'failed_ports': [19132],
       'forwarded_packets': 7,
       'last_activity': 'ok',
+      'detected_games': [
+        {
+          'game': 'Minecraft Java',
+          'motd': 'Survival World',
+          'host_ip': '10.144.144.1',
+          'remote_port': 54321,
+          'local_proxy_port': 49812,
+          'is_local': false,
+        },
+      ],
     });
     expect(br.boundPorts, [4445]);
     expect(br.failedPorts, [19132]);
+    expect(br.detectedGames.length, 1);
+    expect(br.detectedGames.single.remotePort, 54321);
+    expect(br.detectedGames.single.localProxyPort, 49812);
+
+    final snap = AppSnapshot.fromJson(const {
+      'core_version': '0.6.0',
+      'update_info': {
+        'current_version': '0.6.0',
+        'latest_version': '0.7.0',
+        'has_update': true,
+        'release_notes': 'New features',
+        'download_url': 'https://github.com/x1BF52/LanLink/releases/download/v0.7.0/LanLink.exe',
+        'release_url': 'https://github.com/x1BF52/LanLink/releases/tag/v0.7.0',
+        'checked_via': 'gh-proxy.com',
+      },
+    });
+    expect(snap.updateInfo?.hasUpdate, isTrue);
+    expect(snap.updateInfo?.latestVersion, '0.7.0');
+    expect(snap.updateInfo?.checkedVia, 'gh-proxy.com');
   });
 }

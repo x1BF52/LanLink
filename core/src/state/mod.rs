@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -25,9 +25,10 @@ use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
     ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot, BroadcastRelayStatus,
     DiagnosticReport, GamePreset, LogEntry, PeerInfo, SessionStatus, StartSessionRequest,
-    UserSettings, WsEvent,
+    UpdateInfo, UserSettings, WsEvent,
 };
 use crate::network::{fix_windows_firewall_for_lanlink, is_elevated_admin, run_diagnostics};
+use crate::updater::{check_for_update, download_and_apply_update, ApplyUpdateResponse};
 
 const MAX_RECENT_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
@@ -38,6 +39,7 @@ pub struct AppState {
     pub boot_nonce: String,
     pub auth_token: Option<String>,
     pub parent_pid: Option<u32>,
+    pub launcher_exe: Option<PathBuf>,
     pub log_file_path: PathBuf,
     log_file_tx: mpsc::UnboundedSender<String>,
     pub persisted: RwLock<PersistedConfig>,
@@ -53,8 +55,10 @@ pub struct AppState {
     pub runner: Mutex<Option<EasyTierRunner>>,
     pub poller_task: Mutex<Option<JoinHandle<()>>>,
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
+    pub(crate) broadcast_auto_disabled: AtomicBool,
     pub civ6: Mutex<Civ6AddonManager>,
     pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
+    pub update_info: RwLock<Option<UpdateInfo>>,
     pub logs: RwLock<VecDeque<LogEntry>>,
     log_seq: AtomicU64,
     pub ws_tx: broadcast::Sender<WsEvent>,
@@ -68,7 +72,7 @@ impl AppState {
         easytier_dir: Option<PathBuf>,
         shutdown_notify: Arc<Notify>,
     ) -> Result<Arc<Self>, String> {
-        Self::new_with_options(data_dir, easytier_dir, shutdown_notify, None, None)
+        Self::new_with_options(data_dir, easytier_dir, shutdown_notify, None, None, None)
     }
 
     pub fn new_with_options(
@@ -77,6 +81,7 @@ impl AppState {
         shutdown_notify: Arc<Notify>,
         auth_token: Option<String>,
         parent_pid: Option<u32>,
+        launcher_exe: Option<PathBuf>,
     ) -> Result<Arc<Self>, String> {
         let store =
             Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
@@ -154,6 +159,7 @@ impl AppState {
             boot_nonce: uuid::Uuid::new_v4().to_string(),
             auth_token: normalized_token,
             parent_pid,
+            launcher_exe,
             log_file_path,
             log_file_tx,
             persisted: RwLock::new(persisted),
@@ -169,8 +175,10 @@ impl AppState {
             runner: Mutex::new(None),
             poller_task: Mutex::new(None),
             broadcast_relay: Mutex::new(None),
+            broadcast_auto_disabled: AtomicBool::new(false),
             civ6: Mutex::new(Civ6AddonManager::default()),
             civ6_notun_tunnel_port: RwLock::new(None),
+            update_info: RwLock::new(None),
             logs: RwLock::new(initial_logs),
             log_seq: AtomicU64::new(next_log_seq),
             ws_tx,
@@ -225,11 +233,19 @@ impl AppState {
         let diagnostics = self.diagnostics.read().await.clone();
         let recent_logs = self.logs.read().await.iter().cloned().collect();
         let civ6 = self.civ6.lock().await.snapshot().await;
+        let update_info = self.update_info.read().await.clone();
         let broadcast_relay = {
             let guard = self.broadcast_relay.lock().await;
             if let Some(ref relay) = *guard {
                 let count = relay.forwarded_packets.load(Ordering::Relaxed);
-                let activity = if relay.failed_ports.is_empty() {
+                let detected_games = relay.snapshot_detected_games().await;
+                let activity = if !detected_games.is_empty() {
+                    let names: Vec<String> = detected_games
+                        .iter()
+                        .map(|g| format!("{} (:{}){}", g.motd, g.remote_port, if g.local_proxy_port.is_some() { " 已自动代理" } else { "" }))
+                        .collect();
+                    format!("已发现局域网世界：{}", names.join("、"))
+                } else if relay.failed_ports.is_empty() {
                     format!(
                         "正在转发局域网广播（端口 {:?}，已转发 {count} 包）",
                         relay.bound_ports
@@ -247,6 +263,7 @@ impl AppState {
                     failed_ports: relay.failed_ports.clone(),
                     forwarded_packets: count,
                     last_activity: activity,
+                    detected_games,
                 }
             } else {
                 BroadcastRelayStatus {
@@ -256,6 +273,7 @@ impl AppState {
                     failed_ports: Vec::new(),
                     forwarded_packets: 0,
                     last_activity: "未启用".to_string(),
+                    detected_games: Vec::new(),
                 }
             }
         };
@@ -289,6 +307,7 @@ impl AppState {
             adapters,
             diagnostics,
             settings: persisted.settings,
+            update_info,
             recent_logs,
         }
     }
@@ -351,6 +370,51 @@ impl AppState {
         }
         self.broadcast_snapshot().await;
         Ok(())
+    }
+
+    pub async fn check_update(&self) -> Result<UpdateInfo, String> {
+        let info = check_for_update(None).await?;
+        *self.update_info.write().await = Some(info.clone());
+        if info.has_update {
+            self.append_log(
+                "info",
+                "update",
+                format!(
+                    "检测到新版本 v{}（当前 v{}，检测源: {}）",
+                    info.latest_version, info.current_version, info.checked_via
+                ),
+            )
+            .await;
+        }
+        self.broadcast_snapshot().await;
+        Ok(info)
+    }
+
+    pub async fn apply_update(&self) -> Result<ApplyUpdateResponse, String> {
+        let cached = self.update_info.read().await.clone();
+        let info = match cached {
+            Some(i) if i.has_update => i,
+            _ => self.check_update().await?,
+        };
+        if !info.has_update {
+            return Err(format!("当前已是最新版本 v{}", info.current_version));
+        }
+        self.append_log(
+            "info",
+            "update",
+            format!("开始通过国内加速镜像下载 LanLink v{}...", info.latest_version),
+        )
+        .await;
+        let res = download_and_apply_update(
+            self.store.data_dir().to_path_buf(),
+            info,
+            None,
+            self.launcher_exe.clone(),
+        )
+        .await?;
+        self.append_log("ok", "update", &res.message).await;
+        self.broadcast_snapshot().await;
+        Ok(res)
     }
 
     pub fn request_shutdown(&self) {

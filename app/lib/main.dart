@@ -18,6 +18,7 @@ import 'utils/win_titlebar.dart';
 import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
 import 'widgets/tun_helper.dart';
+import 'widgets/update_dialog.dart';
 import 'widgets/window_title_bar.dart';
 
 Future<void> main() async {
@@ -270,7 +271,10 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           themeMode: mode,
           theme: _cachedLightTheme,
           darkTheme: _cachedDarkTheme,
-          home: LanLinkShell(controller: _controller),
+          home: LanLinkShell(
+            controller: _controller,
+            onExitForUpdate: _exitAppCompletely,
+          ),
         );
       },
     );
@@ -283,9 +287,14 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
 /// - Seamless draggable top bar on the right matching main `surface` with custom MD3 caption controls
 /// - Dynamic live `房间` tab with member-count badge appearing only while connected
 class LanLinkShell extends StatefulWidget {
-  const LanLinkShell({super.key, required this.controller});
+  const LanLinkShell({
+    super.key,
+    required this.controller,
+    this.onExitForUpdate,
+  });
 
   final AppController controller;
+  final Future<void> Function()? onExitForUpdate;
 
   @override
   State<LanLinkShell> createState() => _LanLinkShellState();
@@ -539,10 +548,40 @@ class _LanLinkShellState extends State<LanLinkShell>
           NavTab.settings => SettingsPage(
               key: const ValueKey(NavTab.settings),
               controller: c,
+              onExitForUpdate: widget.onExitForUpdate,
             ),
         };
 
+    final updateInfo = c.snapshot.updateInfo;
+
     final appBarActions = <Widget>[
+      if (updateInfo != null && updateInfo.hasUpdate)
+        Padding(
+          padding: const EdgeInsets.only(right: 4),
+          child: FilledButton.tonalIcon(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              backgroundColor: cs.tertiaryContainer,
+              foregroundColor: cs.onTertiaryContainer,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            onPressed: () => showUpdateDialog(
+              context,
+              c,
+              onExitForUpdate: widget.onExitForUpdate,
+            ),
+            icon: const Icon(Icons.system_update_alt_rounded, size: 16),
+            label: Text(
+              showActionLabels
+                  ? s.t(
+                      '新版 v${updateInfo.latestVersion}',
+                      'v${updateInfo.latestVersion}',
+                    )
+                  : 'v${updateInfo.latestVersion}',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ),
       if (showActionLabels)
         TextButton.icon(
           style: TextButton.styleFrom(visualDensity: VisualDensity.compact),

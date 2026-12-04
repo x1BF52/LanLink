@@ -389,6 +389,35 @@ class PortTestResult {
   }
 }
 
+class DetectedLanGame {
+  const DetectedLanGame({
+    required this.game,
+    required this.motd,
+    required this.hostIp,
+    required this.remotePort,
+    this.localProxyPort,
+    this.isLocal = false,
+  });
+
+  final String game;
+  final String motd;
+  final String hostIp;
+  final int remotePort;
+  final int? localProxyPort;
+  final bool isLocal;
+
+  factory DetectedLanGame.fromJson(Map<String, dynamic> json) {
+    return DetectedLanGame(
+      game: (json['game'] as String?) ?? 'LAN Game',
+      motd: (json['motd'] as String?) ?? 'LAN World',
+      hostIp: (json['host_ip'] as String?) ?? '',
+      remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
+      localProxyPort: (json['local_proxy_port'] as num?)?.toInt(),
+      isLocal: (json['is_local'] as bool?) ?? false,
+    );
+  }
+}
+
 class BroadcastRelayStatus {
   const BroadcastRelayStatus({
     this.enabled = false,
@@ -397,6 +426,7 @@ class BroadcastRelayStatus {
     this.failedPorts = const [],
     this.forwardedPackets = 0,
     this.lastActivity = '未启用',
+    this.detectedGames = const [],
   });
 
   final bool enabled;
@@ -405,6 +435,7 @@ class BroadcastRelayStatus {
   final List<int> failedPorts;
   final int forwardedPackets;
   final String lastActivity;
+  final List<DetectedLanGame> detectedGames;
 
   factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
     return BroadcastRelayStatus(
@@ -423,6 +454,74 @@ class BroadcastRelayStatus {
           .toList(),
       forwardedPackets: (json['forwarded_packets'] as num?)?.toInt() ?? 0,
       lastActivity: (json['last_activity'] as String?) ?? '',
+      detectedGames: ((json['detected_games'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(DetectedLanGame.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class UpdateInfo {
+  const UpdateInfo({
+    this.currentVersion = '0.6.0',
+    this.latestVersion = '0.6.0',
+    this.hasUpdate = false,
+    this.releaseNotes = '',
+    this.downloadUrl = '',
+    this.releaseUrl = '',
+    this.assetName = 'LanLink.exe',
+    this.publishedAt,
+    this.checkedVia = '',
+  });
+
+  final String currentVersion;
+  final String latestVersion;
+  final bool hasUpdate;
+  final String releaseNotes;
+  final String downloadUrl;
+  final String releaseUrl;
+  final String assetName;
+  final String? publishedAt;
+  final String checkedVia;
+
+  factory UpdateInfo.fromJson(Map<String, dynamic> json) {
+    return UpdateInfo(
+      currentVersion: (json['current_version'] as String?) ?? '0.6.0',
+      latestVersion: (json['latest_version'] as String?) ?? '0.6.0',
+      hasUpdate: (json['has_update'] as bool?) ?? false,
+      releaseNotes: (json['release_notes'] as String?) ?? '',
+      downloadUrl: (json['download_url'] as String?) ?? '',
+      releaseUrl: (json['release_url'] as String?) ?? '',
+      assetName: (json['asset_name'] as String?) ?? 'LanLink.exe',
+      publishedAt: json['published_at'] as String?,
+      checkedVia: (json['checked_via'] as String?) ?? '',
+    );
+  }
+}
+
+class ApplyUpdateResponse {
+  const ApplyUpdateResponse({
+    required this.ok,
+    required this.willRestart,
+    required this.downloadedPath,
+    required this.mirrorUsed,
+    required this.message,
+  });
+
+  final bool ok;
+  final bool willRestart;
+  final String downloadedPath;
+  final String mirrorUsed;
+  final String message;
+
+  factory ApplyUpdateResponse.fromJson(Map<String, dynamic> json) {
+    return ApplyUpdateResponse(
+      ok: (json['ok'] as bool?) ?? false,
+      willRestart: (json['will_restart'] as bool?) ?? false,
+      downloadedPath: (json['downloaded_path'] as String?) ?? '',
+      mirrorUsed: (json['mirror_used'] as String?) ?? '',
+      message: (json['message'] as String?) ?? '',
     );
   }
 }
@@ -688,7 +787,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.5.1',
+    this.coreVersion = '0.6.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -700,6 +799,7 @@ class AppSnapshot {
     this.adapters = const [],
     this.diagnostics = const DiagnosticReport(),
     this.settings = const UserSettings(),
+    this.updateInfo,
     this.recentLogs = const [],
   });
 
@@ -715,6 +815,7 @@ class AppSnapshot {
   final List<AdapterSummary> adapters;
   final DiagnosticReport diagnostics;
   final UserSettings settings;
+  final UpdateInfo? updateInfo;
   final List<LogEntry> recentLogs;
 
   RoomProfile? get activeRoom {
@@ -744,6 +845,7 @@ class AppSnapshot {
     List<AdapterSummary>? adapters,
     DiagnosticReport? diagnostics,
     UserSettings? settings,
+    UpdateInfo? updateInfo,
     List<LogEntry>? recentLogs,
   }) {
     return AppSnapshot(
@@ -759,13 +861,14 @@ class AppSnapshot {
       adapters: adapters ?? this.adapters,
       diagnostics: diagnostics ?? this.diagnostics,
       settings: settings ?? this.settings,
+      updateInfo: updateInfo ?? this.updateInfo,
       recentLogs: recentLogs ?? this.recentLogs,
     );
   }
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.5.1',
+      coreVersion: (json['core_version'] as String?) ?? '0.6.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),
@@ -806,6 +909,9 @@ class AppSnapshot {
       settings: json['settings'] is Map<String, dynamic>
           ? UserSettings.fromJson(json['settings'] as Map<String, dynamic>)
           : const UserSettings(),
+      updateInfo: json['update_info'] is Map<String, dynamic>
+          ? UpdateInfo.fromJson(json['update_info'] as Map<String, dynamic>)
+          : null,
       recentLogs: ((json['recent_logs'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(LogEntry.fromJson)

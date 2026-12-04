@@ -271,7 +271,20 @@ pub struct PresetPort {
     pub label: String,
 }
 
-/// General-purpose LAN broadcast relay status (e.g. Minecraft UDP 4445).
+/// A live LAN game session sniffed automatically by the LAN discovery relay (e.g. MC Java random port).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedLanGame {
+    pub game: String,
+    pub motd: String,
+    pub host_ip: String,
+    pub remote_port: u16,
+    #[serde(default)]
+    pub local_proxy_port: Option<u16>,
+    #[serde(default)]
+    pub is_local: bool,
+}
+
+/// General-purpose LAN broadcast relay status (e.g. Minecraft UDP 4445 + auto random-port proxy).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BroadcastRelayStatus {
     pub enabled: bool,
@@ -282,6 +295,28 @@ pub struct BroadcastRelayStatus {
     pub failed_ports: Vec<u16>,
     pub forwarded_packets: u64,
     pub last_activity: String,
+    #[serde(default)]
+    pub detected_games: Vec<DetectedLanGame>,
+}
+
+/// Latest GitHub Release check result for in-app update notifications and 1-click self-update.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    #[serde(default)]
+    pub release_notes: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub release_url: String,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub checked_via: String,
 }
 
 /// Optional Civilization VI adapter status.
@@ -496,6 +531,8 @@ pub struct AppSnapshot {
     pub adapters: Vec<AdapterSummary>,
     pub diagnostics: DiagnosticReport,
     pub settings: UserSettings,
+    #[serde(default)]
+    pub update_info: Option<UpdateInfo>,
     pub recent_logs: Vec<LogEntry>,
 }
 

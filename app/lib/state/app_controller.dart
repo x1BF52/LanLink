@@ -20,6 +20,8 @@ class AppController extends ChangeNotifier {
 
   bool _coreConnected = false;
   bool _busy = false;
+  bool _checkingUpdate = false;
+  bool _applyingUpdate = false;
   String? _connectionBannerError;
   Timer? _reconnectTimer;
   StreamSubscription<dynamic>? _wsSub;
@@ -35,6 +37,8 @@ class AppController extends ChangeNotifier {
   List<LogEntry> get logs => _logs;
   bool get coreConnected => _coreConnected;
   bool get busy => _busy;
+  bool get checkingUpdate => _checkingUpdate;
+  bool get applyingUpdate => _applyingUpdate;
   String? get connectionBannerError => _connectionBannerError;
   UserSettings get settings => _snapshot.settings;
   RoomProfile? get activeRoom => _snapshot.activeRoom;
@@ -528,6 +532,51 @@ class AppController extends ChangeNotifier {
         port: port,
         protocol: protocol,
       );
+
+  Future<UpdateInfo> checkUpdate() async {
+    _checkingUpdate = true;
+    notifyListeners();
+    try {
+      final info = await _client.checkUpdate();
+      _snapshot = _snapshot.copyWith(updateInfo: info, recentLogs: _logs);
+      notifyListeners();
+      return info;
+    } finally {
+      _checkingUpdate = false;
+      notifyListeners();
+    }
+  }
+
+  Future<ApplyUpdateResponse> applyUpdate() async {
+    _applyingUpdate = true;
+    notifyListeners();
+    try {
+      return await _client.applyUpdate();
+    } finally {
+      _applyingUpdate = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> openExternalUrl(String url) async {
+    final trimmed = url.trim();
+    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+      return;
+    }
+    try {
+      if (Platform.isWindows) {
+        await Process.start(
+          'rundll32',
+          ['url.dll,FileProtocolHandler', trimmed],
+          runInShell: false,
+        );
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [trimmed], runInShell: false);
+      } else if (Platform.isLinux) {
+        await Process.start('xdg-open', [trimmed], runInShell: false);
+      }
+    } catch (_) {}
+  }
 
   Future<void> reloadGamePresets() async {
     if (!_coreConnected) return;

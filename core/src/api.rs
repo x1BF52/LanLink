@@ -178,6 +178,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(fix_firewall_handler),
         )
         .route("/api/v1/diagnostics/test-port", post(test_port_handler))
+        .route("/api/v1/update/check", get(check_update_handler))
+        .route("/api/v1/update/apply", post(apply_update_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
         .layer(middleware::from_fn_with_state(
@@ -560,6 +562,29 @@ async fn fix_firewall_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
 async fn test_port_handler(Json(req): Json<PortTestRequest>) -> impl IntoResponse {
     let resp = test_remote_port(&req.target_ip, req.port, req.protocol).await;
     Json(resp)
+}
+
+async fn check_update_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.check_update().await {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+async fn apply_update_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.apply_update().await {
+        Ok(res) => {
+            if res.will_restart {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    st.request_shutdown();
+                });
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
 }
 
 async fn update_settings(

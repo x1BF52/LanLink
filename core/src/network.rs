@@ -770,7 +770,7 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         notes.push("当前为标准权限：免权限模式可直接使用；如需「虚拟局域网 (TUN)」模式，在联机页打开 TUN 开关并确认授权即可。".to_string());
     }
     if proxy_tun_detected {
-        notes.push("检测到本机存在代理 TUN 虚拟网卡（198.18.x.x Fake-IP）：若联机打洞失败或延迟异常，请关闭代理 TUN 或将 easytier-core.exe 加入直连规则。".to_string());
+        notes.push("检测到本机存在代理 TUN 网卡（如 FlClash / Clash 198.18.x.x）：规则模式下通常可直接联机；若房间成员持续显示「中继」或延迟偏高，可切回「规则模式」或临时关闭代理 TUN（无需修改机场订阅文件）。".to_string());
     }
     if has_public_ipv6 {
         notes.push("检测到公网 IPv6，EasyTier 将优先尝试超低延迟 IPv6 直连。".to_string());
