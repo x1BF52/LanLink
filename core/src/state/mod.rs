@@ -18,7 +18,9 @@ use tokio::task::JoinHandle;
 use crate::adapters::civ6::Civ6AddonManager;
 use crate::adapters::presets::{ensure_plugins_dir, load_all_game_presets};
 use crate::config::{ConfigStore, PersistedConfig};
-use crate::easytier::{discover_easytier_binaries, EasyTierRunner};
+use crate::easytier::{
+    cleanup_stale_runtime_configs, discover_easytier_binaries, EasyTierRunner,
+};
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
     ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot, BroadcastRelayStatus,
@@ -33,9 +35,15 @@ const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
 pub struct AppState {
     pub store: Arc<ConfigStore>,
     pub easytier_dir: Option<PathBuf>,
+    pub boot_nonce: String,
+    pub auth_token: Option<String>,
+    pub parent_pid: Option<u32>,
     pub log_file_path: PathBuf,
     log_file_tx: mpsc::UnboundedSender<String>,
     pub persisted: RwLock<PersistedConfig>,
+    save_mutex: Mutex<()>,
+    pub(crate) session_op_lock: Mutex<()>,
+    pub(crate) session_gen: AtomicU64,
     pub session: RwLock<ActiveSessionInfo>,
     pub active_room_secret: RwLock<Option<String>>,
     pub last_session_req: RwLock<Option<StartSessionRequest>>,
@@ -54,14 +62,28 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(
         data_dir: PathBuf,
         easytier_dir: Option<PathBuf>,
         shutdown_notify: Arc<Notify>,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_options(data_dir, easytier_dir, shutdown_notify, None, None)
+    }
+
+    pub fn new_with_options(
+        data_dir: PathBuf,
+        easytier_dir: Option<PathBuf>,
+        shutdown_notify: Arc<Notify>,
+        auth_token: Option<String>,
+        parent_pid: Option<u32>,
+    ) -> Result<Arc<Self>, String> {
         let store =
             Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
-        let persisted = store.load().unwrap_or_default();
+        cleanup_stale_runtime_configs(store.data_dir());
+        let (persisted, load_warning) = store
+            .load_with_warning()
+            .unwrap_or_else(|e| (PersistedConfig::default(), Some(format!("加载配置失败: {e}"))));
         let (ws_tx, _) = broadcast::channel(128);
         let logs_dir = store.data_dir().join("logs");
         let _ = fs::create_dir_all(&logs_dir);
@@ -102,12 +124,41 @@ impl AppState {
             ..DiagnosticReport::default()
         };
 
+        let mut initial_logs = VecDeque::with_capacity(MAX_RECENT_LOGS);
+        let mut next_log_seq = 1u64;
+        if let Some(warn_msg) = load_warning {
+            let now = Utc::now();
+            let _ = log_file_tx.send(format!(
+                "{} [WARN][config] {}",
+                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                warn_msg
+            ));
+            initial_logs.push_back(LogEntry {
+                id: next_log_seq,
+                timestamp: now,
+                level: "warn".to_string(),
+                source: "config".to_string(),
+                message: warn_msg,
+            });
+            next_log_seq += 1;
+        }
+
+        let normalized_token = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
         Ok(Arc::new(Self {
             store,
             easytier_dir,
+            boot_nonce: uuid::Uuid::new_v4().to_string(),
+            auth_token: normalized_token,
+            parent_pid,
             log_file_path,
             log_file_tx,
             persisted: RwLock::new(persisted),
+            save_mutex: Mutex::new(()),
+            session_op_lock: Mutex::new(()),
+            session_gen: AtomicU64::new(0),
             session: RwLock::new(ActiveSessionInfo::default()),
             active_room_secret: RwLock::new(None),
             last_session_req: RwLock::new(None),
@@ -119,17 +170,20 @@ impl AppState {
             broadcast_relay: Mutex::new(None),
             civ6: Mutex::new(Civ6AddonManager::default()),
             civ6_notun_tunnel_port: RwLock::new(None),
-            logs: RwLock::new(VecDeque::with_capacity(MAX_RECENT_LOGS)),
-            log_seq: AtomicU64::new(1),
+            logs: RwLock::new(initial_logs),
+            log_seq: AtomicU64::new(next_log_seq),
             ws_tx,
             shutdown_notify,
         }))
     }
 
-    /// Persist a cloned config snapshot off the async worker thread (never holds `persisted` lock during disk I/O).
-    pub(crate) async fn save_config_snapshot(&self, cfg: PersistedConfig) -> Result<(), String> {
+    /// Persist the latest config snapshot off the async worker thread while strictly serializing
+    /// writes so concurrent callers can never race or overwrite newer changes with stale snapshots.
+    pub(crate) async fn save_config_snapshot(&self, _cfg: PersistedConfig) -> Result<(), String> {
+        let _write_guard = self.save_mutex.lock().await;
+        let latest = self.persisted.read().await.clone();
         let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.save(&cfg))
+        tokio::task::spawn_blocking(move || store.save(&latest))
             .await
             .map_err(|e| format!("后台写盘任务异常: {e}"))?
             .map_err(|e| e.to_string())
@@ -174,16 +228,31 @@ impl AppState {
             let guard = self.broadcast_relay.lock().await;
             if let Some(ref relay) = *guard {
                 let count = relay.forwarded_packets.load(Ordering::Relaxed);
+                let activity = if relay.failed_ports.is_empty() {
+                    format!(
+                        "正在转发局域网广播（端口 {:?}，已转发 {count} 包）",
+                        relay.bound_ports
+                    )
+                } else {
+                    format!(
+                        "部分端口转发中（正常 {:?}，占用跳过 {:?}，已转发 {count} 包）",
+                        relay.bound_ports, relay.failed_ports
+                    )
+                };
                 BroadcastRelayStatus {
                     enabled: true,
                     ports: relay.ports.clone(),
+                    bound_ports: relay.bound_ports.clone(),
+                    failed_ports: relay.failed_ports.clone(),
                     forwarded_packets: count,
-                    last_activity: format!("正在转发局域网广播（已转发 {count} 包）"),
+                    last_activity: activity,
                 }
             } else {
                 BroadcastRelayStatus {
                     enabled: false,
                     ports: DEFAULT_BROADCAST_PORTS.to_vec(),
+                    bound_ports: Vec::new(),
+                    failed_ports: Vec::new(),
                     forwarded_packets: 0,
                     last_activity: "未启用".to_string(),
                 }

@@ -1,5 +1,7 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -120,6 +122,8 @@ pub struct ConfigStore {
     data_dir: PathBuf,
     config_path: PathBuf,
     key_path: PathBuf,
+    key_cache: Mutex<Option<[u8; 32]>>,
+    write_lock: Mutex<()>,
 }
 
 impl ConfigStore {
@@ -131,6 +135,8 @@ impl ConfigStore {
             data_dir,
             config_path,
             key_path,
+            key_cache: Mutex::new(None),
+            write_lock: Mutex::new(()),
         };
         store.ensure_key()?;
         Ok(store)
@@ -141,22 +147,54 @@ impl ConfigStore {
     }
 
     fn ensure_key(&self) -> Result<[u8; 32], ConfigError> {
+        let mut cache = self
+            .key_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = *cache {
+            return Ok(cached);
+        }
+
         if self.key_path.exists() {
             let raw = fs::read(&self.key_path)?;
             if raw.len() == 32 {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(&raw);
+                *cache = Some(key);
                 return Ok(key);
             }
+            // Preserve corrupted key file instead of silently overwriting it
+            let backup = self
+                .data_dir
+                .join(format!(".secret.key.corrupt.{}", Utc::now().timestamp()));
+            let _ = fs::rename(&self.key_path, &backup);
+            tracing::error!(
+                "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
+                raw.len(),
+                backup.display()
+            );
         }
+
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        fs::write(&self.key_path, key)?;
+        let tmp_path = self
+            .data_dir
+            .join(format!(".secret.key.{}.tmp", uuid::Uuid::new_v4()));
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&key)?;
+            let _ = f.sync_all();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         }
+        if let Err(e) = fs::rename(&tmp_path, &self.key_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        *cache = Some(key);
         Ok(key)
     }
 
@@ -194,12 +232,33 @@ impl ConfigStore {
         String::from_utf8(plaintext).map_err(|e| ConfigError::Crypto(e.to_string()))
     }
 
+    #[cfg(test)]
     pub fn load(&self) -> Result<PersistedConfig, ConfigError> {
+        self.load_with_warning().map(|(cfg, _)| cfg)
+    }
+
+    /// Load configuration safely: if `config.json` is corrupted, backs it up instead of silently
+    /// wiping user data, and returns an optional warning message for the UI/log.
+    pub fn load_with_warning(&self) -> Result<(PersistedConfig, Option<String>), ConfigError> {
+        let mut warning: Option<String> = None;
         let mut cfg = if !self.config_path.exists() {
             PersistedConfig::default()
         } else {
             let raw = fs::read_to_string(&self.config_path)?;
-            serde_json::from_str(&raw)?
+            match serde_json::from_str::<PersistedConfig>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let backup = self
+                        .data_dir
+                        .join(format!("config.json.corrupt.{}", Utc::now().timestamp()));
+                    let _ = fs::copy(&self.config_path, &backup);
+                    warning = Some(format!(
+                        "本地配置文件损坏 ({err})，已备份至 {} 并重置为默认配置",
+                        backup.display()
+                    ));
+                    PersistedConfig::default()
+                }
+            }
         };
 
         let mut dirty = false;
@@ -250,7 +309,7 @@ impl ConfigStore {
             }
         }
 
-        Ok(cfg)
+        Ok((cfg, warning))
     }
 
     pub fn decrypt_rooms(&self, stored: &[StoredRoomProfile]) -> Vec<RoomProfile> {
@@ -279,10 +338,23 @@ impl ConfigStore {
     }
 
     pub fn save(&self, cfg: &PersistedConfig) -> Result<(), ConfigError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let json = serde_json::to_string_pretty(cfg)?;
-        let tmp_path = self.config_path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, &self.config_path)?;
+        let tmp_path = self
+            .data_dir
+            .join(format!("config.{}.tmp", uuid::Uuid::new_v4()));
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            let _ = f.sync_all();
+        }
+        if let Err(e) = fs::rename(&tmp_path, &self.config_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
@@ -310,9 +382,12 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         ("tcp".to_string(), trimmed)
     };
 
-    if host_port.is_empty() || host_port.contains(char::is_whitespace) {
+    if host_port.is_empty()
+        || host_port.contains(char::is_whitespace)
+        || host_port.chars().any(char::is_control)
+    {
         return Err(ConfigError::InvalidRelayUri(
-            "主机地址包含非法空白字符".into(),
+            "主机地址包含非法空白或控制字符".into(),
         ));
     }
 
@@ -321,13 +396,30 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         return Ok(format!("{scheme}://[{host_port}]:11010"));
     }
 
-    // Ensure a port is attached (default EasyTier port is 11010)
+    // Ensure a valid non-zero port is attached (default EasyTier port is 11010)
     let has_port = if host_port.starts_with('[') {
-        host_port.contains("]:")
+        if let Some((_, p)) = host_port.rsplit_once("]:") {
+            let port = p.parse::<u16>().map_err(|_| {
+                ConfigError::InvalidRelayUri(format!("IPv6 端口无效: `{p}`"))
+            })?;
+            if port == 0 {
+                return Err(ConfigError::InvalidRelayUri("端口号不能为 0".into()));
+            }
+            true
+        } else {
+            false
+        }
+    } else if let Some((_, p)) = host_port.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            if port == 0 {
+                return Err(ConfigError::InvalidRelayUri("端口号不能为 0".into()));
+            }
+            true
+        } else {
+            return Err(ConfigError::InvalidRelayUri(format!("端口无效: `{p}`")));
+        }
     } else {
-        host_port
-            .rsplit_once(':')
-            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        false
     };
 
     let normalized = if has_port {
@@ -348,6 +440,9 @@ pub fn encode_invite(payload: &InvitePayload) -> Result<String, ConfigError> {
 /// Parse a `lanlink://v1/...` invite code.
 pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
     let trimmed = raw.trim();
+    if trimmed.len() > 16 * 1024 {
+        return Err(ConfigError::InvalidInvite("邀请码长度超出安全上限".into()));
+    }
     if trimmed.starts_with("c6vps://") || trimmed.starts_with("c6p2://") {
         return Err(ConfigError::InvalidInvite(
             "这是旧版文明6助手的邀请码，请使用新版 LanLink 生成的 `lanlink://v1/...` 邀请码".into(),
@@ -360,11 +455,34 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(b64)
         .map_err(|e| ConfigError::InvalidInvite(format!("Base64 解码失败: {e}")))?;
-    let payload: InvitePayload = serde_json::from_slice(&bytes)
+    let mut payload: InvitePayload = serde_json::from_slice(&bytes)
         .map_err(|e| ConfigError::InvalidInvite(format!("JSON 解析失败: {e}")))?;
+    if payload.version != 1 {
+        return Err(ConfigError::InvalidInvite(format!(
+            "不支持的邀请码版本 v{}",
+            payload.version
+        )));
+    }
     if payload.room_name.trim().is_empty() {
         return Err(ConfigError::InvalidInvite("邀请码缺少房间名称".into()));
     }
+    if payload.room_name.chars().any(char::is_control)
+        || payload
+            .room_secret
+            .as_deref()
+            .is_some_and(|s| s.chars().any(char::is_control))
+    {
+        return Err(ConfigError::InvalidInvite("邀请码包含非法控制字符".into()));
+    }
+    let mut clean_uris = Vec::new();
+    for raw_uri in &payload.peer_uris {
+        if let Ok(norm) = normalize_easytier_uri(raw_uri) {
+            if !clean_uris.contains(&norm) {
+                clean_uris.push(norm);
+            }
+        }
+    }
+    payload.peer_uris = clean_uris;
     Ok(payload)
 }
 
@@ -437,5 +555,21 @@ mod tests {
         assert!(decoded.civ6_addon_suggested);
 
         assert!(decode_invite("c6vps://legacy").is_err());
+    }
+
+    #[test]
+    fn test_corrupted_config_backs_up_with_warning() {
+        let dir = std::env::temp_dir().join(format!("lanlink_corrupt_{}", uuid::Uuid::new_v4()));
+        let store = ConfigStore::new(dir.clone()).unwrap();
+        fs::write(dir.join("config.json"), "{ invalid json !!!").unwrap();
+        let (cfg, warn) = store.load_with_warning().unwrap();
+        assert!(warn.is_some());
+        assert!(!cfg.rooms.is_empty());
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt."));
+        assert!(has_backup);
+        let _ = fs::remove_dir_all(dir);
     }
 }

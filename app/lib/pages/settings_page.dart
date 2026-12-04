@@ -35,6 +35,14 @@ class _SettingsPageState extends State<SettingsPage> {
     _feedUrlCtrl = TextEditingController(text: _syncedFeedValue);
   }
 
+  Future<void> _applySettings(UserSettings next) async {
+    try {
+      await widget.controller.updateSettings(next);
+    } catch (e) {
+      if (mounted) context.showToast(e.toString());
+    }
+  }
+
   @override
   void dispose() {
     _nicknameCtrl.dispose();
@@ -100,7 +108,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                           label: Text(s.isZh ? preset.nameZh : preset.nameEn),
                           onSelected: (_) {
-                            controller.updateSettings(
+                            _applySettings(
                               settings.copyWith(seedColorHex: preset.hex),
                             );
                           },
@@ -148,8 +156,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ),
                               ],
                               selected: {settings.themeMode},
-                              onSelectionChanged: (v) =>
-                                  controller.updateSettings(
+                              onSelectionChanged: (v) => _applySettings(
                                 settings.copyWith(themeMode: v.first),
                               ),
                             ),
@@ -169,8 +176,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ButtonSegment(value: 'en', label: Text('English')),
                               ],
                               selected: {settings.language},
-                              onSelectionChanged: (v) =>
-                                  controller.updateSettings(
+                              onSelectionChanged: (v) => _applySettings(
                                 settings.copyWith(language: v.first),
                               ),
                             ),
@@ -265,7 +271,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       value: settings.enableKcp,
-                      onChanged: (v) => controller.updateSettings(
+                      onChanged: (v) => _applySettings(
                         settings.copyWith(enableKcp: v),
                       ),
                       title: Text(
@@ -283,7 +289,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         value: settings.closeToTray,
-                        onChanged: (v) => controller.updateSettings(
+                        onChanged: (v) => _applySettings(
                           settings.copyWith(closeToTray: v),
                         ),
                         title: Text(

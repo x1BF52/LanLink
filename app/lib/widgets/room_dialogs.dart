@@ -526,6 +526,36 @@ Future<void> _executeImportAction(
 }) async {
   final s = controller.strings;
   try {
+    if (action == 'connect' &&
+        controller.snapshot.session.isActive &&
+        controller.snapshot.session.roomName != payload.roomName &&
+        context.mounted) {
+      final confirmSwitch = await showMd3Dialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: const Icon(Icons.swap_horiz_rounded),
+          title: Text(s.t('切换联机房间？', 'Switch Active Room?')),
+          content: Text(
+            s.t(
+              '当前正在房间「${controller.snapshot.session.roomName}」联机中，立即连接将断开当前房间并加入「${payload.roomName}」。',
+              'You are currently connected to "${controller.snapshot.session.roomName}". Connecting will disconnect it and join "${payload.roomName}".',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(s.t('断开并切换', 'Disconnect & Join')),
+            ),
+          ],
+        ),
+      );
+      if (confirmSwitch != true) return;
+    }
+
     final room = await controller.importInviteAsRoom(
       payload,
       secretOverride: secretOverride,
@@ -658,14 +688,18 @@ Future<void> showImportInviteDialog(
     return;
   }
 
+  var parseSeq = 0;
+
   try {
     final action = await showMd3Dialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) {
           Future<void> tryParse() async {
+            final seq = ++parseSeq;
             final raw = extractInviteCode(inputCtrl.text) ?? inputCtrl.text.trim();
             if (raw.isEmpty) {
+              if (!ctx.mounted) return;
               setState(() {
                 parsed = null;
                 errorMsg = null;
@@ -674,11 +708,13 @@ Future<void> showImportInviteDialog(
             }
             try {
               final res = await controller.parseInvite(raw);
+              if (!ctx.mounted || seq != parseSeq) return;
               setState(() {
                 parsed = res;
                 errorMsg = null;
               });
             } catch (e) {
+              if (!ctx.mounted || seq != parseSeq) return;
               setState(() {
                 parsed = null;
                 errorMsg = e.toString();
@@ -780,8 +816,9 @@ Future<void> showImportInviteDialog(
 /// Share Invite dialog showing everything packed into the link (mode, presets, broadcast, relays).
 Future<void> showShareInviteDialog(
   BuildContext context,
-  AppController controller,
-) async {
+  AppController controller, {
+  String? roomId,
+}) async {
   final s = controller.strings;
   var includeSecret = true;
   var includeRelays = true;
@@ -792,6 +829,7 @@ Future<void> showShareInviteDialog(
     return controller.generateInvite(
       includeSecret: includeSecret,
       includeRelays: includeRelays,
+      roomId: roomId,
     );
   }
 
@@ -817,11 +855,13 @@ Future<void> showShareInviteDialog(
         Future<void> regen() async {
           try {
             final code = await buildNow();
+            if (!ctx.mounted) return;
             setState(() {
               generated = code;
               errorMsg = null;
             });
           } catch (e) {
+            if (!ctx.mounted) return;
             setState(() => errorMsg = e.toString());
           }
         }

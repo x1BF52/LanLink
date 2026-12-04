@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -134,11 +136,24 @@ impl AppState {
     }
 
     pub async fn start_session(self: &Arc<Self>, req: StartSessionRequest) -> Result<(), String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        self.start_session_locked(req).await
+    }
+
+    async fn start_session_locked(
+        self: &Arc<Self>,
+        req: StartSessionRequest,
+    ) -> Result<(), String> {
         if req.room_name.trim().is_empty() {
             return Err("房间名称不能为空".into());
         }
         if req.room_secret.trim().is_empty() {
             return Err("房间密码不能为空（EasyTier 将使用密码进行端到端加密）".into());
+        }
+        if req.room_name.chars().any(char::is_control)
+            || req.room_secret.chars().any(char::is_control)
+        {
+            return Err("房间名称或密码不能包含控制字符或换行符".into());
         }
 
         // Preserve active add-ons across restarts / mode switches / hot-reloads
@@ -148,13 +163,15 @@ impl AppState {
             guard.as_ref().map(|r| r.ports.clone())
         };
 
-        // Only run teardown if a previous session/runner was actually active
+        // Always perform serialized teardown if any previous runner/poller/session was active
         let had_active = self.runner.lock().await.is_some()
             || self.poller_task.lock().await.is_some()
             || self.session.read().await.status != SessionStatus::Disconnected;
         if had_active {
-            self.stop_session().await;
+            self.stop_session_locked().await;
         }
+
+        let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
         let (nickname, machine_salt) = {
             let cfg = self.persisted.read().await;
@@ -378,16 +395,25 @@ impl AppState {
         }
 
         if let Some(ports) = was_broadcast_ports {
-            let local_v4 = virtual_ip
-                .parse::<Ipv4Addr>()
-                .unwrap_or(Ipv4Addr::new(10, 144, 144, 1));
-            let relay = LanBroadcastRelay::start(
-                ports,
-                self.peer_vips_shared.clone(),
-                local_v4,
-                subnet_prefix,
-            );
-            *self.broadcast_relay.lock().await = Some(relay);
+            if normalized_req.mode == NetworkMode::Tun {
+                let local_v4 = virtual_ip
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or(Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 1));
+                match LanBroadcastRelay::start(
+                    ports,
+                    self.peer_vips_shared.clone(),
+                    local_v4,
+                    subnet_prefix,
+                ) {
+                    Ok(relay) => {
+                        *self.broadcast_relay.lock().await = Some(relay);
+                    }
+                    Err(e) => {
+                        self.append_log("warn", "broadcast", format!("广播转发自动恢复失败: {e}"))
+                            .await;
+                    }
+                }
+            }
         }
 
         // Best-effort automatic Windows Firewall private-profile setup for TUN mode when elevated
@@ -396,6 +422,9 @@ impl AppState {
             let state_fw = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
+                if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 if let Ok(msg) = fix_windows_firewall_for_lanlink(core_bin.as_deref()).await {
                     state_fw.append_log("info", "firewall", msg).await;
                 }
@@ -405,8 +434,12 @@ impl AppState {
         // Background RPC peer poller (every 1.5s) — NEVER holds `runner` Mutex across `easytier-cli` await!
         let state_poll = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            let mut consecutive_cli_failures: u32 = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+                if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
                 let check_res = {
                     let mut guard = state_poll.runner.lock().await;
                     let Some(ref mut r) = *guard else {
@@ -419,12 +452,22 @@ impl AppState {
                     }
                 };
 
+                if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+
                 match check_res {
                     Err(err) => {
+                        if let Some(mut dead_runner) = state_poll.runner.lock().await.take() {
+                            dead_runner.stop().await;
+                        }
+                        *state_poll.peers.write().await = Vec::new();
+                        *state_poll.peer_vips_shared.write().await = Vec::new();
                         {
                             let mut s = state_poll.session.write().await;
                             s.status = SessionStatus::Error;
                             s.error_message = Some(err.clone());
+                            s.ip_conflict_warning = None;
                         }
                         state_poll.append_log("error", "easytier", err).await;
                         state_poll.broadcast_snapshot().await;
@@ -432,50 +475,91 @@ impl AppState {
                     }
                     Ok(rpc_target) => {
                         if let Some(peers) = query_peers_json_from(&rpc_target).await {
+                            if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                                break;
+                            }
+                            consecutive_cli_failures = 0;
                             state_poll.apply_peers_update(peers).await;
                             state_poll.broadcast_snapshot().await;
+                        } else {
+                            consecutive_cli_failures = consecutive_cli_failures.saturating_add(1);
+                            if consecutive_cli_failures == 3 {
+                                let mut s = state_poll.session.write().await;
+                                if s.ip_conflict_warning.take().is_some() {
+                                    drop(s);
+                                    state_poll.broadcast_snapshot().await;
+                                }
+                            }
                         }
                     }
                 }
             }
         });
-        *self.poller_task.lock().await = Some(handle);
+        if let Some(old_handle) = self.poller_task.lock().await.replace(handle) {
+            old_handle.abort();
+        }
 
         self.broadcast_snapshot().await;
         Ok(())
     }
 
     async fn apply_peers_update(&self, peers: Vec<PeerInfo>) {
-        let vips: Vec<Ipv4Addr> = peers
-            .iter()
-            .filter(|p| !p.is_self && !p.is_public_server)
-            .filter_map(|p| p.virtual_ip.parse::<Ipv4Addr>().ok())
-            .collect();
+        let (is_tun_mode, my_vip) = {
+            let s = self.session.read().await;
+            (s.mode == NetworkMode::Tun, s.virtual_ip.clone())
+        };
+
+        let vips: Vec<Ipv4Addr> = if is_tun_mode {
+            peers
+                .iter()
+                .filter(|p| !p.is_self && !p.is_public_server)
+                .filter_map(|p| p.virtual_ip.parse::<Ipv4Addr>().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
         *self.peer_vips_shared.write().await = vips;
 
         let pub_srv = peers.iter().find(|p| p.is_public_server);
         let total_rx: u64 = peers
             .iter()
             .filter(|p| !p.is_self)
-            .map(|p| p.rx_bytes)
-            .sum();
+            .fold(0u64, |acc, p| acc.saturating_add(p.rx_bytes));
         let total_tx: u64 = peers
             .iter()
             .filter(|p| !p.is_self)
-            .map(|p| p.tx_bytes)
-            .sum();
+            .fold(0u64, |acc, p| acc.saturating_add(p.tx_bytes));
 
-        // Detect virtual IP collisions (most commonly two players both starting as Host on .1)
-        let my_vip = self.session.read().await.virtual_ip.clone();
-        let conflict_warning = peers
+        // Detect virtual IP collisions:
+        // 1. A remote peer collides with our own virtual_ip (most common: dual hosts on .1)
+        // 2. Any two distinct remote peers share the same non-empty virtual_ip
+        let mut conflict_warning = peers
             .iter()
-            .find(|p| !p.is_self && !p.is_public_server && !my_vip.is_empty() && p.virtual_ip == my_vip)
+            .find(|p| {
+                !p.is_self && !p.is_public_server && !my_vip.is_empty() && p.virtual_ip == my_vip
+            })
             .map(|other| {
                 format!(
                     "检测到虚拟 IP 冲突 ({my_vip})：你与队友「{}」分配了相同 IP（通常是因为双方均以「房主」身份启动了同名房）。请其中一方切换为「加入者」重连！",
                     other.hostname
                 )
             });
+
+        if conflict_warning.is_none() {
+            let mut seen_remote: HashMap<&str, &str> = HashMap::new();
+            for p in peers.iter().filter(|p| {
+                !p.is_self && !p.is_public_server && !p.virtual_ip.is_empty()
+            }) {
+                if let Some(&first_name) = seen_remote.get(p.virtual_ip.as_str()) {
+                    conflict_warning = Some(format!(
+                        "检测到房间内虚拟 IP 冲突 ({})：队友「{}」与「{}」使用了相同 IP（可能同时以房主启动），请其中一方切换为「加入者」！",
+                        p.virtual_ip, first_name, p.hostname
+                    ));
+                    break;
+                }
+                seen_remote.insert(p.virtual_ip.as_str(), p.hostname.as_str());
+            }
+        }
 
         {
             let mut s = self.session.write().await;
@@ -511,6 +595,12 @@ impl AppState {
     }
 
     pub async fn stop_session(&self) {
+        let _op_guard = self.session_op_lock.lock().await;
+        self.stop_session_locked().await;
+    }
+
+    async fn stop_session_locked(&self) {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
         let had_poller = self.poller_task.lock().await.take();
         if let Some(handle) = had_poller {
             handle.abort();
@@ -528,6 +618,8 @@ impl AppState {
         *self.peers.write().await = Vec::new();
         *self.peer_vips_shared.write().await = Vec::new();
         *self.civ6_notun_tunnel_port.write().await = None;
+        *self.active_room_secret.write().await = None;
+        *self.last_session_req.write().await = None;
 
         {
             let mut s = self.session.write().await;
@@ -603,9 +695,17 @@ impl AppState {
         if !should_reload {
             return;
         }
-        let Some(req) = self.last_session_req.read().await.clone() else {
+        let Some(mut req) = self.last_session_req.read().await.clone() else {
             return;
         };
+        // Refresh latest nickname & KCP preference so mid-session settings edits are never rolled back
+        {
+            let cfg = self.persisted.read().await;
+            if !cfg.settings.nickname.trim().is_empty() {
+                req.nickname = cfg.settings.nickname.clone();
+            }
+            req.enable_kcp = cfg.settings.enable_kcp;
+        }
         self.append_log(
             "info",
             "session",

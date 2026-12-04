@@ -14,6 +14,7 @@ import 'services/desktop_window_service.dart';
 import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
 import 'utils/ui_helpers.dart';
+import 'utils/win_titlebar.dart';
 import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
 import 'widgets/tun_helper.dart';
@@ -43,6 +44,11 @@ class _LanLinkAppState extends State<LanLinkApp> {
   late final AppLifecycleListener _lifecycleListener;
   bool _exitDialogOpen = false;
   bool _exiting = false;
+  String? _cachedSeedHex;
+  ThemeData? _cachedLightTheme;
+  ThemeData? _cachedDarkTheme;
+  bool? _lastNativeTitlebarDark;
+  Color? _lastNativeSurfaceColor;
 
   @override
   void initState() {
@@ -160,36 +166,37 @@ class _LanLinkAppState extends State<LanLinkApp> {
     }
     if (_controller.snapshot.session.isActive) {
       final ctx = _navKey.currentContext;
-      if (ctx != null && ctx.mounted && !_exitDialogOpen) {
-        _exitDialogOpen = true;
-        final s = _controller.strings;
-        final confirm = await showMd3Dialog<bool>(
-          context: ctx,
-          builder: (dCtx) => AlertDialog(
-            icon: const Icon(Icons.power_settings_new_rounded),
-            title: Text(s.t('正在联机中，确认退出？', 'Active Connection — Exit?')),
-            content: Text(
-              s.t(
-                '关闭 LanLink 将断开当前虚拟局域网并清理后台进程，队友将立即掉线。',
-                'Closing LanLink will disconnect your active room and stop background processes.',
-              ),
+      if (ctx == null || !ctx.mounted || _exitDialogOpen) {
+        return AppExitResponse.cancel;
+      }
+      _exitDialogOpen = true;
+      final s = _controller.strings;
+      final confirm = await showMd3Dialog<bool>(
+        context: ctx,
+        builder: (dCtx) => AlertDialog(
+          icon: const Icon(Icons.power_settings_new_rounded),
+          title: Text(s.t('正在联机中，确认退出？', 'Active Connection — Exit?')),
+          content: Text(
+            s.t(
+              '关闭 LanLink 将断开当前虚拟局域网并清理后台进程，队友将立即掉线。',
+              'Closing LanLink will disconnect your active room and stop background processes.',
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dCtx, false),
-                child: Text(s.t('保持联机', 'Stay Connected')),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dCtx, true),
-                child: Text(s.t('断开并退出', 'Disconnect & Exit')),
-              ),
-            ],
           ),
-        );
-        _exitDialogOpen = false;
-        if (confirm != true) {
-          return AppExitResponse.cancel;
-        }
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dCtx, false),
+              child: Text(s.t('保持联机', 'Stay Connected')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dCtx, true),
+              child: Text(s.t('断开并退出', 'Disconnect & Exit')),
+            ),
+          ],
+        ),
+      );
+      _exitDialogOpen = false;
+      if (confirm != true) {
+        return AppExitResponse.cancel;
       }
     }
     await _controller.shutdownCleanly();
@@ -204,26 +211,56 @@ class _LanLinkAppState extends State<LanLinkApp> {
     super.dispose();
   }
 
+  void _syncNativeWindowTheme(ThemeMode mode) {
+    if (!Platform.isWindows) return;
+    final effectiveDark = mode == ThemeMode.dark ||
+        (mode == ThemeMode.system &&
+            WidgetsBinding.instance.platformDispatcher.platformBrightness ==
+                Brightness.dark);
+    final surfaceColor =
+        (effectiveDark ? _cachedDarkTheme! : _cachedLightTheme!)
+            .colorScheme
+            .surface;
+    if (_lastNativeTitlebarDark != effectiveDark ||
+        _lastNativeSurfaceColor != surfaceColor) {
+      _lastNativeTitlebarDark = effectiveDark;
+      _lastNativeSurfaceColor = surfaceColor;
+      applyWindowsTitleBarTheme(
+        isDark: effectiveDark,
+        surfaceColor: surfaceColor,
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: _controller,
       builder: (context, _) {
-        final seed = parseSeedColor(_controller.settings.seedColorHex);
+        final seedHex = _controller.settings.seedColorHex;
         final mode = parseThemeMode(_controller.settings.themeMode);
+        if (_cachedSeedHex != seedHex ||
+            _cachedLightTheme == null ||
+            _cachedDarkTheme == null) {
+          final seed = parseSeedColor(seedHex);
+          _cachedSeedHex = seedHex;
+          _cachedLightTheme = buildLanLinkTheme(
+            seedColor: seed,
+            brightness: Brightness.light,
+          );
+          _cachedDarkTheme = buildLanLinkTheme(
+            seedColor: seed,
+            brightness: Brightness.dark,
+          );
+        }
+        _syncNativeWindowTheme(mode);
         return MaterialApp(
           navigatorKey: _navKey,
           title: 'LanLink',
           debugShowCheckedModeBanner: false,
           themeMode: mode,
-          theme: buildLanLinkTheme(
-            seedColor: seed,
-            brightness: Brightness.light,
-          ),
-          darkTheme: buildLanLinkTheme(
-            seedColor: seed,
-            brightness: Brightness.dark,
-          ),
+          theme: _cachedLightTheme,
+          darkTheme: _cachedDarkTheme,
           home: LanLinkShell(controller: _controller),
         );
       },
@@ -322,6 +359,8 @@ class _LanLinkShellState extends State<LanLinkShell>
 
       final payload = await c.parseInvite(code);
       if (!mounted) return;
+      // Avoid stacking a clipboard prompt over another active modal dialog (e.g. after UAC return)
+      if (ModalRoute.of(context)?.isCurrent != true) return;
       if (c.snapshot.session.isConnected &&
           c.snapshot.session.roomName == payload.roomName) {
         _lastPromptedClipboardCode = code;
@@ -600,7 +639,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               ),
             ),
             ...appBarActions,
-            const DesktopWindowControls(),
+            DesktopWindowControls(isZh: c.strings.isZh),
           ],
         ),
       );
@@ -752,7 +791,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                       selectedIndex: selectedIndex,
                       onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
                       leading: DesktopDragArea(
-                        enableDoubleTapMaximize: false,
+                        enableDoubleTapMaximize: true,
                         child: Padding(
                           padding: const EdgeInsets.only(top: 14, bottom: 10),
                           child: Column(

@@ -378,10 +378,12 @@ class AppController extends ChangeNotifier {
   Future<String> generateInvite({
     required bool includeSecret,
     required bool includeRelays,
+    String? roomId,
   }) async {
     final code = await _client.generateInvite(
       includeSecret: includeSecret,
       includeRelays: includeRelays,
+      roomId: roomId,
     );
     lastSelfGeneratedInvite = code;
     return code;
@@ -535,14 +537,25 @@ class AppController extends ChangeNotifier {
 
   Future<void> toggleQuickBrightness(bool currentlyDark) async {
     final nextMode = currentlyDark ? 'light' : 'dark';
-    await updateSettings(settings.copyWith(themeMode: nextMode));
+    try {
+      await updateSettings(settings.copyWith(themeMode: nextMode));
+    } catch (_) {
+      // Failure already rolled back inside updateSettings
+    }
   }
 
   Future<void> updateSettings(UserSettings next) async {
+    final previous = _snapshot.settings;
     _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
     notifyListeners();
     if (_coreConnected) {
-      await _client.updateSettings(next);
+      try {
+        await _client.updateSettings(next);
+      } catch (_) {
+        _snapshot = _snapshot.copyWith(settings: previous, recentLogs: _logs);
+        notifyListeners();
+        rethrow;
+      }
     }
   }
 
@@ -566,6 +579,12 @@ class AppController extends ChangeNotifier {
       buf.writeln('[${l.level.toUpperCase()}][${l.source}] ${l.message}');
     }
     return buf.toString();
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
   }
 
   @override

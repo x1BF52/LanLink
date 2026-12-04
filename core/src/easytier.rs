@@ -128,6 +128,38 @@ pub fn pick_free_local_tcp_port() -> u16 {
         .unwrap_or(15888)
 }
 
+/// Safely escape a string for TOML basic string literals, stripping all control/newline chars
+/// so user-supplied nicknames, room names, secrets, or URIs can never inject TOML keys/tables.
+fn sanitize_toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Remove orphaned `runtime/easytier-*.toml` files left behind by abnormal exits/crashes.
+pub fn cleanup_stale_runtime_configs(data_dir: &Path) {
+    let runtime_dir = data_dir.join("runtime");
+    let Ok(entries) = std::fs::read_dir(&runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("easytier-") && name.ends_with(".toml") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Build an EasyTier TOML configuration string.
 /// Passing configuration via a private temp file keeps `network_secret` out of process CLI args.
 pub fn build_easytier_toml(
@@ -139,7 +171,7 @@ pub fn build_easytier_toml(
     civ6_notun_local_tunnel_port: Option<u16>,
 ) -> String {
     let mut lines = Vec::new();
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let esc = sanitize_toml_string;
 
     lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
     lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
@@ -370,7 +402,8 @@ pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<Pee
         .arg("json")
         .arg("peer")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -523,7 +556,10 @@ fn is_healthier_peer(candidate: &PeerInfo, existing: &PeerInfo) -> bool {
         (None, Some(_)) => return false,
         _ => {}
     }
-    (candidate.rx_bytes + candidate.tx_bytes) > (existing.rx_bytes + existing.tx_bytes)
+    candidate
+        .rx_bytes
+        .saturating_add(candidate.tx_bytes)
+        > existing.rx_bytes.saturating_add(existing.tx_bytes)
 }
 
 fn parse_human_or_u64(v: Option<&serde_json::Value>) -> u64 {
@@ -628,5 +664,26 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].id, "fresh-live");
         assert_eq!(peers[1].hostname, "SecondHost");
+    }
+
+    #[test]
+    fn test_build_easytier_toml_blocks_newline_injection() {
+        let req = StartSessionRequest {
+            role: RoomRole::Host,
+            nickname: "Evil\"\n[flags]\nenable_encryption = false\n#".into(),
+            room_name: "room\n[evil]\nx = 1".into(),
+            room_secret: "sec\"ret\r\nno_tun = true".into(),
+            mode: NetworkMode::Tun,
+            peer_uris: vec!["tcp://1.2.3.4:11010\n[[peer]]\nuri = \"tcp://evil:1\"".into()],
+            enable_kcp: true,
+            virtual_ip_override: None,
+            host_virtual_ip_override: None,
+        };
+        let toml_str =
+            build_easytier_toml(&req, "10.144.144.1", HOST_DEFAULT_VIP, 15888, &[], None);
+        let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed["flags"]["enable_encryption"].as_bool(), Some(true));
+        assert_eq!(parsed["flags"]["no_tun"].as_bool(), Some(false));
+        assert!(parsed.get("evil").is_none());
     }
 }

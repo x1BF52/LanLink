@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -26,16 +27,113 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Api
     (status, Json(ApiError { error: msg.into() }))
 }
 
+/// Strictly validate whether a browser `Origin` header belongs to localhost/loopback.
+/// Rejects prefix-bypass domains such as `http://localhost.evil.com` or `http://127.0.0.1.evil.com`.
+pub fn is_allowed_local_origin(origin: &str) -> bool {
+    let rest = if let Some(r) = origin.strip_prefix("http://") {
+        r
+    } else if let Some(r) = origin.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    if let Some(after_bracket) = rest.strip_prefix('[') {
+        let Some((host, port_part)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if host != "::1" {
+            return false;
+        }
+        if port_part.is_empty() {
+            return true;
+        }
+        return port_part
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p > 0);
+    }
+    let (host, port_opt) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    if host != "localhost" && host != "127.0.0.1" {
+        return false;
+    }
+    match port_opt {
+        None => true,
+        Some(p) => p.parse::<u16>().is_ok_and(|port| port > 0),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<&str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+async fn local_security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. Always enforce strict Origin check when an Origin header is present (protects HTTP & WS!)
+    if let Some(origin_val) = req.headers().get(axum::http::header::ORIGIN) {
+        let allowed = origin_val
+            .to_str()
+            .is_ok_and(is_allowed_local_origin);
+        if !allowed {
+            return err_resp(StatusCode::FORBIDDEN, "拒绝来自非本机源的跨域请求").into_response();
+        }
+    }
+
+    // 2. Allow unauthenticated preflight & lightweight health probe (no secrets exposed)
+    let path = req.uri().path();
+    if req.method() == axum::http::Method::OPTIONS || path == "/api/v1/health" {
+        return next.run(req).await;
+    }
+
+    // 3. Enforce per-session auth token when configured
+    if let Some(ref expected) = state.auth_token {
+        let header_token = req
+            .headers()
+            .get("x-lanlink-token")
+            .and_then(|v| v.to_str().ok());
+        let query_token = extract_query_token(req.uri().query());
+        let provided = header_token.or(query_token);
+        let ok = provided.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()));
+        if !ok {
+            return err_resp(StatusCode::UNAUTHORIZED, "缺少或无效的本地认证令牌").into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    // Only allow localhost origins for browser requests (native Flutter HttpClient sends no Origin).
+    // Only allow strict localhost/loopback origins for browser requests (native Flutter sends no Origin).
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
-            origin.to_str().is_ok_and(|o| {
-                o.starts_with("http://127.0.0.1")
-                    || o.starts_with("http://localhost")
-                    || o.starts_with("https://127.0.0.1")
-                    || o.starts_with("https://localhost")
-            })
+            origin.to_str().is_ok_and(is_allowed_local_origin)
         }))
         .allow_methods(Any)
         .allow_headers(Any);
@@ -82,16 +180,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/diagnostics/test-port", post(test_port_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            local_security_middleware,
+        ))
         .layer(cors)
         .with_state(state)
 }
 
-async fn health() -> impl IntoResponse {
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
         "service": "lanlink-core",
         "version": env!("CARGO_PKG_VERSION"),
         "is_elevated_admin": crate::network::is_elevated_admin(),
+        "boot_nonce": state.boot_nonce,
+        "parent_pid": state.parent_pid,
+        "auth_required": state.auth_token.is_some(),
     }))
 }
 
@@ -354,8 +459,10 @@ async fn toggle_broadcast(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToggleBroadcastRequest>,
 ) -> impl IntoResponse {
-    state.toggle_broadcast_relay(req.enable, req.ports).await;
-    Json(serde_json::json!({"ok": true}))
+    match state.toggle_broadcast_relay(req.enable, req.ports).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -574,6 +681,7 @@ mod tests {
             .generate_invite(GenerateInviteRequest {
                 include_secret: true,
                 include_relays: true,
+                room_id: None,
             })
             .await
             .unwrap();
@@ -604,10 +712,66 @@ mod tests {
         state.toggle_civ6_addon(false, None).await.unwrap();
         assert!(!state.snapshot().await.civ6.enabled);
 
-        // 7. Clean up
+        // 7. Editing a non-active room must NOT hijack active_room_id
+        let active_before = state.snapshot().await.active_room_id.clone();
+        let other_id = state
+            .snapshot()
+            .await
+            .rooms
+            .iter()
+            .find(|r| Some(r.id.as_str()) != active_before.as_deref())
+            .unwrap()
+            .id
+            .clone();
+        state
+            .upsert_room(
+                Some(other_id.clone()),
+                RoomProfileInput {
+                    label: "后台编辑测试".into(),
+                    role: crate::models::RoomRole::Host,
+                    mode: NetworkMode::Tun,
+                    room_name: "bg-room".into(),
+                    room_secret: "bg-pass".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    host_virtual_ip: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.snapshot().await.active_room_id, active_before);
+
+        // 8. Broadcast relay must refuse to enable in No-TUN mode
+        state.switch_network_mode(NetworkMode::NoTun).await.unwrap();
+        assert!(state.toggle_broadcast_relay(true, None).await.is_err());
+
+        // 9. Clean up
         state.remove_relay(&relay.id).await.unwrap();
         state.remove_port_forward(&rule.id).await.unwrap();
         state.delete_room(&quick.id).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_strict_local_origin_validation() {
+        assert!(is_allowed_local_origin("http://localhost"));
+        assert!(is_allowed_local_origin("http://localhost:8080"));
+        assert!(is_allowed_local_origin("https://127.0.0.1:17890"));
+        assert!(is_allowed_local_origin("http://[::1]:17890"));
+        assert!(is_allowed_local_origin("http://[::1]"));
+
+        // Must reject prefix-bypass & remote domains
+        assert!(!is_allowed_local_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_local_origin("http://127.0.0.1.evil.com:80"));
+        assert!(!is_allowed_local_origin("https://evil.com"));
+        assert!(!is_allowed_local_origin("http://localhost:0"));
+        assert!(!is_allowed_local_origin("http://localhost/path"));
+        assert!(!is_allowed_local_origin("file://localhost"));
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc", b"abc1"));
+        assert_eq!(extract_query_token(Some("foo=1&token=xyz999&bar=2")), Some("xyz999"));
+        assert_eq!(extract_query_token(Some("token=")), None);
     }
 }

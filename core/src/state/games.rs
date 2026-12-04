@@ -70,22 +70,45 @@ impl AppState {
 
         if enable {
             if let Some(bport) = preset.broadcast_port {
-                let already_has = {
-                    let guard = self.broadcast_relay.lock().await;
-                    guard.as_ref().is_some_and(|r| r.ports.contains(&bport))
-                };
-                if !already_has {
-                    let mut ports = {
-                        let guard = self.broadcast_relay.lock().await;
-                        guard
-                            .as_ref()
-                            .map(|r| r.ports.clone())
-                            .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec())
-                    };
-                    if !ports.contains(&bport) {
-                        ports.push(bport);
+                // Only auto-enable LAN broadcast relay when using TUN mode (No-TUN has no virtual NIC)
+                let is_tun_mode = {
+                    let s = self.session.read().await;
+                    if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+                        s.mode == NetworkMode::Tun
+                    } else {
+                        let cfg = self.persisted.read().await;
+                        cfg.active_room_id
+                            .as_deref()
+                            .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
+                            .map(|r| r.mode == NetworkMode::Tun)
+                            .unwrap_or(cfg.settings.preferred_mode == NetworkMode::Tun)
                     }
-                    self.toggle_broadcast_relay(true, Some(ports)).await;
+                };
+                if is_tun_mode {
+                    let already_has = {
+                        let guard = self.broadcast_relay.lock().await;
+                        guard.as_ref().is_some_and(|r| r.ports.contains(&bport))
+                    };
+                    if !already_has {
+                        let mut ports = {
+                            let guard = self.broadcast_relay.lock().await;
+                            guard
+                                .as_ref()
+                                .map(|r| r.ports.clone())
+                                .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec())
+                        };
+                        if !ports.contains(&bport) {
+                            ports.push(bport);
+                        }
+                        if let Err(e) = self.toggle_broadcast_relay(true, Some(ports)).await {
+                            self.append_log(
+                                "warn",
+                                "broadcast",
+                                format!("联动开启广播转发跳过: {e}"),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             self.append_log(
@@ -158,7 +181,33 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn toggle_broadcast_relay(&self, enable: bool, custom_ports: Option<Vec<u16>>) {
+    pub async fn toggle_broadcast_relay(
+        &self,
+        enable: bool,
+        custom_ports: Option<Vec<u16>>,
+    ) -> Result<(), String> {
+        if enable {
+            // Broadcast relay requires a virtual network interface (TUN mode) to deliver peer UDP packets
+            let is_tun = {
+                let s = self.session.read().await;
+                if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+                    s.mode == NetworkMode::Tun
+                } else {
+                    let cfg = self.persisted.read().await;
+                    cfg.active_room_id
+                        .as_deref()
+                        .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
+                        .map(|r| r.mode == NetworkMode::Tun)
+                        .unwrap_or(cfg.settings.preferred_mode == NetworkMode::Tun)
+                }
+            };
+            if !is_tun {
+                return Err(
+                    "通用局域网广播转发仅在虚拟局域网 (TUN) 模式下生效，请先切换为 TUN 模式".into(),
+                );
+            }
+        }
+
         let mut guard = self.broadcast_relay.lock().await;
         if let Some(mut existing) = guard.take() {
             existing.stop();
@@ -169,15 +218,15 @@ impl AppState {
                 .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
             let (local_vip, subnet_prefix) = {
                 let s = self.session.read().await;
-                let vip = s
-                    .virtual_ip
-                    .parse::<Ipv4Addr>()
-                    .unwrap_or(Ipv4Addr::new(10, 144, 144, 1));
                 let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
                     HOST_DEFAULT_VIP
                 } else {
                     &s.host_virtual_ip
                 });
+                let vip = s
+                    .virtual_ip
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
                 (vip, prefix)
             };
             let relay = LanBroadcastRelay::start(
@@ -185,21 +234,36 @@ impl AppState {
                 self.peer_vips_shared.clone(),
                 local_vip,
                 subnet_prefix,
-            );
+            )?;
+            let bound = relay.bound_ports.clone();
+            let failed = relay.failed_ports.clone();
             *guard = Some(relay);
             drop(guard);
-            self.append_log(
-                "ok",
-                "broadcast",
-                format!("已开启通用局域网广播转发 (端口: {:?})", ports),
-            )
-            .await;
+            if failed.is_empty() {
+                self.append_log(
+                    "ok",
+                    "broadcast",
+                    format!("已开启通用局域网广播转发 (绑定端口: {:?})", bound),
+                )
+                .await;
+            } else {
+                self.append_log(
+                    "warn",
+                    "broadcast",
+                    format!(
+                        "已开启局域网广播转发 (正常端口: {:?}，被占用跳过: {:?})",
+                        bound, failed
+                    ),
+                )
+                .await;
+            }
         } else {
             drop(guard);
             self.append_log("info", "broadcast", "已关闭通用局域网广播转发")
                 .await;
         }
         self.broadcast_snapshot().await;
+        Ok(())
     }
 
     pub async fn toggle_civ6_addon(
@@ -218,7 +282,8 @@ impl AppState {
         let session = self.session.read().await.clone();
         let notun_port = *self.civ6_notun_tunnel_port.read().await;
         let host_ip = target_host_ip
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 if session.host_virtual_ip.is_empty() {
                     HOST_DEFAULT_VIP.to_string()
@@ -227,8 +292,10 @@ impl AppState {
                 }
             });
 
+        // Derive fallback local IP on the active host's subnet prefix (never hardcode 10.144.144.2!)
         let local_ip = if session.virtual_ip.is_empty() {
-            "10.144.144.2".to_string()
+            let prefix = parse_subnet_prefix(&host_ip);
+            format!("{}.{}.{}.2", prefix.0, prefix.1, prefix.2)
         } else {
             session.virtual_ip.clone()
         };
@@ -298,11 +365,26 @@ impl AppState {
     }
 
     pub async fn probe_civ6(&self, target_ip: Option<String>) -> Result<String, String> {
+        let resolved = match target_ip
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(ip) => Some(ip),
+            None => {
+                // Always prefer active session's real host IP (supports dynamic subnet avoidance)
+                let host_ip = self.session.read().await.host_virtual_ip.clone();
+                if host_ip.is_empty() {
+                    None
+                } else {
+                    Some(host_ip)
+                }
+            }
+        };
         let res = self
             .civ6
             .lock()
             .await
-            .probe_room(target_ip.as_deref())
+            .probe_room(resolved.as_deref())
             .await;
         match res {
             Ok((pkts, bytes)) => {

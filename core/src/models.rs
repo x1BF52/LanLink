@@ -69,6 +69,7 @@ pub struct RelayNode {
     /// Optional latency from last TCP probe (milliseconds); None for UDP/untested/unreachable.
     pub last_rtt_ms: Option<f64>,
     pub reachable: Option<bool>,
+    #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -275,6 +276,10 @@ pub struct PresetPort {
 pub struct BroadcastRelayStatus {
     pub enabled: bool,
     pub ports: Vec<u16>,
+    #[serde(default)]
+    pub bound_ports: Vec<u16>,
+    #[serde(default)]
+    pub failed_ports: Vec<u16>,
     pub forwarded_packets: u64,
     pub last_activity: String,
 }
@@ -353,6 +358,8 @@ pub struct GenerateInviteRequest {
     pub include_secret: bool,
     #[serde(default = "default_true")]
     pub include_relays: bool,
+    #[serde(default)]
+    pub room_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -23,7 +23,8 @@ class GamesPage extends StatefulWidget {
 }
 
 class _GamesPageState extends State<GamesPage> {
-  final _civ6HostIpCtrl = TextEditingController(text: '10.144.144.1');
+  // Leave empty by default so backend automatically tracks dynamic hostVirtualIp after subnet avoidance!
+  final _civ6HostIpCtrl = TextEditingController();
   final Set<String> _togglingPresets = {};
   bool _probingCiv6 = false;
 
@@ -491,10 +492,15 @@ class _GamesPageState extends State<GamesPage> {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  s.t(
-                    'TUN 模式下将本机局域网广播（如 Minecraft 4445/19132）同步给虚拟网内所有好友，解决游戏内刷不出房间。',
-                    'Forwards local LAN broadcasts (e.g. Minecraft 4445/19132) across TUN virtual LAN peers.',
-                  ),
+                  c.isTunEnabled
+                      ? s.t(
+                          'TUN 模式下转发本机局域网广播（如 Minecraft 4445 局域网公告），解决游戏内刷不出房间。',
+                          'Forwards local LAN announcements (e.g. Minecraft 4445) across TUN virtual LAN peers.',
+                        )
+                      : s.t(
+                          '需先切换为「虚拟局域网 (TUN)」模式后才能启用广播转发（免权限模式请直接使用上方端口映射）。',
+                          'Requires TUN mode. In No-TUN mode, use the port forwarding presets above instead.',
+                        ),
                   style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                 ),
                 if (relay.enabled) ...[
@@ -514,8 +520,14 @@ class _GamesPageState extends State<GamesPage> {
           const SizedBox(width: 10),
           Switch(
             value: relay.enabled,
-            onChanged: c.coreConnected
-                ? (v) => c.toggleBroadcastRelay(v)
+            onChanged: (c.coreConnected && (c.isTunEnabled || relay.enabled))
+                ? (v) async {
+                    try {
+                      await c.toggleBroadcastRelay(v);
+                    } catch (e) {
+                      if (context.mounted) context.showToast(e.toString());
+                    }
+                  }
                 : null,
           ),
         ],
@@ -755,8 +767,13 @@ class _GamesPageState extends State<GamesPage> {
                         child: TextField(
                           controller: _civ6HostIpCtrl,
                           decoration: InputDecoration(
-                            labelText:
-                                s.t('目标房主虚拟 IP', 'Target Host Virtual IP'),
+                            labelText: s.t(
+                              '目标房主虚拟 IP（留空自动跟随房间）',
+                              'Target Host Virtual IP (Auto)',
+                            ),
+                            hintText: c.snapshot.session.hostVirtualIp.isNotEmpty
+                                ? c.snapshot.session.hostVirtualIp
+                                : civ6.targetHostIp,
                             prefixIcon:
                                 const Icon(Icons.radar_rounded, size: 18),
                           ),

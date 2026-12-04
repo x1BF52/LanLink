@@ -29,7 +29,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   String _searchQuery = '';
   String _routeFilter = 'all'; // 'all' | 'p2p' | 'relay'
   Timer? _uptimeTimer;
-  bool _probingCiv6 = false;
+  bool _runningAdapterAction = false;
 
   @override
   void initState() {
@@ -87,7 +87,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       if (aHost != bHost) return aHost ? -1 : 1;
       final la = a.latencyMs ?? 9999.0;
       final lb = b.latencyMs ?? 9999.0;
-      return la.compareTo(lb);
+      final latCmp = la.compareTo(lb);
+      if (latCmp != 0) return latCmp;
+      final nameCmp =
+          a.hostname.toLowerCase().compareTo(b.hostname.toLowerCase());
+      if (nameCmp != 0) return nameCmp;
+      return a.virtualIp.compareTo(b.virtualIp);
     });
     return filtered;
   }
@@ -286,49 +291,80 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1080),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _buildCompactSessionBar(context, snap),
-              Md3FadeSlideReveal(
-                visible: session.ipConflictWarning != null,
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: _buildIpConflictBar(
-                    context,
-                    session.ipConflictWarning ?? '',
-                    isHost: session.role == 'host',
+          child: LayoutBuilder(
+            builder: (ctx, box) {
+              // On very short viewports (e.g. 560x420 min window), allow whole-page vertical scroll
+              // instead of squeezing the members panel below 0px and triggering overflow stripes.
+              final compactHeight = box.maxHeight < 420;
+              final headerItems = <Widget>[
+                _buildCompactSessionBar(context, snap),
+                Md3FadeSlideReveal(
+                  visible: session.ipConflictWarning != null,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _buildIpConflictBar(
+                      context,
+                      session.ipConflictWarning ?? '',
+                      isHost: session.role == 'host',
+                    ),
                   ),
                 ),
-              ),
-              Md3FadeSlideReveal(
-                visible: session.configDirtyReason != null,
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: _buildConfigDirtyBar(
-                    context,
-                    session.configDirtyReason ?? '',
+                Md3FadeSlideReveal(
+                  visible: session.configDirtyReason != null,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _buildConfigDirtyBar(
+                      context,
+                      session.configDirtyReason ?? '',
+                    ),
                   ),
                 ),
-              ),
-              Md3FadeSlideReveal(
-                visible: snap.broadcastRelay.enabled ||
-                    snap.adapters.any((a) => a.enabled),
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: _buildActiveAddonStrip(context, snap),
+                Md3FadeSlideReveal(
+                  visible: snap.broadcastRelay.enabled ||
+                      snap.adapters.any((a) => a.enabled),
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _buildActiveAddonStrip(context, snap),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: _buildMembersPanel(
-                  context,
-                  snap,
-                  allPlayers: allPlayers,
-                  visiblePlayers: visiblePlayers,
-                ),
-              ),
-            ],
+                const SizedBox(height: 12),
+              ];
+
+              if (compactHeight) {
+                return SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      ...headerItems,
+                      SizedBox(
+                        height: 280,
+                        child: _buildMembersPanel(
+                          context,
+                          snap,
+                          allPlayers: allPlayers,
+                          visiblePlayers: visiblePlayers,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ...headerItems,
+                  Expanded(
+                    child: _buildMembersPanel(
+                      context,
+                      snap,
+                      allPlayers: allPlayers,
+                      visiblePlayers: visiblePlayers,
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -458,8 +494,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             : s.t('本机映射地址', 'Local Addr'))
         : s.t('房主虚拟 IP', 'Host IP');
     final gameIpValue = isClient
-        ? (tunOn ? session.hostVirtualIp : '127.0.0.1')
-        : (session.virtualIp.isNotEmpty ? session.virtualIp : '10.144.144.1');
+        ? (tunOn
+            ? (session.hostVirtualIp.isNotEmpty ? session.hostVirtualIp : '-')
+            : '127.0.0.1')
+        : (session.virtualIp.isNotEmpty ? session.virtualIp : '-');
 
     return CommonCard(
       selected: true,
@@ -697,10 +735,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       visualDensity: VisualDensity.compact,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
-                    onPressed: _probingCiv6
+                    onPressed: _runningAdapterAction
                         ? null
                         : () async {
-                            setState(() => _probingCiv6 = true);
+                            setState(() => _runningAdapterAction = true);
                             try {
                               final msg = await c.runAdapterAction(
                                 adapter.id,
@@ -713,12 +751,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                               }
                             } finally {
                               if (mounted) {
-                                setState(() => _probingCiv6 = false);
+                                setState(() => _runningAdapterAction = false);
                               }
                             }
                           },
                     child: Text(
-                      _probingCiv6
+                      _runningAdapterAction
                           ? '...'
                           : (s.isZh ? act.labelZh : act.labelEn),
                     ),
@@ -1032,7 +1070,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               children: [
                 Row(
                   children: [
-                    _buildSignalIndicator(context, p),
+                    SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: Center(child: _buildSignalIndicator(context, p)),
+                    ),
                     const SizedBox(width: 6),
                     Flexible(
                       child: Text(

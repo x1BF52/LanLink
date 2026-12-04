@@ -33,7 +33,9 @@ class DesktopDragArea extends StatelessWidget {
 /// Clean MD3-styled Windows caption buttons (Minimize / Maximize-Restore / Close)
 /// that blend seamlessly into the top bar without a separate native title bar strip.
 class DesktopWindowControls extends StatelessWidget {
-  const DesktopWindowControls({super.key});
+  const DesktopWindowControls({super.key, this.isZh = true});
+
+  final bool isZh;
 
   @override
   Widget build(BuildContext context) {
@@ -56,20 +58,22 @@ class DesktopWindowControls extends StatelessWidget {
               color: cs.outlineVariant.withValues(alpha: 0.6),
             ),
             _CaptionButton(
-              tooltip: '最小化',
+              tooltip: isZh ? '最小化' : 'Minimize',
               icon: Icons.remove_rounded,
               onPressed: svc.minimize,
             ),
             _CaptionButton(
-              tooltip: maximized ? '还原' : '最大化',
+              tooltip: maximized
+                  ? (isZh ? '还原' : 'Restore')
+                  : (isZh ? '最大化' : 'Maximize'),
               icon: maximized
-                  ? Icons.filter_none_rounded
+                  ? Icons.fullscreen_exit_rounded
                   : Icons.crop_square_rounded,
-              iconSize: maximized ? 14 : 15,
+              iconSize: maximized ? 16 : 15,
               onPressed: svc.toggleMaximize,
             ),
             _CaptionButton(
-              tooltip: '关闭',
+              tooltip: isZh ? '关闭' : 'Close',
               icon: Icons.close_rounded,
               isClose: true,
               onPressed: svc.triggerClose,
@@ -113,25 +117,30 @@ class _CaptionButtonState extends State<_CaptionButton> {
         : cs.surface.withValues(alpha: 0);
     final fg = (_hovered && widget.isClose) ? cs.onError : cs.onSurfaceVariant;
 
-    return Tooltip(
-      message: widget.tooltip,
-      waitDuration: const Duration(milliseconds: 500),
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          onTap: widget.onPressed,
-          child: AnimatedContainer(
-            duration: kMd3ShortDuration,
-            curve: kMd3StandardCurve,
-            width: 38,
-            height: 32,
-            margin: const EdgeInsets.symmetric(horizontal: 1),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(8),
+    return Semantics(
+      button: true,
+      label: widget.tooltip,
+      child: Tooltip(
+        message: widget.tooltip,
+        waitDuration: const Duration(milliseconds: 500),
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            onTap: widget.onPressed,
+            child: AnimatedContainer(
+              duration: kMd3ShortDuration,
+              curve: kMd3StandardCurve,
+              width: 38,
+              height: 32,
+              margin: const EdgeInsets.symmetric(horizontal: 1),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(widget.icon, size: widget.iconSize, color: fg),
             ),
-            child: Icon(widget.icon, size: widget.iconSize, color: fg),
           ),
         ),
       ),

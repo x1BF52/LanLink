@@ -143,4 +143,24 @@ void main() {
     expect(const S('zh').navConnect, '联机');
     expect(const S('en').navConnect, 'Connect');
   });
+
+  test('Dart model default modes align with Rust NetworkMode::Tun default', () {
+    expect(const ActiveSessionInfo().mode, 'tun');
+    expect(ActiveSessionInfo.fromJson(const {}).mode, 'tun');
+    expect(RoomProfile.fromJson(const {}).mode, 'tun');
+    expect(UserSettings.fromJson(const {}).preferredMode, 'tun');
+    expect(const InvitePayload(roomName: 'r').recommendedMode, 'tun');
+    expect(InvitePayload.fromJson(const {'room_name': 'r'}).recommendedMode, 'tun');
+
+    final br = BroadcastRelayStatus.fromJson(const {
+      'enabled': true,
+      'ports': [4445, 19132],
+      'bound_ports': [4445],
+      'failed_ports': [19132],
+      'forwarded_packets': 7,
+      'last_activity': 'ok',
+    });
+    expect(br.boundPorts, [4445]);
+    expect(br.failedPorts, [19132]);
+  });
 }

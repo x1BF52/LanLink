@@ -40,6 +40,10 @@ struct Cli {
     /// Parent GUI process ID; daemon automatically cleans up and exits when parent closes
     #[arg(long)]
     parent_pid: Option<u32>,
+
+    /// Optional per-session authentication token required on all API/WS requests (except /health)
+    #[arg(long)]
+    auth_token: Option<String>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -71,7 +75,13 @@ async fn main() {
         spawn_parent_watchdog(ppid, shutdown_notify.clone());
     }
 
-    let state = match AppState::new(data_dir.clone(), cli.easytier_dir, shutdown_notify.clone()) {
+    let state = match AppState::new_with_options(
+        data_dir.clone(),
+        cli.easytier_dir,
+        shutdown_notify.clone(),
+        cli.auth_token,
+        cli.parent_pid,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Fatal: {e}");
@@ -111,6 +121,11 @@ async fn main() {
             }
             tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");
             shutdown_state.stop_session().await;
+            // Ensure hung WebSocket clients can never wedge daemon exit beyond 3 seconds
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                std::process::exit(0);
+            });
         })
         .await
         .expect("Axum server exited with error");

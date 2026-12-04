@@ -68,9 +68,9 @@ class DesktopWindowService with TrayListener, WindowListener {
 
     if (!isDesktopWindowActive || _trayReady) return;
     try {
-      trayManager.addListener(this);
       await trayManager.setIcon('assets/app_icon.ico');
-      await trayManager.setToolTip('LanLink — 局域网游戏联机工具');
+      await trayManager.setToolTip('LanLink');
+      trayManager.addListener(this);
       _trayReady = true;
       await updateTrayStatus(
         isConnected: false,
@@ -79,6 +79,7 @@ class DesktopWindowService with TrayListener, WindowListener {
         isZh: true,
       );
     } catch (_) {
+      trayManager.removeListener(this);
       _trayReady = false;
     }
   }
@@ -135,6 +136,9 @@ class DesktopWindowService with TrayListener, WindowListener {
   Future<void> showFromTray() async {
     if (!isDesktopWindowActive) return;
     try {
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
       await windowManager.show();
       await windowManager.focus();
     } catch (_) {}

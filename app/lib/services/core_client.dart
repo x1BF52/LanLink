@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import '../models/app_models.dart';
 import '../utils/win_titlebar.dart';
@@ -17,18 +18,26 @@ class CoreHealthInfo {
   const CoreHealthInfo({
     required this.version,
     required this.isElevatedAdmin,
+    this.bootNonce = '',
+    this.parentPid,
+    this.authRequired = false,
   });
 
   final String version;
   final bool isElevatedAdmin;
+  final String bootNonce;
+  final int? parentPid;
+  final bool authRequired;
 }
 
 /// Manages the bundled `lanlink-core` daemon process and communicates over localhost REST + WebSocket.
 class CoreClient {
-  CoreClient({this.host = '127.0.0.1', this.port = 17890});
+  CoreClient({this.host = '127.0.0.1', this.port = 17890})
+      : _authToken = _generateSessionToken();
 
   final String host;
   final int port;
+  final String _authToken;
 
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 5);
@@ -37,9 +46,15 @@ class CoreClient {
   WebSocket? _ws;
 
   String get baseUrl => 'http://$host:$port';
-  String get wsUrl => 'ws://$host:$port/api/v1/ws';
+  String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.4.1';
+  static const String expectedCoreVersion = '0.4.2';
+
+  static String _generateSessionToken() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
 
   /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
   Future<CoreHealthInfo?> fetchHealthInfo() async {
@@ -50,14 +65,30 @@ class CoreClient {
       if (resp.statusCode != 200) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
+        if (decoded['service'] != null && decoded['service'] != 'lanlink-core') {
+          return null;
+        }
         return CoreHealthInfo(
           version: (decoded['version'] as String?) ?? '',
           isElevatedAdmin: (decoded['is_elevated_admin'] as bool?) ?? false,
+          bootNonce: (decoded['boot_nonce'] as String?) ?? '',
+          parentPid: (decoded['parent_pid'] as num?)?.toInt(),
+          authRequired: (decoded['auth_required'] as bool?) ?? false,
         );
       }
       return const CoreHealthInfo(version: '', isElevatedAdmin: false);
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Verify that the running daemon accepts our per-session auth token.
+  Future<bool> _verifyAuthenticatedAccess() async {
+    try {
+      await _request('GET', '/api/v1/snapshot');
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -84,17 +115,20 @@ class CoreClient {
       '$port',
       '--parent-pid',
       '$pid',
+      '--auth-token',
+      _authToken,
       if (dataDir != null) ...['--data-dir', dataDir],
       if (Directory(binDir).existsSync()) ...['--easytier-dir', binDir],
     ];
   }
 
-  /// Auto-launch the bundled `lanlink-core` with `--parent-pid` so the daemon
-  /// automatically exits and frees all file handles when the GUI closes.
+  /// Auto-launch the bundled `lanlink-core` with `--parent-pid` and per-session `--auth-token`
+  /// so the daemon automatically exits when the GUI closes and rejects unauthorized local/browser callers.
   Future<bool> ensureDaemonRunning() async {
     final running = await fetchHealthInfo();
     if (running != null) {
-      if (running.version == expectedCoreVersion) {
+      if (running.version == expectedCoreVersion &&
+          await _verifyAuthenticatedAccess()) {
         return true;
       }
       await shutdownDaemonCleanly();
@@ -111,7 +145,7 @@ class CoreClient {
         workingDirectory: File(exePath).parent.path,
         runInShell: false,
       );
-      return await _waitUntilHealthy();
+      return await _waitUntilHealthy(verifyAuth: true);
     } catch (_) {
       return false;
     }
@@ -119,13 +153,16 @@ class CoreClient {
 
   /// FlClash-style in-place core elevation on Windows:
   /// Keeps the Flutter window open while restarting ONLY `lanlink-core.exe` with UAC ("runas").
-  /// Strictly verifies the newly started daemon reports `is_elevated_admin == true`.
+  /// Strictly verifies a fresh `boot_nonce`, `is_elevated_admin == true`, and matching session auth token.
   Future<bool> elevateCoreInPlaceWindows() async {
     if (!Platform.isWindows) return false;
     final exePath = _findCoreExecutable();
     if (exePath == null) {
       throw CoreApiException('未找到核心程序 lanlink-core.exe，无法提权');
     }
+
+    final previousInfo = await fetchHealthInfo();
+    final previousNonce = previousInfo?.bootNonce ?? '';
 
     final coreDir = File(exePath).parent.path;
     final args = _buildCoreArgs(exePath);
@@ -153,6 +190,8 @@ class CoreClient {
     final elevated = await _waitUntilHealthy(
       maxAttempts: 35,
       requireElevated: true,
+      verifyAuth: true,
+      disallowedBootNonce: previousNonce,
     );
     if (!elevated) {
       await ensureDaemonRunning();
@@ -161,23 +200,35 @@ class CoreClient {
     return true;
   }
 
-  Future<void> _waitUntilDown({int maxAttempts = 15}) async {
+  Future<bool> _waitUntilDown({int maxAttempts = 15}) async {
     for (var i = 0; i < maxAttempts; i++) {
-      if (!await checkHealth()) return;
+      if (!await checkHealth()) return true;
       await Future<void>.delayed(const Duration(milliseconds: 160));
     }
+    return false;
   }
 
   Future<bool> _waitUntilHealthy({
     int maxAttempts = 25,
     bool requireElevated = false,
+    bool verifyAuth = false,
+    String disallowedBootNonce = '',
   }) async {
     for (var i = 0; i < maxAttempts; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       final info = await fetchHealthInfo();
-      if (info != null && (!requireElevated || info.isElevatedAdmin)) {
-        return true;
+      if (info == null) continue;
+      if (disallowedBootNonce.isNotEmpty &&
+          info.bootNonce == disallowedBootNonce) {
+        continue;
       }
+      if (requireElevated && !info.isElevatedAdmin) {
+        continue;
+      }
+      if (verifyAuth && !await _verifyAuthenticatedAccess()) {
+        continue;
+      }
+      return true;
     }
     return false;
   }
@@ -205,7 +256,10 @@ class CoreClient {
 
   Future<WebSocket> connectWebSocket() async {
     await closeWebSocket();
-    final ws = await WebSocket.connect(wsUrl);
+    final ws = await WebSocket.connect(
+      wsUrl,
+      headers: {'X-LanLink-Token': _authToken},
+    );
     _ws = ws;
     return ws;
   }
@@ -223,6 +277,7 @@ class CoreClient {
       final req = await _http
           .postUrl(Uri.parse('$baseUrl/api/v1/shutdown'))
           .timeout(const Duration(milliseconds: 600));
+      req.headers.set('X-LanLink-Token', _authToken);
       final resp = await req.close().timeout(const Duration(milliseconds: 800));
       await resp.drain<void>();
     } catch (_) {}
@@ -247,6 +302,7 @@ class CoreClient {
     final uri = Uri.parse('$baseUrl$path');
     final req = await _http.openUrl(method, uri);
     req.headers.contentType = ContentType.json;
+    req.headers.set('X-LanLink-Token', _authToken);
     if (body != null) {
       req.write(jsonEncode(body));
     }
@@ -415,10 +471,12 @@ class CoreClient {
   Future<String> generateInvite({
     required bool includeSecret,
     required bool includeRelays,
+    String? roomId,
   }) async {
     final data = await _request('POST', '/api/v1/invite/generate', body: {
       'include_secret': includeSecret,
       'include_relays': includeRelays,
+      if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
     }) as Map<String, dynamic>;
     return (data['invite_code'] as String?) ?? '';
   }

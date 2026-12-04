@@ -125,9 +125,15 @@ class DashboardPage extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           TextButton(
-            onPressed: () => c.updateSettings(
-              c.settings.copyWith(nicknameCustomized: true),
-            ),
+            onPressed: () async {
+              try {
+                await c.updateSettings(
+                  c.settings.copyWith(nicknameCustomized: true),
+                );
+              } catch (e) {
+                if (context.mounted) context.showToast(e.toString());
+              }
+            },
             child: Text(s.t('暂不修改', 'Later')),
           ),
           const SizedBox(width: 4),
@@ -676,10 +682,7 @@ class DashboardPage extends StatelessWidget {
                 tooltip: s.t('分享邀请链接', 'Share Invite'),
                 visualDensity: VisualDensity.compact,
                 onPressed: () async {
-                  await c.selectRoom(r.id);
-                  if (context.mounted) {
-                    await showShareInviteDialog(context, c);
-                  }
+                  await showShareInviteDialog(context, c, roomId: r.id);
                 },
                 icon: const Icon(Icons.share_outlined, size: 18),
               ),

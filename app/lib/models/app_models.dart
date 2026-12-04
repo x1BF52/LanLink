@@ -4,7 +4,7 @@ class ActiveSessionInfo {
   const ActiveSessionInfo({
     this.status = 'disconnected',
     this.role = 'host',
-    this.mode = 'no_tun',
+    this.mode = 'tun',
     this.nickname = '',
     this.roomName = '',
     this.virtualIp = '',
@@ -50,7 +50,7 @@ class ActiveSessionInfo {
     return ActiveSessionInfo(
       status: (json['status'] as String?) ?? 'disconnected',
       role: (json['role'] as String?) ?? 'host',
-      mode: (json['mode'] as String?) ?? 'no_tun',
+      mode: (json['mode'] as String?) ?? 'tun',
       nickname: (json['nickname'] as String?) ?? '',
       roomName: (json['room_name'] as String?) ?? '',
       virtualIp: (json['virtual_ip'] as String?) ?? '',
@@ -105,7 +105,7 @@ class RoomProfile {
       id: (json['id'] as String?) ?? '',
       label: (json['label'] as String?) ?? '',
       role: (json['role'] as String?) ?? 'host',
-      mode: (json['mode'] as String?) ?? 'no_tun',
+      mode: (json['mode'] as String?) ?? 'tun',
       roomName: (json['room_name'] as String?) ?? '',
       roomSecret: (json['room_secret'] as String?) ?? '',
       peerUris: ((json['peer_uris'] as List?) ?? const [])
@@ -392,20 +392,32 @@ class PortTestResult {
 class BroadcastRelayStatus {
   const BroadcastRelayStatus({
     this.enabled = false,
-    this.ports = const [4445, 19132],
+    this.ports = const [4445, 19132, 27015],
+    this.boundPorts = const [],
+    this.failedPorts = const [],
     this.forwardedPackets = 0,
     this.lastActivity = '未启用',
   });
 
   final bool enabled;
   final List<int> ports;
+  final List<int> boundPorts;
+  final List<int> failedPorts;
   final int forwardedPackets;
   final String lastActivity;
 
   factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
     return BroadcastRelayStatus(
       enabled: (json['enabled'] as bool?) ?? false,
-      ports: ((json['ports'] as List?) ?? const [4445, 19132])
+      ports: ((json['ports'] as List?) ?? const [4445, 19132, 27015])
+          .whereType<num>()
+          .map((e) => e.toInt())
+          .toList(),
+      boundPorts: ((json['bound_ports'] as List?) ?? const [])
+          .whereType<num>()
+          .map((e) => e.toInt())
+          .toList(),
+      failedPorts: ((json['failed_ports'] as List?) ?? const [])
           .whereType<num>()
           .map((e) => e.toInt())
           .toList(),
@@ -594,7 +606,7 @@ class UserSettings {
   factory UserSettings.fromJson(Map<String, dynamic> json) {
     return UserSettings(
       nickname: (json['nickname'] as String?) ?? 'Player',
-      preferredMode: (json['preferred_mode'] as String?) ?? 'no_tun',
+      preferredMode: (json['preferred_mode'] as String?) ?? 'tun',
       enableKcp: (json['enable_kcp'] as bool?) ?? true,
       themeMode: (json['theme_mode'] as String?) ?? 'system',
       seedColorHex: (json['seed_color_hex'] as String?) ?? '#1A73E8',
@@ -638,7 +650,7 @@ class InvitePayload {
     required this.roomName,
     this.roomSecret,
     this.peerUris = const [],
-    this.recommendedMode = 'no_tun',
+    this.recommendedMode = 'tun',
     this.hostVirtualIp = '10.144.144.1',
     this.gamePresets = const [],
     this.broadcastRelay = false,
@@ -663,7 +675,7 @@ class InvitePayload {
       peerUris: ((json['peer_uris'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
-      recommendedMode: (json['recommended_mode'] as String?) ?? 'no_tun',
+      recommendedMode: (json['recommended_mode'] as String?) ?? 'tun',
       hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
       gamePresets: ((json['game_presets'] as List?) ?? const [])
           .map((e) => e.toString())
@@ -676,7 +688,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.4.1',
+    this.coreVersion = '0.4.2',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -753,7 +765,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.4.1',
+      coreVersion: (json['core_version'] as String?) ?? '0.4.2',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

@@ -10,22 +10,31 @@ use tokio::net::UdpSocket;
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::network::enumerate_local_ipv4_addrs;
+
 /// Default generic LAN discovery ports:
 /// - 4445: Minecraft Java LAN multicast (`224.0.2.60:4445`)
 /// - 19132: Minecraft Bedrock LAN broadcast
 /// - 27015: Source engine / Valve LAN broadcast
 pub const DEFAULT_BROADCAST_PORTS: &[u16] = &[4445, 19132, 27015];
 
-/// Closed-loop bidirectional LAN broadcast / multicast relay:
+const ECHO_SUPPRESS_TTL: Duration = Duration::from_millis(1500);
+const DEDUPE_TTL: Duration = Duration::from_millis(600);
+const MAX_DEDUPE_ENTRIES: usize = 256;
+
+/// Closed-loop bidirectional LAN broadcast / multicast relay (TUN mode only):
 /// 1. Local game broadcast/multicast -> unicast UDP to all virtual LAN peers.
 /// 2. Incoming peer relay packet (from active virtual subnet) -> re-injected locally to
-///    multicast (`224.0.2.60:4445` for Minecraft Java) and local broadcast so receiving games
-///    actually list the room in their LAN browser, with 300ms payload-hash deduplication to prevent loops.
+///    multicast (`224.0.2.60:4445` for Minecraft Java) and directed virtual-subnet broadcast
+///    (avoiding leakage onto physical Wi-Fi via global `255.255.255.255`), with `IP_MULTICAST_LOOP=0`
+///    and explicit injected-echo suppression so packets never loop back into a broadcast storm.
 pub struct LanBroadcastRelay {
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     pub forwarded_packets: Arc<AtomicU64>,
     pub ports: Vec<u16>,
+    pub bound_ports: Vec<u16>,
+    pub failed_ports: Vec<u16>,
 }
 
 impl LanBroadcastRelay {
@@ -34,30 +43,63 @@ impl LanBroadcastRelay {
         peer_ips_rx: Arc<RwLock<Vec<Ipv4Addr>>>,
         local_vip: Ipv4Addr,
         subnet_prefix: (u8, u8, u8),
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let forwarded_packets = Arc::new(AtomicU64::new(0));
         let mut tasks = Vec::new();
+        let mut bound_ports = Vec::new();
+        let mut failed_ports = Vec::new();
+
+        let local_ifaces = enumerate_local_ipv4_addrs();
+        let directed_virtual_broadcast =
+            Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 255);
 
         for &port in &ports {
+            let sock = match bind_reusable_udp(port) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("LAN broadcast relay failed to bind UDP :{port}: {e}");
+                    failed_ports.push(port);
+                    continue;
+                }
+            };
+
+            let send_sock = match bind_sender_udp() {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        "LAN broadcast relay failed to bind sender UDP for :{port}: {e}"
+                    );
+                    failed_ports.push(port);
+                    continue;
+                }
+            };
+
+            if port == 4445 {
+                let mc_group = Ipv4Addr::new(224, 0, 2, 60);
+                let mut joined_any = false;
+                for iface in &local_ifaces {
+                    if sock.join_multicast_v4(mc_group, *iface).is_ok() {
+                        joined_any = true;
+                    }
+                }
+                if !joined_any {
+                    if let Err(e) = sock.join_multicast_v4(mc_group, Ipv4Addr::UNSPECIFIED) {
+                        tracing::warn!(
+                            "LAN broadcast relay failed to join multicast 224.0.2.60 on :{port}: {e}"
+                        );
+                    }
+                }
+            }
+
+            bound_ports.push(port);
             let peers_ref = peer_ips_rx.clone();
             let counter = forwarded_packets.clone();
             let mut rx = shutdown_rx.clone();
 
             let handle = tokio::spawn(async move {
-                let Ok(sock) = bind_reusable_udp(port) else {
-                    tracing::warn!("LAN broadcast relay failed to bind UDP :{port}");
-                    return;
-                };
-                if port == 4445 {
-                    let _ =
-                        sock.join_multicast_v4(Ipv4Addr::new(224, 0, 2, 60), Ipv4Addr::UNSPECIFIED);
-                }
-                let Ok(send_sock) = bind_sender_udp() else {
-                    return;
-                };
-
                 let mut recent_hashes: HashMap<[u8; 8], Instant> = HashMap::new();
+                let mut injected_echoes: HashMap<[u8; 8], Instant> = HashMap::new();
                 let mut buf = [0u8; 4096];
 
                 loop {
@@ -70,17 +112,17 @@ impl LanBroadcastRelay {
                         res = sock.recv_from(&mut buf) => {
                             let Ok((n, src)) = res else { continue };
                             if n == 0 { continue; }
+                            if n >= buf.len() {
+                                tracing::warn!("LAN broadcast packet on UDP :{port} hit {}B buffer cap and may be truncated", buf.len());
+                            }
                             let payload = &buf[..n];
 
                             let now = Instant::now();
-                            // Periodically prune dedupe map
-                            if recent_hashes.len() > 64 {
-                                recent_hashes.retain(|_, ts| now.duration_since(*ts) < Duration::from_millis(600));
+                            if recent_hashes.len() > MAX_DEDUPE_ENTRIES {
+                                recent_hashes.retain(|_, ts| now.duration_since(*ts) < DEDUPE_TTL);
                             }
-
-                            let key = short_payload_hash(port, payload);
-                            if recent_hashes.get(&key).is_some_and(|ts| now.duration_since(*ts) < Duration::from_millis(300)) {
-                                continue;
+                            if injected_echoes.len() > MAX_DEDUPE_ENTRIES {
+                                injected_echoes.retain(|_, ts| now.duration_since(*ts) < ECHO_SUPPRESS_TTL);
                             }
 
                             let src_v4 = match src {
@@ -88,30 +130,63 @@ impl LanBroadcastRelay {
                                 _ => continue,
                             };
 
+                            if src_v4 == local_vip {
+                                continue;
+                            }
+
                             let octets = src_v4.octets();
                             let from_virtual_subnet =
                                 octets[0] == subnet_prefix.0
                                     && octets[1] == subnet_prefix.1
                                     && octets[2] == subnet_prefix.2;
 
-                            if src_v4 == local_vip {
-                                continue;
-                            }
-
-                            recent_hashes.insert(key, now);
+                            let key = short_payload_hash(port, payload);
 
                             if from_virtual_subnet {
-                                // Incoming packet from a virtual LAN teammate -> re-inject into local game discovery!
+                                // Incoming packet from a virtual LAN teammate -> dedupe & re-inject locally
+                                if recent_hashes
+                                    .get(&key)
+                                    .is_some_and(|ts| now.duration_since(*ts) < DEDUPE_TTL)
+                                {
+                                    continue;
+                                }
+                                recent_hashes.insert(key, now);
+                                // Mark payload as locally injected so any OS loopback echo is dropped immediately
+                                injected_echoes.insert(key, now);
+
                                 if port == 4445 {
                                     let _ = send_sock
-                                        .send_to(payload, SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, 60), 4445))
+                                        .send_to(
+                                            payload,
+                                            SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, 60), 4445),
+                                        )
                                         .await;
                                 }
+                                // Send to virtual-subnet directed broadcast instead of global 255.255.255.255
+                                // to avoid leaking game discovery packets onto physical Wi-Fi / LANs.
                                 let _ = send_sock
-                                    .send_to(payload, SocketAddrV4::new(Ipv4Addr::BROADCAST, port))
+                                    .send_to(
+                                        payload,
+                                        SocketAddrV4::new(directed_virtual_broadcast, port),
+                                    )
                                     .await;
                                 counter.fetch_add(1, Ordering::Relaxed);
                             } else {
+                                // Drop echoes of packets we just re-injected locally
+                                if injected_echoes
+                                    .get(&key)
+                                    .is_some_and(|ts| now.duration_since(*ts) < ECHO_SUPPRESS_TTL)
+                                {
+                                    continue;
+                                }
+                                if recent_hashes
+                                    .get(&key)
+                                    .is_some_and(|ts| now.duration_since(*ts) < DEDUPE_TTL)
+                                {
+                                    continue;
+                                }
+                                recent_hashes.insert(key, now);
+
                                 // Local game broadcast/multicast -> unicast to all connected virtual LAN peers
                                 let targets = peers_ref.read().await.clone();
                                 for ip in targets {
@@ -128,12 +203,21 @@ impl LanBroadcastRelay {
             tasks.push(handle);
         }
 
-        Self {
+        if bound_ports.is_empty() {
+            return Err(format!(
+                "广播转发端口均被占用或无权限绑定（失败端口: {:?}）",
+                failed_ports
+            ));
+        }
+
+        Ok(Self {
             shutdown_tx,
             tasks,
             forwarded_packets,
             ports,
-        }
+            bound_ports,
+            failed_ports,
+        })
     }
 
     pub fn stop(&mut self) {
@@ -163,6 +247,10 @@ fn short_payload_hash(port: u16, data: &[u8]) -> [u8; 8] {
 fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    {
+        let _ = sock.set_reuse_port(true);
+    }
     sock.set_broadcast(true)?;
     sock.set_nonblocking(true)?;
     let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
@@ -174,6 +262,7 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
 fn bind_sender_udp() -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_broadcast(true)?;
+    let _ = sock.set_multicast_loop_v4(false);
     sock.set_nonblocking(true)?;
     let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
     sock.bind(&addr.into())?;
