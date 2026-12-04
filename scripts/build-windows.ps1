@@ -12,16 +12,24 @@ $LauncherDir = Join-Path $Root "launcher"
 $BinDir = Join-Path $Root "bin"
 $DistDir = Join-Path $Root "dist\LanLink-windows-x64"
 
+function Invoke-Checked {
+    param([string]$Label, [scriptblock]$Command)
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "Step failed ($Label) with exit code $LASTEXITCODE"
+    }
+}
+
 Write-Host "=== [1/6] Checking EasyTier binaries (including Packet.dll & wintun.dll) ===" -ForegroundColor Cyan
-if (-not (Test-Path (Join-Path $BinDir "easytier-core.exe")) -or -not (Test-Path (Join-Path $BinDir "Packet.dll"))) {
+if (-not (Test-Path (Join-Path $BinDir "easytier-core.exe")) -or -not (Test-Path (Join-Path $BinDir "Packet.dll")) -or -not (Test-Path (Join-Path $BinDir "wintun.dll"))) {
     & (Join-Path $PSScriptRoot "download-easytier.ps1") -OutDir $BinDir
 }
 
 Write-Host "=== [2/6] Building Rust Core (lanlink-core.exe) ===" -ForegroundColor Cyan
 Push-Location $CoreDir
 try {
-    cargo test
-    cargo build --release
+    Invoke-Checked "cargo test" { cargo test }
+    Invoke-Checked "cargo build --release" { cargo build --release }
 } finally {
     Pop-Location
 }
@@ -30,7 +38,7 @@ Write-Host "=== [3/6] Preparing Flutter Windows Runner ===" -ForegroundColor Cya
 Push-Location $AppDir
 try {
     if (-not (Test-Path (Join-Path $AppDir "windows"))) {
-        flutter create --platforms=windows --project-name lanlink_app .
+        Invoke-Checked "flutter create" { flutter create --platforms=windows --project-name lanlink_app . }
     }
     $iconSrc = Join-Path $Root "assets\app_icon.ico"
     $iconDst = Join-Path $AppDir "windows\runner\resources\app_icon.ico"
@@ -45,12 +53,12 @@ try {
         Set-Content $mainCpp $cpp
     }
 
-    flutter pub get
-    flutter analyze --no-fatal-infos
-    flutter test
+    Invoke-Checked "flutter pub get" { flutter pub get }
+    Invoke-Checked "flutter analyze" { flutter analyze --no-fatal-infos }
+    Invoke-Checked "flutter test" { flutter test }
 
     Write-Host "=== [4/6] Building Flutter Windows Release ===" -ForegroundColor Cyan
-    flutter build windows --release
+    Invoke-Checked "flutter build windows" { flutter build windows --release }
 } finally {
     Pop-Location
 }
@@ -75,7 +83,7 @@ Write-Host "=== [6/6] Building Single-File Portable Launcher (dist\LanLink.exe) 
 Push-Location $LauncherDir
 try {
     $env:LANLINK_PAYLOAD_ZIP = $ZipPath
-    cargo build --release
+    Invoke-Checked "launcher cargo build" { cargo build --release }
     Copy-Item -Path (Join-Path $LauncherDir "target\release\lanlink-launcher.exe") -Destination (Join-Path $Root "dist\LanLink.exe") -Force
 } finally {
     Remove-Item Env:\LANLINK_PAYLOAD_ZIP -ErrorAction SilentlyContinue

@@ -1,6 +1,37 @@
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+#[cfg(windows)]
+fn is_windows_pid_alive(target_pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == target_pid {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
 /// Spawns a watchdog that triggers `shutdown_notify` as soon as `parent_pid` exits.
 /// This guarantees `lanlink-core.exe` (and its child `easytier-core.exe`) never lingers
 /// after the GUI window is closed, preventing locked files when deleting or upgrading.
@@ -14,14 +45,26 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
         std::thread::Builder::new()
             .name("parent-pid-watchdog".to_string())
             .spawn(move || {
-                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::Foundation::{
+                    CloseHandle, GetLastError, ERROR_ACCESS_DENIED,
+                };
                 use windows_sys::Win32::System::Threading::{
                     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
                 };
                 unsafe {
                     let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
                     if handle.is_null() {
-                        // Parent already exited (or inaccessible): shut down cleanly.
+                        let err = GetLastError();
+                        if err == ERROR_ACCESS_DENIED {
+                            // Rare cross-privilege restriction: fall back to ToolHelp PID polling
+                            // instead of prematurely terminating while GUI is still alive.
+                            tracing::warn!(
+                                "OpenProcess(PROCESS_SYNCHRONIZE, pid={parent_pid}) denied; falling back to PID polling"
+                            );
+                            while is_windows_pid_alive(parent_pid) {
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                            }
+                        }
                         shutdown_notify.notify_one();
                         return;
                     }
@@ -64,7 +107,7 @@ unsafe impl Sync for ChildJobGuard {}
 #[cfg(windows)]
 impl ChildJobGuard {
     pub fn new() -> Option<Self> {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -72,6 +115,10 @@ impl ChildJobGuard {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
+                tracing::warn!(
+                    "CreateJobObjectW failed (err={}); child cleanup will rely on explicit kill",
+                    GetLastError()
+                );
                 return None;
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -83,6 +130,10 @@ impl ChildJobGuard {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
+                tracing::warn!(
+                    "SetInformationJobObject failed (err={})",
+                    GetLastError()
+                );
                 CloseHandle(job);
                 return None;
             }
@@ -91,17 +142,27 @@ impl ChildJobGuard {
     }
 
     pub fn assign_pid(&self, pid: u32) {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
         };
         unsafe {
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-            if !proc_handle.is_null() {
-                let _ = AssignProcessToJobObject(self.job, proc_handle);
-                CloseHandle(proc_handle);
+            if proc_handle.is_null() {
+                tracing::warn!(
+                    "ChildJobGuard: OpenProcess(pid={pid}) failed (err={})",
+                    GetLastError()
+                );
+                return;
             }
+            if AssignProcessToJobObject(self.job, proc_handle) == 0 {
+                tracing::warn!(
+                    "ChildJobGuard: AssignProcessToJobObject(pid={pid}) failed (err={})",
+                    GetLastError()
+                );
+            }
+            CloseHandle(proc_handle);
         }
     }
 }

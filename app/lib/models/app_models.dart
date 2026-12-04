@@ -688,7 +688,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.4.2',
+    this.coreVersion = '0.5.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -765,7 +765,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.4.2',
+      coreVersion: (json['core_version'] as String?) ?? '0.5.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

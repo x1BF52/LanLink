@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,21 +13,26 @@ use tokio::task::JoinHandle;
 use crate::network::enumerate_local_ipv4_addrs;
 
 /// Default generic LAN discovery ports:
-/// - 4445: Minecraft Java LAN multicast (`224.0.2.60:4445`)
-/// - 19132: Minecraft Bedrock LAN broadcast
-/// - 27015: Source engine / Valve LAN broadcast
+/// - 4445: Minecraft Java LAN multicast announce (`224.0.2.60:4445`)
+/// - 19132: Minecraft Bedrock RakNet query-response LAN discovery
+/// - 27015: Source engine / Valve A2S query-response LAN discovery
 pub const DEFAULT_BROADCAST_PORTS: &[u16] = &[4445, 19132, 27015];
 
 const ECHO_SUPPRESS_TTL: Duration = Duration::from_millis(500);
 const DEDUPE_TTL: Duration = Duration::from_millis(500);
 const MAX_DEDUPE_ENTRIES: usize = 256;
+const QUERY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_QUERY_SESSIONS: usize = 64;
 
-/// Closed-loop bidirectional LAN broadcast / multicast relay (TUN mode only):
-/// 1. Local game broadcast/multicast -> unicast UDP to all virtual LAN peers.
-/// 2. Incoming peer relay packet (from active virtual subnet) -> re-injected locally to
-///    multicast (`224.0.2.60:4445` for Minecraft Java) and directed virtual-subnet broadcast
-///    (avoiding leakage onto physical Wi-Fi via global `255.255.255.255`), with `IP_MULTICAST_LOOP=0`
-///    and explicit injected-echo suppression so packets never loop back into a broadcast storm.
+/// Dual-mode universal LAN discovery relay (TUN mode only):
+/// 1. **Announce mode** (e.g. Minecraft Java UDP 4445): joins `224.0.2.60` across all local IPv4
+///    interfaces, forwards local announcements to virtual peers, and re-injects incoming peer
+///    announcements with `IP_MULTICAST_LOOP=0`, echo suppression, and virtual-subnet directed
+///    broadcast (never spraying `255.255.255.255` onto physical Wi-Fi).
+/// 2. **Stateful Query-Response NAT proxy** (e.g. Bedrock 19132, Source 27015): when a local game
+///    client broadcasts a discovery query from an ephemeral source port, fans out the query to all
+///    virtual LAN peers via per-`(client_addr, peer_vip)` proxy sockets and routes every peer's
+///    unicast response straight back to the querying client's exact ephemeral socket!
 pub struct LanBroadcastRelay {
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -35,6 +40,18 @@ pub struct LanBroadcastRelay {
     pub ports: Vec<u16>,
     pub bound_ports: Vec<u16>,
     pub failed_ports: Vec<u16>,
+}
+
+struct QueryProxySession {
+    proxy_sock: Arc<UdpSocket>,
+    last_used: Instant,
+    pump_task: JoinHandle<()>,
+}
+
+impl Drop for QueryProxySession {
+    fn drop(&mut self) {
+        self.pump_task.abort();
+    }
 }
 
 impl LanBroadcastRelay {
@@ -56,7 +73,7 @@ impl LanBroadcastRelay {
 
         for &port in &ports {
             let sock = match bind_reusable_udp(port) {
-                Ok(s) => s,
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::warn!("LAN broadcast relay failed to bind UDP :{port}: {e}");
                     failed_ports.push(port);
@@ -65,7 +82,7 @@ impl LanBroadcastRelay {
             };
 
             let send_sock = match bind_sender_udp() {
-                Ok(s) => s,
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::warn!(
                         "LAN broadcast relay failed to bind sender UDP for :{port}: {e}"
@@ -96,10 +113,13 @@ impl LanBroadcastRelay {
             let peers_ref = peer_ips_rx.clone();
             let counter = forwarded_packets.clone();
             let mut rx = shutdown_rx.clone();
+            let use_stateful_query_proxy = port != 4445;
 
             let handle = tokio::spawn(async move {
                 let mut recent_hashes: HashMap<[u8; 8], Instant> = HashMap::new();
                 let mut injected_echoes: HashMap<[u8; 8], Instant> = HashMap::new();
+                let mut query_sessions: HashMap<(SocketAddrV4, Ipv4Addr), QueryProxySession> =
+                    HashMap::new();
                 let mut buf = [0u8; 4096];
 
                 loop {
@@ -131,11 +151,15 @@ impl LanBroadcastRelay {
                             if injected_echoes.len() > MAX_DEDUPE_ENTRIES {
                                 injected_echoes.retain(|_, ts| now.duration_since(*ts) < ECHO_SUPPRESS_TTL);
                             }
+                            if query_sessions.len() >= MAX_QUERY_SESSIONS {
+                                query_sessions.retain(|_, s| now.duration_since(s.last_used) < QUERY_SESSION_IDLE_TIMEOUT);
+                            }
 
-                            let src_v4 = match src {
-                                std::net::SocketAddr::V4(v4) => *v4.ip(),
+                            let src_v4_addr = match src {
+                                SocketAddr::V4(v4) => v4,
                                 _ => continue,
                             };
+                            let src_v4 = *src_v4_addr.ip();
 
                             if src_v4 == local_vip {
                                 continue;
@@ -194,11 +218,65 @@ impl LanBroadcastRelay {
                                 }
                                 recent_hashes.insert(key, now);
 
-                                // Local game broadcast/multicast -> unicast to all connected virtual LAN peers
+                                // Local game broadcast/query -> forward to all connected virtual LAN peers
                                 let targets = peers_ref.read().await.clone();
-                                for ip in targets {
-                                    let dst = SocketAddrV4::new(ip, port);
-                                    if send_sock.send_to(payload, dst).await.is_ok() {
+                                for peer_ip in targets {
+                                    let dst = SocketAddrV4::new(peer_ip, port);
+                                    if use_stateful_query_proxy && src_v4_addr.port() != port {
+                                        // Stateful query-response NAT proxy: preserves the local client's
+                                        // ephemeral port so Bedrock (19132) / Source (27015) unicast replies
+                                        // route straight back to the querying game client!
+                                        let sess_key = (src_v4_addr, peer_ip);
+                                        if let Some(sess) = query_sessions.get_mut(&sess_key) {
+                                            sess.last_used = now;
+                                            if sess.proxy_sock.send_to(payload, dst).await.is_ok() {
+                                                counter.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        } else if query_sessions.len() < MAX_QUERY_SESSIONS {
+                                            if let Ok(psock) = bind_sender_udp() {
+                                                let psock = Arc::new(psock);
+                                                let reply_sock = psock.clone();
+                                                let main_sock = sock.clone();
+                                                let reply_counter = counter.clone();
+                                                let mut pump_rx = rx.clone();
+                                                let client_target = SocketAddr::V4(src_v4_addr);
+                                                let pump_task = tokio::spawn(async move {
+                                                    let mut rbuf = [0u8; 4096];
+                                                    loop {
+                                                        tokio::select! {
+                                                            _ = pump_rx.changed() => {
+                                                                if *pump_rx.borrow() { break; }
+                                                            }
+                                                            r = tokio::time::timeout(
+                                                                QUERY_SESSION_IDLE_TIMEOUT,
+                                                                reply_sock.recv_from(&mut rbuf),
+                                                            ) => {
+                                                                match r {
+                                                                    Ok(Ok((rn, _from))) if rn > 0 => {
+                                                                        if main_sock.send_to(&rbuf[..rn], client_target).await.is_ok() {
+                                                                            reply_counter.fetch_add(1, Ordering::Relaxed);
+                                                                        }
+                                                                    }
+                                                                    _ => break,
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                if psock.send_to(payload, dst).await.is_ok() {
+                                                    counter.fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                query_sessions.insert(
+                                                    sess_key,
+                                                    QueryProxySession {
+                                                        proxy_sock: psock,
+                                                        last_used: now,
+                                                        pump_task,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    } else if send_sock.send_to(payload, dst).await.is_ok() {
                                         counter.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }

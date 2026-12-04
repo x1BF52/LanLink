@@ -48,7 +48,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.4.2';
+  static const String expectedCoreVersion = '0.5.0';
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -122,6 +122,20 @@ class CoreClient {
     ];
   }
 
+  /// Last-resort cleanup on Windows when a stale/foreign `lanlink-core.exe` with an incompatible
+  /// auth token or old version cannot be stopped via `/api/v1/shutdown`.
+  Future<void> _forceStopStaleWindowsCore(CoreHealthInfo? staleInfo) async {
+    if (!Platform.isWindows) return;
+    if (staleInfo != null && staleInfo.parentPid == pid) return;
+    try {
+      await Process.run(
+        'taskkill',
+        ['/F', '/IM', 'lanlink-core.exe'],
+        runInShell: false,
+      ).timeout(const Duration(seconds: 3));
+    } catch (_) {}
+  }
+
   /// Auto-launch the bundled `lanlink-core` with `--parent-pid` and per-session `--auth-token`
   /// so the daemon automatically exits when the GUI closes and rejects unauthorized local/browser callers.
   Future<bool> ensureDaemonRunning() async {
@@ -133,7 +147,11 @@ class CoreClient {
         return true;
       }
       await shutdownDaemonCleanly();
-      await _waitUntilDown();
+      final wentDown = await _waitUntilDown();
+      if (!wentDown) {
+        await _forceStopStaleWindowsCore(running);
+        await _waitUntilDown(maxAttempts: 10);
+      }
     }
     final exePath = _findCoreExecutable();
     if (exePath == null) {
@@ -175,7 +193,11 @@ class CoreClient {
     }).join(' ');
 
     await shutdownDaemonCleanly();
-    await _waitUntilDown(maxAttempts: 20);
+    final wentDown = await _waitUntilDown(maxAttempts: 20);
+    if (!wentDown) {
+      await _forceStopStaleWindowsCore(previousInfo);
+      await _waitUntilDown(maxAttempts: 10);
+    }
 
     final launched = launchElevatedProcessWindows(
       executablePath: exePath,
@@ -192,6 +214,7 @@ class CoreClient {
       maxAttempts: 35,
       requireElevated: true,
       verifyAuth: true,
+      requireNonEmptyBootNonce: true,
       disallowedBootNonce: previousNonce,
     );
     if (!elevated) {
@@ -213,12 +236,16 @@ class CoreClient {
     int maxAttempts = 25,
     bool requireElevated = false,
     bool verifyAuth = false,
+    bool requireNonEmptyBootNonce = false,
     String disallowedBootNonce = '',
   }) async {
     for (var i = 0; i < maxAttempts; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       final info = await fetchHealthInfo();
       if (info == null) continue;
+      if (requireNonEmptyBootNonce && info.bootNonce.isEmpty) {
+        continue;
+      }
       if (disallowedBootNonce.isNotEmpty &&
           info.bootNonce == disallowedBootNonce) {
         continue;
@@ -226,7 +253,7 @@ class CoreClient {
       if (requireElevated && !info.isElevatedAdmin) {
         continue;
       }
-      if (verifyAuth && !await _verifyAuthenticatedAccess()) {
+      if (verifyAuth && (!info.authRequired || !await _verifyAuthenticatedAccess())) {
         continue;
       }
       return true;

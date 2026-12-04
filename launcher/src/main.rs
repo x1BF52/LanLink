@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 const PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 const PAYLOAD_HASH: &str = env!("LANLINK_PAYLOAD_HASH");
@@ -33,6 +34,48 @@ fn focus_existing_window_if_running() -> bool {
 #[cfg(not(windows))]
 fn focus_existing_window_if_running() -> bool {
     false
+}
+
+/// Windows Named Mutex guard preventing concurrent double-click extraction/launch races.
+#[cfg(windows)]
+struct NamedMutexGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    already_existed: bool,
+}
+
+#[cfg(windows)]
+impl NamedMutexGuard {
+    fn acquire(name: &str) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, WaitForSingleObject, INFINITE,
+        };
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return None;
+            }
+            let already_existed = GetLastError() == ERROR_ALREADY_EXISTS;
+            let _ = WaitForSingleObject(handle, INFINITE);
+            Some(Self {
+                handle,
+                already_existed,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            let _ = ReleaseMutex(self.handle);
+            let _ = CloseHandle(self.handle);
+        }
+    }
 }
 
 fn runtime_root() -> PathBuf {
@@ -75,6 +118,18 @@ fn extract_zip_to(bytes: &[u8], dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn is_stale_staging_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > Duration::from_secs(300))
+}
+
 fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -83,7 +138,15 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
         let path = entry.path();
         if path.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name != keep_dir_name && !name.starts_with(".staging-") {
+                if name == keep_dir_name {
+                    continue;
+                }
+                if name.starts_with(".staging-") {
+                    // Clean up orphaned staging folders left behind by crashed prior launches (>5 min old)
+                    if is_stale_staging_dir(&path) {
+                        let _ = fs::remove_dir_all(&path);
+                    }
+                } else {
                     // Best-effort cleanup; Windows naturally refuses removal if files are in use.
                     let _ = fs::remove_dir_all(&path);
                 }
@@ -92,16 +155,36 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
     }
 }
 
-fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
-    let target_dir = root.join(PAYLOAD_HASH);
+fn is_bundle_intact(target_dir: &Path) -> bool {
     let marker = target_dir.join(".ready");
+    if !marker.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        target_dir.join("lanlink_app.exe").is_file()
+            && target_dir.join("lanlink-core.exe").is_file()
+            && target_dir.join("flutter_windows.dll").is_file()
+    }
+    #[cfg(not(windows))]
+    {
+        target_dir.join("lanlink_app").is_file()
+    }
+}
+
+fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    let _extract_lock = NamedMutexGuard::acquire(&format!("Local\\LanLink_Extract_{PAYLOAD_HASH}"));
+
+    let target_dir = root.join(PAYLOAD_HASH);
     let app_exe = target_dir.join(if cfg!(windows) {
         "lanlink_app.exe"
     } else {
         "lanlink_app"
     });
 
-    if marker.is_file() && app_exe.is_file() {
+    if is_bundle_intact(&target_dir) {
+        cleanup_old_versions(root, PAYLOAD_HASH);
         return Ok(app_exe);
     }
 
@@ -117,9 +200,9 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
     }
     if fs::rename(&staging, &target_dir).is_err() {
         let _ = fs::remove_dir_all(&staging);
-        if !app_exe.is_file() {
+        if !is_bundle_intact(&target_dir) {
             return Err(io::Error::other(
-                "concurrent extraction failed to produce lanlink_app executable",
+                "concurrent extraction failed to produce intact lanlink_app bundle",
             ));
         }
     }
@@ -129,8 +212,22 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    let _launch_guard = NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1");
+
     if focus_existing_window_if_running() {
         return;
+    }
+
+    #[cfg(windows)]
+    if _launch_guard.as_ref().is_some_and(|g| g.already_existed) {
+        // Another launcher instance was already starting up; wait briefly for its window and focus it.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(150));
+            if focus_existing_window_if_running() {
+                return;
+            }
+        }
     }
 
     let root = runtime_root();

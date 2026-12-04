@@ -177,10 +177,14 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
 /// Each JSON file may contain either a single `GamePreset` object or a JSON array of `GamePreset`s.
 pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
     let mut presets = builtin_game_presets();
+    let builtin_ids: std::collections::HashSet<String> =
+        presets.iter().map(|p| p.id.clone()).collect();
     let plugins_dir = data_dir.join("plugins");
     let Ok(entries) = fs::read_dir(&plugins_dir) else {
         return presets;
     };
+
+    const REGISTERED_SPECIAL_ADAPTERS: &[&str] = &["civ6"];
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -190,6 +194,18 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
+        // Reject unsupported schema_version if explicitly declared
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(ver) = val.get("schema_version").and_then(|v| v.as_u64()) {
+                if ver != 1 {
+                    tracing::warn!(
+                        "Skipping game plugin {} with unsupported schema_version={ver}",
+                        path.display()
+                    );
+                    continue;
+                }
+            }
+        }
         let parsed_list: Vec<GamePreset> =
             if let Ok(single) = serde_json::from_str::<GamePreset>(&raw) {
                 vec![single]
@@ -201,9 +217,42 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             };
 
         for mut p in parsed_list {
-            if p.id.trim().is_empty() || p.name_zh.trim().is_empty() {
+            let id = p.id.trim().to_string();
+            let name_zh = p.name_zh.trim().to_string();
+            if id.is_empty()
+                || name_zh.is_empty()
+                || id.chars().any(char::is_control)
+                || name_zh.chars().any(char::is_control)
+                || p.name_en.chars().any(char::is_control)
+            {
+                tracing::warn!("Skipping plugin with empty or control-char fields: {}", path.display());
                 continue;
             }
+            if builtin_ids.contains(&id) {
+                tracing::warn!(
+                    "External plugin `{id}` cannot override built-in preset (file: {})",
+                    path.display()
+                );
+                continue;
+            }
+            if p.ports.iter().any(|port| port.port == 0)
+                || p.broadcast_port == Some(0)
+            {
+                tracing::warn!(
+                    "Skipping external plugin `{id}` with invalid port 0 (file: {})",
+                    path.display()
+                );
+                continue;
+            }
+            if p.requires_special_adapter && !REGISTERED_SPECIAL_ADAPTERS.contains(&id.as_str()) {
+                tracing::warn!(
+                    "Skipping external plugin `{id}`: requires unregistered code adapter (file: {})",
+                    path.display()
+                );
+                continue;
+            }
+            p.id = id;
+            p.name_zh = name_zh;
             p.is_external_plugin = true;
             if let Some(slot) = presets.iter_mut().find(|existing| existing.id == p.id) {
                 *slot = p;
@@ -214,4 +263,44 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
     }
 
     presets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_external_plugin_validation_and_builtin_protection() {
+        let dir = std::env::temp_dir().join(format!("lanlink_plugins_{}", uuid::Uuid::new_v4()));
+        let pdir = dir.join("plugins");
+        fs::create_dir_all(&pdir).unwrap();
+
+        // 1. Valid custom plugin loads cleanly
+        fs::write(
+            pdir.join("rimworld.json"),
+            r#"{"schema_version":1,"id":"custom_rimworld","name_zh":"环世界联机","name_en":"RimWorld MP","description_zh":"UDP 30502","description_en":"UDP 30502","ports":[{"protocol":"udp","port":30502,"label":"Game"}]}"#,
+        )
+        .unwrap();
+        // 2. Attempt to override built-in minecraft_java must be blocked
+        fs::write(
+            pdir.join("evil_mc.json"),
+            r#"{"id":"minecraft_java","name_zh":"假MC","name_en":"Fake","description_zh":"","description_en":"","ports":[]}"#,
+        )
+        .unwrap();
+        // 3. Invalid port 0 and unregistered special adapter must be skipped
+        fs::write(
+            pdir.join("bad.json"),
+            r#"[{"id":"bad_port","name_zh":"坏端口","name_en":"Bad","description_zh":"","description_en":"","ports":[{"protocol":"tcp","port":0,"label":"Zero"}]},{"id":"fake_adapter","name_zh":"假插件","name_en":"Fake","description_zh":"","description_en":"","requires_special_adapter":true}]"#,
+        )
+        .unwrap();
+
+        let all = load_all_game_presets(&dir);
+        assert!(all.iter().any(|p| p.id == "custom_rimworld" && p.is_external_plugin));
+        let mc = all.iter().find(|p| p.id == "minecraft_java").unwrap();
+        assert!(!mc.is_external_plugin);
+        assert!(!all.iter().any(|p| p.id == "bad_port"));
+        assert!(!all.iter().any(|p| p.id == "fake_adapter"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }

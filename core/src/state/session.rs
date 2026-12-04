@@ -18,8 +18,8 @@ use crate::models::{
     StartSessionRequest,
 };
 use crate::network::{
-    detect_occupied_ipv4_subnets, fix_windows_firewall_for_lanlink, is_elevated_admin,
-    pick_non_conflicting_host_vip,
+    detect_occupied_ipv4_networks, fix_windows_firewall_for_lanlink, is_elevated_admin,
+    pick_non_conflicting_host_vip_cidr,
 };
 
 use super::AppState;
@@ -199,8 +199,8 @@ impl AppState {
             machine_salt
         );
         let (host_virtual_ip, subnet_avoided_conflict) = if req.role == RoomRole::Host {
-            let occupied = detect_occupied_ipv4_subnets();
-            pick_non_conflicting_host_vip(req.host_virtual_ip_override.as_deref(), &occupied)
+            let occupied = detect_occupied_ipv4_networks();
+            pick_non_conflicting_host_vip_cidr(req.host_virtual_ip_override.as_deref(), &occupied)
         } else {
             let h = req
                 .host_virtual_ip_override

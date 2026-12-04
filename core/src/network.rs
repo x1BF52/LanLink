@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -103,21 +103,34 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
 
     let mut observed: Vec<SocketAddr> = Vec::new();
     for server in STUN_SERVERS {
-        let Ok(mut addrs) = server.to_socket_addrs() else {
+        let Ok(Ok(addrs)) = timeout(Duration::from_secs(2), tokio::net::lookup_host(*server)).await
+        else {
             continue;
         };
-        let Some(target) = addrs.find(|a| a.is_ipv4()) else {
+        let Some(target) = addrs.into_iter().find(|a| a.is_ipv4()) else {
             continue;
         };
         let (req, tx_id) = build_stun_binding_request();
         if sock.send_to(&req, target).await.is_err() {
             continue;
         }
+        let deadline = Instant::now() + Duration::from_millis(1200);
         let mut buf = [0u8; 512];
-        if let Ok(Ok((n, _))) = timeout(Duration::from_millis(1200), sock.recv_from(&mut buf)).await
-        {
-            if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
-                observed.push(mapped);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, src))) => {
+                    if src != target {
+                        continue;
+                    }
+                    if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                        observed.push(mapped);
+                        break;
+                    }
+                }
+                _ => break,
             }
         }
     }
@@ -288,8 +301,55 @@ pub fn is_elevated_admin() -> bool {
     }
 }
 
-/// Enumerate active non-loopback local IPv4 addresses on all network adapters.
-pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+/// Represents an active IPv4 interface address together with its true subnet mask (CIDR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ipv4Network {
+    pub ip: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+impl Ipv4Network {
+    pub fn from_prefix(ip: Ipv4Addr, prefix_len: u8) -> Self {
+        let mask_u32 = if prefix_len == 0 {
+            0
+        } else if prefix_len >= 32 {
+            u32::MAX
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        Self {
+            ip,
+            mask: Ipv4Addr::from(mask_u32),
+        }
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        u32::from(self.mask).count_ones() as u8
+    }
+
+    pub fn network_addr(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.ip) & u32::from(self.mask))
+    }
+
+    /// True if this CIDR overlaps with another CIDR (handles /8, /16, /24, /32 accurately).
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let a_mask = u32::from(self.mask);
+        let b_mask = u32::from(other.mask);
+        // Ignore degenerate 0.0.0.0/0 default route masks if ever encountered
+        if a_mask == 0 || b_mask == 0 {
+            return false;
+        }
+        let common_mask = a_mask & b_mask;
+        (u32::from(self.ip) & common_mask) == (u32::from(other.ip) & common_mask)
+    }
+
+    pub fn to_cidr_string(self) -> String {
+        format!("{}/{}", self.network_addr(), self.prefix_len())
+    }
+}
+
+/// Enumerate active non-loopback local IPv4 networks (address + true subnet mask).
+pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
@@ -300,27 +360,44 @@ pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
         if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
             return Vec::new();
         }
-        let mut buf = vec![0u8; size as usize];
-        let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
-        let ok = unsafe { GetIpAddrTable(table_ptr, &mut size, 0) };
+
+        // Retry up to 3 times if adapters are hot-plugged between sizing and reading
+        let mut buf: Vec<u32> = Vec::new();
+        let mut ok = ERROR_INSUFFICIENT_BUFFER;
+        for _ in 0..3 {
+            let word_len = (size as usize).div_ceil(std::mem::size_of::<u32>());
+            buf.resize(word_len.max(16), 0);
+            let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+            ok = unsafe { GetIpAddrTable(table_ptr, &mut size, 0) };
+            if ok != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
         if ok != 0 {
             return Vec::new();
         }
 
-        let mut out = Vec::new();
+        let table_ptr = buf.as_ptr() as *const MIB_IPADDRTABLE;
+        let mut out = BTreeSet::new();
         unsafe {
             let count = (*table_ptr).dwNumEntries as usize;
             let first_row = (*table_ptr).table.as_ptr();
             for i in 0..count {
                 let row = &*first_row.add(i);
-                // dwAddr is in network byte order (big-endian bytes in memory)
+                // dwAddr and dwMask are in network byte order (big-endian bytes in memory)
                 let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+                let raw_mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
+                let mask = if u32::from(raw_mask) == 0 {
+                    Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    raw_mask
+                };
                 if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                    out.push(ip);
+                    out.insert(Ipv4Network { ip, mask });
                 }
             }
         }
-        out
+        out.into_iter().collect()
     }
 
     #[cfg(not(windows))]
@@ -341,7 +418,7 @@ pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
                 } else if trimmed.contains("host LOCAL") {
                     if let Some(ip) = prev_ip {
                         if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                            out.insert(ip);
+                            out.insert(Ipv4Network::from_prefix(ip, 24));
                         }
                     }
                 }
@@ -351,14 +428,17 @@ pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
     }
 }
 
-/// Return all occupied local `/24` IPv4 subnet prefixes `(a, b, c)`.
-pub fn detect_occupied_ipv4_subnets() -> Vec<(u8, u8, u8)> {
-    let mut set = BTreeSet::new();
-    for ip in enumerate_local_ipv4_addrs() {
-        let o = ip.octets();
-        set.insert((o[0], o[1], o[2]));
-    }
-    set.into_iter().collect()
+/// Enumerate active non-loopback local IPv4 addresses on all network adapters.
+pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    enumerate_local_ipv4_networks()
+        .into_iter()
+        .map(|n| n.ip)
+        .collect()
+}
+
+/// Return all occupied local IPv4 networks with real CIDR masks (e.g. `/8`, `/16`, `/24`).
+pub fn detect_occupied_ipv4_networks() -> Vec<Ipv4Network> {
+    enumerate_local_ipv4_networks()
 }
 
 /// Detect whether a proxy TUN adapter (e.g., Clash/FlClash/Mihomo Fake-IP `198.18.0.0/15`) is active.
@@ -369,38 +449,165 @@ pub fn detect_proxy_tun_from_ips(ips: &[Ipv4Addr]) -> bool {
     })
 }
 
-/// Pick a non-conflicting Host virtual IP (`a.b.c.1`) that does not collide with any occupied local `/24`.
+/// Pick a non-conflicting Host virtual IP (`a.b.c.1`) whose `/24` does not overlap ANY occupied
+/// local CIDR (including `/8` corporate VPNs, `/16` ZeroTier networks, or `/24` LANs).
 /// Returns `(host_virtual_ip, did_avoid_conflict)`.
-pub fn pick_non_conflicting_host_vip(
+pub fn pick_non_conflicting_host_vip_cidr(
     preferred_host_ip: Option<&str>,
-    occupied_subnets: &[(u8, u8, u8)],
+    occupied_networks: &[Ipv4Network],
 ) -> (String, bool) {
+    let conflicts = |candidate_ip: Ipv4Addr| -> bool {
+        let cand_net = Ipv4Network::from_prefix(candidate_ip, 24);
+        occupied_networks.iter().any(|occ| occ.overlaps(&cand_net))
+    };
+
     if let Some(pref) = preferred_host_ip {
         if let Ok(ip) = pref.trim().parse::<Ipv4Addr>() {
-            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
-                let o = ip.octets();
-                if !occupied_subnets.contains(&(o[0], o[1], o[2])) {
-                    return (ip.to_string(), false);
-                }
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !conflicts(ip) {
+                return (ip.to_string(), false);
             }
         }
     }
 
-    let default_prefix = (10u8, 144u8, 144u8);
-    if !occupied_subnets.contains(&default_prefix) {
-        return ("10.144.144.1".to_string(), false);
+    let default_ip = Ipv4Addr::new(10, 144, 144, 1);
+    if !conflicts(default_ip) {
+        return (default_ip.to_string(), false);
     }
 
-    // Automatically step through clean cold RFC1918 /24 blocks inside 10.x.144.0/24
+    // 1. Try clean cold RFC1918 /24 blocks inside 10.x.144.0/24
     for second in 145u8..=220u8 {
-        if !occupied_subnets.contains(&(10, second, 144)) {
-            return (format!("10.{second}.144.1"), true);
+        let cand = Ipv4Addr::new(10, second, 144, 1);
+        if !conflicts(cand) {
+            return (cand.to_string(), true);
         }
     }
-    ("10.144.144.1".to_string(), false)
+    // 2. If entire 10.0.0.0/8 is occupied (e.g. corporate VPN), fall back to 172.24..31.144.0/24
+    for second in 24u8..=31u8 {
+        for third in [144u8, 145, 146, 147, 148] {
+            let cand = Ipv4Addr::new(172, second, third, 1);
+            if !conflicts(cand) {
+                return (cand.to_string(), true);
+            }
+        }
+    }
+    // 3. Final RFC1918 fallback: 192.168.144..220.0/24
+    for third in 144u8..=220u8 {
+        let cand = Ipv4Addr::new(192, 168, third, 1);
+        if !conflicts(cand) {
+            return (cand.to_string(), true);
+        }
+    }
+    (default_ip.to_string(), false)
 }
 
-/// Test reachability to a specific game port on a virtual LAN peer (usually Host).
+#[cfg(test)]
+pub fn pick_non_conflicting_host_vip(
+    preferred_host_ip: Option<&str>,
+    occupied_subnets: &[(u8, u8, u8)],
+) -> (String, bool) {
+    let nets: Vec<Ipv4Network> = occupied_subnets
+        .iter()
+        .map(|&(a, b, c)| Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24))
+        .collect();
+    pick_non_conflicting_host_vip_cidr(preferred_host_ip, &nets)
+}
+
+fn is_allowed_port_test_target(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
+                return true;
+            }
+            // CGNAT 100.64.0.0/10 (Tailscale / carrier virtual nets)
+            let o = v4.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        }
+    }
+}
+
+async fn probe_tcp_port(addr: SocketAddr) -> PortTestResponse {
+    let start = Instant::now();
+    match timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => {
+            let rtt = (start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+            PortTestResponse {
+                reachable: true,
+                latency_ms: Some(rtt),
+                detail: format!("TCP {addr} 连接成功（{rtt:.1} ms）！网络与房主游戏端口均畅通。"),
+            }
+        }
+        Ok(Err(e)) => PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!(
+                "TCP {addr} 被拒绝或不可达（{e}）：请确认房主已在游戏内开启房间，或检查房主 Windows 防火墙是否拦截。"
+            ),
+        },
+        Err(_) => PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!(
+                "TCP {addr} 连接超时（3s）：常见原因是房主防火墙拦截了虚拟网卡入站，建议房主在「设置 → 一键修复防火墙」。"
+            ),
+        },
+    }
+}
+
+async fn probe_udp_port(addr: SocketAddr) -> PortTestResponse {
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+        return PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: "无法绑定本机 UDP 测试端口".to_string(),
+        };
+    };
+    if let Err(e) = sock.connect(addr).await {
+        return PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!("UDP 路由不可达（{e}）：请确认双方已进入 TUN 虚拟局域网"),
+        };
+    }
+    let start = Instant::now();
+    let _ = sock.send(&[0u8; 4]).await;
+    let mut buf = [0u8; 256];
+    match timeout(Duration::from_millis(800), sock.recv(&mut buf)).await {
+        Ok(Ok(_)) => {
+            let rtt = (start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+            PortTestResponse {
+                reachable: true,
+                latency_ms: Some(rtt),
+                detail: format!("UDP {addr} 收到远端响应（{rtt:.1} ms），通路畅通！"),
+            }
+        }
+        Ok(Err(e)) => PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!(
+                "UDP {addr} 返回端口不可达（{e}）：房主游戏可能尚未在该端口开房。"
+            ),
+        },
+        Err(_) => PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!(
+                "UDP {addr} 在 800ms 内未收到回包（可能是防火墙拦截，或该游戏服务端会静默丢弃空探测包；若游戏内连不上请房主点「一键修复防火墙」）。"
+            ),
+        },
+    }
+}
+
+/// Test reachability to a specific game port on a virtual LAN / local peer (RFC1918/CGNAT/loopback only).
 pub async fn test_remote_port(
     target_ip: &str,
     port: u16,
@@ -420,80 +627,24 @@ pub async fn test_remote_port(
             detail: format!("无效目标 IP: {target_ip}"),
         };
     };
+    if !is_allowed_port_test_target(ip) {
+        return PortTestResponse {
+            reachable: false,
+            latency_ms: None,
+            detail: format!("出于安全限制，端口测试仅允许探测本机或内网/虚拟局域网 IP（拒绝公网地址 {ip}）"),
+        };
+    }
     let addr = SocketAddr::new(ip, port);
 
     match protocol {
-        PortProtocol::Tcp | PortProtocol::Both => {
-            let start = Instant::now();
-            match timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
-                Ok(Ok(_)) => {
-                    let rtt = (start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-                    PortTestResponse {
-                        reachable: true,
-                        latency_ms: Some(rtt),
-                        detail: format!(
-                            "TCP {addr} 连接成功（{rtt:.1} ms）！网络与房主游戏端口均畅通。"
-                        ),
-                    }
-                }
-                Ok(Err(e)) => PortTestResponse {
-                    reachable: false,
-                    latency_ms: None,
-                    detail: format!(
-                        "TCP {addr} 被拒绝或不可达（{e}）：请确认房主已在游戏内开启房间，或检查房主 Windows 防火墙是否拦截。"
-                    ),
-                },
-                Err(_) => PortTestResponse {
-                    reachable: false,
-                    latency_ms: None,
-                    detail: format!(
-                        "TCP {addr} 连接超时（3s）：常见原因是房主防火墙拦截了虚拟网卡入站，建议房主在「设置 → 一键修复防火墙」。"
-                    ),
-                },
-            }
-        }
-        PortProtocol::Udp => {
-            let bind_addr = if addr.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            };
-            let Ok(sock) = UdpSocket::bind(bind_addr).await else {
-                return PortTestResponse {
-                    reachable: false,
-                    latency_ms: None,
-                    detail: "无法绑定本机 UDP 测试端口".to_string(),
-                };
-            };
-            if let Err(e) = sock.connect(addr).await {
-                return PortTestResponse {
-                    reachable: false,
-                    latency_ms: None,
-                    detail: format!("UDP 路由不可达（{e}）：请确认双方已进入 TUN 虚拟局域网"),
-                };
-            }
-            let _ = sock.send(&[0u8; 4]).await;
-            let mut buf = [0u8; 256];
-            match timeout(Duration::from_millis(800), sock.recv(&mut buf)).await {
-                Ok(Ok(_)) => PortTestResponse {
-                    reachable: true,
-                    latency_ms: None,
-                    detail: format!("UDP {addr} 收到远端响应，通路畅通！"),
-                },
-                Ok(Err(e)) => PortTestResponse {
-                    reachable: false,
-                    latency_ms: None,
-                    detail: format!(
-                        "UDP {addr} 返回端口不可达（{e}）：房主游戏可能尚未在该端口开房。"
-                    ),
-                },
-                Err(_) => PortTestResponse {
-                    reachable: true,
-                    latency_ms: None,
-                    detail: format!(
-                        "UDP {addr} 发包未被拒绝（大多数 UDP 游戏会静默丢弃探测包，路由已可达；若进游戏仍搜不到房请房主点「一键修复防火墙」）。"
-                    ),
-                },
+        PortProtocol::Tcp => probe_tcp_port(addr).await,
+        PortProtocol::Udp => probe_udp_port(addr).await,
+        PortProtocol::Both => {
+            let (tcp_res, udp_res) = tokio::join!(probe_tcp_port(addr), probe_udp_port(addr));
+            PortTestResponse {
+                reachable: tcp_res.reachable || udp_res.reachable,
+                latency_ms: tcp_res.latency_ms.or(udp_res.latency_ms),
+                detail: format!("TCP: {} | UDP: {}", tcp_res.detail, udp_res.detail),
             }
         }
     }
@@ -527,45 +678,52 @@ pub async fn fix_windows_firewall_for_lanlink(
 
             let mut actions = Vec::new();
 
-            // 1. Set EasyTier / Wintun adapters to Private network category so Windows Firewall stops blocking LAN games
-            let ps_script = "Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-                Where-Object { $_.InterfaceAlias -match 'EasyTier|wintun|et_' -or $_.Name -match 'EasyTier|wintun' } | \
-                ForEach-Object { Set-NetConnectionProfile -InterfaceIndex $_.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue }";
-            if let Ok(st) = Command::new("powershell")
+            // 1. Set EasyTier / Wintun adapters to Private network category and verify actual changes
+            let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+                Where-Object { $_.InterfaceAlias -match 'EasyTier|wintun|et_' -or $_.Name -match 'EasyTier|wintun' }; \
+                foreach ($item in $p) { \
+                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction Stop; \
+                    Write-Output $item.InterfaceAlias \
+                }";
+            if let Ok(out) = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
                 .creation_flags(CREATE_NO_WINDOW)
-                .status()
+                .output()
             {
-                if st.success() {
+                let changed = String::from_utf8_lossy(&out.stdout);
+                if out.status.success() && !changed.trim().is_empty() {
                     actions.push("已将虚拟网卡网络类型设为「专用网络」");
                 }
             }
 
-            // 2. Add idempotent Windows Firewall allow rule for easytier-core.exe
+            // 2. Add scoped Windows Firewall allow rule for easytier-core.exe (private profile + LAN/virtual subnets only)
             if let Some(ref exe) = core_path_owned {
-                let exe_str = exe.to_string_lossy().to_string();
-                let _ = Command::new("netsh")
-                    .args(["advfirewall", "firewall", "delete", "rule", "name=LanLink EasyTier"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-                if let Ok(st) = Command::new("netsh")
-                    .args([
-                        "advfirewall",
-                        "firewall",
-                        "add",
-                        "rule",
-                        "name=LanLink EasyTier",
-                        "dir=in",
-                        "action=allow",
-                        &format!("program={exe_str}"),
-                        "enable=yes",
-                        "profile=any",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                {
-                    if st.success() {
-                        actions.push("已放行 easytier-core 入站防火墙规则");
+                if exe.is_file() {
+                    let exe_str = exe.to_string_lossy().to_string();
+                    let _ = Command::new("netsh")
+                        .args(["advfirewall", "firewall", "delete", "rule", "name=LanLink EasyTier"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                    if let Ok(st) = Command::new("netsh")
+                        .args([
+                            "advfirewall",
+                            "firewall",
+                            "add",
+                            "rule",
+                            "name=LanLink EasyTier",
+                            "dir=in",
+                            "action=allow",
+                            &format!("program={exe_str}"),
+                            "enable=yes",
+                            "profile=private",
+                            "remoteip=localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10",
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status()
+                    {
+                        if st.success() {
+                            actions.push("已放行 easytier-core 专用网络/虚拟网段入站防火墙规则");
+                        }
                     }
                 }
             }
@@ -584,11 +742,15 @@ pub async fn fix_windows_firewall_for_lanlink(
 /// Run a complete network & environment self-check.
 pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> DiagnosticReport {
     let (local_ipv4s, local_ipv6s, has_public_ipv6) = detect_local_ips().await;
-    let all_v4 = enumerate_local_ipv4_addrs();
+    let all_nets = detect_occupied_ipv4_networks();
+    let all_v4: Vec<Ipv4Addr> = all_nets.iter().map(|n| n.ip).collect();
     let proxy_tun_detected = detect_proxy_tun_from_ips(&all_v4);
-    let occupied_subnets: Vec<String> = detect_occupied_ipv4_subnets()
+    let occupied_subnets: Vec<String> = all_nets
+        .iter()
+        .copied()
+        .map(Ipv4Network::to_cidr_string)
+        .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|(a, b, c)| format!("{a}.{b}.{c}.0/24"))
         .collect();
     let (stun_public_addr, nat_hint) = probe_stun_nat().await;
     let bins = discover_easytier_binaries(custom_easytier_dir);
@@ -669,5 +831,27 @@ mod tests {
 
         assert!(detect_proxy_tun_from_ips(&[Ipv4Addr::new(198, 18, 0, 1)]));
         assert!(!detect_proxy_tun_from_ips(&[Ipv4Addr::new(192, 168, 1, 5)]));
+    }
+
+    #[test]
+    fn test_cidr_slash8_and_slash16_conflict_avoidance() {
+        // /16 ZeroTier on 10.144.0.0/16 must force avoidance out of 10.144.144.0/24
+        let zt16 = vec![Ipv4Network::from_prefix(Ipv4Addr::new(10, 144, 5, 9), 16)];
+        let (vip1, avoided1) = pick_non_conflicting_host_vip_cidr(None, &zt16);
+        assert!(avoided1);
+        assert_eq!(vip1, "10.145.144.1");
+
+        // Corporate VPN on 10.0.0.0/8 must fall back into 172.24.144.1
+        let corp8 = vec![Ipv4Network::from_prefix(Ipv4Addr::new(10, 1, 2, 3), 8)];
+        let (vip2, avoided2) = pick_non_conflicting_host_vip_cidr(None, &corp8);
+        assert!(avoided2);
+        assert_eq!(vip2, "172.24.144.1");
+    }
+
+    #[tokio::test]
+    async fn test_port_tester_rejects_public_ips() {
+        let resp = test_remote_port("8.8.8.8", 53, PortProtocol::Tcp).await;
+        assert!(!resp.reachable);
+        assert!(resp.detail.contains("拒绝公网地址"));
     }
 }
