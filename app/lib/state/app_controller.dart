@@ -32,6 +32,13 @@ class AppController extends ChangeNotifier {
   /// auto-clipboard detector never prompts about your own copied link.
   String? lastSelfGeneratedInvite;
 
+  /// Optional UI hook fired when a remote teammate joins or leaves an active room.
+  void Function(String message, {required bool isJoin})? onPeerNotification;
+
+  bool _peerBaselineReady = false;
+  DateTime? _connectedAtUtc;
+  Map<String, String> _knownRemotePeers = const {};
+
   AppSnapshot get snapshot => _snapshot;
   List<GamePreset> get presets => _presets;
   List<LogEntry> get logs => _logs;
@@ -143,8 +150,7 @@ class AppController extends ChangeNotifier {
     try {
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
-      _snapshot = snap;
-      _logs = snap.recentLogs;
+      _applyIncomingSnapshot(snap, allowNotifications: false);
       _presets = presetList;
       _coreConnected = true;
       _connectionBannerError = null;
@@ -179,8 +185,7 @@ class AppController extends ChangeNotifier {
             if (type == 'snapshot' && msg['data'] is Map<String, dynamic>) {
               final snap =
                   AppSnapshot.fromJson(msg['data'] as Map<String, dynamic>);
-              _snapshot = snap;
-              _logs = snap.recentLogs;
+              _applyIncomingSnapshot(snap, allowNotifications: true);
               notifyListeners();
             } else if (type == 'log' && msg['entry'] is Map<String, dynamic>) {
               final entry =
@@ -199,6 +204,71 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       _onWsClosed(gen);
     }
+  }
+
+  void _applyIncomingSnapshot(
+    AppSnapshot snap, {
+    required bool allowNotifications,
+  }) {
+    final wasConnected = _snapshot.session.isConnected;
+    _snapshot = snap;
+    _logs = snap.recentLogs;
+
+    if (!snap.session.isConnected) {
+      _peerBaselineReady = false;
+      _connectedAtUtc = null;
+      _knownRemotePeers = const {};
+      return;
+    }
+
+    final currentRemote = <String, String>{};
+    for (final p in snap.playerPeers) {
+      if (p.isSelf) continue;
+      final key = p.virtualIp.isNotEmpty ? p.virtualIp : p.id;
+      currentRemote[key] = p.hostname.isNotEmpty ? p.hostname : key;
+    }
+
+    if (!wasConnected || _connectedAtUtc == null) {
+      _connectedAtUtc = DateTime.now().toUtc();
+      _knownRemotePeers = currentRemote;
+      _peerBaselineReady = currentRemote.isNotEmpty;
+      return;
+    }
+
+    // Brief 3.5s grace window after joining so pre-existing squadmates don't spam join toasts.
+    if (!_peerBaselineReady) {
+      final elapsed = DateTime.now().toUtc().difference(_connectedAtUtc!);
+      if (elapsed < const Duration(milliseconds: 3500)) {
+        _knownRemotePeers = currentRemote;
+        if (currentRemote.isNotEmpty) {
+          _peerBaselineReady = true;
+        }
+        return;
+      }
+      _peerBaselineReady = true;
+    }
+
+    if (allowNotifications && onPeerNotification != null) {
+      final s = strings;
+      for (final entry in currentRemote.entries) {
+        if (!_knownRemotePeers.containsKey(entry.key)) {
+          onPeerNotification!(
+            s.t('好友「${entry.value}」已加入房间', '${entry.value} joined the room'),
+            isJoin: true,
+          );
+        }
+      }
+      for (final entry in _knownRemotePeers.entries) {
+        if (!currentRemote.containsKey(entry.key)) {
+          onPeerNotification!(
+            s.t('好友「${entry.value}」已离开房间', '${entry.value} left the room'),
+            isJoin: false,
+          );
+        }
+      }
+    }
+
+    _knownRemotePeers = currentRemote;
   }
 
   void _onWsClosed(int gen) {

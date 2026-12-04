@@ -462,10 +462,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 onPressed: () => showPortTestDialog(context, c, gameIpValue),
                 icon: const Icon(Icons.troubleshoot_rounded, size: 18),
               ),
-              FilledButton.tonalIcon(
+              FilledButton.icon(
+                onPressed: () => copyFriendlyInviteMessage(context, c),
+                icon: const Icon(Icons.copy_rounded, size: 17),
+                label: Text(s.t('复制邀请口令', 'Copy Invite')),
+              ),
+              IconButton(
+                tooltip: s.t('自定义分享选项（如隐藏房间密码）', 'Share Options'),
+                visualDensity: VisualDensity.compact,
                 onPressed: () => showShareInviteDialog(context, c),
-                icon: const Icon(Icons.link_rounded, size: 17),
-                label: Text(s.t('分享链接', 'Invite')),
+                icon: const Icon(Icons.tune_rounded, size: 18),
               ),
             ],
           );
@@ -844,48 +850,176 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           const SizedBox(height: 10),
           Expanded(
             child: visiblePlayers.isEmpty
-                ? Center(
-                    child: Text(
-                      allPlayers.isEmpty
-                          ? s.t(
-                              '房间已开启！点右上角「分享链接」发给好友，好友加入后会立即出现在这里。',
-                              'Room is live! Share the invite link so friends appear here.',
-                            )
-                          : s.t('没有匹配的成员', 'No matching members'),
-                      style: tt.bodyMedium?.copyWith(
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                  )
-                : LayoutBuilder(
-                    builder: (ctx, box) {
-                      final cols = box.maxWidth >= 660 ? 2 : 1;
-                      return GridView.builder(
+                ? _buildWaitingOnboardingCard(context, snap, onlySelf: false)
+                : (allPlayers.length <= 1 && _searchQuery.isEmpty)
+                    ? SingleChildScrollView(
                         padding: const EdgeInsets.only(bottom: 72),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: cols,
-                          crossAxisSpacing: 10,
-                          mainAxisSpacing: 10,
-                          mainAxisExtent: 74,
-                        ),
-                        itemCount: visiblePlayers.length,
-                        itemBuilder: (ctx, i) {
-                          final peer = visiblePlayers[i];
-                          return Md3EntranceItem(
-                            key: ValueKey(peer.id),
-                            child: _buildMemberTile(
-                              context,
-                              peer,
-                              hostVirtualIp: snap.session.hostVirtualIp,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              height: 74,
+                              child: _buildMemberTile(
+                                context,
+                                visiblePlayers.first,
+                                hostVirtualIp: snap.session.hostVirtualIp,
+                              ),
                             ),
+                            const SizedBox(height: 14),
+                            _buildWaitingOnboardingCard(
+                              context,
+                              snap,
+                              onlySelf: true,
+                            ),
+                          ],
+                        ),
+                      )
+                    : LayoutBuilder(
+                        builder: (ctx, box) {
+                          final cols = box.maxWidth >= 660 ? 2 : 1;
+                          return GridView.builder(
+                            padding: const EdgeInsets.only(bottom: 72),
+                            gridDelegate:
+                                SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: cols,
+                              crossAxisSpacing: 10,
+                              mainAxisSpacing: 10,
+                              mainAxisExtent: 74,
+                            ),
+                            itemCount: visiblePlayers.length,
+                            itemBuilder: (ctx, i) {
+                              final peer = visiblePlayers[i];
+                              return Md3EntranceItem(
+                                key: ValueKey(peer.id),
+                                child: _buildMemberTile(
+                                  context,
+                                  peer,
+                                  hostVirtualIp: snap.session.hostVirtualIp,
+                                ),
+                              );
+                            },
                           );
                         },
-                      );
-                    },
-                  ),
+                      ),
           ),
         ],
       ),
+    );
+  }
+
+  /// Warm onboarding card displayed while waiting for friends to enter the room.
+  /// Automatically disappears the moment a second player joins!
+  Widget _buildWaitingOnboardingCard(
+    BuildContext context,
+    AppSnapshot snap, {
+    required bool onlySelf,
+  }) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final isHost = snap.session.role == 'host';
+    final gameIp = isHost
+        ? (snap.session.virtualIp.isNotEmpty ? snap.session.virtualIp : '10.144.144.1')
+        : (snap.session.hostVirtualIp.isNotEmpty
+            ? snap.session.hostVirtualIp
+            : '10.144.144.1');
+
+    if (!onlySelf && _searchQuery.isNotEmpty) {
+      return Center(
+        child: Text(
+          s.t('没有匹配的成员', 'No matching members'),
+          style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+        ),
+      );
+    }
+
+    final card = Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: cs.primaryContainer.withValues(alpha: 0.28),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: cs.primary.withValues(alpha: 0.25),
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    Icons.waving_hand_rounded,
+                    size: 20,
+                    color: cs.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      isHost
+                          ? s.t('房间已就绪，等待好友加入…', 'Room is live — waiting for friends…')
+                          : s.t('已连入房间，等待房主在线…', 'Connected — waiting for host…'),
+                      style: tt.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                isHost
+                    ? s.t(
+                        '1. 点下方按钮复制邀请口令发到微信 / QQ 群，好友复制后打开 LanLink 会自动弹窗秒连；\n'
+                        '2. 进游戏开局域网房间即可 —— MC Java 好友进多人游戏自动刷出房，其他游戏填 $gameIp 直连。',
+                        '1. Click below to copy an invite message and send it to friends — LanLink auto-detects it;\n'
+                        '2. Host a LAN game inside your game — Minecraft Java auto-discovers, or share $gameIp.',
+                      )
+                    : s.t(
+                        '房主上线后会立刻显示在上方列表。连上后 MC Java 会自动刷出房主世界，其他游戏直接输入房主 IP（$gameIp）即可加入。',
+                        'The host will appear above once online. Minecraft Java worlds auto-discover, or join via $gameIp.',
+                      ),
+                style: tt.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                  height: 1.55,
+                ),
+              ),
+              if (isHost) ...[
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () => copyFriendlyInviteMessage(context, c),
+                      icon: const Icon(Icons.copy_rounded, size: 17),
+                      label: Text(
+                        s.t('一键复制邀请口令发给好友', 'Copy Invite Message'),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => showShareInviteDialog(context, c),
+                      icon: const Icon(Icons.tune_rounded, size: 16),
+                      label: Text(s.t('更多分享选项', 'More Options')),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (onlySelf) return card;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.only(bottom: 72),
+      child: card,
     );
   }
 
@@ -986,7 +1120,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final routeLabel = p.isSelf
         ? s.t('本机', 'Self')
         : isP2p
-            ? 'P2P'
+            ? s.t('直连', 'P2P')
             : s.t('中继', 'Relay');
 
     final subtitleText = (loss >= 1.0 && !p.isSelf)

@@ -18,6 +18,93 @@ String? extractInviteCode(String? raw) {
   return kInviteCodePattern.firstMatch(raw)?.group(0);
 }
 
+/// Wraps a raw `lanlink://v1/...` code in a warm, chat-friendly WeChat/QQ invitation message
+/// that friends can copy whole-message and LanLink auto-extracts cleanly.
+String buildFriendlyInviteMessage(
+  String code, {
+  required bool isZh,
+  String? roomLabel,
+}) {
+  final cleanLabel = roomLabel?.trim() ?? '';
+  if (isZh) {
+    final header = cleanLabel.isNotEmpty
+        ? '来「$cleanLabel」一起联机啦！复制整条消息打开 LanLink 即可自动进房：'
+        : '来一起联机啦！复制整条消息打开 LanLink 即可自动进房：';
+    return '$header\n$code';
+  }
+  final header = cleanLabel.isNotEmpty
+      ? 'Join "$cleanLabel" on LanLink! Copy this message and open LanLink to connect:'
+      : 'Join my LanLink LAN room! Copy this message and open LanLink to connect:';
+  return '$header\n$code';
+}
+
+/// 1-click generate & copy a friendly WeChat/QQ invitation message without modal friction.
+Future<void> copyFriendlyInviteMessage(
+  BuildContext context,
+  AppController controller, {
+  String? roomId,
+}) async {
+  final s = controller.strings;
+  try {
+    final code = await controller.generateInvite(
+      includeSecret: true,
+      includeRelays: true,
+      roomId: roomId,
+    );
+    String? label;
+    if (roomId != null) {
+      for (final r in controller.snapshot.rooms) {
+        if (r.id == roomId) {
+          label = r.label;
+          break;
+        }
+      }
+    } else {
+      label = controller.activeRoom?.label;
+    }
+    final msg = buildFriendlyInviteMessage(
+      code,
+      isZh: s.isZh,
+      roomLabel: label,
+    );
+    await Clipboard.setData(ClipboardData(text: msg));
+    if (context.mounted) {
+      context.showToast(
+        s.t(
+          '已复制邀请口令！直接粘贴发给微信/QQ 好友即可',
+          'Invite copied! Paste directly into chat for friends',
+        ),
+      );
+    }
+  } catch (e) {
+    if (context.mounted) context.showToast(e.toString());
+  }
+}
+
+/// Smart 1-click "Join a Friend": auto-reads clipboard first; if a friend's invite link is already
+/// copied, opens the direct preview-and-connect dialog immediately; otherwise opens paste modal.
+Future<void> joinFriendOneClick(
+  BuildContext context,
+  AppController controller,
+) async {
+  try {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final extracted = extractInviteCode(clip?.text);
+    if (extracted != null && extracted != controller.lastSelfGeneratedInvite) {
+      final payload = await controller.parseInvite(extracted);
+      if (context.mounted) {
+        await showClipboardInvitePromptDialog(context, controller, payload);
+        return;
+      }
+    }
+  } catch (_) {
+    // Fall back to standard paste dialog cleanly.
+  }
+  if (context.mounted) {
+    await showImportInviteDialog(context, controller);
+  }
+}
+
 String _randomHex(int len) {
   final rng = Random.secure();
   const chars = '0123456789abcdef';
@@ -73,11 +160,11 @@ Future<void> showRoomEditorDialog(
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
             title: Text(
               isEdit
-                  ? s.t('编辑房间', 'Edit Room')
-                  : s.t('新建自定义房间', 'New Custom Room'),
+                  ? s.t('编辑车队房间', 'Edit Squad Room')
+                  : s.t('新建固定车队', 'New Squad Room'),
             ),
             content: SizedBox(
-              width: 480,
+              width: 460,
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -85,177 +172,208 @@ Future<void> showRoomEditorDialog(
                   children: [
                     TextField(
                       controller: labelCtrl,
+                      autofocus: !isEdit,
                       decoration: InputDecoration(
-                        labelText: s.t('房间备注名', 'Room Label'),
-                        hintText: s.t('例如：周末开黑 / 我的世界', 'e.g. Weekend LAN'),
+                        labelText: s.t('车队名称', 'Squad Name'),
+                        hintText: s.t('例如：周末 MC 车队 / 老友开黑', 'e.g. Weekend MC Squad'),
                         prefixIcon: const Icon(Icons.label_outline_rounded),
                       ),
                     ),
                     const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                s.t('身份', 'Role'),
-                                style: Theme.of(ctx).textTheme.labelMedium,
-                              ),
-                              const SizedBox(height: 6),
-                              SegmentedButton<String>(
-                                showSelectedIcon: false,
-                                segments: [
-                                  ButtonSegment(
-                                    value: 'host',
-                                    label: Text(s.t('房主', 'Host')),
-                                  ),
-                                  ButtonSegment(
-                                    value: 'client',
-                                    label: Text(s.t('加入者', 'Client')),
-                                  ),
-                                ],
-                                selected: {role},
-                                onSelectionChanged: (v) =>
-                                    setState(() => role = v.first),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                s.t('联机模式', 'Mode'),
-                                style: Theme.of(ctx).textTheme.labelMedium,
-                              ),
-                              const SizedBox(height: 6),
-                              SegmentedButton<String>(
-                                showSelectedIcon: false,
-                                segments: [
-                                  ButtonSegment(
-                                    value: 'no_tun',
-                                    label: Text(s.t('免权限', 'No-TUN')),
-                                  ),
-                                  ButtonSegment(
-                                    value: 'tun',
-                                    label: Text(s.t('虚拟网卡', 'TUN')),
-                                  ),
-                                ],
-                                selected: {mode},
-                                onSelectionChanged: (v) =>
-                                    setState(() => mode = v.first),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
+                    Text(
+                      s.t('我的身份', 'My Role'),
+                      style: Theme.of(ctx).textTheme.labelMedium,
                     ),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: roomNameCtrl,
-                            decoration: InputDecoration(
-                              labelText: s.t('房间号 (双方一致)', 'Room Name'),
-                              prefixIcon: const Icon(Icons.tag_rounded),
+                    const SizedBox(height: 6),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(
+                            value: 'host',
+                            icon: const Icon(Icons.star_outline_rounded, size: 17),
+                            label: Text(s.t('我是房主（我建房邀请人）', 'Host')),
+                          ),
+                          ButtonSegment(
+                            value: 'client',
+                            icon: const Icon(Icons.person_outline_rounded, size: 17),
+                            label: Text(s.t('我是加入者', 'Client')),
+                          ),
+                        ],
+                        selected: {role},
+                        onSelectionChanged: (v) =>
+                            setState(() => role = v.first),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Theme(
+                      data: Theme.of(ctx).copyWith(
+                        dividerColor: Colors.transparent,
+                      ),
+                      child: ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        childrenPadding: const EdgeInsets.only(top: 6),
+                        initiallyExpanded: false,
+                        leading: const Icon(Icons.tune_rounded, size: 19),
+                        title: Text(
+                          s.t('高级网络设置', 'Advanced Network Settings'),
+                          style: Theme.of(ctx)
+                              .textTheme
+                              .titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          s.t(
+                            '房间号、加密口令与虚拟局域网已自动配置，一般无需修改',
+                            'Room ID, secret & TUN mode are auto-configured',
+                          ),
+                          style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                                color: Theme.of(ctx)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              ),
+                        ),
+                        children: [
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              s.t('联机模式', 'Network Mode'),
+                              style: Theme.of(ctx).textTheme.labelMedium,
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton.filledTonal(
-                          tooltip: s.t('随机生成房间号与密码', 'Randomize'),
-                          onPressed: () {
-                            roomNameCtrl.text = 'lan-${_randomHex(6)}';
-                            secretCtrl.text =
-                                '${_randomHex(4)}-${_randomHex(4)}';
-                          },
-                          icon: const Icon(Icons.casino_outlined),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: secretCtrl,
-                      obscureText: obscure,
-                      decoration: InputDecoration(
-                        labelText: s.t('加密口令 (双方一致)', 'Room Secret'),
-                        prefixIcon: const Icon(Icons.lock_outline_rounded),
-                        suffixIcon: IconButton(
-                          onPressed: () => setState(() => obscure = !obscure),
-                          icon: Icon(
-                            obscure
-                                ? Icons.visibility_outlined
-                                : Icons.visibility_off_outlined,
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            width: double.infinity,
+                            child: SegmentedButton<String>(
+                              showSelectedIcon: false,
+                              segments: [
+                                ButtonSegment(
+                                  value: 'tun',
+                                  label: Text(s.t('虚拟局域网 TUN（推荐）', 'TUN (Recommended)')),
+                                ),
+                                ButtonSegment(
+                                  value: 'no_tun',
+                                  label: Text(s.t('免权限端口隧道', 'No-TUN')),
+                                ),
+                              ],
+                              selected: {mode},
+                              onSelectionChanged: (v) =>
+                                  setState(() => mode = v.first),
+                            ),
                           ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: usePublicRelays,
-                      onChanged: (v) => setState(() => usePublicRelays = v),
-                      title: Text(
-                        s.t('自动使用已启用的社区公共节点', 'Use enabled public nodes'),
-                      ),
-                      subtitle: Text(
-                        s.t(
-                          '推荐开启，自动并联低延迟可用节点协助打洞或中继',
-                          'Recommended; connects to fastest enabled public nodes',
-                        ),
-                      ),
-                    ),
-                    if (customRelays.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        s.t('附加指定节点（可选）', 'Extra Custom Nodes'),
-                        style: Theme.of(ctx).textTheme.labelMedium,
-                      ),
-                      const SizedBox(height: 6),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: customRelays.map((node) {
-                          final on = selectedCustomPeers.contains(node.uri);
-                          return FilterChip(
-                            selected: on,
-                            label: Text(node.name),
-                            onSelected: (v) {
-                              setState(() {
-                                if (v) {
-                                  selectedCustomPeers.add(node.uri);
-                                } else {
-                                  selectedCustomPeers.remove(node.uri);
-                                }
-                              });
-                            },
-                          );
-                        }).toList(),
-                      ),
-                    ],
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: extraPeerCtrl,
-                      decoration: InputDecoration(
-                        labelText: s.t('临时节点地址（可选）', 'Ad-hoc Node URI'),
-                        hintText: 'tcp://example.com:11010',
-                        prefixIcon: const Icon(Icons.dns_outlined),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: hostIpCtrl,
-                      decoration: InputDecoration(
-                        labelText: s.t(
-                          '自定义房主虚拟 IP（可选，留空自动避让冲突）',
-                          'Custom Host Virtual IP (Optional, auto-avoids conflicts)',
-                        ),
-                        hintText: '10.144.144.1',
-                        prefixIcon: const Icon(Icons.lan_outlined),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: roomNameCtrl,
+                                  decoration: InputDecoration(
+                                    labelText: s.t('房间号 (双方一致)', 'Room Name'),
+                                    prefixIcon: const Icon(Icons.tag_rounded),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              IconButton.filledTonal(
+                                tooltip: s.t('随机生成房间号与密码', 'Randomize'),
+                                onPressed: () {
+                                  roomNameCtrl.text = 'lan-${_randomHex(6)}';
+                                  secretCtrl.text =
+                                      '${_randomHex(4)}-${_randomHex(4)}';
+                                },
+                                icon: const Icon(Icons.casino_outlined),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: secretCtrl,
+                            obscureText: obscure,
+                            decoration: InputDecoration(
+                              labelText: s.t('加密口令 (双方一致)', 'Room Secret'),
+                              prefixIcon: const Icon(Icons.lock_outline_rounded),
+                              suffixIcon: IconButton(
+                                onPressed: () =>
+                                    setState(() => obscure = !obscure),
+                                icon: Icon(
+                                  obscure
+                                      ? Icons.visibility_outlined
+                                      : Icons.visibility_off_outlined,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            value: usePublicRelays,
+                            onChanged: (v) =>
+                                setState(() => usePublicRelays = v),
+                            title: Text(
+                              s.t('自动使用已启用的社区公共节点', 'Use enabled public nodes'),
+                            ),
+                            subtitle: Text(
+                              s.t(
+                                '推荐开启，自动并联低延迟可用节点协助打洞或中继',
+                                'Recommended; connects to fastest enabled public nodes',
+                              ),
+                            ),
+                          ),
+                          if (customRelays.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                s.t('附加指定节点（可选）', 'Extra Custom Nodes'),
+                                style: Theme.of(ctx).textTheme.labelMedium,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: customRelays.map((node) {
+                                final on =
+                                    selectedCustomPeers.contains(node.uri);
+                                return FilterChip(
+                                  selected: on,
+                                  label: Text(node.name),
+                                  onSelected: (v) {
+                                    setState(() {
+                                      if (v) {
+                                        selectedCustomPeers.add(node.uri);
+                                      } else {
+                                        selectedCustomPeers.remove(node.uri);
+                                      }
+                                    });
+                                  },
+                                );
+                              }).toList(),
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: extraPeerCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t('临时节点地址（可选）', 'Ad-hoc Node URI'),
+                              hintText: 'tcp://example.com:11010',
+                              prefixIcon: const Icon(Icons.dns_outlined),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: hostIpCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t(
+                                '自定义房主虚拟 IP（可选，留空自动避让冲突）',
+                                'Custom Host Virtual IP (Optional)',
+                              ),
+                              hintText: '10.144.144.1',
+                              prefixIcon: const Icon(Icons.lan_outlined),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -986,7 +1104,7 @@ Future<void> showShareInviteDialog(
               onPressed: () => Navigator.pop(ctx),
               child: Text(s.t('关闭', 'Close')),
             ),
-            FilledButton.icon(
+            OutlinedButton(
               onPressed: generated == null
                   ? null
                   : () async {
@@ -997,12 +1115,37 @@ Future<void> showShareInviteDialog(
                       }
                       if (context.mounted) {
                         context.showToast(
-                          s.t('已复制联机链接！发给好友即可一键加入', 'Invite link copied!'),
+                          s.t('已复制纯链接', 'Raw invite link copied'),
+                        );
+                      }
+                    },
+              child: Text(s.t('仅复制链接', 'Raw Link')),
+            ),
+            FilledButton.icon(
+              onPressed: generated == null
+                  ? null
+                  : () async {
+                      controller.lastSelfGeneratedInvite = generated;
+                      final msg = buildFriendlyInviteMessage(
+                        generated!,
+                        isZh: s.isZh,
+                        roomLabel: controller.activeRoom?.label,
+                      );
+                      await Clipboard.setData(ClipboardData(text: msg));
+                      if (ctx.mounted) {
+                        Navigator.pop(ctx);
+                      }
+                      if (context.mounted) {
+                        context.showToast(
+                          s.t(
+                            '已复制邀请口令！直接粘贴发给微信/QQ 好友即可',
+                            'Invite message copied! Paste directly into chat',
+                          ),
                         );
                       }
                     },
               icon: const Icon(Icons.copy_rounded, size: 18),
-              label: Text(s.t('复制链接', 'Copy Link')),
+              label: Text(s.t('复制邀请口令', 'Copy Invite')),
             ),
           ],
         );

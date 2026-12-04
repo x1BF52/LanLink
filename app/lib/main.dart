@@ -319,13 +319,23 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerUpdated);
+    widget.controller.onPeerNotification = _onPeerNotification;
   }
 
   @override
   void dispose() {
+    if (widget.controller.onPeerNotification == _onPeerNotification) {
+      widget.controller.onPeerNotification = null;
+    }
     widget.controller.removeListener(_onControllerUpdated);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onPeerNotification(String message, {required bool isJoin}) {
+    if (!mounted) return;
+    unawaited(SystemSound.play(SystemSoundType.alert));
+    context.showToast(isJoin ? '🎉 $message' : message);
   }
 
   void _onControllerUpdated() {
@@ -603,42 +613,6 @@ class _LanLinkShellState extends State<LanLinkShell>
               : null,
           icon: const Icon(Icons.badge_outlined, size: 19),
         ),
-      if (showActionLabels)
-        TextButton.icon(
-          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-          onPressed: c.coreConnected && c.activeRoom != null
-              ? () => showShareInviteDialog(context, c)
-              : null,
-          icon: const Icon(Icons.share_rounded, size: 17),
-          label: Text(s.t('分享链接', 'Share')),
-        )
-      else
-        IconButton(
-          tooltip: s.t('分享联机链接', 'Share Invite'),
-          visualDensity: VisualDensity.compact,
-          onPressed: c.coreConnected && c.activeRoom != null
-              ? () => showShareInviteDialog(context, c)
-              : null,
-          icon: const Icon(Icons.share_rounded, size: 19),
-        ),
-      if (showActionLabels)
-        TextButton.icon(
-          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-          onPressed: c.coreConnected
-              ? () => showImportInviteDialog(context, c)
-              : null,
-          icon: const Icon(Icons.content_paste_go_rounded, size: 17),
-          label: Text(s.t('粘贴链接', 'Join')),
-        )
-      else
-        IconButton(
-          tooltip: s.t('粘贴链接加入', 'Join via Invite'),
-          visualDensity: VisualDensity.compact,
-          onPressed: c.coreConnected
-              ? () => showImportInviteDialog(context, c)
-              : null,
-          icon: const Icon(Icons.content_paste_go_rounded, size: 19),
-        ),
       IconButton(
         tooltip: isDark
             ? s.t('切换到浅色主题', 'Light Mode')
@@ -693,8 +667,8 @@ class _LanLinkShellState extends State<LanLinkShell>
       );
     }
 
-    final showFab =
-        effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
+    // Show the Stop FAB only when connected inside LiveRoom (Dashboard already has dedicated Host/Join Hero cards!).
+    final showFab = effectiveTab == NavTab.liveRoom && isConnected;
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
