@@ -7,6 +7,7 @@ import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
 import 'common_card.dart';
+import 'md3_motion.dart';
 import 'tun_helper.dart';
 
 final RegExp kInviteCodePattern = RegExp(r'lanlink://v1/[A-Za-z0-9_-]+');
@@ -60,7 +61,7 @@ Future<void> showRoomEditorDialog(
   };
 
   try {
-    final saved = await showDialog<bool>(
+    final saved = await showMd3Dialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) {
@@ -567,7 +568,7 @@ Future<void> showClipboardInvitePromptDialog(
   final secretCtrl = TextEditingController();
 
   try {
-    final action = await showDialog<String>(
+    final action = await showMd3Dialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         icon: const Icon(Icons.content_paste_go_rounded),
@@ -662,7 +663,7 @@ Future<void> showImportInviteDialog(
   }
 
   try {
-    final action = await showDialog<String>(
+    final action = await showMd3Dialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) {
@@ -810,7 +811,7 @@ Future<void> showShareInviteDialog(
   final civ6On = controller.snapshot.civ6.enabled;
   final isTun = controller.isTunEnabled;
 
-  await showDialog<void>(
+  await showMd3Dialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setState) {

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
-/// FlClash 0.8.x-inspired MD3 card with tonal surface and crisp thin outline.
-class CommonCard extends StatelessWidget {
+import 'md3_motion.dart';
+
+/// MD3 card with tonal surface, crisp thin outline, and subtle desktop hover feedback.
+class CommonCard extends StatefulWidget {
   const CommonCard({
     super.key,
     required this.child,
@@ -11,6 +13,7 @@ class CommonCard extends StatelessWidget {
     this.color,
     this.borderColor,
     this.radius = 16,
+    this.enableHover = true,
   });
 
   final Widget child;
@@ -20,41 +23,63 @@ class CommonCard extends StatelessWidget {
   final Color? color;
   final Color? borderColor;
   final double radius;
+  final bool enableHover;
+
+  @override
+  State<CommonCard> createState() => _CommonCardState();
+}
+
+class _CommonCardState extends State<CommonCard> {
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final bg = color ??
-        (selected
+    final interactive = widget.onTap != null;
+    final showHover = widget.enableHover && _hovered;
+
+    final baseBg = widget.color ??
+        (widget.selected
             ? cs.secondaryContainer.withValues(alpha: 0.42)
             : cs.surfaceContainerLowest);
-    final outline = borderColor ??
-        (selected
-            ? cs.primary.withValues(alpha: 0.72)
-            : cs.outlineVariant.withValues(alpha: 0.55));
+    final bg = (showHover && interactive && !widget.selected)
+        ? Color.alphaBlend(cs.primary.withValues(alpha: 0.045), baseBg)
+        : baseBg;
 
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 160),
-      curve: Curves.easeOutCubic,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(radius),
-        border: Border.all(
-          color: outline,
-          width: selected ? 1.5 : 1.0,
+    final outline = widget.borderColor ??
+        (widget.selected
+            ? cs.primary.withValues(alpha: showHover ? 0.92 : 0.72)
+            : showHover
+                ? cs.primary.withValues(alpha: interactive ? 0.48 : 0.28)
+                : cs.outlineVariant.withValues(alpha: 0.55));
+
+    return MouseRegion(
+      cursor: interactive ? SystemMouseCursors.click : MouseCursor.defer,
+      onEnter: widget.enableHover ? (_) => setState(() => _hovered = true) : null,
+      onExit: widget.enableHover ? (_) => setState(() => _hovered = false) : null,
+      child: AnimatedContainer(
+        duration: kMd3ShortDuration,
+        curve: kMd3StandardCurve,
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(widget.radius),
+          border: Border.all(
+            color: outline,
+            width: widget.selected ? 1.5 : 1.0,
+          ),
         ),
-      ),
-      child: Material(
-        color: bg.withValues(alpha: 0),
-        borderRadius: BorderRadius.circular(radius),
-        clipBehavior: Clip.antiAlias,
-        child: onTap != null
-            ? InkWell(
-                onTap: onTap,
-                borderRadius: BorderRadius.circular(radius),
-                child: Padding(padding: padding, child: child),
-              )
-            : Padding(padding: padding, child: child),
+        child: Material(
+          color: bg.withValues(alpha: 0),
+          borderRadius: BorderRadius.circular(widget.radius),
+          clipBehavior: Clip.antiAlias,
+          child: interactive
+              ? InkWell(
+                  onTap: widget.onTap,
+                  borderRadius: BorderRadius.circular(widget.radius),
+                  child: Padding(padding: widget.padding, child: widget.child),
+                )
+              : Padding(padding: widget.padding, child: widget.child),
+        ),
       ),
     );
   }
@@ -111,7 +136,7 @@ class TonalBadge extends StatelessWidget {
   }
 }
 
-/// Standard FlClash-style card header row with comfortable readable title.
+/// Standard card header row with comfortable readable title.
 class CardHeader extends StatelessWidget {
   const CardHeader({
     super.key,

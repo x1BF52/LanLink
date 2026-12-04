@@ -8,6 +8,7 @@ import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
+import '../widgets/md3_motion.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 
@@ -109,10 +110,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _buildCompactSessionBar(context, snap),
-              if (snap.broadcastRelay.enabled || snap.civ6.enabled) ...[
-                const SizedBox(height: 10),
-                _buildActiveAddonStrip(context, snap),
-              ],
+              Md3FadeSlideReveal(
+                visible: snap.broadcastRelay.enabled || snap.civ6.enabled,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: _buildActiveAddonStrip(context, snap),
+                ),
+              ),
               const SizedBox(height: 12),
               Expanded(
                 child: _buildMembersPanel(
@@ -160,11 +164,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             children: [
               Row(
                 children: [
-                  Icon(
-                    Icons.wifi_tethering_rounded,
-                    size: 19,
-                    color: cs.primary,
-                  ),
+                  Md3PulseDot(active: session.isConnected, color: cs.primary),
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
@@ -551,11 +551,17 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                           mainAxisExtent: 74,
                         ),
                         itemCount: visiblePlayers.length,
-                        itemBuilder: (ctx, i) => _buildMemberTile(
-                          context,
-                          visiblePlayers[i],
-                          hostVirtualIp: snap.session.hostVirtualIp,
-                        ),
+                        itemBuilder: (ctx, i) {
+                          final peer = visiblePlayers[i];
+                          return Md3EntranceItem(
+                            key: ValueKey(peer.id),
+                            child: _buildMemberTile(
+                              context,
+                              peer,
+                              hostVirtualIp: snap.session.hostVirtualIp,
+                            ),
+                          );
+                        },
                       );
                     },
                   ),

@@ -1,11 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
-import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
+import '../widgets/md3_motion.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 
@@ -41,10 +40,16 @@ class DashboardPage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (session.isError && session.errorMessage != null) ...[
-                _buildErrorBanner(context, session.errorMessage!),
-                const SizedBox(height: 12),
-              ],
+              Md3FadeSlideReveal(
+                visible: session.isError && session.errorMessage != null,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: _buildErrorBanner(
+                    context,
+                    session.errorMessage ?? '',
+                  ),
+                ),
+              ),
 
               // Row 1: Compact Status + TUN | Network & Add-on Overview
               LayoutBuilder(
@@ -141,13 +146,7 @@ class DashboardPage extends StatelessWidget {
             ? cs.onErrorContainer
             : cs.onSurfaceVariant;
 
-    final displayIp = session.isConnected
-        ? (session.role == 'client'
-            ? (tunOn ? session.hostVirtualIp : '127.0.0.1')
-            : session.virtualIp)
-        : (snap.activeRoom?.role == 'client'
-            ? (tunOn ? '10.144.144.1' : '127.0.0.1')
-            : '10.144.144.1');
+    final activeRoomLabel = snap.activeRoom?.label ?? s.t('未选择房间', 'No room');
 
     return CommonCard(
       selected: session.isConnected,
@@ -156,13 +155,10 @@ class DashboardPage extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(
-                session.isConnected
-                    ? Icons.wifi_tethering_rounded
-                    : Icons.hub_outlined,
-                size: 20,
-                color: cs.primary,
-              ),
+              if (session.isConnected)
+                Md3PulseDot(active: true, color: cs.primary)
+              else
+                Icon(Icons.hub_outlined, size: 20, color: cs.primary),
               const SizedBox(width: 8),
               TonalBadge(
                 label: statusLabel,
@@ -204,7 +200,7 @@ class DashboardPage extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(
                 child: Column(
@@ -212,49 +208,50 @@ class DashboardPage extends StatelessWidget {
                   children: [
                     Text(
                       session.isConnected
-                          ? (session.role == 'client'
-                              ? s.t('进游戏填房主 IP', 'Host IP (enter in game)')
-                              : s.t('房主虚拟 IP', 'Host Virtual IP'))
-                          : s.t('默认局域网地址', 'Virtual LAN Address'),
-                      style: tt.labelMedium?.copyWith(
-                        color: cs.onSurfaceVariant,
+                          ? s.t('正在运行 · $activeRoomLabel', 'Live · $activeRoomLabel')
+                          : (tunOn ? s.modeTun : s.modeNoTun),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: session.isConnected ? cs.primary : cs.onSurface,
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    SelectableText(
-                      displayIp,
-                      style: tt.headlineSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: kTabularFigures,
-                        color: session.isConnected
-                            ? cs.primary
-                            : cs.onSurfaceVariant,
+                    const SizedBox(height: 3),
+                    Text(
+                      session.isConnected
+                          ? s.t(
+                              '详细 IP、队友延迟与邀请链接请在「房间」页查看',
+                              'Open Room tab for game IP, invite link, and squad list',
+                            )
+                          : (tunOn
+                              ? s.t(
+                                  '虚拟网卡模式：所有局域网游戏直连虚拟 IP，免配端口',
+                                  'Virtual LAN mode: direct virtual IP for all LAN games',
+                                )
+                              : s.t(
+                                  '免权限模式：无需提权，点上方 TUN 开关可随时一键切换',
+                                  'Driver-free mode: toggle TUN above anytime for full LAN',
+                                )),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
                 ),
               ),
-              if (session.isConnected)
+              if (session.isConnected) ...[
+                const SizedBox(width: 10),
                 FilledButton.tonalIcon(
                   onPressed: onOpenLiveRoom,
                   icon: const Icon(Icons.groups_rounded, size: 17),
                   label: Text(
-                    s.t('进入房间 ($playersCount)', 'Room ($playersCount)'),
+                    s.t('回到房间 ($playersCount)', 'Room ($playersCount)'),
                   ),
-                )
-              else
-                FilledButton.tonalIcon(
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: displayIp));
-                    if (context.mounted) {
-                      context.showToast(
-                        s.t('已复制 $displayIp', 'Copied $displayIp'),
-                      );
-                    }
-                  },
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  label: Text(s.t('复制 IP', 'Copy IP')),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 10),
@@ -262,10 +259,17 @@ class DashboardPage extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
-              TonalBadge(
-                icon: tunOn ? Icons.router_outlined : Icons.swap_horiz_rounded,
-                label: tunOn ? s.modeTunShort : s.modeNoTunShort,
-              ),
+              if (session.isConnected)
+                TonalBadge(
+                  icon: Icons.swap_vert_rounded,
+                  label:
+                      '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
+                )
+              else
+                TonalBadge(
+                  icon: Icons.meeting_room_outlined,
+                  label: s.t('已选中：$activeRoomLabel', 'Selected: $activeRoomLabel'),
+                ),
               if (session.connectedRelayRttMs != null)
                 TonalBadge(
                   icon: Icons.cloud_done_rounded,
@@ -273,11 +277,6 @@ class DashboardPage extends StatelessWidget {
                   foregroundColor: cs.onPrimaryContainer,
                   label:
                       '${s.t('节点已连通', 'Node OK')} · ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms',
-                )
-              else if (!session.isConnected)
-                TonalBadge(
-                  icon: Icons.touch_app_outlined,
-                  label: s.t('选中下方车队房，点右下角启动', 'Select a room & click Start'),
                 ),
             ],
           ),

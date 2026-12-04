@@ -14,6 +14,7 @@ import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
 import 'utils/ui_helpers.dart';
 import 'utils/win_titlebar.dart';
+import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
 import 'widgets/tun_helper.dart';
 
@@ -54,7 +55,7 @@ class _LanLinkAppState extends State<LanLinkApp> {
       if (ctx != null && ctx.mounted && !_exitDialogOpen) {
         _exitDialogOpen = true;
         final s = _controller.strings;
-        final confirm = await showDialog<bool>(
+        final confirm = await showMd3Dialog<bool>(
           context: ctx,
           builder: (dCtx) => AlertDialog(
             icon: const Icon(Icons.power_settings_new_rounded),
@@ -425,29 +426,46 @@ class _LanLinkShellState extends State<LanLinkShell>
             foregroundColor: isConnected
                 ? cs.onErrorContainer
                 : cs.onPrimaryContainer,
-            icon: (c.busy || session.isStarting)
-                ? SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.2,
-                      color: isConnected
-                          ? cs.onErrorContainer
-                          : cs.onPrimaryContainer,
+            icon: AnimatedSwitcher(
+              duration: kMd3ShortDuration,
+              switchInCurve: kMd3EmphasizedDecelerate,
+              transitionBuilder: (child, anim) => FadeTransition(
+                opacity: anim,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.78, end: 1.0).animate(anim),
+                  child: child,
+                ),
+              ),
+              child: (c.busy || session.isStarting)
+                  ? SizedBox(
+                      key: const ValueKey('fab-loading'),
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: isConnected
+                            ? cs.onErrorContainer
+                            : cs.onPrimaryContainer,
+                      ),
+                    )
+                  : Icon(
+                      key: ValueKey(isConnected ? 'fab-stop' : 'fab-play'),
+                      isConnected
+                          ? Icons.stop_rounded
+                          : Icons.play_arrow_rounded,
                     ),
-                  )
-                : Icon(
-                    isConnected
-                        ? Icons.stop_rounded
-                        : Icons.play_arrow_rounded,
-                  ),
-            label: Text(
-              isConnected
-                  ? s.t('停止联机', 'Stop')
-                  : session.isStarting
-                      ? s.t('连接中...', 'Starting...')
-                      : s.t('启动联机', 'Start'),
-              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            label: AnimatedSize(
+              duration: kMd3ShortDuration,
+              curve: kMd3StandardCurve,
+              child: Text(
+                isConnected
+                    ? s.t('停止联机', 'Stop')
+                    : session.isStarting
+                        ? s.t('连接中...', 'Starting...')
+                        : s.t('启动联机', 'Start'),
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
           )
         : null;
@@ -475,7 +493,27 @@ class _LanLinkShellState extends State<LanLinkShell>
           ),
         Expanded(
           child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 180),
+            duration: kMd3MediumDuration,
+            reverseDuration: kMd3ShortDuration,
+            switchInCurve: kMd3EmphasizedDecelerate,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, animation) {
+              final slide = Tween<Offset>(
+                begin: const Offset(0, 0.018),
+                end: Offset.zero,
+              ).animate(animation);
+              final scale = Tween<double>(
+                begin: 0.988,
+                end: 1.0,
+              ).animate(animation);
+              return FadeTransition(
+                opacity: animation,
+                child: SlideTransition(
+                  position: slide,
+                  child: ScaleTransition(scale: scale, child: child),
+                ),
+              );
+            },
             child: currentPage(),
           ),
         ),
@@ -524,22 +562,39 @@ class _LanLinkShellState extends State<LanLinkShell>
                         padding: const EdgeInsets.only(top: 12, bottom: 8),
                         child: Tooltip(
                           message: 'LanLink · EasyTier',
-                          child: Container(
-                            width: 42,
-                            height: 42,
-                            decoration: BoxDecoration(
-                              color: isConnected
-                                  ? cs.primary
-                                  : cs.primaryContainer,
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: Icon(
-                              Icons.lan_rounded,
-                              size: 22,
-                              color: isConnected
-                                  ? cs.onPrimary
-                                  : cs.onPrimaryContainer,
-                            ),
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              AnimatedContainer(
+                                duration: kMd3MediumDuration,
+                                curve: kMd3EmphasizedDecelerate,
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  color: isConnected
+                                      ? cs.primary
+                                      : cs.primaryContainer,
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Icon(
+                                  Icons.lan_rounded,
+                                  size: 22,
+                                  color: isConnected
+                                      ? cs.onPrimary
+                                      : cs.onPrimaryContainer,
+                                ),
+                              ),
+                              if (isConnected)
+                                Positioned(
+                                  right: -3,
+                                  top: -3,
+                                  child: Md3PulseDot(
+                                    active: true,
+                                    color: cs.tertiary,
+                                    size: 8,
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ),

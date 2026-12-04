@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
+import 'md3_motion.dart';
 
 /// FlClash-style one-click TUN mode switcher:
 /// - On Windows without admin rights, shows a short friendly prompt and elevates ONLY
@@ -30,7 +31,7 @@ Future<void> handleTunToggle(
     }
 
     if (Platform.isWindows && !controller.snapshot.diagnostics.isElevatedAdmin) {
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showMd3Dialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           icon: const Icon(Icons.verified_user_outlined),
@@ -109,7 +110,7 @@ Future<bool> ensureCoreElevatedForRoom(
   }
 
   final s = controller.strings;
-  final confirmed = await showDialog<bool>(
+  final confirmed = await showMd3Dialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
       icon: const Icon(Icons.shield_outlined),
