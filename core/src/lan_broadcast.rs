@@ -12,11 +12,12 @@ use tokio::task::JoinHandle;
 
 use crate::network::enumerate_local_ipv4_addrs;
 
-/// Default generic LAN discovery ports:
+/// Default generic LAN discovery port:
 /// - 4445: Minecraft Java LAN multicast announce (`224.0.2.60:4445`)
-/// - 19132: Minecraft Bedrock RakNet query-response LAN discovery
-/// - 27015: Source engine / Valve A2S query-response LAN discovery
-pub const DEFAULT_BROADCAST_PORTS: &[u16] = &[4445, 19132, 27015];
+///
+/// Bedrock (19132) / Source (27015) are bound on demand only when their game preset is toggled
+/// so we never contend with local game server ports via Windows `SO_REUSEADDR` unless requested.
+pub const DEFAULT_BROADCAST_PORTS: &[u16] = &[4445];
 
 const ECHO_SUPPRESS_TTL: Duration = Duration::from_millis(500);
 const DEDUPE_TTL: Duration = Duration::from_millis(500);
@@ -67,11 +68,21 @@ impl LanBroadcastRelay {
         let mut bound_ports = Vec::new();
         let mut failed_ports = Vec::new();
 
+        let mut clean_ports = Vec::new();
+        for p in ports {
+            if p != 0 && !clean_ports.contains(&p) {
+                clean_ports.push(p);
+            }
+        }
+        if clean_ports.is_empty() {
+            return Err("广播转发端口列表不能为空或包含 0".to_string());
+        }
+
         let local_ifaces = enumerate_local_ipv4_addrs();
         let directed_virtual_broadcast =
             Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 255);
 
-        for &port in &ports {
+        for &port in &clean_ports {
             let sock = match bind_reusable_udp(port) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -81,7 +92,7 @@ impl LanBroadcastRelay {
                 }
             };
 
-            let send_sock = match bind_sender_udp() {
+            let send_sock = match bind_sender_udp(Some(local_vip)) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::warn!(
@@ -244,7 +255,7 @@ impl LanBroadcastRelay {
                                         } else {
                                             query_sessions.remove(&sess_key);
                                             if query_sessions.len() < MAX_QUERY_SESSIONS {
-                                                if let Ok(psock) = bind_sender_udp() {
+                                                if let Ok(psock) = bind_sender_udp(None) {
                                                     let psock = Arc::new(psock);
                                                     let reply_sock = psock.clone();
                                                     let main_sock = sock.clone();
@@ -315,7 +326,7 @@ impl LanBroadcastRelay {
             shutdown_tx,
             tasks,
             forwarded_packets,
-            ports,
+            ports: clean_ports,
             bound_ports,
             failed_ports,
         })
@@ -360,10 +371,13 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(std_sock)
 }
 
-fn bind_sender_udp() -> std::io::Result<UdpSocket> {
+fn bind_sender_udp(multicast_iface: Option<Ipv4Addr>) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_broadcast(true)?;
     let _ = sock.set_multicast_loop_v4(false);
+    if let Some(iface) = multicast_iface {
+        let _ = sock.set_multicast_if_v4(&iface);
+    }
     sock.set_nonblocking(true)?;
     let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
     sock.bind(&addr.into())?;

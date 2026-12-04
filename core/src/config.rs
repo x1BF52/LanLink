@@ -163,18 +163,23 @@ impl ConfigStore {
                 *cache = Some(key);
                 return Ok(key);
             }
-            // Preserve corrupted key file instead of silently overwriting it
+            // Preserve corrupted key file via copy before replacing so nothing is silently lost
             let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
             let backup = self.data_dir.join(format!(
                 ".secret.key.corrupt.{}-{suffix}",
                 Utc::now().timestamp()
             ));
-            let _ = fs::rename(&self.key_path, &backup);
-            tracing::error!(
-                "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
-                raw.len(),
-                backup.display()
-            );
+            match fs::copy(&self.key_path, &backup) {
+                Ok(_) => tracing::error!(
+                    "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
+                    raw.len(),
+                    backup.display()
+                ),
+                Err(be) => tracing::error!(
+                    "密钥文件 `.secret.key` 长度异常 ({} 字节)，尝试备份失败 ({be})，将重新生成",
+                    raw.len()
+                ),
+            }
         }
 
         let mut key = [0u8; 32];

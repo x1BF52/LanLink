@@ -48,7 +48,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.5.0';
+  static const String expectedCoreVersion = '0.5.1';
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -126,7 +126,8 @@ class CoreClient {
   /// auth token or old version cannot be stopped via `/api/v1/shutdown`.
   Future<void> _forceStopStaleWindowsCore(CoreHealthInfo? staleInfo) async {
     if (!Platform.isWindows) return;
-    if (staleInfo != null && staleInfo.parentPid == pid) return;
+    // Never blindly taskkill without positive health confirmation of a foreign lanlink-core instance
+    if (staleInfo == null || staleInfo.parentPid == pid) return;
     try {
       await Process.run(
         'taskkill',
@@ -310,9 +311,13 @@ class CoreClient {
       await resp.drain<void>();
     } catch (_) {}
     await closeWebSocket();
-    try {
-      _daemonProcess?.kill();
-    } catch (_) {}
+    // Give lanlink-core a brief grace window to finish stop_session() before force-killing child handle
+    final exitedCleanly = await _waitUntilDown(maxAttempts: 8);
+    if (!exitedCleanly) {
+      try {
+        _daemonProcess?.kill();
+      } catch (_) {}
+    }
     _daemonProcess = null;
   }
 

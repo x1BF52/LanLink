@@ -38,7 +38,7 @@ class LanLinkApp extends StatefulWidget {
   State<LanLinkApp> createState() => _LanLinkAppState();
 }
 
-class _LanLinkAppState extends State<LanLinkApp> {
+class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   late final AppController _controller;
   late final AppLifecycleListener _lifecycleListener;
@@ -53,6 +53,7 @@ class _LanLinkAppState extends State<LanLinkApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _controller = AppController();
     _controller.addListener(_syncTrayStatus);
     _controller.init();
@@ -204,7 +205,15 @@ class _LanLinkAppState extends State<LanLinkApp> {
   }
 
   @override
+  void didChangePlatformBrightness() {
+    if (_cachedLightTheme != null && _cachedDarkTheme != null) {
+      _syncNativeWindowTheme(parseThemeMode(_controller.settings.themeMode));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller.removeListener(_syncTrayStatus);
     _lifecycleListener.dispose();
     _controller.dispose();

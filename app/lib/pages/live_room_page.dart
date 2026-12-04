@@ -9,6 +9,7 @@ import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
 import '../widgets/md3_motion.dart';
+import '../widgets/port_test_dialog.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 
@@ -28,36 +29,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
   String _routeFilter = 'all'; // 'all' | 'p2p' | 'relay'
-  Timer? _uptimeTimer;
   bool _runningAdapterAction = false;
 
   @override
-  void initState() {
-    super.initState();
-    _uptimeTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && widget.controller.snapshot.session.isConnected) {
-        setState(() {});
-      }
-    });
-  }
-
-  @override
   void dispose() {
-    _uptimeTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
-  }
-
-  String _formatUptime(String? startedAtIso) {
-    if (startedAtIso == null) return '00:00:00';
-    final started = DateTime.tryParse(startedAtIso);
-    if (started == null) return '00:00:00';
-    final diff = DateTime.now().toUtc().difference(started.toUtc());
-    if (diff.isNegative) return '00:00:00';
-    final h = diff.inHours.toString().padLeft(2, '0');
-    final m = (diff.inMinutes % 60).toString().padLeft(2, '0');
-    final s = (diff.inSeconds % 60).toString().padLeft(2, '0');
-    return '$h:$m:$s';
   }
 
   List<PeerInfo> _filteredAndSortedPeers(
@@ -95,186 +72,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       return a.virtualIp.compareTo(b.virtualIp);
     });
     return filtered;
-  }
-
-  Future<void> _showPortTestDialog(BuildContext context, String defaultIp) async {
-    final c = widget.controller;
-    final s = c.strings;
-    final ipCtrl = TextEditingController(text: defaultIp);
-    final portCtrl = TextEditingController(text: '25565');
-    var proto = 'tcp';
-    bool testing = false;
-    PortTestResult? result;
-
-    try {
-      await showMd3Dialog<void>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setDialogState) {
-            final cs = Theme.of(ctx).colorScheme;
-            final tt = Theme.of(ctx).textTheme;
-
-            Future<void> runTest() async {
-              final p = int.tryParse(portCtrl.text.trim()) ?? 0;
-              if (p <= 0 || p > 65535) {
-                setDialogState(
-                  () => result = PortTestResult(
-                    reachable: false,
-                    detail: s.t('请输入有效端口号 (1~65535)', 'Invalid port'),
-                  ),
-                );
-                return;
-              }
-              setDialogState(() {
-                testing = true;
-                result = null;
-              });
-              try {
-                final res = await c.testRemotePort(
-                  targetIp: ipCtrl.text.trim(),
-                  port: p,
-                  protocol: proto,
-                );
-                if (!ctx.mounted) return;
-                setDialogState(() => result = res);
-              } catch (e) {
-                if (!ctx.mounted) return;
-                setDialogState(
-                  () => result = PortTestResult(
-                    reachable: false,
-                    detail: e.toString(),
-                  ),
-                );
-              } finally {
-                if (ctx.mounted) {
-                  setDialogState(() => testing = false);
-                }
-              }
-            }
-
-            return AlertDialog(
-              icon: const Icon(Icons.troubleshoot_rounded),
-              title: Text(s.t('游戏端口连通性测试', 'Game Port Connectivity Test')),
-              content: SizedBox(
-                width: 440,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      s.t(
-                        '快速排查“联机已通但游戏里连不上”：直接测试房主游戏端口是否可达。',
-                        'Test if the host game port is reachable across the virtual LAN.',
-                      ),
-                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final preset in const [
-                          ('MC Java', '25565', 'tcp'),
-                          ('泰拉瑞亚', '7777', 'tcp'),
-                          ('星露谷', '24642', 'udp'),
-                          ('帕鲁', '8211', 'udp'),
-                        ])
-                          ActionChip(
-                            label: Text('${preset.$1} (${preset.$2})'),
-                            onPressed: () {
-                              setDialogState(() {
-                                portCtrl.text = preset.$2;
-                                proto = preset.$3;
-                              });
-                            },
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 3,
-                          child: TextField(
-                            controller: ipCtrl,
-                            decoration: InputDecoration(
-                              labelText: s.t('目标虚拟 IP', 'Target IP'),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          flex: 2,
-                          child: TextField(
-                            controller: portCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(
-                              labelText: s.t('游戏端口', 'Port'),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'tcp', label: Text('TCP')),
-                        ButtonSegment(value: 'udp', label: Text('UDP')),
-                      ],
-                      selected: {proto},
-                      onSelectionChanged: (v) =>
-                          setDialogState(() => proto = v.first),
-                    ),
-                    if (result != null) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: result!.reachable
-                              ? cs.primaryContainer
-                              : cs.errorContainer,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Text(
-                          result!.detail,
-                          style: tt.bodySmall?.copyWith(
-                            color: result!.reachable
-                                ? cs.onPrimaryContainer
-                                : cs.onErrorContainer,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: Text(s.t('关闭', 'Close')),
-                ),
-                FilledButton.icon(
-                  onPressed: testing ? null : runTest,
-                  icon: testing
-                      ? const SizedBox(
-                          width: 15,
-                          height: 15,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.radar_rounded, size: 17),
-                  label: Text(s.t('开始测试', 'Test Port')),
-                ),
-              ],
-            );
-          },
-        ),
-      );
-    } finally {
-      ipCtrl.dispose();
-      portCtrl.dispose();
-    }
   }
 
   @override
@@ -541,9 +338,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     icon: Icons.tag_rounded,
                     label: session.roomName.isEmpty ? '-' : session.roomName,
                   ),
-                  TonalBadge(
-                    icon: Icons.timer_outlined,
-                    label: _formatUptime(session.startedAt),
+                  _LiveUptimeBadge(
+                    startedAtIso: session.startedAt,
+                    active: session.isConnected,
                   ),
                   TonalBadge(
                     icon: Icons.swap_vert_rounded,
@@ -653,7 +450,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               ),
               IconButton.filledTonal(
                 tooltip: s.t('测试房主游戏端口是否通畅', 'Test Host Game Port'),
-                onPressed: () => _showPortTestDialog(context, gameIpValue),
+                onPressed: () => showPortTestDialog(context, c, gameIpValue),
                 icon: const Icon(Icons.troubleshoot_rounded, size: 18),
               ),
               FilledButton.tonalIcon(
@@ -1141,6 +938,76 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Self-contained 1Hz uptime badge so ticking the session clock never rebuilds
+/// the full LiveRoomPage tree or member grid.
+class _LiveUptimeBadge extends StatefulWidget {
+  const _LiveUptimeBadge({
+    required this.startedAtIso,
+    required this.active,
+  });
+
+  final String? startedAtIso;
+  final bool active;
+
+  @override
+  State<_LiveUptimeBadge> createState() => _LiveUptimeBadgeState();
+}
+
+class _LiveUptimeBadgeState extends State<_LiveUptimeBadge> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveUptimeBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) {
+      _syncTimer();
+    }
+  }
+
+  void _syncTimer() {
+    _timer?.cancel();
+    _timer = null;
+    if (widget.active) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String _formatUptime() {
+    final iso = widget.startedAtIso;
+    if (iso == null) return '00:00:00';
+    final started = DateTime.tryParse(iso);
+    if (started == null) return '00:00:00';
+    final diff = DateTime.now().toUtc().difference(started.toUtc());
+    if (diff.isNegative) return '00:00:00';
+    final h = diff.inHours.toString().padLeft(2, '0');
+    final m = (diff.inMinutes % 60).toString().padLeft(2, '0');
+    final s = (diff.inSeconds % 60).toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TonalBadge(
+      icon: Icons.timer_outlined,
+      label: _formatUptime(),
     );
   }
 }

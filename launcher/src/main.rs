@@ -16,9 +16,10 @@ fn focus_existing_window_if_running() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
+    let class_name: Vec<u16> = "FLUTTER_RUNNER_WIN32_WINDOW\0".encode_utf16().collect();
     let title: Vec<u16> = "LanLink\0".encode_utf16().collect();
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        let hwnd = FindWindowW(class_name.as_ptr(), title.as_ptr());
         if !hwnd.is_null() {
             ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
@@ -164,7 +165,10 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
 
 fn is_bundle_intact(target_dir: &Path) -> bool {
     let marker = target_dir.join(".ready");
-    if !marker.is_file() {
+    let Ok(marker_content) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    if marker_content.trim() != PAYLOAD_HASH {
         return false;
     }
     #[cfg(windows)]

@@ -392,7 +392,7 @@ class PortTestResult {
 class BroadcastRelayStatus {
   const BroadcastRelayStatus({
     this.enabled = false,
-    this.ports = const [4445, 19132, 27015],
+    this.ports = const [4445],
     this.boundPorts = const [],
     this.failedPorts = const [],
     this.forwardedPackets = 0,
@@ -409,7 +409,7 @@ class BroadcastRelayStatus {
   factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
     return BroadcastRelayStatus(
       enabled: (json['enabled'] as bool?) ?? false,
-      ports: ((json['ports'] as List?) ?? const [4445, 19132, 27015])
+      ports: ((json['ports'] as List?) ?? const [4445])
           .whereType<num>()
           .map((e) => e.toInt())
           .toList(),
@@ -688,7 +688,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.5.0',
+    this.coreVersion = '0.5.1',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -765,7 +765,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.5.0',
+      coreVersion: (json['core_version'] as String?) ?? '0.5.1',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

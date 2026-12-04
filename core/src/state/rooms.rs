@@ -2,7 +2,6 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 
-use crate::adapters::presets::builtin_game_presets;
 use crate::config::{encode_invite, generate_random_room_credentials, normalize_easytier_uri};
 use crate::easytier::HOST_DEFAULT_VIP;
 use crate::models::{
@@ -153,6 +152,22 @@ impl AppState {
     }
 
     pub async fn delete_room(&self, id: &str) -> Result<(), String> {
+        let is_deleting_running_room = {
+            let s = self.session.read().await;
+            if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+                let cfg = self.persisted.read().await;
+                cfg.rooms
+                    .iter()
+                    .find(|r| r.id == id)
+                    .is_some_and(|r| r.room_name == s.room_name)
+            } else {
+                false
+            }
+        };
+        if is_deleting_running_room {
+            return Err("该房间正在联机中，请先断开联机后再删除".into());
+        }
+
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
             cfg.rooms.retain(|r| r.id != id);
@@ -179,7 +194,7 @@ impl AppState {
 
         let active_presets = {
             let cfg = self.persisted.read().await;
-            let all_presets = builtin_game_presets();
+            let all_presets = self.all_game_presets();
             let active_ids: HashSet<String> = cfg
                 .port_forwards
                 .iter()

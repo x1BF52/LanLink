@@ -569,6 +569,7 @@ Future<void> _executeImportAction(
         context,
         controller,
         roomId: room.id,
+        expectedMode: room.mode,
       );
       if (ready) {
         await controller.startActiveRoom(roomId: room.id);
@@ -605,32 +606,34 @@ Future<void> showClipboardInvitePromptDialog(
         title: Text(s.t('检测到剪贴板联机链接', 'Invite Link Detected in Clipboard')),
         content: SizedBox(
           width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                s.t(
-                  '是否立即加入好友房间？将自动同步对方的模式、节点及游戏预设：',
-                  'Join this room now? Mode, nodes, and game presets will sync automatically:',
-                ),
-                style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 12),
-              _buildInvitePreviewCard(ctx, controller, payload),
-              if (needsSecret) ...[
-                const SizedBox(height: 12),
-                TextField(
-                  controller: secretCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('请输入好友告知的房间密码', 'Room Password from Host'),
-                    prefixIcon: const Icon(Icons.lock_outline_rounded),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  s.t(
+                    '是否立即加入好友房间？将自动同步对方的模式、节点及游戏预设：',
+                    'Join this room now? Mode, nodes, and game presets will sync automatically:',
                   ),
+                  style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                        color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                      ),
                 ),
+                const SizedBox(height: 12),
+                _buildInvitePreviewCard(ctx, controller, payload),
+                if (needsSecret) ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: secretCtrl,
+                    decoration: InputDecoration(
+                      labelText: s.t('请输入好友告知的房间密码', 'Room Password from Host'),
+                      prefixIcon: const Icon(Icons.lock_outline_rounded),
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
         actions: [
@@ -849,6 +852,8 @@ Future<void> showShareInviteDialog(
   final civ6On = controller.snapshot.civ6.enabled;
   final isTun = controller.isTunEnabled;
 
+  var regenSeq = 0;
+
   await showMd3Dialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
@@ -857,15 +862,16 @@ Future<void> showShareInviteDialog(
         final tt = Theme.of(ctx).textTheme;
 
         Future<void> regen() async {
+          final seq = ++regenSeq;
           try {
             final code = await buildNow();
-            if (!ctx.mounted) return;
+            if (!ctx.mounted || seq != regenSeq) return;
             setState(() {
               generated = code;
               errorMsg = null;
             });
           } catch (e) {
-            if (!ctx.mounted) return;
+            if (!ctx.mounted || seq != regenSeq) return;
             setState(() => errorMsg = e.toString());
           }
         }

@@ -116,9 +116,12 @@ impl AppState {
                 .collect()
         };
 
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
         let mut handles = Vec::with_capacity(targets.len());
         for (id, uri) in targets {
+            let sem_ref = sem.clone();
             handles.push(tokio::spawn(async move {
+                let _permit = sem_ref.acquire_owned().await;
                 let (reachable, rtt) = ping_relay_uri(&uri).await;
                 (id, reachable, rtt)
             }));
@@ -168,6 +171,12 @@ impl AppState {
             custom_feed.clone()
         };
         let is_custom_feed = !custom_feed.is_empty();
+        if is_custom_feed
+            && !custom_feed.starts_with("https://")
+            && !custom_feed.starts_with("http://")
+        {
+            return Err("自定义节点订阅源必须以 https:// 或 http:// 开头".into());
+        }
 
         let fetched_nodes: Vec<(Option<String>, String)> = tokio::task::spawn_blocking(move || {
             let agent = ureq::AgentBuilder::new()
@@ -190,7 +199,13 @@ impl AppState {
             if is_custom_feed && !fetched_nodes.is_empty() {
                 let now = Utc::now();
                 for (idx, (name_opt, uri)) in fetched_nodes.iter().enumerate() {
-                    let feed_id = format!("feed-{idx}");
+                    let mut h = <sha2::Sha256 as sha2::Digest>::new();
+                    sha2::Digest::update(&mut h, uri.as_bytes());
+                    let digest = sha2::Digest::finalize(h);
+                    let feed_id = format!(
+                        "feed-{:02x}{:02x}{:02x}{:02x}",
+                        digest[0], digest[1], digest[2], digest[3]
+                    );
                     let name = name_opt
                         .clone()
                         .filter(|s| !s.trim().is_empty())

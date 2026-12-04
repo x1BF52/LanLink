@@ -240,25 +240,31 @@ class _SettingsPageState extends State<SettingsPage> {
                                     );
                                     return;
                                   }
-                                  _syncedNickname = name;
-                                  await controller.updateSettings(
-                                    settings.copyWith(
-                                      nickname: name,
-                                      nicknameCustomized: true,
-                                    ),
-                                  );
-                                  if (context.mounted) {
-                                    context.showToast(
-                                      snap.session.isActive
-                                          ? s.t(
-                                              '昵称已保存为「$name」（下次重连生效）',
-                                              'Saved "$name" (applies on reconnect)',
-                                            )
-                                          : s.t(
-                                              '昵称已更新为「$name」',
-                                              'Nickname saved: $name',
-                                            ),
+                                  try {
+                                    await controller.updateSettings(
+                                      settings.copyWith(
+                                        nickname: name,
+                                        nicknameCustomized: true,
+                                      ),
                                     );
+                                    _syncedNickname = name;
+                                    if (context.mounted) {
+                                      context.showToast(
+                                        snap.session.isActive
+                                            ? s.t(
+                                                '昵称已保存为「$name」（下次重连生效）',
+                                                'Saved "$name" (applies on reconnect)',
+                                              )
+                                            : s.t(
+                                                '昵称已更新为「$name」',
+                                                'Nickname saved: $name',
+                                              ),
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      context.showToast(e.toString());
+                                    }
                                   }
                                 },
                           child: Text(s.t('保存', 'Save')),
@@ -330,16 +336,22 @@ class _SettingsPageState extends State<SettingsPage> {
                               ? null
                               : () async {
                                   final url = _feedUrlCtrl.text.trim();
-                                  _syncedFeedValue = url;
-                                  await controller.updateSettings(
-                                    settings.copyWith(relayFeedUrl: url),
-                                  );
-                                  if (context.mounted) {
-                                    context.showToast(
-                                      url.isEmpty
-                                          ? s.t('已恢复内置社区节点源', 'Reset to built-in feed')
-                                          : s.t('已保存自定义节点订阅源', 'Saved custom node feed'),
+                                  try {
+                                    await controller.updateSettings(
+                                      settings.copyWith(relayFeedUrl: url),
                                     );
+                                    _syncedFeedValue = url;
+                                    if (context.mounted) {
+                                      context.showToast(
+                                        url.isEmpty
+                                            ? s.t('已恢复内置社区节点源', 'Reset to built-in feed')
+                                            : s.t('已保存自定义节点订阅源', 'Saved custom node feed'),
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      context.showToast(e.toString());
+                                    }
                                   }
                                 },
                           child: Text(s.t('保存', 'Save')),

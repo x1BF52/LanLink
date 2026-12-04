@@ -8,6 +8,21 @@ use crate::models::{AddPortForwardRequest, NetworkMode, PortForwardRule, RoomRol
 use super::AppState;
 
 impl AppState {
+    /// Returns true if the current active session (or selected room when idle) uses TUN mode.
+    async fn is_effective_tun_mode(&self) -> bool {
+        let s = self.session.read().await;
+        if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+            return s.mode == NetworkMode::Tun;
+        }
+        drop(s);
+        let cfg = self.persisted.read().await;
+        cfg.active_room_id
+            .as_deref()
+            .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
+            .map(|r| r.mode == NetworkMode::Tun)
+            .unwrap_or(cfg.settings.preferred_mode == NetworkMode::Tun)
+    }
+
     /// Atomically enable or disable a built-in game preset:
     /// - Adds/removes all linked port forwards for No-TUN mode in one step
     /// - Optionally enables LAN broadcast relay when the game uses LAN discovery
@@ -71,20 +86,7 @@ impl AppState {
         if enable {
             if let Some(bport) = preset.broadcast_port {
                 // Only auto-enable LAN broadcast relay when using TUN mode (No-TUN has no virtual NIC)
-                let is_tun_mode = {
-                    let s = self.session.read().await;
-                    if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
-                        s.mode == NetworkMode::Tun
-                    } else {
-                        let cfg = self.persisted.read().await;
-                        cfg.active_room_id
-                            .as_deref()
-                            .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
-                            .map(|r| r.mode == NetworkMode::Tun)
-                            .unwrap_or(cfg.settings.preferred_mode == NetworkMode::Tun)
-                    }
-                };
-                if is_tun_mode {
+                if self.is_effective_tun_mode().await {
                     let already_has = {
                         let guard = self.broadcast_relay.lock().await;
                         guard.as_ref().is_some_and(|r| r.ports.contains(&bport))
@@ -186,26 +188,10 @@ impl AppState {
         enable: bool,
         custom_ports: Option<Vec<u16>>,
     ) -> Result<(), String> {
-        if enable {
-            // Broadcast relay requires a virtual network interface (TUN mode) to deliver peer UDP packets
-            let is_tun = {
-                let s = self.session.read().await;
-                if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
-                    s.mode == NetworkMode::Tun
-                } else {
-                    let cfg = self.persisted.read().await;
-                    cfg.active_room_id
-                        .as_deref()
-                        .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
-                        .map(|r| r.mode == NetworkMode::Tun)
-                        .unwrap_or(cfg.settings.preferred_mode == NetworkMode::Tun)
-                }
-            };
-            if !is_tun {
-                return Err(
-                    "通用局域网广播转发仅在虚拟局域网 (TUN) 模式下生效，请先切换为 TUN 模式".into(),
-                );
-            }
+        if enable && !self.is_effective_tun_mode().await {
+            return Err(
+                "通用局域网广播转发仅在虚拟局域网 (TUN) 模式下生效，请先切换为 TUN 模式".into(),
+            );
         }
 
         let mut guard = self.broadcast_relay.lock().await;

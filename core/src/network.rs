@@ -463,8 +463,14 @@ pub fn pick_non_conflicting_host_vip_cidr(
 
     if let Some(pref) = preferred_host_ip {
         if let Ok(ip) = pref.trim().parse::<Ipv4Addr>() {
-            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !conflicts(ip) {
-                return (ip.to_string(), false);
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                // Always normalize host virtual IP to `.1` on its /24 subnet so EasyTier Host VIP
+                // (`assign_virtual_ip`) matches invite links and No-TUN port-forward targets.
+                let o = ip.octets();
+                let normalized_host = Ipv4Addr::new(o[0], o[1], o[2], 1);
+                if !conflicts(normalized_host) {
+                    return (normalized_host.to_string(), false);
+                }
             }
         }
     }

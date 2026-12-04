@@ -81,6 +81,7 @@ impl AppState {
         let store =
             Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
         cleanup_stale_runtime_configs(store.data_dir());
+        let _ = ensure_plugins_dir(store.data_dir());
         let (persisted, load_warning) = store
             .load_with_warning()
             .unwrap_or_else(|e| (PersistedConfig::default(), Some(format!("加载配置失败: {e}"))));

@@ -395,7 +395,9 @@ class DashboardPage extends StatelessWidget {
                 foregroundColor: diag.hasPublicIpv6
                     ? cs.onPrimaryContainer
                     : cs.onSurfaceVariant,
-                label: diag.hasPublicIpv6 ? 'IPv6 直连' : 'IPv4 NAT',
+                label: diag.hasPublicIpv6
+                    ? s.t('IPv6 直连', 'IPv6 Direct')
+                    : 'IPv4 NAT',
               ),
               TonalBadge(
                 icon: Icons.dns_outlined,
@@ -433,9 +435,18 @@ class DashboardPage extends StatelessWidget {
                   fit: BoxFit.contain,
                   child: Switch(
                     value: snap.broadcastRelay.enabled,
-                    onChanged: c.coreConnected
-                        ? (v) => c.toggleBroadcastRelay(v)
-                        : null,
+                    onChanged:
+                        (c.coreConnected && (c.isTunEnabled || snap.broadcastRelay.enabled))
+                            ? (v) async {
+                                try {
+                                  await c.toggleBroadcastRelay(v);
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    context.showToast(e.toString());
+                                  }
+                                }
+                              }
+                            : null,
                   ),
                 ),
               ),
@@ -681,9 +692,11 @@ class DashboardPage extends StatelessWidget {
               IconButton(
                 tooltip: s.t('分享邀请链接', 'Share Invite'),
                 visualDensity: VisualDensity.compact,
-                onPressed: () async {
-                  await showShareInviteDialog(context, c, roomId: r.id);
-                },
+                onPressed: !c.coreConnected
+                    ? null
+                    : () async {
+                        await showShareInviteDialog(context, c, roomId: r.id);
+                      },
                 icon: const Icon(Icons.share_outlined, size: 18),
               ),
               IconButton(
@@ -691,7 +704,7 @@ class DashboardPage extends StatelessWidget {
                     ? s.t('停止联机后可编辑', 'Stop to edit')
                     : s.t('编辑', 'Edit'),
                 visualDensity: VisualDensity.compact,
-                onPressed: isRunning
+                onPressed: (!c.coreConnected || isRunning)
                     ? null
                     : () => showRoomEditorDialog(context, c, existing: r),
                 icon: const Icon(Icons.edit_outlined, size: 18),
@@ -701,14 +714,22 @@ class DashboardPage extends StatelessWidget {
                     ? s.t('停止联机后可删除', 'Stop to delete')
                     : s.t('删除', 'Delete'),
                 visualDensity: VisualDensity.compact,
-                onPressed: (isRunning || c.snapshot.rooms.length <= 1)
+                onPressed: (!c.coreConnected ||
+                        isRunning ||
+                        c.snapshot.rooms.length <= 1)
                     ? null
-                    : () => c.deleteRoom(r.id),
+                    : () async {
+                        try {
+                          await c.deleteRoom(r.id);
+                        } catch (e) {
+                          if (context.mounted) context.showToast(e.toString());
+                        }
+                      },
                 icon: const Icon(Icons.delete_outline_rounded, size: 18),
               ),
               const SizedBox(width: 6),
               FilledButton.tonal(
-                onPressed: c.busy
+                onPressed: (!c.coreConnected || c.busy)
                     ? null
                     : () async {
                         if (isRunning) {

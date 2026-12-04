@@ -1,0 +1,195 @@
+import 'package:flutter/material.dart';
+
+import '../models/app_models.dart';
+import '../state/app_controller.dart';
+import 'md3_motion.dart';
+
+/// Focused MD3 dialog for testing virtual-LAN game port reachability (TCP/UDP/Both).
+/// Scrollable so it never overflows on minimum 560x420 desktop windows.
+Future<void> showPortTestDialog(
+  BuildContext context,
+  AppController controller,
+  String defaultIp,
+) async {
+  final s = controller.strings;
+  final ipCtrl = TextEditingController(text: defaultIp);
+  final portCtrl = TextEditingController(text: '25565');
+  var proto = 'tcp';
+  bool testing = false;
+  PortTestResult? result;
+
+  try {
+    await showMd3Dialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          final tt = Theme.of(ctx).textTheme;
+
+          Future<void> runTest() async {
+            final p = int.tryParse(portCtrl.text.trim()) ?? 0;
+            if (p <= 0 || p > 65535) {
+              setDialogState(
+                () => result = PortTestResult(
+                  reachable: false,
+                  detail: s.t('请输入有效端口号 (1~65535)', 'Invalid port (1-65535)'),
+                ),
+              );
+              return;
+            }
+            setDialogState(() {
+              testing = true;
+              result = null;
+            });
+            try {
+              final res = await controller.testRemotePort(
+                targetIp: ipCtrl.text.trim(),
+                port: p,
+                protocol: proto,
+              );
+              if (!ctx.mounted) return;
+              setDialogState(() => result = res);
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(
+                () => result = PortTestResult(
+                  reachable: false,
+                  detail: e.toString(),
+                ),
+              );
+            } finally {
+              if (ctx.mounted) {
+                setDialogState(() => testing = false);
+              }
+            }
+          }
+
+          final quickPresets = [
+            ('MC Java', '25565', 'tcp'),
+            (s.t('泰拉瑞亚', 'Terraria'), '7777', 'tcp'),
+            (s.t('星露谷', 'Stardew'), '24642', 'udp'),
+            (s.t('帕鲁', 'Palworld'), '8211', 'udp'),
+          ];
+
+          return AlertDialog(
+            icon: const Icon(Icons.troubleshoot_rounded),
+            title: Text(s.t('游戏端口连通性测试', 'Game Port Connectivity Test')),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t(
+                        '快速排查“联机已通但游戏里连不上”：直接测试房主游戏端口是否可达。',
+                        'Test if the host game port is reachable across the virtual LAN.',
+                      ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final preset in quickPresets)
+                          ActionChip(
+                            label: Text('${preset.$1} (${preset.$2})'),
+                            onPressed: () {
+                              setDialogState(() {
+                                portCtrl.text = preset.$2;
+                                proto = preset.$3;
+                              });
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 3,
+                          child: TextField(
+                            controller: ipCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t('目标虚拟 IP', 'Target IP'),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          flex: 2,
+                          child: TextField(
+                            controller: portCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(
+                              labelText: s.t('游戏端口', 'Port'),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'tcp', label: Text('TCP')),
+                        ButtonSegment(value: 'udp', label: Text('UDP')),
+                        ButtonSegment(value: 'both', label: Text('TCP+UDP')),
+                      ],
+                      selected: {proto},
+                      onSelectionChanged: (v) =>
+                          setDialogState(() => proto = v.first),
+                    ),
+                    if (result != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: result!.reachable
+                              ? cs.primaryContainer
+                              : cs.errorContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          result!.detail,
+                          style: tt.bodySmall?.copyWith(
+                            color: result!.reachable
+                                ? cs.onPrimaryContainer
+                                : cs.onErrorContainer,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(s.t('关闭', 'Close')),
+              ),
+              FilledButton.icon(
+                onPressed: testing ? null : runTest,
+                icon: testing
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.radar_rounded, size: 17),
+                label: Text(s.t('开始测试', 'Test Port')),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  } finally {
+    ipCtrl.dispose();
+    portCtrl.dispose();
+  }
+}

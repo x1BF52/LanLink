@@ -577,6 +577,8 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 }
 
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
+    // Subscribe BEFORE snapshotting so no state broadcast between initial frame and loop is lost
+    let mut rx = state.ws_tx.subscribe();
     let initial = WsEvent::Snapshot {
         data: Box::new(state.snapshot().await),
     };
@@ -586,7 +588,6 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
-    let mut rx = state.ws_tx.subscribe();
     loop {
         tokio::select! {
             ev = rx.recv() => {

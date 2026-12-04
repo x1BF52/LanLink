@@ -30,8 +30,12 @@ Future<void> handleTunToggle(
       return;
     }
 
+    // Remember whether a session was running BEFORE UAC restarts the core daemon!
+    final wasActive = controller.snapshot.session.isActive;
+    var elevatedNow = false;
+
     // If currently connected on Windows without admin rights, elevate directly via native UAC
-    if (controller.snapshot.session.isActive &&
+    if (wasActive &&
         Platform.isWindows &&
         !controller.snapshot.diagnostics.isElevatedAdmin) {
       final elevated = await controller.elevateCoreInPlaceWindows();
@@ -43,9 +47,16 @@ Future<void> handleTunToggle(
         }
         return;
       }
+      elevatedNow = true;
     }
 
-    final restarted = await controller.switchNetworkMode('tun');
+    var restarted = await controller.switchNetworkMode('tun');
+    // Elevating core restarted the daemon (which cleanly stopped the old No-TUN session),
+    // so reconnect automatically to make mid-session No-TUN -> TUN switching truly seamless.
+    if (wasActive && elevatedNow && !restarted) {
+      await controller.startActiveRoom();
+      restarted = true;
+    }
     if (context.mounted) {
       context.showToast(
         restarted
@@ -65,20 +76,25 @@ Future<bool> ensureCoreElevatedForRoom(
   BuildContext context,
   AppController controller, {
   String? roomId,
+  String? expectedMode,
 }) async {
   if (!Platform.isWindows || controller.snapshot.diagnostics.isElevatedAdmin) {
     return true;
   }
-  RoomProfile? room = controller.activeRoom;
-  if (roomId != null) {
-    for (final r in controller.snapshot.rooms) {
-      if (r.id == roomId) {
-        room = r;
-        break;
+  String? effectiveMode = expectedMode;
+  if (effectiveMode == null) {
+    RoomProfile? room = controller.activeRoom;
+    if (roomId != null) {
+      for (final r in controller.snapshot.rooms) {
+        if (r.id == roomId) {
+          room = r;
+          break;
+        }
       }
     }
+    effectiveMode = room?.mode;
   }
-  if (room == null || room.mode != 'tun') {
+  if (effectiveMode != 'tun') {
     return true;
   }
 

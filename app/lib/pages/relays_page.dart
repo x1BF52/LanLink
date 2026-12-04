@@ -32,56 +32,75 @@ class _RelaysPageState extends State<RelaysPage> {
     final notesCtrl = TextEditingController();
 
     try {
+      String? uriError;
       final ok = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.dns_rounded),
-          title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
-          content: SizedBox(
-            width: 440,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('节点名称', 'Node Name'),
-                    hintText: s.t('例如：上海节点 / 朋友中继', 'e.g. Shanghai Node'),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: uriCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('节点地址 (默认端口 11010)', 'Node URI'),
-                    hintText: 'tcp://example.com:11010',
-                    helperText: s.t(
-                      '支持 tcp://、udp://、wss://、wg:// 或直接填 IP/域名',
-                      'Supports tcp://, udp://, wss://, wg:// or bare host',
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            icon: const Icon(Icons.dns_rounded),
+            title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: nameCtrl,
+                      decoration: InputDecoration(
+                        labelText: s.t('节点名称', 'Node Name'),
+                        hintText: s.t('例如：上海节点 / 朋友中继', 'e.g. Shanghai Node'),
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: uriCtrl,
+                      onChanged: (_) {
+                        if (uriError != null) {
+                          setDialogState(() => uriError = null);
+                        }
+                      },
+                      decoration: InputDecoration(
+                        labelText: s.t('节点地址 (默认端口 11010)', 'Node URI'),
+                        hintText: 'tcp://example.com:11010',
+                        errorText: uriError,
+                        helperText: s.t(
+                          '支持 tcp://、udp://、wss://、wg:// 或直接填 IP/域名',
+                          'Supports tcp://, udp://, wss://, wg:// or bare host',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: notesCtrl,
+                      decoration: InputDecoration(
+                        labelText: s.t('备注（可选）', 'Notes (Optional)'),
+                        hintText: s.t('地区或线路说明', 'Region / ISP notes'),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: notesCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('备注（可选）', 'Notes (Optional)'),
-                    hintText: s.t('地区或线路说明', 'Region / ISP notes'),
-                  ),
-                ),
-              ],
+              ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(s.t('取消', 'Cancel')),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (uriCtrl.text.trim().isEmpty) {
+                    setDialogState(
+                      () => uriError = s.t('请填写节点地址', 'Node URI is required'),
+                    );
+                    return;
+                  }
+                  Navigator.pop(ctx, true);
+                },
+                child: Text(s.t('保存节点', 'Save')),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(s.t('取消', 'Cancel')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(s.t('保存节点', 'Save')),
-            ),
-          ],
         ),
       );
 

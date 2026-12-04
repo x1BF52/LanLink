@@ -59,8 +59,6 @@ impl Civ6AddonManager {
         notun_local_tunnel_port: Option<u16>,
     ) -> Result<(), String> {
         self.disable();
-        self.enabled = true;
-        self.target_host_ip = host_vip.to_string();
 
         match (mode, role) {
             (NetworkMode::Tun, RoomRole::Host) => {
@@ -68,7 +66,6 @@ impl Civ6AddonManager {
                 self.last_manual_note = format!(
                     "TUN 房主模式已就绪：直接在文明6中创建局域网房间即可，好友将向你的虚拟 IP ({local_vip}) 补发发现包。"
                 );
-                Ok(())
             }
             (NetworkMode::Tun, RoomRole::Client) => {
                 let l_ip: Ipv4Addr = local_vip
@@ -79,12 +76,10 @@ impl Civ6AddonManager {
                     .map_err(|_| format!("无效房主虚拟 IP: {host_vip}"))?;
                 let handle = start_tun_l3_discovery_helper(l_ip, h_ip);
                 self.active_handle = Some(handle);
-                Ok(())
             }
             (NetworkMode::NoTun, RoomRole::Host) => {
                 let handle = start_notun_host_bridge().await?;
                 self.active_handle = Some(handle);
-                Ok(())
             }
             (NetworkMode::NoTun, RoomRole::Client) => {
                 let port = notun_local_tunnel_port.ok_or_else(|| {
@@ -93,9 +88,13 @@ impl Civ6AddonManager {
                 })?;
                 let handle = start_notun_client_bridge(port).await?;
                 self.active_handle = Some(handle);
-                Ok(())
             }
         }
+
+        // Only flip enabled=true AFTER the adapter mode actually succeeded
+        self.target_host_ip = host_vip.to_string();
+        self.enabled = true;
+        Ok(())
     }
 
     pub async fn probe_room(
