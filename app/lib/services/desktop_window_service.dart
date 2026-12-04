@@ -1,0 +1,238 @@
+import 'dart:io';
+import 'dart:ui' show Size;
+
+import 'package:flutter/foundation.dart';
+import 'package:tray_manager/tray_manager.dart';
+import 'package:window_manager/window_manager.dart';
+
+/// Encapsulates Windows frameless window management & system tray residency.
+/// Safely no-ops on unsupported platforms and during Flutter widget tests.
+class DesktopWindowService with TrayListener, WindowListener {
+  DesktopWindowService._();
+  static final DesktopWindowService instance = DesktopWindowService._();
+
+  bool _initialized = false;
+  bool _trayReady = false;
+  bool _isMaximized = false;
+  String _lastMenuSignature = '';
+
+  final ValueNotifier<bool> maximizedNotifier = ValueNotifier<bool>(false);
+
+  VoidCallback? _onShowRequested;
+  VoidCallback? _onStopSessionRequested;
+  Future<void> Function()? _onCloseRequested;
+  Future<void> Function()? _onExitAppRequested;
+
+  bool get isDesktopWindowActive => _initialized && Platform.isWindows;
+  bool get isTrayReady => _trayReady;
+  bool get isMaximized => _isMaximized;
+
+  /// Must be called from `main()` before `runApp()` on Windows.
+  Future<void> initWindow() async {
+    if (!Platform.isWindows || _initialized) return;
+    try {
+      await windowManager.ensureInitialized();
+      const options = WindowOptions(
+        size: Size(960, 680),
+        minimumSize: Size(560, 420),
+        center: true,
+        title: 'LanLink',
+        titleBarStyle: TitleBarStyle.hidden,
+        windowButtonVisibility: false,
+      );
+      await windowManager.waitUntilReadyToShow(options, () async {
+        await windowManager.setPreventClose(true);
+        await windowManager.show();
+        await windowManager.focus();
+      });
+      _isMaximized = await windowManager.isMaximized();
+      maximizedNotifier.value = _isMaximized;
+      windowManager.addListener(this);
+      _initialized = true;
+    } catch (_) {
+      _initialized = false;
+    }
+  }
+
+  /// Registers the Windows system tray icon and interactive menu.
+  Future<void> initTray({
+    required VoidCallback onShowRequested,
+    required VoidCallback onStopSessionRequested,
+    required Future<void> Function() onCloseRequested,
+    required Future<void> Function() onExitAppRequested,
+  }) async {
+    _onShowRequested = onShowRequested;
+    _onStopSessionRequested = onStopSessionRequested;
+    _onCloseRequested = onCloseRequested;
+    _onExitAppRequested = onExitAppRequested;
+
+    if (!isDesktopWindowActive || _trayReady) return;
+    try {
+      trayManager.addListener(this);
+      await trayManager.setIcon('assets/app_icon.ico');
+      await trayManager.setToolTip('LanLink — 局域网游戏联机工具');
+      _trayReady = true;
+      await updateTrayStatus(
+        isConnected: false,
+        roomLabel: null,
+        playerCount: 0,
+        isZh: true,
+      );
+    } catch (_) {
+      _trayReady = false;
+    }
+  }
+
+  /// Dynamically syncs tray tooltip & context menu when connection state changes.
+  Future<void> updateTrayStatus({
+    required bool isConnected,
+    required String? roomLabel,
+    required int playerCount,
+    required bool isZh,
+  }) async {
+    if (!_trayReady) return;
+    final sig = '$isConnected|${roomLabel ?? ""}|$playerCount|$isZh';
+    if (sig == _lastMenuSignature) return;
+    _lastMenuSignature = sig;
+
+    final statusText = isConnected
+        ? (isZh
+            ? '联机中 · ${roomLabel ?? "房间"} ($playerCount 人)'
+            : 'Connected · ${roomLabel ?? "Room"} ($playerCount)')
+        : (isZh ? '未连接' : 'Disconnected');
+
+    try {
+      await trayManager.setToolTip('LanLink — $statusText');
+      await trayManager.setContextMenu(
+        Menu(
+          items: [
+            MenuItem(
+              key: 'status',
+              label: statusText,
+              disabled: true,
+            ),
+            MenuItem.separator(),
+            MenuItem(
+              key: 'show_window',
+              label: isZh ? '打开 LanLink' : 'Open LanLink',
+            ),
+            if (isConnected)
+              MenuItem(
+                key: 'stop_session',
+                label: isZh ? '断开当前联机' : 'Disconnect Room',
+              ),
+            MenuItem.separator(),
+            MenuItem(
+              key: 'exit_app',
+              label: isZh ? '彻底退出' : 'Exit LanLink',
+            ),
+          ],
+        ),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> showFromTray() async {
+    if (!isDesktopWindowActive) return;
+    try {
+      await windowManager.show();
+      await windowManager.focus();
+    } catch (_) {}
+    _onShowRequested?.call();
+  }
+
+  Future<void> hideToTray() async {
+    if (!isDesktopWindowActive) return;
+    try {
+      await windowManager.hide();
+    } catch (_) {}
+  }
+
+  Future<void> minimize() async {
+    if (!isDesktopWindowActive) return;
+    try {
+      await windowManager.minimize();
+    } catch (_) {}
+  }
+
+  Future<void> toggleMaximize() async {
+    if (!isDesktopWindowActive) return;
+    try {
+      if (await windowManager.isMaximized()) {
+        await windowManager.unmaximize();
+      } else {
+        await windowManager.maximize();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> triggerClose() async {
+    if (_onCloseRequested != null) {
+      await _onCloseRequested!();
+    } else if (isDesktopWindowActive) {
+      await destroyAndExit();
+    }
+  }
+
+  /// Cleans up tray icon and destroys the native window so process exits cleanly with zero residue.
+  Future<void> destroyAndExit() async {
+    if (_trayReady) {
+      try {
+        trayManager.removeListener(this);
+        await trayManager.destroy();
+      } catch (_) {}
+      _trayReady = false;
+    }
+    if (_initialized) {
+      try {
+        windowManager.removeListener(this);
+        await windowManager.setPreventClose(false);
+        await windowManager.destroy();
+      } catch (_) {}
+      _initialized = false;
+    }
+  }
+
+  // ==================== WindowListener ====================
+
+  @override
+  void onWindowClose() {
+    _onCloseRequested?.call();
+  }
+
+  @override
+  void onWindowMaximize() {
+    _isMaximized = true;
+    maximizedNotifier.value = true;
+  }
+
+  @override
+  void onWindowUnmaximize() {
+    _isMaximized = false;
+    maximizedNotifier.value = false;
+  }
+
+  // ==================== TrayListener ====================
+
+  @override
+  void onTrayIconMouseDown() {
+    showFromTray();
+  }
+
+  @override
+  void onTrayIconRightMouseDown() {
+    trayManager.popUpContextMenu();
+  }
+
+  @override
+  void onTrayMenuItemClick(MenuItem menuItem) {
+    switch (menuItem.key) {
+      case 'show_window':
+        showFromTray();
+      case 'stop_session':
+        _onStopSessionRequested?.call();
+      case 'exit_app':
+        _onExitAppRequested?.call();
+    }
+  }
+}

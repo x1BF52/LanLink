@@ -277,6 +277,28 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ),
+                    if (Platform.isWindows) ...[
+                      const Divider(),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        value: settings.closeToTray,
+                        onChanged: (v) => controller.updateSettings(
+                          settings.copyWith(closeToTray: v),
+                        ),
+                        title: Text(
+                          s.t(
+                            '联机中关闭窗口时自动最小化到系统托盘（后台常驻）',
+                            'Minimize to system tray when closing while connected',
+                          ),
+                        ),
+                        subtitle: Text(
+                          s.t(
+                            '打游戏时点右上角 × 自动收进右下角托盘不断线；未联机时点 × 或右键托盘「彻底退出」可完全清理无残留',
+                            'Keeps your active room alive in the tray; idle close or tray Exit stops everything cleanly',
+                          ),
+                        ),
+                      ),
+                    ],
                     const Divider(),
                     const SizedBox(height: 12),
                     Row(

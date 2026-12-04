@@ -437,6 +437,7 @@ class UserSettings {
     this.language = 'zh',
     this.relayFeedUrl = '',
     this.nicknameCustomized = false,
+    this.closeToTray = true,
   });
 
   final String nickname;
@@ -447,6 +448,7 @@ class UserSettings {
   final String language;
   final String relayFeedUrl;
   final bool nicknameCustomized;
+  final bool closeToTray;
 
   UserSettings copyWith({
     String? nickname,
@@ -457,6 +459,7 @@ class UserSettings {
     String? language,
     String? relayFeedUrl,
     bool? nicknameCustomized,
+    bool? closeToTray,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -467,6 +470,7 @@ class UserSettings {
       language: language ?? this.language,
       relayFeedUrl: relayFeedUrl ?? this.relayFeedUrl,
       nicknameCustomized: nicknameCustomized ?? this.nicknameCustomized,
+      closeToTray: closeToTray ?? this.closeToTray,
     );
   }
 
@@ -479,6 +483,7 @@ class UserSettings {
         'language': language,
         'relay_feed_url': relayFeedUrl,
         'nickname_customized': nicknameCustomized,
+        'close_to_tray': closeToTray,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -491,6 +496,7 @@ class UserSettings {
       language: (json['language'] as String?) ?? 'zh',
       relayFeedUrl: (json['relay_feed_url'] as String?) ?? '',
       nicknameCustomized: (json['nickname_customized'] as bool?) ?? false,
+      closeToTray: (json['close_to_tray'] as bool?) ?? true,
     );
   }
 }
@@ -565,7 +571,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.3.3',
+    this.coreVersion = '0.3.4',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -638,7 +644,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.3.3',
+      coreVersion: (json['core_version'] as String?) ?? '0.3.4',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

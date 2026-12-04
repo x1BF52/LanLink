@@ -10,16 +10,20 @@ import 'pages/games_page.dart';
 import 'pages/live_room_page.dart';
 import 'pages/relays_page.dart';
 import 'pages/settings_page.dart';
+import 'services/desktop_window_service.dart';
 import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
 import 'utils/ui_helpers.dart';
-import 'utils/win_titlebar.dart';
 import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
 import 'widgets/tun_helper.dart';
+import 'widgets/window_title_bar.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isWindows) {
+    await DesktopWindowService.instance.initWindow();
+  }
   runApp(const LanLinkApp());
 }
 
@@ -38,18 +42,122 @@ class _LanLinkAppState extends State<LanLinkApp> {
   late final AppController _controller;
   late final AppLifecycleListener _lifecycleListener;
   bool _exitDialogOpen = false;
+  bool _exiting = false;
 
   @override
   void initState() {
     super.initState();
     _controller = AppController();
+    _controller.addListener(_syncTrayStatus);
     _controller.init();
+
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: _handleExitRequested,
     );
+
+    if (DesktopWindowService.instance.isDesktopWindowActive) {
+      unawaited(
+        DesktopWindowService.instance.initTray(
+          onShowRequested: () {},
+          onStopSessionRequested: () {
+            unawaited(_controller.stopSession());
+          },
+          onCloseRequested: _handleWindowCloseButton,
+          onExitAppRequested: _exitAppCompletely,
+        ),
+      );
+    }
+  }
+
+  void _syncTrayStatus() {
+    if (!DesktopWindowService.instance.isTrayReady) return;
+    final snap = _controller.snapshot;
+    unawaited(
+      DesktopWindowService.instance.updateTrayStatus(
+        isConnected: snap.session.isConnected,
+        roomLabel: snap.activeRoom?.label ?? snap.session.roomName,
+        playerCount: snap.playerPeers.length,
+        isZh: _controller.strings.isZh,
+      ),
+    );
+  }
+
+  /// Handles clicking the window close button (`×`) or Alt+F4 on Windows.
+  Future<void> _handleWindowCloseButton() async {
+    if (_exiting) return;
+    final sessionActive = _controller.snapshot.session.isActive;
+
+    // Not connected -> exit cleanly with zero lingering processes or file locks.
+    if (!sessionActive) {
+      await _exitAppCompletely();
+      return;
+    }
+
+    // Connected + closeToTray enabled -> silently minimize to Windows system tray!
+    if (_controller.settings.closeToTray &&
+        DesktopWindowService.instance.isTrayReady) {
+      await DesktopWindowService.instance.hideToTray();
+      return;
+    }
+
+    // Connected + closeToTray disabled -> ask user with 3 clear choices.
+    final ctx = _navKey.currentContext;
+    if (ctx == null || !ctx.mounted || _exitDialogOpen) return;
+    _exitDialogOpen = true;
+    final s = _controller.strings;
+    final choice = await showMd3Dialog<String>(
+      context: ctx,
+      builder: (dCtx) => AlertDialog(
+        icon: const Icon(Icons.power_settings_new_rounded),
+        title: Text(s.t('正在联机中，如何处理窗口？', 'Active Room — Close or Hide?')),
+        content: Text(
+          s.t(
+            '你可以将 LanLink 最小化到右下角系统托盘继续后台联机，或断开连接并彻底退出。',
+            'Hide LanLink to the system tray to stay connected in the background, or disconnect and exit.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, 'cancel'),
+            child: Text(s.t('保持打开', 'Keep Open')),
+          ),
+          if (DesktopWindowService.instance.isTrayReady)
+            FilledButton.tonalIcon(
+              onPressed: () => Navigator.pop(dCtx, 'tray'),
+              icon: const Icon(Icons.south_east_rounded, size: 17),
+              label: Text(s.t('最小化到托盘', 'Hide to Tray')),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dCtx, 'exit'),
+            child: Text(s.t('断开并退出', 'Disconnect & Exit')),
+          ),
+        ],
+      ),
+    );
+    _exitDialogOpen = false;
+
+    if (choice == 'tray') {
+      await DesktopWindowService.instance.hideToTray();
+    } else if (choice == 'exit') {
+      await _exitAppCompletely();
+    }
+  }
+
+  Future<void> _exitAppCompletely() async {
+    if (_exiting) return;
+    _exiting = true;
+    await _controller.shutdownCleanly();
+    await DesktopWindowService.instance.destroyAndExit();
+    if (Platform.isWindows) {
+      exit(0);
+    }
   }
 
   Future<AppExitResponse> _handleExitRequested() async {
+    if (DesktopWindowService.instance.isDesktopWindowActive) {
+      unawaited(_handleWindowCloseButton());
+      return AppExitResponse.cancel;
+    }
     if (_controller.snapshot.session.isActive) {
       final ctx = _navKey.currentContext;
       if (ctx != null && ctx.mounted && !_exitDialogOpen) {
@@ -90,6 +198,7 @@ class _LanLinkAppState extends State<LanLinkApp> {
 
   @override
   void dispose() {
+    _controller.removeListener(_syncTrayStatus);
     _lifecycleListener.dispose();
     _controller.dispose();
     super.dispose();
@@ -122,11 +231,11 @@ class _LanLinkAppState extends State<LanLinkApp> {
   }
 }
 
-/// Dynamic MD3 Desktop Shell:
-/// - Disconnected: 4 clean tabs (`联机` · `游戏` · `节点` · `设置`)
-/// - Connected: dynamically reveals a live `房间` tab with member-count badge right between
-///   `联机` and `游戏`, auto-focuses it once on connect, lets user switch freely without disconnecting,
-///   and disappears cleanly on stop!
+/// Seamless Frameless MD3 Desktop Shell:
+/// - Unified full-height left NavigationRail (`surfaceContainerLow`) hosting the LanLink icon + name
+///   at the top-left (eliminating the split native Windows title bar!)
+/// - Seamless draggable top bar on the right matching main `surface` with custom MD3 caption controls
+/// - Dynamic live `房间` tab with member-count badge appearing only while connected
 class LanLinkShell extends StatefulWidget {
   const LanLinkShell({super.key, required this.controller});
 
@@ -140,8 +249,6 @@ class _LanLinkShellState extends State<LanLinkShell>
     with WidgetsBindingObserver {
   NavTab _activeTab = NavTab.connect;
   bool _wasConnected = false;
-  Brightness? _lastSyncedBrightness;
-  int? _lastSyncedSurfaceArgb;
 
   bool _didInitialClipboardCheck = false;
   bool _checkingClipboard = false;
@@ -181,10 +288,8 @@ class _LanLinkShellState extends State<LanLinkShell>
       if (mounted) {
         setState(() {
           if (isNowConnected) {
-            // Auto-focus the newly appeared live Room tab once on connect
             _activeTab = NavTab.liveRoom;
           } else if (_activeTab == NavTab.liveRoom) {
-            // Return cleanly to Connect lobby when session stops
             _activeTab = NavTab.connect;
           }
         });
@@ -243,24 +348,6 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
-  void _syncNativeTitleBarIfNeeded(ThemeData theme) {
-    if (!Platform.isWindows) return;
-    final brightness = theme.brightness;
-    final surface = theme.colorScheme.surface;
-    final argb = surface.toARGB32();
-    if (_lastSyncedBrightness == brightness && _lastSyncedSurfaceArgb == argb) {
-      return;
-    }
-    _lastSyncedBrightness = brightness;
-    _lastSyncedSurfaceArgb = argb;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      applyWindowsTitleBarTheme(
-        isDark: brightness == Brightness.dark,
-        surfaceColor: surface,
-      );
-    });
-  }
-
   Future<void> _onToggleFab() async {
     final c = widget.controller;
     try {
@@ -274,11 +361,50 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
+  Widget _buildAppLogo(BuildContext context, {required double size, required bool isConnected}) {
+    final cs = Theme.of(context).colorScheme;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(size * 0.28),
+          child: Image.asset(
+            'assets/app_icon.png',
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => Container(
+              width: size,
+              height: size,
+              decoration: BoxDecoration(
+                color: isConnected ? cs.primary : cs.primaryContainer,
+                borderRadius: BorderRadius.circular(size * 0.28),
+              ),
+              child: Icon(
+                Icons.lan_rounded,
+                size: size * 0.56,
+                color: isConnected ? cs.onPrimary : cs.onPrimaryContainer,
+              ),
+            ),
+          ),
+        ),
+        if (isConnected)
+          Positioned(
+            right: -3,
+            top: -3,
+            child: Md3PulseDot(
+              active: true,
+              color: cs.primary,
+              size: 8,
+            ),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    _syncNativeTitleBarIfNeeded(theme);
-
     final c = widget.controller;
     final s = c.strings;
     final cs = theme.colorScheme;
@@ -288,7 +414,7 @@ class _LanLinkShellState extends State<LanLinkShell>
     final playerCount = c.snapshot.playerPeers.length;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isCompactWidth = screenWidth < 660;
-    final showActionLabels = screenWidth >= 820;
+    final showActionLabels = screenWidth >= 860;
 
     final visibleTabs = <NavTab>[
       NavTab.connect,
@@ -304,8 +430,7 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     String titleFor(NavTab tab) => switch (tab) {
           NavTab.connect => s.navConnect,
-          NavTab.liveRoom =>
-            c.activeRoom?.label ?? s.navLiveRoom,
+          NavTab.liveRoom => c.activeRoom?.label ?? s.navLiveRoom,
           NavTab.games => s.navGames,
           NavTab.relays => s.navRelays,
           NavTab.settings => s.navSettings,
@@ -372,10 +497,11 @@ class _LanLinkShellState extends State<LanLinkShell>
     final appBarActions = <Widget>[
       if (showActionLabels)
         TextButton.icon(
+          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: const Icon(Icons.badge_outlined, size: 18),
+          icon: const Icon(Icons.badge_outlined, size: 17),
           label: Text(
             c.settings.nickname,
             overflow: TextOverflow.ellipsis,
@@ -384,55 +510,101 @@ class _LanLinkShellState extends State<LanLinkShell>
       else
         IconButton(
           tooltip: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
+          visualDensity: VisualDensity.compact,
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: const Icon(Icons.badge_outlined, size: 20),
+          icon: const Icon(Icons.badge_outlined, size: 19),
         ),
       if (showActionLabels)
         TextButton.icon(
+          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
           onPressed: c.coreConnected && c.activeRoom != null
               ? () => showShareInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.share_rounded, size: 18),
+          icon: const Icon(Icons.share_rounded, size: 17),
           label: Text(s.t('分享链接', 'Share')),
         )
       else
         IconButton(
           tooltip: s.t('分享联机链接', 'Share Invite'),
+          visualDensity: VisualDensity.compact,
           onPressed: c.coreConnected && c.activeRoom != null
               ? () => showShareInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.share_rounded, size: 20),
+          icon: const Icon(Icons.share_rounded, size: 19),
         ),
       if (showActionLabels)
         TextButton.icon(
+          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
           onPressed: c.coreConnected
               ? () => showImportInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.content_paste_go_rounded, size: 18),
+          icon: const Icon(Icons.content_paste_go_rounded, size: 17),
           label: Text(s.t('粘贴链接', 'Join')),
         )
       else
         IconButton(
           tooltip: s.t('粘贴链接加入', 'Join via Invite'),
+          visualDensity: VisualDensity.compact,
           onPressed: c.coreConnected
               ? () => showImportInviteDialog(context, c)
               : null,
-          icon: const Icon(Icons.content_paste_go_rounded, size: 20),
+          icon: const Icon(Icons.content_paste_go_rounded, size: 19),
         ),
       IconButton(
         tooltip: isDark
             ? s.t('切换到浅色主题', 'Light Mode')
             : s.t('切换到深色主题', 'Dark Mode'),
+        visualDensity: VisualDensity.compact,
         onPressed: () => c.toggleQuickBrightness(isDark),
         icon: Icon(
           isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-          size: 20,
+          size: 19,
         ),
       ),
-      const SizedBox(width: 8),
     ];
+
+    /// Unified seamless top bar (blends into main `surface`, draggable on Windows, hosts MD3 window controls).
+    Widget buildSeamlessTopBar({required bool showCompactBrand}) {
+      return Container(
+        height: 48,
+        color: cs.surface,
+        padding: const EdgeInsets.only(left: 16, right: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: DesktopDragArea(
+                child: SizedBox(
+                  height: 48,
+                  child: Row(
+                    children: [
+                      if (showCompactBrand) ...[
+                        _buildAppLogo(context, size: 24, isConnected: isConnected),
+                        const SizedBox(width: 10),
+                      ],
+                      Flexible(
+                        child: Text(
+                          titleFor(effectiveTab),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            ...appBarActions,
+            const DesktopWindowControls(),
+          ],
+        ),
+      );
+    }
 
     final showFab =
         effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
@@ -541,11 +713,12 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     if (isCompactWidth) {
       return Scaffold(
-        appBar: AppBar(
-          title: Text(titleFor(effectiveTab)),
-          actions: appBarActions,
+        body: Column(
+          children: [
+            buildSeamlessTopBar(showCompactBrand: true),
+            Expanded(child: bodyContent),
+          ],
         ),
-        body: bodyContent,
         floatingActionButton: primaryFab,
         bottomNavigationBar: NavigationBar(
           selectedIndex: selectedIndex,
@@ -567,6 +740,7 @@ class _LanLinkShellState extends State<LanLinkShell>
       floatingActionButton: primaryFab,
       body: Row(
         children: [
+          // Full-height unified left sidebar (top-to-bottom continuous color, zero titlebar split!)
           LayoutBuilder(
             builder: (ctx, constraints) {
               return SingleChildScrollView(
@@ -577,42 +751,27 @@ class _LanLinkShellState extends State<LanLinkShell>
                       labelType: NavigationRailLabelType.all,
                       selectedIndex: selectedIndex,
                       onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
-                      leading: Padding(
-                        padding: const EdgeInsets.only(top: 12, bottom: 8),
-                        child: Tooltip(
-                          message: 'LanLink · EasyTier',
-                          child: Stack(
-                            clipBehavior: Clip.none,
+                      leading: DesktopDragArea(
+                        enableDoubleTapMaximize: false,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 14, bottom: 10),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              AnimatedContainer(
-                                duration: kMd3MediumDuration,
-                                curve: kMd3EmphasizedDecelerate,
-                                width: 42,
-                                height: 42,
-                                decoration: BoxDecoration(
-                                  color: isConnected
-                                      ? cs.primary
-                                      : cs.primaryContainer,
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: Icon(
-                                  Icons.lan_rounded,
-                                  size: 22,
-                                  color: isConnected
-                                      ? cs.onPrimary
-                                      : cs.onPrimaryContainer,
+                              _buildAppLogo(
+                                context,
+                                size: 36,
+                                isConnected: isConnected,
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                'LanLink',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: -0.2,
+                                  color: cs.onSurface,
                                 ),
                               ),
-                              if (isConnected)
-                                Positioned(
-                                  right: -3,
-                                  top: -3,
-                                  child: Md3PulseDot(
-                                    active: true,
-                                    color: cs.tertiary,
-                                    size: 8,
-                                  ),
-                                ),
                             ],
                           ),
                         ),
@@ -650,10 +809,7 @@ class _LanLinkShellState extends State<LanLinkShell>
           Expanded(
             child: Column(
               children: [
-                AppBar(
-                  title: Text(titleFor(effectiveTab)),
-                  actions: appBarActions,
-                ),
+                buildSeamlessTopBar(showCompactBrand: false),
                 Expanded(child: bodyContent),
               ],
             ),

@@ -8,17 +8,18 @@ use std::process::Command;
 const PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 const PAYLOAD_HASH: &str = env!("LANLINK_PAYLOAD_HASH");
 
-/// On Windows, check if an existing LanLink window is already running.
-/// If found, restore & focus it instead of spawning a competing second window.
+/// On Windows, check if an existing LanLink window is already running (even if hidden in the tray).
+/// If found, show, restore & focus it instead of spawning a competing second window.
 #[cfg(windows)]
 fn focus_existing_window_if_running() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     let title: Vec<u16> = "LanLink\0".encode_utf16().collect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }

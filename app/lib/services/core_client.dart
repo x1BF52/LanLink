@@ -39,7 +39,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.3.3';
+  static const String expectedCoreVersion = '0.3.4';
 
   /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
   Future<CoreHealthInfo?> fetchHealthInfo() async {

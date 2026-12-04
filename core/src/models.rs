@@ -359,6 +359,9 @@ pub struct UserSettings {
     /// True once the user has explicitly customized their nickname or dismissed the onboarding nudge.
     #[serde(default)]
     pub nickname_customized: bool,
+    /// When true, closing the window while connected minimizes LanLink to the Windows system tray.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 }
 
 impl Default for UserSettings {
@@ -372,6 +375,7 @@ impl Default for UserSettings {
             language: "zh".to_string(),
             relay_feed_url: String::new(),
             nickname_customized: false,
+            close_to_tray: true,
         }
     }
 }
