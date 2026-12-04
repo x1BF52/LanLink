@@ -20,9 +20,22 @@ function Invoke-Checked {
     }
 }
 
+function Test-EasyTierReady {
+    param([string]$Dir)
+    foreach ($f in @("easytier-core.exe", "Packet.dll", "wintun.dll")) {
+        $p = Join-Path $Dir $f
+        if (-not (Test-Path $p -PathType Leaf)) { return $false }
+        if ((Get-Item $p).Length -le 0) { return $false }
+    }
+    return $true
+}
+
 Write-Host "=== [1/6] Checking EasyTier binaries (including Packet.dll & wintun.dll) ===" -ForegroundColor Cyan
-if (-not (Test-Path (Join-Path $BinDir "easytier-core.exe")) -or -not (Test-Path (Join-Path $BinDir "Packet.dll")) -or -not (Test-Path (Join-Path $BinDir "wintun.dll"))) {
+if (-not (Test-EasyTierReady $BinDir)) {
     & (Join-Path $PSScriptRoot "download-easytier.ps1") -OutDir $BinDir
+    if (-not (Test-EasyTierReady $BinDir)) {
+        throw "EasyTier binaries incomplete in $BinDir (require non-empty easytier-core.exe, Packet.dll, wintun.dll)"
+    }
 }
 
 Write-Host "=== [2/6] Building Rust Core (lanlink-core.exe) ===" -ForegroundColor Cyan

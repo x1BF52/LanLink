@@ -46,10 +46,13 @@ struct NamedMutexGuard {
 #[cfg(windows)]
 impl NamedMutexGuard {
     fn acquire(name: &str) -> Option<Self> {
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::System::Threading::{
             CreateMutexW, WaitForSingleObject, INFINITE,
         };
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_ABANDONED: u32 = 0x0000_0080;
+
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
@@ -57,7 +60,11 @@ impl NamedMutexGuard {
                 return None;
             }
             let already_existed = GetLastError() == ERROR_ALREADY_EXISTS;
-            let _ = WaitForSingleObject(handle, INFINITE);
+            let wait_res = WaitForSingleObject(handle, INFINITE);
+            if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED {
+                CloseHandle(handle);
+                return None;
+            }
             Some(Self {
                 handle,
                 already_existed,

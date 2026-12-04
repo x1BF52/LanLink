@@ -152,7 +152,11 @@ impl LanBroadcastRelay {
                                 injected_echoes.retain(|_, ts| now.duration_since(*ts) < ECHO_SUPPRESS_TTL);
                             }
                             if query_sessions.len() >= MAX_QUERY_SESSIONS {
-                                query_sessions.retain(|_, s| now.duration_since(s.last_used) < QUERY_SESSION_IDLE_TIMEOUT);
+                                query_sessions.retain(|_, s| {
+                                    !s.pump_task.is_finished()
+                                        && now.duration_since(s.last_used)
+                                            < QUERY_SESSION_IDLE_TIMEOUT
+                                });
                             }
 
                             let src_v4_addr = match src {
@@ -227,53 +231,65 @@ impl LanBroadcastRelay {
                                         // ephemeral port so Bedrock (19132) / Source (27015) unicast replies
                                         // route straight back to the querying game client!
                                         let sess_key = (src_v4_addr, peer_ip);
-                                        if let Some(sess) = query_sessions.get_mut(&sess_key) {
-                                            sess.last_used = now;
-                                            if sess.proxy_sock.send_to(payload, dst).await.is_ok() {
-                                                counter.fetch_add(1, Ordering::Relaxed);
+                                        let reuse_alive = query_sessions
+                                            .get(&sess_key)
+                                            .is_some_and(|s| !s.pump_task.is_finished());
+                                        if reuse_alive {
+                                            if let Some(sess) = query_sessions.get_mut(&sess_key) {
+                                                sess.last_used = now;
+                                                if sess.proxy_sock.send_to(payload, dst).await.is_ok() {
+                                                    counter.fetch_add(1, Ordering::Relaxed);
+                                                }
                                             }
-                                        } else if query_sessions.len() < MAX_QUERY_SESSIONS {
-                                            if let Ok(psock) = bind_sender_udp() {
-                                                let psock = Arc::new(psock);
-                                                let reply_sock = psock.clone();
-                                                let main_sock = sock.clone();
-                                                let reply_counter = counter.clone();
-                                                let mut pump_rx = rx.clone();
-                                                let client_target = SocketAddr::V4(src_v4_addr);
-                                                let pump_task = tokio::spawn(async move {
-                                                    let mut rbuf = [0u8; 4096];
-                                                    loop {
-                                                        tokio::select! {
-                                                            _ = pump_rx.changed() => {
-                                                                if *pump_rx.borrow() { break; }
-                                                            }
-                                                            r = tokio::time::timeout(
-                                                                QUERY_SESSION_IDLE_TIMEOUT,
-                                                                reply_sock.recv_from(&mut rbuf),
-                                                            ) => {
-                                                                match r {
-                                                                    Ok(Ok((rn, _from))) if rn > 0 => {
-                                                                        if main_sock.send_to(&rbuf[..rn], client_target).await.is_ok() {
-                                                                            reply_counter.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            query_sessions.remove(&sess_key);
+                                            if query_sessions.len() < MAX_QUERY_SESSIONS {
+                                                if let Ok(psock) = bind_sender_udp() {
+                                                    let psock = Arc::new(psock);
+                                                    let reply_sock = psock.clone();
+                                                    let main_sock = sock.clone();
+                                                    let reply_counter = counter.clone();
+                                                    let mut pump_rx = rx.clone();
+                                                    let client_target = SocketAddr::V4(src_v4_addr);
+                                                    let expected_peer = SocketAddr::V4(dst);
+                                                    let pump_task = tokio::spawn(async move {
+                                                        let mut rbuf = [0u8; 4096];
+                                                        loop {
+                                                            tokio::select! {
+                                                                _ = pump_rx.changed() => {
+                                                                    if *pump_rx.borrow() { break; }
+                                                                }
+                                                                r = tokio::time::timeout(
+                                                                    QUERY_SESSION_IDLE_TIMEOUT,
+                                                                    reply_sock.recv_from(&mut rbuf),
+                                                                ) => {
+                                                                    match r {
+                                                                        Ok(Ok((rn, from))) if rn > 0 => {
+                                                                            if from != expected_peer {
+                                                                                continue;
+                                                                            }
+                                                                            if main_sock.send_to(&rbuf[..rn], client_target).await.is_ok() {
+                                                                                reply_counter.fetch_add(1, Ordering::Relaxed);
+                                                                            }
                                                                         }
+                                                                        _ => break,
                                                                     }
-                                                                    _ => break,
                                                                 }
                                                             }
                                                         }
+                                                    });
+                                                    if psock.send_to(payload, dst).await.is_ok() {
+                                                        counter.fetch_add(1, Ordering::Relaxed);
                                                     }
-                                                });
-                                                if psock.send_to(payload, dst).await.is_ok() {
-                                                    counter.fetch_add(1, Ordering::Relaxed);
+                                                    query_sessions.insert(
+                                                        sess_key,
+                                                        QueryProxySession {
+                                                            proxy_sock: psock,
+                                                            last_used: now,
+                                                            pump_task,
+                                                        },
+                                                    );
                                                 }
-                                                query_sessions.insert(
-                                                    sess_key,
-                                                    QueryProxySession {
-                                                        proxy_sock: psock,
-                                                        last_used: now,
-                                                        pump_task,
-                                                    },
-                                                );
                                             }
                                         }
                                     } else if send_sock.send_to(payload, dst).await.is_ok() {

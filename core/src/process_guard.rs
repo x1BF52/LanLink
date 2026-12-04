@@ -2,7 +2,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 #[cfg(windows)]
-fn is_windows_pid_alive(target_pid: u32) -> bool {
+fn is_windows_pid_alive(target_pid: u32) -> Option<bool> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -11,24 +11,26 @@ fn is_windows_pid_alive(target_pid: u32) -> bool {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return false;
+            return None;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) == 0 {
+            CloseHandle(snap);
+            return None;
+        }
         let mut found = false;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                if entry.th32ProcessID == target_pid {
-                    found = true;
-                    break;
-                }
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
+        loop {
+            if entry.th32ProcessID == target_pid {
+                found = true;
+                break;
+            }
+            if Process32NextW(snap, &mut entry) == 0 {
+                break;
             }
         }
         CloseHandle(snap);
-        found
+        Some(found)
     }
 }
 
@@ -61,7 +63,7 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
                             tracing::warn!(
                                 "OpenProcess(PROCESS_SYNCHRONIZE, pid={parent_pid}) denied; falling back to PID polling"
                             );
-                            while is_windows_pid_alive(parent_pid) {
+                            while is_windows_pid_alive(parent_pid).unwrap_or(true) {
                                 std::thread::sleep(std::time::Duration::from_secs(1));
                             }
                         }
@@ -115,9 +117,9 @@ impl ChildJobGuard {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
+                let err = GetLastError();
                 tracing::warn!(
-                    "CreateJobObjectW failed (err={}); child cleanup will rely on explicit kill",
-                    GetLastError()
+                    "CreateJobObjectW failed (err={err}); child cleanup will rely on explicit kill"
                 );
                 return None;
             }
@@ -130,10 +132,8 @@ impl ChildJobGuard {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
-                tracing::warn!(
-                    "SetInformationJobObject failed (err={})",
-                    GetLastError()
-                );
+                let err = GetLastError();
+                tracing::warn!("SetInformationJobObject failed (err={err})");
                 CloseHandle(job);
                 return None;
             }
@@ -150,16 +150,14 @@ impl ChildJobGuard {
         unsafe {
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
             if proc_handle.is_null() {
-                tracing::warn!(
-                    "ChildJobGuard: OpenProcess(pid={pid}) failed (err={})",
-                    GetLastError()
-                );
+                let err = GetLastError();
+                tracing::warn!("ChildJobGuard: OpenProcess(pid={pid}) failed (err={err})");
                 return;
             }
             if AssignProcessToJobObject(self.job, proc_handle) == 0 {
+                let err = GetLastError();
                 tracing::warn!(
-                    "ChildJobGuard: AssignProcessToJobObject(pid={pid}) failed (err={})",
-                    GetLastError()
+                    "ChildJobGuard: AssignProcessToJobObject(pid={pid}) failed (err={err})"
                 );
             }
             CloseHandle(proc_handle);

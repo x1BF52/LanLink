@@ -715,21 +715,21 @@ pub async fn fix_windows_firewall_for_lanlink(
                             "action=allow",
                             &format!("program={exe_str}"),
                             "enable=yes",
-                            "profile=private",
+                            "profile=private,public",
                             "remoteip=localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10",
                         ])
                         .creation_flags(CREATE_NO_WINDOW)
                         .status()
                     {
                         if st.success() {
-                            actions.push("已放行 easytier-core 专用网络/虚拟网段入站防火墙规则");
+                            actions.push("已放行 easytier-core 内网/虚拟网段入站防火墙规则");
                         }
                     }
                 }
             }
 
             if actions.is_empty() {
-                Ok("已尝试应用防火墙配置（请确保安全软件未拦截）。".to_string())
+                Err("防火墙规则未成功应用（未匹配到虚拟网卡且 netsh 规则添加失败，请检查安全软件拦截）".to_string())
             } else {
                 Ok(actions.join("，"))
             }

@@ -184,39 +184,43 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
         return presets;
     };
 
-    const REGISTERED_SPECIAL_ADAPTERS: &[&str] = &["civ6"];
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        // Reject unsupported schema_version if explicitly declared
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(ver) = val.get("schema_version").and_then(|v| v.as_u64()) {
-                if ver != 1 {
+        let Ok(root_val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            tracing::warn!("Skipping invalid game plugin JSON: {}", path.display());
+            continue;
+        };
+        let raw_items: Vec<serde_json::Value> = match root_val {
+            serde_json::Value::Array(arr) => arr,
+            obj @ serde_json::Value::Object(_) => vec![obj],
+            _ => {
+                tracing::warn!("Skipping non-object/array game plugin JSON: {}", path.display());
+                continue;
+            }
+        };
+
+        for item_val in raw_items {
+            if let Some(sv) = item_val.get("schema_version") {
+                if sv.as_u64() != Some(1) {
                     tracing::warn!(
-                        "Skipping game plugin {} with unsupported schema_version={ver}",
+                        "Skipping plugin entry in {} with unsupported schema_version={sv}",
                         path.display()
                     );
                     continue;
                 }
             }
-        }
-        let parsed_list: Vec<GamePreset> =
-            if let Ok(single) = serde_json::from_str::<GamePreset>(&raw) {
-                vec![single]
-            } else if let Ok(many) = serde_json::from_str::<Vec<GamePreset>>(&raw) {
-                many
-            } else {
-                tracing::warn!("Skipping invalid game plugin JSON: {}", path.display());
+            let Ok(mut p) = serde_json::from_value::<GamePreset>(item_val) else {
+                tracing::warn!("Skipping invalid plugin entry in {}", path.display());
                 continue;
             };
-
-        for mut p in parsed_list {
             let id = p.id.trim().to_string();
             let name_zh = p.name_zh.trim().to_string();
             if id.is_empty()
@@ -224,6 +228,8 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
                 || id.chars().any(char::is_control)
                 || name_zh.chars().any(char::is_control)
                 || p.name_en.chars().any(char::is_control)
+                || p.description_zh.chars().any(char::is_control)
+                || p.description_en.chars().any(char::is_control)
             {
                 tracing::warn!("Skipping plugin with empty or control-char fields: {}", path.display());
                 continue;
@@ -244,9 +250,9 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
                 );
                 continue;
             }
-            if p.requires_special_adapter && !REGISTERED_SPECIAL_ADAPTERS.contains(&id.as_str()) {
+            if p.requires_special_adapter {
                 tracing::warn!(
-                    "Skipping external plugin `{id}`: requires unregistered code adapter (file: {})",
+                    "Skipping external plugin `{id}`: external JSON plugins cannot register native code adapters (file: {})",
                     path.display()
                 );
                 continue;
@@ -255,6 +261,11 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             p.name_zh = name_zh;
             p.is_external_plugin = true;
             if let Some(slot) = presets.iter_mut().find(|existing| existing.id == p.id) {
+                tracing::warn!(
+                    "External plugin `{}` from {} overrides earlier external plugin with same id",
+                    p.id,
+                    path.display()
+                );
                 *slot = p;
             } else {
                 presets.push(p);
@@ -287,19 +298,22 @@ mod tests {
             r#"{"id":"minecraft_java","name_zh":"假MC","name_en":"Fake","description_zh":"","description_en":"","ports":[]}"#,
         )
         .unwrap();
-        // 3. Invalid port 0 and unregistered special adapter must be skipped
+        // 3. Invalid port 0, unregistered special adapter, and future/string schema_version in array must be skipped without breaking valid sibling
         fs::write(
             pdir.join("bad.json"),
-            r#"[{"id":"bad_port","name_zh":"坏端口","name_en":"Bad","description_zh":"","description_en":"","ports":[{"protocol":"tcp","port":0,"label":"Zero"}]},{"id":"fake_adapter","name_zh":"假插件","name_en":"Fake","description_zh":"","description_en":"","requires_special_adapter":true}]"#,
+            r#"[{"id":"bad_port","name_zh":"坏端口","name_en":"Bad","description_zh":"","description_en":"","ports":[{"protocol":"tcp","port":0,"label":"Zero"}]},{"id":"fake_adapter","name_zh":"假插件","name_en":"Fake","description_zh":"","description_en":"","requires_special_adapter":true},{"schema_version":99,"id":"future_ver","name_zh":"未来","name_en":"Future","description_zh":"","description_en":""},{"schema_version":"2","id":"str_ver","name_zh":"字符串版本","name_en":"Str","description_zh":"","description_en":""},{"schema_version":1,"id":"valid_sibling","name_zh":"合法兄弟","name_en":"Sibling","description_zh":"ok","description_en":"ok","ports":[{"protocol":"udp","port":25000,"label":"Game"}]}]"#,
         )
         .unwrap();
 
         let all = load_all_game_presets(&dir);
         assert!(all.iter().any(|p| p.id == "custom_rimworld" && p.is_external_plugin));
+        assert!(all.iter().any(|p| p.id == "valid_sibling" && p.is_external_plugin));
         let mc = all.iter().find(|p| p.id == "minecraft_java").unwrap();
         assert!(!mc.is_external_plugin);
         assert!(!all.iter().any(|p| p.id == "bad_port"));
         assert!(!all.iter().any(|p| p.id == "fake_adapter"));
+        assert!(!all.iter().any(|p| p.id == "future_ver"));
+        assert!(!all.iter().any(|p| p.id == "str_ver"));
 
         let _ = fs::remove_dir_all(dir);
     }
