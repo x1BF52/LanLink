@@ -166,6 +166,7 @@ Future<void> showRoomEditorDialog(
             content: SizedBox(
               width: 460,
               child: SingleChildScrollView(
+                padding: const EdgeInsets.only(top: 8),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -644,12 +645,15 @@ Widget _buildInvitePreviewCard(
 }
 
 /// Shared execution flow after user confirms joining an InvitePayload.
+/// By default (`saveToRooms == false`), joining starts a temporary (ephemeral) session
+/// without cluttering the Dashboard's "Saved Rooms" list.
 Future<void> _executeImportAction(
   BuildContext context,
   AppController controller,
   InvitePayload payload, {
   required String action,
   required String secretOverride,
+  bool saveToRooms = false,
 }) async {
   final s = controller.strings;
   try {
@@ -683,27 +687,49 @@ Future<void> _executeImportAction(
       if (confirmSwitch != true) return;
     }
 
-    final room = await controller.importInviteAsRoom(
+    if (action == 'save' || saveToRooms) {
+      final room = await controller.importInviteAsRoom(
+        payload,
+        secretOverride: secretOverride,
+      );
+      var started = false;
+      if (action == 'connect' && context.mounted) {
+        final ready = await ensureCoreElevatedForRoom(
+          context,
+          controller,
+          roomId: room.id,
+          expectedMode: room.mode,
+        );
+        if (!ready) return;
+        await controller.startActiveRoom(roomId: room.id);
+        started = true;
+      }
+      if (context.mounted) {
+        context.showToast(
+          started
+              ? s.t('已保存并正在连接好友房间', 'Saved & connecting')
+              : s.t('已保存到常用房间', 'Saved to rooms'),
+        );
+      }
+      return;
+    }
+
+    // Ephemeral temporary join — zero clutter in Saved Rooms!
+    if (!context.mounted) return;
+    final resolvedMode = await resolveElevatedModeForTemporarySession(
+      context,
+      controller,
+      desiredMode: payload.recommendedMode,
+    );
+    if (resolvedMode == null) return;
+    await controller.joinInviteTemporary(
       payload,
       secretOverride: secretOverride,
+      modeOverride: resolvedMode,
     );
-    var started = false;
-    if (action == 'connect' && context.mounted) {
-      final ready = await ensureCoreElevatedForRoom(
-        context,
-        controller,
-        roomId: room.id,
-        expectedMode: room.mode,
-      );
-      if (!ready) return;
-      await controller.startActiveRoom(roomId: room.id);
-      started = true;
-    }
     if (context.mounted) {
       context.showToast(
-        started
-            ? s.t('已同步房间配置并正在连接', 'Synced & connecting')
-            : s.t('已保存好友房间', 'Room saved'),
+        s.t('已以临时房间加入，不会占用常用房间列表', 'Joined as temporary room'),
       );
     }
   } catch (e) {
@@ -721,60 +747,78 @@ Future<void> showClipboardInvitePromptDialog(
   final needsSecret =
       payload.roomSecret == null || payload.roomSecret!.isEmpty;
   final secretCtrl = TextEditingController();
+  var saveToRooms = false;
 
   try {
     final action = await showMd3Dialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.content_paste_go_rounded),
-        title: Text(s.t('检测到剪贴板联机链接', 'Invite Link Detected in Clipboard')),
-        content: SizedBox(
-          width: 460,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  s.t(
-                    '是否立即加入好友房间？将自动同步对方的模式、节点及游戏预设：',
-                    'Join this room now? Mode, nodes, and game presets will sync automatically:',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          icon: const Icon(Icons.content_paste_go_rounded),
+          title: Text(s.t('检测到剪贴板联机链接', 'Invite Link Detected in Clipboard')),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t(
+                      '默认以临时房间直接加入（不占用首页常用房间），也可按需勾选保存：',
+                      'Joins as a temporary room by default without cluttering Saved Rooms:',
+                    ),
+                    style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                        ),
                   ),
-                  style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
-                        color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                      ),
-                ),
-                const SizedBox(height: 12),
-                _buildInvitePreviewCard(ctx, controller, payload),
-                if (needsSecret) ...[
                   const SizedBox(height: 12),
-                  TextField(
-                    controller: secretCtrl,
-                    decoration: InputDecoration(
-                      labelText: s.t('请输入好友告知的房间密码', 'Room Password from Host'),
-                      prefixIcon: const Icon(Icons.lock_outline_rounded),
+                  _buildInvitePreviewCard(ctx, controller, payload),
+                  if (needsSecret) ...[
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: secretCtrl,
+                      decoration: InputDecoration(
+                        labelText:
+                            s.t('请输入好友告知的房间密码', 'Room Password from Host'),
+                        prefixIcon: const Icon(Icons.lock_outline_rounded),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 6),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    dense: true,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    value: saveToRooms,
+                    onChanged: (v) => setState(() => saveToRooms = v ?? false),
+                    title: Text(
+                      s.t('同时保存到「常用房间」', 'Also save to Saved Rooms'),
                     ),
                   ),
                 ],
-              ],
+              ),
             ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(s.t('忽略', 'Ignore')),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(ctx, 'save'),
+              child: Text(s.t('仅保存', 'Save')),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, 'connect'),
+              icon: const Icon(Icons.bolt_rounded, size: 18),
+              label: Text(s.t('立即加入', 'Join Now')),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(s.t('忽略', 'Ignore')),
-          ),
-          OutlinedButton(
-            onPressed: () => Navigator.pop(ctx, 'save'),
-            child: Text(s.t('仅保存', 'Save')),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(ctx, 'connect'),
-            icon: const Icon(Icons.bolt_rounded, size: 18),
-            label: Text(s.t('立即连接', 'Connect Now')),
-          ),
-        ],
       ),
     );
 
@@ -785,6 +829,7 @@ Future<void> showClipboardInvitePromptDialog(
         payload,
         action: action!,
         secretOverride: secretCtrl.text.trim(),
+        saveToRooms: saveToRooms,
       );
     }
   } finally {
@@ -820,6 +865,7 @@ Future<void> showImportInviteDialog(
   }
 
   var parseSeq = 0;
+  var saveToRooms = false;
 
   try {
     final action = await showMd3Dialog<String>(
@@ -861,48 +907,68 @@ Future<void> showImportInviteDialog(
             title: Text(s.t('粘贴链接一键加入', 'Join via Invite Link')),
             content: SizedBox(
               width: 460,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    controller: inputCtrl,
-                    maxLines: 3,
-                    onChanged: (_) => tryParse(),
-                    decoration: InputDecoration(
-                      labelText: s.t('联机链接 (lanlink://v1/...)', 'Invite Link'),
-                      hintText: 'lanlink://v1/...',
-                      errorText: errorMsg,
-                      suffixIcon: IconButton(
-                        tooltip: s.t('从剪贴板粘贴', 'Paste'),
-                        onPressed: () async {
-                          final clip =
-                              await Clipboard.getData(Clipboard.kTextPlain);
-                          final txt = clip?.text?.trim();
-                          if (txt != null && txt.isNotEmpty) {
-                            inputCtrl.text = extractInviteCode(txt) ?? txt;
-                            await tryParse();
-                          }
-                        },
-                        icon: const Icon(Icons.content_paste_rounded, size: 18),
-                      ),
-                    ),
-                  ),
-                  if (parsed != null) ...[
-                    const SizedBox(height: 14),
-                    _buildInvitePreviewCard(ctx, controller, parsed!),
-                  ],
-                  if (needsSecret) ...[
-                    const SizedBox(height: 12),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     TextField(
-                      controller: secretCtrl,
+                      controller: inputCtrl,
+                      maxLines: 3,
+                      onChanged: (_) => tryParse(),
                       decoration: InputDecoration(
-                        labelText: s.t('好友口头告知的房间密码', 'Room Password from Host'),
-                        prefixIcon: const Icon(Icons.lock_outline_rounded),
+                        labelText: s.t('联机链接 (lanlink://v1/...)', 'Invite Link'),
+                        hintText: 'lanlink://v1/...',
+                        errorText: errorMsg,
+                        suffixIcon: IconButton(
+                          tooltip: s.t('从剪贴板粘贴', 'Paste'),
+                          onPressed: () async {
+                            final clip =
+                                await Clipboard.getData(Clipboard.kTextPlain);
+                            final txt = clip?.text?.trim();
+                            if (txt != null && txt.isNotEmpty) {
+                              inputCtrl.text = extractInviteCode(txt) ?? txt;
+                              await tryParse();
+                            }
+                          },
+                          icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        ),
                       ),
                     ),
+                    if (parsed != null) ...[
+                      const SizedBox(height: 14),
+                      _buildInvitePreviewCard(ctx, controller, parsed!),
+                    ],
+                    if (needsSecret) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: secretCtrl,
+                        decoration: InputDecoration(
+                          labelText: s.t('好友口头告知的房间密码', 'Room Password from Host'),
+                          prefixIcon: const Icon(Icons.lock_outline_rounded),
+                        ),
+                      ),
+                    ],
+                    if (parsed != null) ...[
+                      const SizedBox(height: 6),
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        dense: true,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        value: saveToRooms,
+                        onChanged: (v) =>
+                            setState(() => saveToRooms = v ?? false),
+                        title: Text(
+                          s.t('同时保存到「常用房间」', 'Also save to Saved Rooms'),
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
             actions: [
@@ -918,7 +984,7 @@ Future<void> showImportInviteDialog(
                 FilledButton.icon(
                   onPressed: () => Navigator.pop(ctx, 'connect'),
                   icon: const Icon(Icons.bolt_rounded, size: 18),
-                  label: Text(s.t('立即连接', 'Connect')),
+                  label: Text(s.t('立即加入', 'Join Now')),
                 ),
               ],
             ],
@@ -936,6 +1002,7 @@ Future<void> showImportInviteDialog(
         parsed!,
         action: action!,
         secretOverride: secretCtrl.text.trim(),
+        saveToRooms: saveToRooms,
       );
     }
   } finally {

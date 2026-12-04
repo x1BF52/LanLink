@@ -266,7 +266,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ? null
                 : () async {
                     try {
-                      await c.startActiveRoom();
+                      if (c.snapshot.isRunningTemporaryRoom) {
+                        await c.switchNetworkMode(c.snapshot.session.mode);
+                      } else {
+                        await c.startActiveRoom();
+                      }
                       if (context.mounted) {
                         context.showToast(
                           s.t('已重连并应用最新配置', 'Reconnected with updated settings'),
@@ -293,7 +297,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final session = snap.session;
     final tunOn = c.isTunEnabled;
     final isClient = session.role == 'client';
-    final roomTitle = snap.activeRoom?.label ?? session.roomName;
+    final isTempRoom = snap.isRunningTemporaryRoom;
+    final roomTitle = snap.runningSavedRoom?.label ??
+        (session.roomName.isNotEmpty
+            ? s.t('临时房间 · ${session.roomName}', 'Temp · ${session.roomName}')
+            : (snap.activeRoom?.label ?? '-'));
 
     final gameIpLabel = isClient
         ? (tunOn
@@ -434,6 +442,32 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       ),
                     ],
                   ),
+                  if (isTempRoom)
+                    IconButton.filledTonal(
+                      tooltip: s.t('收藏到常用房间', 'Save to Saved Rooms'),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: (!c.coreConnected || c.busy)
+                          ? null
+                          : () async {
+                              try {
+                                final saved =
+                                    await c.saveCurrentSessionAsRoom();
+                                if (context.mounted) {
+                                  context.showToast(
+                                    s.t(
+                                      '已收藏为常用房间「${saved.label}」',
+                                      'Saved as "${saved.label}"',
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (context.mounted) {
+                                  context.showToast(e.toString());
+                                }
+                              }
+                            },
+                      icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                    ),
                   IconButton.filledTonal(
                     tooltip: (!tunOn && isClient)
                         ? s.t('测试本机转发端口', 'Test Local Forwarded Port')
@@ -1137,9 +1171,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             ? s.t('直连', 'P2P')
             : s.t('中继', 'Relay');
 
+    final protoRaw = p.tunnelProto.trim();
+    final hasProto = protoRaw.isNotEmpty && protoRaw != '-';
+    final protoSegment = p.isSelf
+        ? s.t('本机', 'Local')
+        : hasProto
+            ? protoRaw.toUpperCase()
+            : (isP2p ? 'P2P' : s.t('中继转发', 'Relayed'));
     final subtitleText = (loss >= 1.0 && !p.isSelf)
-        ? '${p.virtualIp}  ·  ${p.tunnelProto.toUpperCase()}  ·  ${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%'
-        : '${p.virtualIp}  ·  ${p.tunnelProto.toUpperCase()}  ·  ${p.natType}';
+        ? '${p.virtualIp}  ·  $protoSegment  ·  ${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%'
+        : '${p.virtualIp}  ·  $protoSegment  ·  ${p.natType}';
 
     return CommonCard(
       color: isPoor

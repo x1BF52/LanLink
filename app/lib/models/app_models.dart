@@ -840,6 +840,19 @@ class AppSnapshot {
     return rooms.first;
   }
 
+  /// The saved RoomProfile matching the currently running session, or `null` when
+  /// running a temporary (ephemeral) invite/quick room.
+  RoomProfile? get runningSavedRoom {
+    if (!session.isActive || session.roomName.isEmpty) return null;
+    for (final r in rooms) {
+      if (r.roomName == session.roomName) return r;
+    }
+    return null;
+  }
+
+  bool get isRunningTemporaryRoom =>
+      session.isActive && session.roomName.isNotEmpty && runningSavedRoom == null;
+
   /// Actual human players in the virtual room (filters out EasyTier PublicServer_* relays).
   List<PeerInfo> get playerPeers =>
       peers.where((p) => !p.isPublicServer).toList();

@@ -562,6 +562,60 @@ class AppController extends ChangeNotifier {
     return room;
   }
 
+  /// Joins an invite link directly as a temporary (ephemeral) session WITHOUT cluttering Saved Rooms.
+  Future<void> joinInviteTemporary(
+    InvitePayload payload, {
+    required String secretOverride,
+    String? modeOverride,
+  }) async {
+    final secret = (payload.roomSecret?.isNotEmpty ?? false)
+        ? payload.roomSecret!
+        : secretOverride;
+    final effectiveMode = modeOverride ?? payload.recommendedMode;
+
+    for (final presetId in payload.gamePresets) {
+      try {
+        await _client.toggleGamePreset(presetId: presetId, enable: true);
+      } catch (_) {}
+    }
+
+    if (payload.broadcastRelay && !_snapshot.broadcastRelay.enabled) {
+      try {
+        await _client.toggleBroadcastRelay(enable: true);
+      } catch (_) {}
+    }
+
+    if (payload.civ6AddonSuggested && !_snapshot.civ6.enabled) {
+      try {
+        await _client.toggleCiv6Addon(
+          enable: true,
+          targetHostIp: payload.hostVirtualIp,
+        );
+      } catch (_) {}
+    }
+
+    await _client.startSession(
+      role: 'client',
+      nickname: settings.nickname,
+      roomName: payload.roomName,
+      roomSecret: secret,
+      mode: effectiveMode,
+      peerUris: payload.peerUris,
+      enableKcp: settings.enableKcp,
+      hostVirtualIpOverride: payload.hostVirtualIp,
+    );
+  }
+
+  /// Starts a throwaway random Host room without saving it to Saved Rooms.
+  Future<void> startQuickTemporaryHost({String? mode}) async {
+    await _client.startQuickTemporaryHost(mode: mode);
+  }
+
+  /// Bookmarks the currently running temporary session into Saved Rooms.
+  Future<RoomProfile> saveCurrentSessionAsRoom({String? label}) async {
+    return _client.saveCurrentSessionAsRoom(label: label);
+  }
+
   // ==================== Relays ====================
 
   Future<void> addRelay({

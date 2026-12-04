@@ -79,6 +79,16 @@ ThemeMode parseThemeMode(String mode) {
   }
 }
 
+/// Clean sans-serif font stack for Windows (prevents DirectWrite falling back to thin-stroke SimSun serif).
+const String kLanLinkFontFamily = 'Microsoft YaHei UI';
+const List<String> kLanLinkFontFallback = [
+  'Microsoft YaHei',
+  'Segoe UI',
+  'PingFang SC',
+  'Noto Sans CJK SC',
+  'sans-serif',
+];
+
 /// FlClash 0.8.x-inspired Material Design 3 theme:
 /// Full readable desktop typography, crisp tonal surfaces, transparent AppBar tint, and clean outlines.
 ThemeData buildLanLinkTheme({
@@ -93,12 +103,8 @@ ThemeData buildLanLinkTheme({
   return ThemeData(
     useMaterial3: true,
     colorScheme: colorScheme,
-    fontFamilyFallback: const [
-      'Segoe UI',
-      'Microsoft YaHei UI',
-      'PingFang SC',
-      'sans-serif',
-    ],
+    fontFamily: kLanLinkFontFamily,
+    fontFamilyFallback: kLanLinkFontFallback,
     scaffoldBackgroundColor: colorScheme.surface,
     appBarTheme: AppBarTheme(
       centerTitle: false,
@@ -109,6 +115,8 @@ ThemeData buildLanLinkTheme({
       backgroundColor: colorScheme.surface,
       foregroundColor: colorScheme.onSurface,
       titleTextStyle: TextStyle(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
         fontSize: 19,
         fontWeight: FontWeight.w600,
         color: colorScheme.onSurface,
@@ -163,11 +171,15 @@ ThemeData buildLanLinkTheme({
         size: 22,
       ),
       selectedLabelTextStyle: TextStyle(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
         fontSize: 12,
         color: colorScheme.onSurface,
         fontWeight: FontWeight.w600,
       ),
       unselectedLabelTextStyle: TextStyle(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
         fontSize: 12,
         color: colorScheme.onSurfaceVariant,
         fontWeight: FontWeight.w500,

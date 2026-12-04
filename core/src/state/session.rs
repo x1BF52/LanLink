@@ -7,15 +7,17 @@ use std::time::Duration;
 use chrono::Utc;
 use tokio::sync::mpsc;
 
-use crate::config::normalize_easytier_uri;
+use crate::config::{
+    generate_random_room_credentials, normalize_easytier_uri, PersistedConfig,
+};
 use crate::easytier::{
     assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_tcp_port,
     query_peers_json_from, EasyTierRunner, HOST_DEFAULT_VIP,
 };
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
-    ActiveSessionInfo, NetworkMode, PeerInfo, RelayNode, RoomProfile, RoomRole, SessionStatus,
-    StartSessionRequest,
+    ActiveSessionInfo, NetworkMode, PeerInfo, RelayNode, RoomProfile, RoomProfileInput, RoomRole,
+    SessionStatus, StartSessionRequest,
 };
 use crate::network::{
     detect_occupied_ipv4_networks, fix_windows_firewall_for_lanlink, is_elevated_admin,
@@ -23,6 +25,35 @@ use crate::network::{
 };
 
 use super::AppState;
+
+/// Collect enabled custom relays plus up to 4 fastest reachable/untested public relays.
+fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool) -> Vec<String> {
+    let mut relay_uris: Vec<String> = Vec::new();
+    for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
+        if !relay_uris.contains(&r.uri) {
+            relay_uris.push(r.uri.clone());
+        }
+    }
+    if use_public {
+        let mut pub_relays: Vec<&RelayNode> = cfg
+            .relays
+            .iter()
+            .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
+            .collect();
+        pub_relays.sort_by(|a, b| {
+            a.last_rtt_ms
+                .unwrap_or(500.0)
+                .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for r in pub_relays.into_iter().take(4) {
+            if !relay_uris.contains(&r.uri) {
+                relay_uris.push(r.uri.clone());
+            }
+        }
+    }
+    relay_uris
+}
 
 impl AppState {
     pub async fn start_active_room(self: &Arc<Self>, room_id: Option<&str>) -> Result<(), String> {
@@ -57,32 +88,7 @@ impl AppState {
             };
 
             // EasyTier natively connects to multiple [[peer]] nodes simultaneously for failover & best-route selection.
-            let mut relay_uris: Vec<String> = Vec::new();
-            // 1. Always include enabled custom nodes
-            for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
-                if !relay_uris.contains(&r.uri) {
-                    relay_uris.push(r.uri.clone());
-                }
-            }
-            // 2. Include enabled reachable (or untested) community public nodes sorted by latency
-            if profile.use_public_relays {
-                let mut pub_relays: Vec<&RelayNode> = cfg
-                    .relays
-                    .iter()
-                    .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
-                    .collect();
-                pub_relays.sort_by(|a, b| {
-                    a.last_rtt_ms
-                        .unwrap_or(500.0)
-                        .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for r in pub_relays.into_iter().take(4) {
-                    if !relay_uris.contains(&r.uri) {
-                        relay_uris.push(r.uri.clone());
-                    }
-                }
-            }
+            let relay_uris = collect_default_relay_uris(&cfg, profile.use_public_relays);
 
             (
                 profile,
@@ -174,14 +180,19 @@ impl AppState {
 
         let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let (nickname, machine_salt) = {
+        let (nickname, machine_salt, fallback_relays) = {
             let cfg = self.persisted.read().await;
             let nick = if req.nickname.trim().is_empty() {
                 cfg.settings.nickname.clone()
             } else {
                 req.nickname.trim().to_string()
             };
-            (nick, cfg.machine_salt.clone())
+            let rels = if req.peer_uris.is_empty() {
+                collect_default_relay_uris(&cfg, true)
+            } else {
+                Vec::new()
+            };
+            (nick, cfg.machine_salt.clone(), rels)
         };
 
         let mut normalized_peers = Vec::new();
@@ -191,6 +202,11 @@ impl AppState {
                 if !normalized_peers.contains(&norm) {
                     normalized_peers.push(norm);
                 }
+            }
+        }
+        for u in fallback_relays {
+            if !normalized_peers.contains(&u) {
+                normalized_peers.push(u);
             }
         }
 
@@ -576,16 +592,169 @@ impl AppState {
             s.total_rx_bytes = total_rx;
             s.total_tx_bytes = total_tx;
             s.ip_conflict_warning = conflict_warning;
+            // If Client joined an offline-generated invite whose Host later shifted subnet (e.g. .1 on another /24),
+            // auto-sync `host_virtual_ip` when a unique remote `.1` peer is visible and current `host_virtual_ip` isn't.
+            if s.role == RoomRole::Client
+                && !peers
+                    .iter()
+                    .any(|p| !p.is_self && !p.is_public_server && p.virtual_ip == s.host_virtual_ip)
+            {
+                let dot1_remotes: Vec<&PeerInfo> = peers
+                    .iter()
+                    .filter(|p| {
+                        !p.is_self
+                            && !p.is_public_server
+                            && p.virtual_ip.ends_with(".1")
+                    })
+                    .collect();
+                if dot1_remotes.len() == 1 {
+                    s.host_virtual_ip = dot1_remotes[0].virtual_ip.clone();
+                }
+            }
         }
         *self.peers.write().await = peers;
     }
 
-    /// One-click fix for dual-host IP collisions: switches active room role to Client and reconnects.
+    /// Start an ephemeral (temporary) quick Host room without cluttering Saved Rooms.
+    /// Users can optionally save it later via `save_current_session_as_room`.
+    pub async fn start_quick_ephemeral_host(
+        self: &Arc<Self>,
+        mode: Option<NetworkMode>,
+    ) -> Result<(), String> {
+        let (room_name, room_secret) = generate_random_room_credentials();
+        let (nickname, preferred_mode, enable_kcp, peer_uris) = {
+            let cfg = self.persisted.read().await;
+            (
+                cfg.settings.nickname.clone(),
+                mode.unwrap_or(cfg.settings.preferred_mode),
+                cfg.settings.enable_kcp,
+                collect_default_relay_uris(&cfg, true),
+            )
+        };
+        self.start_session(StartSessionRequest {
+            role: RoomRole::Host,
+            nickname,
+            room_name,
+            room_secret,
+            mode: preferred_mode,
+            peer_uris,
+            enable_kcp,
+            virtual_ip_override: None,
+            host_virtual_ip_override: None,
+        })
+        .await
+    }
+
+    /// Manually bookmark the currently running (temporary) session into Saved Rooms.
+    pub async fn save_current_session_as_room(
+        &self,
+        custom_label: Option<String>,
+    ) -> Result<RoomProfile, String> {
+        let session = self.session.read().await.clone();
+        if !matches!(
+            session.status,
+            SessionStatus::Connected | SessionStatus::Starting
+        ) || session.room_name.trim().is_empty()
+        {
+            return Err("当前没有正在运行的联机房间".into());
+        }
+        let secret = self
+            .active_room_secret
+            .read()
+            .await
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "无法读取当前房间密码，请重新加入后再保存".to_string())?;
+
+        // Check if already saved with same room_name
+        {
+            let cfg = self.persisted.read().await;
+            if let Some(existing) = cfg.rooms.iter().find(|r| r.room_name == session.room_name) {
+                let decrypted = self
+                    .store
+                    .decrypt_secret(&existing.encrypted_secret)
+                    .unwrap_or_else(|_| secret.clone());
+                return Ok(RoomProfile {
+                    id: existing.id.clone(),
+                    label: existing.label.clone(),
+                    role: existing.role,
+                    mode: existing.mode,
+                    room_name: existing.room_name.clone(),
+                    room_secret: decrypted,
+                    peer_uris: existing.peer_uris.clone(),
+                    use_public_relays: existing.use_public_relays,
+                    civ6_addon: existing.civ6_addon,
+                    game_presets: existing.game_presets.clone(),
+                    host_virtual_ip: existing.host_virtual_ip.clone(),
+                    updated_at: existing.updated_at,
+                });
+            }
+        }
+
+        let active_presets = {
+            let cfg = self.persisted.read().await;
+            let mut ids = Vec::new();
+            for r in &cfg.port_forwards {
+                if r.enabled {
+                    if let Some(pid) = &r.preset_id {
+                        if !ids.contains(pid) {
+                            ids.push(pid.clone());
+                        }
+                    }
+                }
+            }
+            ids
+        };
+        let civ6_on = self.civ6.lock().await.is_enabled();
+        let default_label = match session.role {
+            RoomRole::Host => format!("开黑房 · {}", session.room_name),
+            RoomRole::Client => format!("好友房 · {}", session.room_name),
+        };
+        let label = custom_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_label);
+
+        let room = self
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label,
+                    role: session.role,
+                    mode: session.mode,
+                    room_name: session.room_name.clone(),
+                    room_secret: secret,
+                    peer_uris: session.peer_uris.clone(),
+                    use_public_relays: session.peer_uris.is_empty(),
+                    civ6_addon: civ6_on,
+                    game_presets: active_presets,
+                    host_virtual_ip: if session.host_virtual_ip.is_empty() {
+                        None
+                    } else {
+                        Some(session.host_virtual_ip.clone())
+                    },
+                },
+            )
+            .await?;
+        self.append_log(
+            "ok",
+            "rooms",
+            format!("已将临时房间收藏为常用房间「{}」", room.label),
+        )
+        .await;
+        Ok(room)
+    }
+
+    /// One-click fix for dual-host IP collisions: switches active session role to Client and reconnects.
     pub async fn switch_active_role_to_client(self: &Arc<Self>) -> Result<(), String> {
+        let running_room_name = self.session.read().await.room_name.clone();
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
             if let Some(active_id) = cfg.active_room_id.clone() {
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| {
+                    r.id == active_id
+                        && (running_room_name.is_empty() || r.room_name == running_room_name)
+                }) {
                     room.role = RoomRole::Client;
                     room.updated_at = Utc::now();
                 }
@@ -599,7 +768,12 @@ impl AppState {
             "已将本机身份切换为「加入者」并重连以消除 IP 冲突",
         )
         .await;
-        self.start_active_room(None).await
+        if let Some(mut req) = self.last_session_req.read().await.clone() {
+            req.role = RoomRole::Client;
+            self.start_session(req).await
+        } else {
+            self.start_active_room(None).await
+        }
     }
 
     pub async fn stop_session(&self) {
@@ -648,13 +822,30 @@ impl AppState {
         }
     }
 
-    /// Switch the active room's network mode (`tun` <-> `no_tun`).
-    /// If a session is currently running, automatically restarts EasyTier so the mode takes effect immediately.
+    /// Switch network mode (`tun` <-> `no_tun`).
+    /// Preserves ephemeral (temporary) sessions instead of hijacking back to a saved room.
     pub async fn switch_network_mode(self: &Arc<Self>, mode: NetworkMode) -> Result<bool, String> {
+        let (is_running, running_room_name) = {
+            let s = self.session.read().await;
+            (
+                matches!(s.status, SessionStatus::Connected | SessionStatus::Starting),
+                s.room_name.clone(),
+            )
+        };
+
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
             cfg.settings.preferred_mode = mode;
-            if let Some(active_id) = cfg.active_room_id.clone() {
+            if is_running {
+                if let Some(room) = cfg
+                    .rooms
+                    .iter_mut()
+                    .find(|r| r.room_name == running_room_name)
+                {
+                    room.mode = mode;
+                    room.updated_at = Utc::now();
+                }
+            } else if let Some(active_id) = cfg.active_room_id.clone() {
                 if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
                     room.mode = mode;
                     room.updated_at = Utc::now();
@@ -666,11 +857,6 @@ impl AppState {
             cfg.clone()
         };
         self.save_config_snapshot(cfg_clone).await?;
-
-        let is_running = {
-            let s = self.session.read().await;
-            matches!(s.status, SessionStatus::Connected | SessionStatus::Starting)
-        };
 
         let mode_label = match mode {
             NetworkMode::Tun => "虚拟局域网 (TUN)",
@@ -684,7 +870,20 @@ impl AppState {
                 format!("已切换为 {mode_label}，正在自动重启联机引擎使其生效..."),
             )
             .await;
-            self.start_active_room(None).await?;
+            if let Some(mut req) = self.last_session_req.read().await.clone() {
+                let (nick, kcp) = {
+                    let cfg = self.persisted.read().await;
+                    (cfg.settings.nickname.clone(), cfg.settings.enable_kcp)
+                };
+                if !nick.trim().is_empty() {
+                    req.nickname = nick;
+                }
+                req.enable_kcp = kcp;
+                req.mode = mode;
+                self.start_session(req).await?;
+            } else {
+                self.start_active_room(None).await?;
+            }
             Ok(true)
         } else {
             self.append_log("info", "session", format!("已切换联机模式为 {mode_label}"))

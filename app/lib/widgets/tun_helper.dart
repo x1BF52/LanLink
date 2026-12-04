@@ -33,6 +33,7 @@ Future<void> handleTunToggle(
 
     // Remember whether a session was running BEFORE UAC restarts the core daemon!
     final wasActive = controller.snapshot.session.isActive;
+    final wasSavedRoom = controller.snapshot.runningSavedRoom != null;
     var elevatedNow = false;
 
     // If currently connected on Windows without admin rights, elevate directly via native UAC
@@ -53,8 +54,8 @@ Future<void> handleTunToggle(
 
     var restarted = await controller.switchNetworkMode('tun');
     // Elevating core restarted the daemon (which cleanly stopped the old No-TUN session),
-    // so reconnect automatically to make mid-session No-TUN -> TUN switching truly seamless.
-    if (wasActive && elevatedNow && !restarted) {
+    // so reconnect automatically when running a saved room.
+    if (wasActive && wasSavedRoom && elevatedNow && !restarted) {
       await controller.startActiveRoom();
       restarted = true;
     }
@@ -68,6 +69,69 @@ Future<void> handleTunToggle(
   } catch (e) {
     if (context.mounted) context.showToast(e.toString());
   }
+}
+
+/// Requests Windows in-place UAC elevation for a desired mode (`tun` / `no_tun`) without mutating
+/// any saved room. Returns the resolved mode (`'tun'` or `'no_tun'`) to start with, or `null` if cancelled.
+Future<String?> resolveElevatedModeForTemporarySession(
+  BuildContext context,
+  AppController controller, {
+  required String desiredMode,
+}) async {
+  if (desiredMode != 'tun' ||
+      !Platform.isWindows ||
+      controller.snapshot.diagnostics.isElevatedAdmin) {
+    return desiredMode;
+  }
+
+  final s = controller.strings;
+  var elevated = false;
+  try {
+    elevated = await controller.elevateCoreInPlaceWindows();
+  } catch (_) {
+    elevated = false;
+  }
+  if (elevated) {
+    return 'tun';
+  }
+  if (!context.mounted) return null;
+
+  final fallbackNoTun = await showMd3Dialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: const Icon(Icons.admin_panel_settings_outlined),
+      title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
+      content: SizedBox(
+        width: 400,
+        child: Text(
+          s.t(
+            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分游戏需在「游戏」页开端口）。',
+            'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text(s.t('取消', 'Cancel')),
+        ),
+        FilledButton.icon(
+          onPressed: () => Navigator.pop(ctx, true),
+          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+          label: Text(s.t('免权限模式加入', 'Join in No-TUN Mode')),
+        ),
+      ],
+    ),
+  );
+  if (fallbackNoTun == true) {
+    if (context.mounted) {
+      context.showToast(
+        s.t('已切换为免权限模式并继续连接', 'Switched to No-TUN mode'),
+      );
+    }
+    return 'no_tun';
+  }
+  return null;
 }
 
 /// Automatically requests Windows in-place UAC elevation when starting a TUN room

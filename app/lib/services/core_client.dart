@@ -460,6 +460,42 @@ class CoreClient {
 
   // ==================== Session ====================
 
+  Future<void> startSession({
+    required String role,
+    required String nickname,
+    required String roomName,
+    required String roomSecret,
+    required String mode,
+    List<String> peerUris = const [],
+    bool enableKcp = true,
+    String? hostVirtualIpOverride,
+  }) async {
+    await _request('POST', '/api/v1/session/start', body: {
+      'role': role,
+      'nickname': nickname,
+      'room_name': roomName,
+      'room_secret': roomSecret,
+      'mode': mode,
+      'peer_uris': peerUris,
+      'enable_kcp': enableKcp,
+      if (hostVirtualIpOverride != null && hostVirtualIpOverride.isNotEmpty)
+        'host_virtual_ip_override': hostVirtualIpOverride,
+    });
+  }
+
+  Future<void> startQuickTemporaryHost({String? mode}) async {
+    await _request('POST', '/api/v1/session/quick-host', body: {
+      if (mode != null && mode.isNotEmpty) 'mode': mode,
+    });
+  }
+
+  Future<RoomProfile> saveCurrentSessionAsRoom({String? label}) async {
+    final data = await _request('POST', '/api/v1/session/save-current', body: {
+      if (label != null && label.trim().isNotEmpty) 'label': label.trim(),
+    });
+    return RoomProfile.fromJson(data as Map<String, dynamic>);
+  }
+
   Future<void> stopSession() async {
     await _request('POST', '/api/v1/session/stop');
   }

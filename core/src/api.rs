@@ -148,6 +148,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/rooms/:id", put(update_room).delete(delete_room))
         .route("/api/v1/rooms/:id/select", post(select_room))
         .route("/api/v1/session/start", post(start_session))
+        .route("/api/v1/session/quick-host", post(start_quick_ephemeral_host))
+        .route("/api/v1/session/save-current", post(save_current_session))
         .route("/api/v1/session/stop", post(stop_session))
         .route("/api/v1/session/mode", post(switch_session_mode))
         .route("/api/v1/session/switch-to-client", post(switch_to_client))
@@ -292,6 +294,38 @@ async fn start_session(
 ) -> impl IntoResponse {
     match state.start_session(req).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct QuickHostSessionRequest {
+    mode: Option<NetworkMode>,
+}
+
+async fn start_quick_ephemeral_host(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<QuickHostSessionRequest>>,
+) -> impl IntoResponse {
+    let mode = body.and_then(|b| b.0.mode);
+    match state.start_quick_ephemeral_host(mode).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SaveCurrentSessionRequest {
+    label: Option<String>,
+}
+
+async fn save_current_session(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<SaveCurrentSessionRequest>>,
+) -> impl IntoResponse {
+    let label = body.and_then(|b| b.0.label);
+    match state.save_current_session_as_room(label).await {
+        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }

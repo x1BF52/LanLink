@@ -42,6 +42,7 @@ class _RelaysPageState extends State<RelaysPage> {
             content: SizedBox(
               width: 440,
               child: SingleChildScrollView(
+                padding: const EdgeInsets.only(top: 8),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
