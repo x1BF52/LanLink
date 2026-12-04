@@ -346,13 +346,28 @@ impl AppState {
 
     pub async fn fix_firewall(&self) -> Result<String, String> {
         let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
-        let msg = fix_windows_firewall_for_lanlink(bins.core_path.as_deref()).await?;
+        let subnet_cidr = {
+            let s = self.session.read().await;
+            let ip_str = if !s.host_virtual_ip.is_empty() {
+                s.host_virtual_ip.as_str()
+            } else {
+                crate::easytier::HOST_DEFAULT_VIP
+            };
+            let (a, b, c) = crate::easytier::parse_subnet_prefix(ip_str);
+            format!("{a}.{b}.{c}.0/24")
+        };
+        let msg =
+            fix_windows_firewall_for_lanlink(bins.core_path.as_deref(), Some(&subnet_cidr)).await?;
         self.append_log("ok", "firewall", &msg).await;
         self.broadcast_snapshot().await;
         Ok(msg)
     }
 
-    pub async fn update_settings(&self, new_settings: UserSettings) -> Result<(), String> {
+    pub async fn update_settings(&self, mut new_settings: UserSettings) -> Result<(), String> {
+        if !new_settings.ui_scale.is_finite() {
+            new_settings.ui_scale = 1.0;
+        }
+        new_settings.ui_scale = new_settings.ui_scale.clamp(0.85, 1.25);
         let (dirty_reason, cfg_clone) = {
             let mut cfg = self.persisted.write().await;
             let mut reason: Option<&str> = None;

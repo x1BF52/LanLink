@@ -84,6 +84,7 @@ class RoomProfile {
     this.peerUris = const [],
     this.usePublicRelays = true,
     this.civ6Addon = false,
+    this.gamePresets = const [],
     this.hostVirtualIp,
     this.updatedAt = '',
   });
@@ -97,6 +98,7 @@ class RoomProfile {
   final List<String> peerUris;
   final bool usePublicRelays;
   final bool civ6Addon;
+  final List<String> gamePresets;
   final String? hostVirtualIp;
   final String updatedAt;
 
@@ -113,6 +115,9 @@ class RoomProfile {
           .toList(),
       usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
       civ6Addon: (json['civ6_addon'] as bool?) ?? false,
+      gamePresets: ((json['game_presets'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList(),
       hostVirtualIp: json['host_virtual_ip'] as String?,
       updatedAt: (json['updated_at'] as String?) ?? '',
     );
@@ -464,8 +469,8 @@ class BroadcastRelayStatus {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.7.1',
-    this.latestVersion = '0.7.1',
+    this.currentVersion = '0.8.0',
+    this.latestVersion = '0.8.0',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -487,8 +492,8 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: (json['current_version'] as String?) ?? '0.7.1',
-      latestVersion: (json['latest_version'] as String?) ?? '0.7.1',
+      currentVersion: (json['current_version'] as String?) ?? '0.8.0',
+      latestVersion: (json['latest_version'] as String?) ?? '0.8.0',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes: (json['release_notes'] as String?) ?? '',
       downloadUrl: (json['download_url'] as String?) ?? '',
@@ -654,6 +659,7 @@ class UserSettings {
     this.relayFeedUrl = '',
     this.nicknameCustomized = false,
     this.closeToTray = true,
+    this.uiScale = 1.0,
   });
 
   final String nickname;
@@ -665,6 +671,7 @@ class UserSettings {
   final String relayFeedUrl;
   final bool nicknameCustomized;
   final bool closeToTray;
+  final double uiScale;
 
   UserSettings copyWith({
     String? nickname,
@@ -676,6 +683,7 @@ class UserSettings {
     String? relayFeedUrl,
     bool? nicknameCustomized,
     bool? closeToTray,
+    double? uiScale,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -687,6 +695,7 @@ class UserSettings {
       relayFeedUrl: relayFeedUrl ?? this.relayFeedUrl,
       nicknameCustomized: nicknameCustomized ?? this.nicknameCustomized,
       closeToTray: closeToTray ?? this.closeToTray,
+      uiScale: uiScale ?? this.uiScale,
     );
   }
 
@@ -700,9 +709,11 @@ class UserSettings {
         'relay_feed_url': relayFeedUrl,
         'nickname_customized': nicknameCustomized,
         'close_to_tray': closeToTray,
+        'ui_scale': uiScale,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
+    final rawScale = (json['ui_scale'] as num?)?.toDouble() ?? 1.0;
     return UserSettings(
       nickname: (json['nickname'] as String?) ?? 'Player',
       preferredMode: (json['preferred_mode'] as String?) ?? 'tun',
@@ -713,6 +724,7 @@ class UserSettings {
       relayFeedUrl: (json['relay_feed_url'] as String?) ?? '',
       nicknameCustomized: (json['nickname_customized'] as bool?) ?? false,
       closeToTray: (json['close_to_tray'] as bool?) ?? true,
+      uiScale: rawScale.clamp(0.85, 1.25),
     );
   }
 }
@@ -787,7 +799,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.7.1',
+    this.coreVersion = '0.8.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -868,7 +880,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.7.1',
+      coreVersion: (json['core_version'] as String?) ?? '0.8.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

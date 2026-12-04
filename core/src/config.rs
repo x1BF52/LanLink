@@ -304,6 +304,7 @@ impl ConfigStore {
                 peer_uris: Vec::new(),
                 use_public_relays: true,
                 civ6_addon: false,
+                game_presets: Vec::new(),
                 host_virtual_ip: None,
                 updated_at: Utc::now(),
             });
@@ -344,6 +345,7 @@ impl ConfigStore {
                 peer_uris: r.peer_uris.clone(),
                 use_public_relays: r.use_public_relays,
                 civ6_addon: r.civ6_addon,
+                game_presets: r.game_presets.clone(),
                 host_virtual_ip: r.host_virtual_ip.clone(),
                 updated_at: r.updated_at,
             })

@@ -106,41 +106,46 @@ class _CaptionButton extends StatefulWidget {
 
 class _CaptionButtonState extends State<_CaptionButton> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final bg = _hovered
+    final activeAlpha = _pressed ? 0.14 : 0.08;
+    final bg = (_hovered || _pressed)
         ? (widget.isClose
-            ? cs.error
-            : cs.onSurface.withValues(alpha: 0.08))
+            ? (_pressed ? cs.error.withValues(alpha: 0.85) : cs.error)
+            : cs.onSurface.withValues(alpha: activeAlpha))
         : cs.surface.withValues(alpha: 0);
-    final fg = (_hovered && widget.isClose) ? cs.onError : cs.onSurfaceVariant;
+    final fg =
+        ((_hovered || _pressed) && widget.isClose) ? cs.onError : cs.onSurfaceVariant;
 
-    return Semantics(
-      button: true,
-      label: widget.tooltip,
-      child: Tooltip(
-        message: widget.tooltip,
-        waitDuration: const Duration(milliseconds: 500),
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
-          child: GestureDetector(
-            onTap: widget.onPressed,
-            child: AnimatedContainer(
-              duration: kMd3ShortDuration,
-              curve: kMd3StandardCurve,
-              width: 38,
-              height: 32,
-              margin: const EdgeInsets.symmetric(horizontal: 1),
-              decoration: BoxDecoration(
-                color: bg,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Icon(widget.icon, size: widget.iconSize, color: fg),
+    return Tooltip(
+      message: widget.tooltip,
+      waitDuration: const Duration(milliseconds: 500),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() {
+          _hovered = false;
+          _pressed = false;
+        }),
+        child: GestureDetector(
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapUp: (_) => setState(() => _pressed = false),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTap: widget.onPressed,
+          child: AnimatedContainer(
+            duration: kMd3ShortDuration,
+            curve: kMd3StandardCurve,
+            width: 38,
+            height: 32,
+            margin: const EdgeInsets.symmetric(horizontal: 1),
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(10),
             ),
+            child: Icon(widget.icon, size: widget.iconSize, color: fg),
           ),
         ),
       ),

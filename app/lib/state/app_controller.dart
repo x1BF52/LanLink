@@ -416,6 +416,7 @@ class AppController extends ChangeNotifier {
     required List<String> peerUris,
     required bool usePublicRelays,
     bool civ6Addon = false,
+    List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
     if (id != null && id.isNotEmpty) {
@@ -429,6 +430,7 @@ class AppController extends ChangeNotifier {
         peerUris: peerUris,
         usePublicRelays: usePublicRelays,
         civ6Addon: civ6Addon,
+        gamePresets: gamePresets,
         hostVirtualIp: hostVirtualIp,
       );
     }
@@ -441,7 +443,38 @@ class AppController extends ChangeNotifier {
       peerUris: peerUris,
       usePublicRelays: usePublicRelays,
       civ6Addon: civ6Addon,
+      gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
+    );
+  }
+
+  /// Downgrades a room profile to driver-free `no_tun` mode (used when Windows UAC is unavailable/cancelled).
+  Future<void> downgradeRoomToNoTun({String? roomId}) async {
+    RoomProfile? target = activeRoom;
+    if (roomId != null) {
+      for (final r in _snapshot.rooms) {
+        if (r.id == roomId) {
+          target = r;
+          break;
+        }
+      }
+    }
+    if (target == null) {
+      await switchNetworkMode('no_tun');
+      return;
+    }
+    await _client.updateRoom(
+      id: target.id,
+      label: target.label,
+      role: target.role,
+      mode: 'no_tun',
+      roomName: target.roomName,
+      roomSecret: target.roomSecret,
+      peerUris: target.peerUris,
+      usePublicRelays: target.usePublicRelays,
+      civ6Addon: target.civ6Addon,
+      gamePresets: target.gamePresets,
+      hostVirtualIp: target.hostVirtualIp,
     );
   }
 
@@ -496,6 +529,7 @@ class AppController extends ChangeNotifier {
         peerUris: payload.peerUris,
         usePublicRelays: payload.peerUris.isEmpty,
         civ6Addon: payload.civ6AddonSuggested,
+        gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
     } else {
@@ -508,6 +542,7 @@ class AppController extends ChangeNotifier {
         peerUris: payload.peerUris,
         usePublicRelays: payload.peerUris.isEmpty,
         civ6Addon: payload.civ6AddonSuggested,
+        gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
     }

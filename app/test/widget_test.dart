@@ -22,7 +22,7 @@ void main() {
   });
 
   testWidgets(
-      'Disconnected LanLinkShell shows Host/Join Hero cards + Saved Squads & zero Civ6 clutter',
+      'Disconnected LanLinkShell shows persistent FAB, Active Room + Join Friend & zero Civ6 clutter',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(960, 680);
     tester.view.devicePixelRatio = 1.0;
@@ -44,10 +44,9 @@ void main() {
     await tester.pump();
 
     expect(find.text('联机'), findsWidgets);
-    expect(find.text('我要开房'), findsOneWidget);
-    expect(find.text('加入好友'), findsOneWidget);
-    expect(find.text('一键开房'), findsOneWidget);
-    expect(find.text('新建车队'), findsOneWidget);
+    expect(find.text('启动联机'), findsOneWidget);
+    expect(find.text('加入好友房间'), findsOneWidget);
+    expect(find.text('新建房间'), findsOneWidget);
     // Live Room tab is hidden while disconnected
     expect(find.text('房间'), findsNothing);
     // Zero Civ6 clutter on main screen
@@ -102,6 +101,6 @@ void main() {
     await tester.pump();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('一键开房'), findsOneWidget);
+    expect(find.text('启动联机'), findsOneWidget);
   });
 }

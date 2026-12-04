@@ -457,18 +457,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     onPressed: () => showShareInviteDialog(context, c),
                     icon: const Icon(Icons.tune_rounded, size: 18),
                   ),
-                  FilledButton.tonalIcon(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      backgroundColor: cs.errorContainer,
-                      foregroundColor: cs.onErrorContainer,
-                    ),
-                    onPressed: (!c.coreConnected || c.busy)
-                        ? null
-                        : () => c.stopSession(),
-                    icon: const Icon(Icons.stop_rounded, size: 16),
-                    label: Text(s.t('断开', 'Stop')),
-                  ),
                 ],
               ),
             ],

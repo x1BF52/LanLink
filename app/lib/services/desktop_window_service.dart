@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show PlatformDispatcher, Size;
 
@@ -15,6 +17,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   bool _trayReady = false;
   bool _isMaximized = false;
   String _lastMenuSignature = '';
+  Timer? _resizeSaveTimer;
 
   final ValueNotifier<bool> maximizedNotifier = ValueNotifier<bool>(false);
 
@@ -27,9 +30,37 @@ class DesktopWindowService with TrayListener, WindowListener {
   bool get isTrayReady => _trayReady;
   bool get isMaximized => _isMaximized;
 
-  /// Computes a balanced initial logical window size across both large low-DPI monitors
-  /// and compact high-DPI laptop screens so the window feels consistent everywhere.
-  Size _computeAdaptiveInitialSize() {
+  File? _windowStateFile() {
+    try {
+      final appData = Platform.environment['APPDATA'];
+      if (appData == null || appData.isEmpty) return null;
+      return File('$appData${Platform.pathSeparator}LanLink${Platform.pathSeparator}window_state.json');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Loads user's last saved window size (if any), falling back to a crisp 920x640 default
+  /// clamped only so tiny laptop screens (e.g. 1366x768) never overflow.
+  Size _resolveInitialWindowSize() {
+    var w = 920.0;
+    var h = 640.0;
+
+    final file = _windowStateFile();
+    if (file != null && file.existsSync()) {
+      try {
+        final raw = jsonDecode(file.readAsStringSync());
+        if (raw is Map<String, dynamic>) {
+          final sw = (raw['width'] as num?)?.toDouble();
+          final sh = (raw['height'] as num?)?.toDouble();
+          if (sw != null && sw.isFinite && sh != null && sh.isFinite) {
+            w = sw.clamp(560.0, 1600.0);
+            h = sh.clamp(420.0, 1080.0);
+          }
+        }
+      } catch (_) {}
+    }
+
     try {
       final displays = PlatformDispatcher.instance.displays;
       if (displays.isNotEmpty) {
@@ -37,15 +68,39 @@ class DesktopWindowService with TrayListener, WindowListener {
         final dpr = d.devicePixelRatio > 0 ? d.devicePixelRatio : 1.0;
         final logicalW = d.size.width / dpr;
         final logicalH = d.size.height / dpr;
-        final targetW = (logicalW * 0.56).clamp(800.0, 1100.0);
-        final targetH = (logicalH * 0.66).clamp(560.0, 760.0);
-        return Size(
-          targetW.clamp(560.0, (logicalW * 0.88).clamp(560.0, 1200.0)),
-          targetH.clamp(420.0, (logicalH * 0.86).clamp(420.0, 900.0)),
-        );
+        if (logicalW >= 600 && logicalH >= 480) {
+          w = w.clamp(560.0, (logicalW * 0.90).clamp(560.0, 1600.0));
+          h = h.clamp(420.0, (logicalH * 0.88).clamp(420.0, 1080.0));
+        }
       }
     } catch (_) {}
-    return const Size(940, 660);
+
+    return Size(w, h);
+  }
+
+  void _scheduleSaveWindowSize() {
+    if (!_initialized || _isMaximized) return;
+    _resizeSaveTimer?.cancel();
+    _resizeSaveTimer = Timer(const Duration(milliseconds: 450), () async {
+      if (!_initialized || _isMaximized) return;
+      try {
+        if (await windowManager.isMaximized() ||
+            await windowManager.isMinimized()) {
+          return;
+        }
+        final size = await windowManager.getSize();
+        if (size.width < 560 || size.height < 420) return;
+        final file = _windowStateFile();
+        if (file == null) return;
+        await file.parent.create(recursive: true);
+        await file.writeAsString(
+          jsonEncode({
+            'width': size.width.round(),
+            'height': size.height.round(),
+          }),
+        );
+      } catch (_) {}
+    });
   }
 
   /// Must be called from `main()` before `runApp()` on Windows.
@@ -53,7 +108,7 @@ class DesktopWindowService with TrayListener, WindowListener {
     if (!Platform.isWindows || _initialized) return;
     try {
       await windowManager.ensureInitialized();
-      final initialSize = _computeAdaptiveInitialSize();
+      final initialSize = _resolveInitialWindowSize();
       final options = WindowOptions(
         size: initialSize,
         minimumSize: const Size(560, 420),
@@ -202,6 +257,8 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   /// Cleans up tray icon and destroys the native window so process exits cleanly with zero residue.
   Future<void> destroyAndExit() async {
+    _resizeSaveTimer?.cancel();
+    _resizeSaveTimer = null;
     if (_trayReady) {
       try {
         trayManager.removeListener(this);
@@ -236,6 +293,11 @@ class DesktopWindowService with TrayListener, WindowListener {
   void onWindowUnmaximize() {
     _isMaximized = false;
     maximizedNotifier.value = false;
+  }
+
+  @override
+  void onWindowResized() {
+    _scheduleSaveWindowSize();
   }
 
   // ==================== TrayListener ====================

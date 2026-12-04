@@ -89,11 +89,33 @@ class _RelaysPageState extends State<RelaysPage> {
               ),
               FilledButton(
                 onPressed: () {
-                  if (uriCtrl.text.trim().isEmpty) {
+                  final raw = uriCtrl.text.trim();
+                  if (raw.isEmpty) {
                     setDialogState(
                       () => uriError = s.t('请填写节点地址', 'Node URI is required'),
                     );
                     return;
+                  }
+                  if (raw.contains('://')) {
+                    final scheme = raw.split('://').first.toLowerCase();
+                    const allowed = {
+                      'tcp',
+                      'udp',
+                      'ws',
+                      'wss',
+                      'wg',
+                      'quic',
+                      'faketcp',
+                    };
+                    if (!allowed.contains(scheme)) {
+                      setDialogState(
+                        () => uriError = s.t(
+                          '不支持的协议 $scheme://（仅支持 tcp/udp/ws/wss/wg/quic）',
+                          'Unsupported scheme $scheme://',
+                        ),
+                      );
+                      return;
+                    }
                   }
                   Navigator.pop(ctx, true);
                 },

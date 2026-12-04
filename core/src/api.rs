@@ -761,6 +761,7 @@ mod tests {
                     peer_uris: Vec::new(),
                     use_public_relays: true,
                     civ6_addon: false,
+                    game_presets: Vec::new(),
                     host_virtual_ip: None,
                 },
             )

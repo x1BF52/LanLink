@@ -48,16 +48,16 @@ class Md3FadeSlideReveal extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedSize(
+    return AnimatedCrossFade(
       duration: kMd3MediumDuration,
-      curve: kMd3EmphasizedDecelerate,
-      alignment: Alignment.topCenter,
-      child: AnimatedOpacity(
-        duration: kMd3ShortDuration,
-        curve: kMd3StandardCurve,
-        opacity: visible ? 1.0 : 0.0,
-        child: visible ? child : const SizedBox.shrink(),
-      ),
+      reverseDuration: kMd3ShortDuration,
+      sizeCurve: kMd3EmphasizedDecelerate,
+      firstCurve: kMd3StandardCurve,
+      secondCurve: kMd3StandardCurve,
+      crossFadeState:
+          visible ? CrossFadeState.showFirst : CrossFadeState.showSecond,
+      firstChild: child,
+      secondChild: const SizedBox(width: double.infinity, height: 0),
     );
   }
 }

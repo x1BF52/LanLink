@@ -656,14 +656,35 @@ pub async fn test_remote_port(
     }
 }
 
-/// On Windows (when elevated), sets EasyTier/Wintun adapters to `Private` network profile
-/// and creates idempotent Windows Firewall allow rules for `easytier-core.exe`.
+/// Validates that a virtual subnet CIDR string is a safe RFC1918 private `/24` network (e.g. `10.144.144.0/24`).
+pub fn sanitize_private_virtual_subnet_cidr(raw: Option<&str>) -> String {
+    if let Some(s) = raw {
+        if let Some((ip_part, prefix_part)) = s.trim().split_once('/') {
+            if prefix_part == "24" {
+                if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
+                    if ip.is_private() {
+                        let o = ip.octets();
+                        return format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+                    }
+                }
+            }
+        }
+    }
+    "10.144.144.0/24".to_string()
+}
+
+/// On Windows (when elevated), sets ONLY LanLink/EasyTier virtual adapters to `Private` profile,
+/// creates scoped Windows Firewall allow rules for `easytier-core.exe`, AND allows inbound
+/// traffic (ICMPv4 ping + TCP/UDP game servers) strictly within the encrypted virtual `/24` subnet
+/// so teammates can ping & join any hosted game without exposing the physical LAN/WAN.
 pub async fn fix_windows_firewall_for_lanlink(
     easytier_core_path: Option<&Path>,
+    virtual_subnet_cidr: Option<&str>,
 ) -> Result<String, String> {
+    let subnet_cidr = sanitize_private_virtual_subnet_cidr(virtual_subnet_cidr);
     #[cfg(not(windows))]
     {
-        let _ = easytier_core_path;
+        let _ = (easytier_core_path, subnet_cidr);
         Ok("非 Windows 系统无需配置 Windows 防火墙。".to_string())
     }
 
@@ -699,11 +720,11 @@ pub async fn fix_windows_firewall_for_lanlink(
             {
                 let changed = String::from_utf8_lossy(&out.stdout);
                 if out.status.success() && !changed.trim().is_empty() {
-                    actions.push("已将虚拟网卡网络类型设为「专用网络」");
+                    actions.push("已将虚拟网卡设为「专用网络」".to_string());
                 }
             }
 
-            // 2. Add scoped Windows Firewall allow rule for easytier-core.exe (private profile + LAN/virtual subnets only)
+            // 2. Allow easytier-core.exe outer tunnel traffic on private/public profiles
             if let Some(ref exe) = core_path_owned {
                 if exe.is_file() {
                     let exe_str = exe.to_string_lossy().to_string();
@@ -729,9 +750,40 @@ pub async fn fix_windows_firewall_for_lanlink(
                         .status()
                     {
                         if st.success() {
-                            actions.push("已放行 easytier-core 内网/虚拟网段入站防火墙规则");
+                            actions.push("已放行 easytier-core 隧道入站".to_string());
                         }
                     }
+                }
+            }
+
+            // 3. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
+            //    ONLY when both localip AND remoteip belong to the encrypted LanLink /24 subnet.
+            //    This fixes asymmetric ping & game-join failures caused by Windows Firewall blocking
+            //    System ICMP / third-party game EXEs on Wintun, while keeping physical NICs untouched.
+            let _ = Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule", "name=LanLink Virtual LAN"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            if let Ok(st) = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=LanLink Virtual LAN",
+                    "dir=in",
+                    "action=allow",
+                    "protocol=any",
+                    "enable=yes",
+                    "profile=any",
+                    &format!("localip={subnet_cidr}"),
+                    &format!("remoteip={subnet_cidr}"),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+            {
+                if st.success() {
+                    actions.push(format!("已放行虚拟网段 {subnet_cidr} 内互通与 Ping"));
                 }
             }
 
@@ -822,6 +874,31 @@ mod tests {
 
         let parsed = parse_stun_binding_response(&resp, &tx_id).unwrap();
         assert_eq!(parsed, "114.114.114.114:54321".parse().unwrap());
+    }
+
+    #[test]
+    fn test_sanitize_private_virtual_subnet_cidr() {
+        assert_eq!(
+            sanitize_private_virtual_subnet_cidr(Some("10.145.144.1/24")),
+            "10.145.144.0/24"
+        );
+        assert_eq!(
+            sanitize_private_virtual_subnet_cidr(Some("172.24.144.0/24")),
+            "172.24.144.0/24"
+        );
+        // Public IP or non-/24 prefix must fall back safely to default private /24
+        assert_eq!(
+            sanitize_private_virtual_subnet_cidr(Some("8.8.8.0/24")),
+            "10.144.144.0/24"
+        );
+        assert_eq!(
+            sanitize_private_virtual_subnet_cidr(Some("10.0.0.0/8")),
+            "10.144.144.0/24"
+        );
+        assert_eq!(
+            sanitize_private_virtual_subnet_cidr(None),
+            "10.144.144.0/24"
+        );
     }
 
     #[test]

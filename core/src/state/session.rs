@@ -51,6 +51,7 @@ impl AppState {
                 peer_uris: stored.peer_uris.clone(),
                 use_public_relays: stored.use_public_relays,
                 civ6_addon: stored.civ6_addon,
+                game_presets: stored.game_presets.clone(),
                 host_virtual_ip: stored.host_virtual_ip.clone(),
                 updated_at: stored.updated_at,
             };
@@ -420,16 +421,19 @@ impl AppState {
             }
         }
 
-        // Best-effort automatic Windows Firewall private-profile setup for TUN mode when elevated
+        // Best-effort automatic Windows Firewall private-profile + virtual subnet setup for TUN mode
         if normalized_req.mode == NetworkMode::Tun && is_elevated_admin() {
             let core_bin = bins.core_path.clone();
+            let subnet_cidr = format!("{}.{}.{}.0/24", subnet_prefix.0, subnet_prefix.1, subnet_prefix.2);
             let state_fw = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
                 if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                if let Ok(msg) = fix_windows_firewall_for_lanlink(core_bin.as_deref()).await {
+                if let Ok(msg) =
+                    fix_windows_firewall_for_lanlink(core_bin.as_deref(), Some(&subnet_cidr)).await
+                {
                     state_fw.append_log("info", "firewall", msg).await;
                 }
             });

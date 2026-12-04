@@ -48,7 +48,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.7.1';
+  static const String expectedCoreVersion = '0.8.0';
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -396,6 +396,7 @@ class CoreClient {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
+    List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
     final data = await _request('POST', '/api/v1/rooms', body: {
@@ -407,6 +408,7 @@ class CoreClient {
       'peer_uris': peerUris,
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
+      'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
     });
@@ -423,6 +425,7 @@ class CoreClient {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
+    List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
     final data = await _request('PUT', '/api/v1/rooms/$id', body: {
@@ -434,6 +437,7 @@ class CoreClient {
       'peer_uris': peerUris,
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
+      'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
     });

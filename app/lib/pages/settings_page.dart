@@ -28,6 +28,8 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _nicknameCtrl;
   late final TextEditingController _feedUrlCtrl;
+  late final FocusNode _nickFocus;
+  late final FocusNode _feedFocus;
   String _syncedNickname = '';
   String _syncedFeedValue = '';
   bool _fixingFirewall = false;
@@ -39,6 +41,8 @@ class _SettingsPageState extends State<SettingsPage> {
     _syncedFeedValue = widget.controller.settings.relayFeedUrl;
     _nicknameCtrl = TextEditingController(text: _syncedNickname);
     _feedUrlCtrl = TextEditingController(text: _syncedFeedValue);
+    _nickFocus = FocusNode();
+    _feedFocus = FocusNode();
   }
 
   Future<void> _applySettings(UserSettings next) async {
@@ -53,7 +57,23 @@ class _SettingsPageState extends State<SettingsPage> {
   void dispose() {
     _nicknameCtrl.dispose();
     _feedUrlCtrl.dispose();
+    _nickFocus.dispose();
+    _feedFocus.dispose();
     super.dispose();
+  }
+
+  double _nearestUiScaleOption(double raw) {
+    const options = [0.9, 1.0, 1.1, 1.25];
+    var best = 1.0;
+    var bestDiff = 999.0;
+    for (final opt in options) {
+      final d = (raw - opt).abs();
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = opt;
+      }
+    }
+    return best;
   }
 
   @override
@@ -66,13 +86,11 @@ class _SettingsPageState extends State<SettingsPage> {
     final settings = snap.settings;
     final diag = snap.diagnostics;
 
-    if (settings.nickname != _syncedNickname &&
-        !FocusScope.of(context).hasFocus) {
+    if (settings.nickname != _syncedNickname && !_nickFocus.hasFocus) {
       _syncedNickname = settings.nickname;
       _nicknameCtrl.text = _syncedNickname;
     }
-    if (settings.relayFeedUrl != _syncedFeedValue &&
-        !FocusScope.of(context).hasFocus) {
+    if (settings.relayFeedUrl != _syncedFeedValue && !_feedFocus.hasFocus) {
       _syncedFeedValue = settings.relayFeedUrl;
       _feedUrlCtrl.text = _syncedFeedValue;
     }
@@ -188,6 +206,29 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                           ],
                         ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              s.t('界面缩放', 'UI Scale'),
+                              style: tt.labelLarge,
+                            ),
+                            const SizedBox(height: 8),
+                            SegmentedButton<double>(
+                              showSelectedIcon: false,
+                              segments: const [
+                                ButtonSegment(value: 0.9, label: Text('90%')),
+                                ButtonSegment(value: 1.0, label: Text('100%')),
+                                ButtonSegment(value: 1.1, label: Text('110%')),
+                                ButtonSegment(value: 1.25, label: Text('125%')),
+                              ],
+                              selected: {_nearestUiScaleOption(settings.uiScale)},
+                              onSelectionChanged: (v) => _applySettings(
+                                settings.copyWith(uiScale: v.first),
+                              ),
+                            ),
+                          ],
+                        ),
                       ],
                     ),
                   ],
@@ -210,6 +251,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         Expanded(
                           child: TextField(
                             controller: _nicknameCtrl,
+                            focusNode: _nickFocus,
                             maxLength: 24,
                             decoration: InputDecoration(
                               labelText: s.t(
@@ -337,6 +379,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         Expanded(
                           child: TextField(
                             controller: _feedUrlCtrl,
+                            focusNode: _feedFocus,
                             decoration: InputDecoration(
                               labelText: s.t(
                                 '自定义公共节点订阅源 URL（可选，留空使用内置社区源）',

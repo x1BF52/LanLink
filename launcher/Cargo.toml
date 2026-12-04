@@ -1,6 +1,6 @@
 [package]
 name = "lanlink-launcher"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 description = "Single-file portable SFX launcher for LanLink (Windows x64)"
 license = "MIT"

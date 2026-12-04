@@ -17,6 +17,7 @@ import 'utils/ui_helpers.dart';
 import 'utils/win_titlebar.dart';
 import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
+import 'widgets/tun_helper.dart';
 import 'widgets/update_dialog.dart';
 import 'widgets/window_title_bar.dart';
 
@@ -263,6 +264,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           );
         }
         _syncNativeWindowTheme(mode);
+        final uiScale = _controller.settings.uiScale.clamp(0.85, 1.25);
         return MaterialApp(
           navigatorKey: _navKey,
           title: 'LanLink',
@@ -270,6 +272,31 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           themeMode: mode,
           theme: _cachedLightTheme,
           darkTheme: _cachedDarkTheme,
+          builder: (context, child) {
+            if (child == null || (uiScale - 1.0).abs() < 0.001) {
+              return child ?? const SizedBox.shrink();
+            }
+            final mq = MediaQuery.of(context);
+            final scaledSize = Size(
+              mq.size.width / uiScale,
+              mq.size.height / uiScale,
+            );
+            return MediaQuery(
+              data: mq.copyWith(size: scaledSize),
+              child: OverflowBox(
+                alignment: Alignment.topLeft,
+                minWidth: scaledSize.width,
+                maxWidth: scaledSize.width,
+                minHeight: scaledSize.height,
+                maxHeight: scaledSize.height,
+                child: Transform.scale(
+                  scale: uiScale,
+                  alignment: Alignment.topLeft,
+                  child: child,
+                ),
+              ),
+            );
+          },
           home: LanLinkShell(
             controller: _controller,
             onExitForUpdate: _exitAppCompletely,
@@ -415,6 +442,19 @@ class _LanLinkShellState extends State<LanLinkShell>
   void _selectTab(NavTab tab) {
     if (_activeTab != tab) {
       setState(() => _activeTab = tab);
+    }
+  }
+
+  Future<void> _onToggleFab() async {
+    final c = widget.controller;
+    try {
+      if (!c.snapshot.session.isActive) {
+        final ready = await ensureCoreElevatedForRoom(context, c);
+        if (!ready) return;
+      }
+      await c.toggleConnection();
+    } catch (e) {
+      if (mounted) context.showToast(e.toString());
     }
   }
 
@@ -657,6 +697,62 @@ class _LanLinkShellState extends State<LanLinkShell>
       );
     }
 
+    // Persistent FlClash-style bottom-right Start/Stop capsule FAB on Connect & LiveRoom tabs.
+    final showFab =
+        effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
+    final Widget? primaryFab = showFab
+        ? FloatingActionButton.extended(
+            onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
+            backgroundColor: isConnected
+                ? cs.errorContainer
+                : cs.primaryContainer,
+            foregroundColor: isConnected
+                ? cs.onErrorContainer
+                : cs.onPrimaryContainer,
+            icon: AnimatedSwitcher(
+              duration: kMd3ShortDuration,
+              switchInCurve: kMd3EmphasizedDecelerate,
+              transitionBuilder: (child, anim) => FadeTransition(
+                opacity: anim,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.78, end: 1.0).animate(anim),
+                  child: child,
+                ),
+              ),
+              child: (c.busy || session.isStarting)
+                  ? SizedBox(
+                      key: const ValueKey('fab-loading'),
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: isConnected
+                            ? cs.onErrorContainer
+                            : cs.onPrimaryContainer,
+                      ),
+                    )
+                  : Icon(
+                      key: ValueKey(isConnected ? 'fab-stop' : 'fab-play'),
+                      isConnected
+                          ? Icons.stop_rounded
+                          : Icons.play_arrow_rounded,
+                    ),
+            ),
+            label: AnimatedSize(
+              duration: kMd3ShortDuration,
+              curve: kMd3StandardCurve,
+              child: Text(
+                isConnected
+                    ? s.t('停止联机', 'Stop')
+                    : session.isStarting
+                        ? s.t('连接中...', 'Starting...')
+                        : s.t('启动联机', 'Start LAN'),
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          )
+        : null;
+
     final bodyContent = Column(
       children: [
         if (!c.coreConnected)
@@ -715,6 +811,7 @@ class _LanLinkShellState extends State<LanLinkShell>
             Expanded(child: bodyContent),
           ],
         ),
+        floatingActionButton: primaryFab,
         bottomNavigationBar: NavigationBar(
           selectedIndex: selectedIndex,
           onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
@@ -732,6 +829,7 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
 
     return Scaffold(
+      floatingActionButton: primaryFab,
       body: Row(
         children: [
           // Full-height unified left sidebar (top-to-bottom continuous color, zero titlebar split!)

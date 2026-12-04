@@ -34,6 +34,7 @@ impl AppState {
                 peer_uris: Vec::new(),
                 use_public_relays: true,
                 civ6_addon: false,
+                game_presets: Vec::new(),
                 host_virtual_ip: None,
             },
         )
@@ -89,6 +90,14 @@ impl AppState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+        let mut clean_presets = Vec::new();
+        for pid in &input.game_presets {
+            let trimmed = pid.trim();
+            if !trimmed.is_empty() && !clean_presets.iter().any(|x| x == trimmed) {
+                clean_presets.push(trimmed.to_string());
+            }
+        }
+
         let stored = StoredRoomProfile {
             id: id.clone(),
             label: label.clone(),
@@ -99,6 +108,7 @@ impl AppState {
             peer_uris: normalized_peers.clone(),
             use_public_relays: input.use_public_relays,
             civ6_addon: input.civ6_addon,
+            game_presets: clean_presets.clone(),
             host_virtual_ip: host_virtual_ip.clone(),
             updated_at: now,
         };
@@ -132,18 +142,46 @@ impl AppState {
             peer_uris: normalized_peers,
             use_public_relays: input.use_public_relays,
             civ6_addon: input.civ6_addon,
+            game_presets: clean_presets,
             host_virtual_ip,
             updated_at: now,
         })
     }
 
     pub async fn select_room(&self, id: &str) -> Result<(), String> {
+        let all_presets = self.all_game_presets();
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
-            if !cfg.rooms.iter().any(|r| r.id == id) {
+            let Some(room) = cfg.rooms.iter().find(|r| r.id == id).cloned() else {
                 return Err("未找到对应的房间配置".into());
-            }
+            };
             cfg.active_room_id = Some(id.to_string());
+
+            // Sync preset-managed port forwards to this room's optional bound presets
+            // (preserving any custom user-added rules where preset_id is None).
+            cfg.port_forwards.retain(|r| r.preset_id.is_none());
+            for pid in &room.game_presets {
+                if let Some(preset) = all_presets.iter().find(|p| &p.id == pid) {
+                    for port in &preset.ports {
+                        let exists = cfg.port_forwards.iter().any(|r| {
+                            r.preset_id.as_deref() == Some(pid.as_str())
+                                && r.remote_port == port.port
+                                && r.protocol == port.protocol
+                        });
+                        if !exists {
+                            cfg.port_forwards.push(crate::models::PortForwardRule {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                name: format!("{} ({})", preset.name_zh, port.label),
+                                protocol: port.protocol,
+                                local_port: port.port,
+                                remote_port: port.port,
+                                enabled: true,
+                                preset_id: Some(preset.id.clone()),
+                            });
+                        }
+                    }
+                }
+            }
             cfg.clone()
         };
         self.save_config_snapshot(cfg_clone).await?;
@@ -212,78 +250,87 @@ impl AppState {
             && !session.room_name.is_empty()
             && session.status == SessionStatus::Connected;
 
-        let (room_name, room_secret, mode, host_vip, peer_uris, civ6_suggested) = if use_live_session
-        {
-            let secret = self.active_room_secret.read().await.clone();
-            (
-                session.room_name,
-                secret,
-                session.mode,
-                session.host_virtual_ip,
-                session.peer_uris,
-                civ6_active,
-            )
-        } else {
-            let cfg = self.persisted.read().await;
-            let target_id = req
-                .room_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or(cfg.active_room_id.as_deref())
-                .ok_or_else(|| "请先创建或选择一个房间".to_string())?;
-            let stored = cfg
-                .rooms
-                .iter()
-                .find(|r| r.id == target_id)
-                .ok_or_else(|| "未找到当前房间配置".to_string())?;
-            // Inherit the last avoided host_virtual_ip for this room (even right after disconnect)
-            let active_host_vip = if session.room_name == stored.room_name
-                && !session.host_virtual_ip.is_empty()
-            {
-                session.host_virtual_ip.clone()
+        let (room_name, room_secret, mode, host_vip, peer_uris, civ6_suggested, room_presets) =
+            if use_live_session {
+                let secret = self.active_room_secret.read().await.clone();
+                (
+                    session.room_name,
+                    secret,
+                    session.mode,
+                    session.host_virtual_ip,
+                    session.peer_uris,
+                    civ6_active,
+                    active_presets,
+                )
             } else {
-                stored
-                    .host_virtual_ip
-                    .clone()
-                    .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string())
-            };
-            let sec = self.store.decrypt_secret(&stored.encrypted_secret).ok();
-            let mut uris = stored.peer_uris.clone();
-
-            // Append enabled custom relays first
-            for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
-                if !uris.contains(&r.uri) {
-                    uris.push(r.uri.clone());
-                }
-            }
-            // Append fastest reachable (or untested) enabled public relays (up to 3)
-            if stored.use_public_relays {
-                let mut pubs: Vec<&RelayNode> = cfg
-                    .relays
+                let cfg = self.persisted.read().await;
+                let target_id = req
+                    .room_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(cfg.active_room_id.as_deref())
+                    .ok_or_else(|| "请先创建或选择一个房间".to_string())?;
+                let stored = cfg
+                    .rooms
                     .iter()
-                    .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
-                    .collect();
-                pubs.sort_by(|a, b| {
-                    a.last_rtt_ms
-                        .unwrap_or(500.0)
-                        .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for r in pubs.into_iter().take(3) {
+                    .find(|r| r.id == target_id)
+                    .ok_or_else(|| "未找到当前房间配置".to_string())?;
+                // Inherit the last avoided host_virtual_ip for this room (even right after disconnect)
+                let active_host_vip = if session.room_name == stored.room_name
+                    && !session.host_virtual_ip.is_empty()
+                {
+                    session.host_virtual_ip.clone()
+                } else {
+                    stored
+                        .host_virtual_ip
+                        .clone()
+                        .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string())
+                };
+                let sec = self.store.decrypt_secret(&stored.encrypted_secret).ok();
+                let mut uris = stored.peer_uris.clone();
+
+                // Append enabled custom relays first
+                for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
                     if !uris.contains(&r.uri) {
                         uris.push(r.uri.clone());
                     }
                 }
-            }
-            (
-                stored.room_name.clone(),
-                sec,
-                stored.mode,
-                active_host_vip,
-                uris,
-                civ6_active || stored.civ6_addon,
-            )
-        };
+                // Append fastest reachable (or untested) enabled public relays (up to 3)
+                if stored.use_public_relays {
+                    let mut pubs: Vec<&RelayNode> = cfg
+                        .relays
+                        .iter()
+                        .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
+                        .collect();
+                    pubs.sort_by(|a, b| {
+                        a.last_rtt_ms
+                            .unwrap_or(500.0)
+                            .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for r in pubs.into_iter().take(3) {
+                        if !uris.contains(&r.uri) {
+                            uris.push(r.uri.clone());
+                        }
+                    }
+                }
+                let presets = if !stored.game_presets.is_empty() {
+                    stored.game_presets.clone()
+                } else if cfg.active_room_id.as_deref() == Some(stored.id.as_str()) {
+                    active_presets
+                } else {
+                    Vec::new()
+                };
+                (
+                    stored.room_name.clone(),
+                    sec,
+                    stored.mode,
+                    active_host_vip,
+                    uris,
+                    civ6_active || stored.civ6_addon,
+                    presets,
+                )
+            };
 
         let payload = InvitePayload {
             version: 1,
@@ -300,7 +347,7 @@ impl AppState {
             },
             recommended_mode: mode,
             host_virtual_ip: host_vip,
-            game_presets: active_presets,
+            game_presets: room_presets,
             broadcast_relay: broadcast_enabled,
             civ6_addon_suggested: civ6_suggested,
         };

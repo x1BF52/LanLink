@@ -99,6 +99,8 @@ pub struct RoomProfile {
     #[serde(default)]
     pub civ6_addon: bool,
     #[serde(default)]
+    pub game_presets: Vec<String>,
+    #[serde(default)]
     pub host_virtual_ip: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
@@ -119,6 +121,8 @@ pub struct StoredRoomProfile {
     #[serde(default)]
     pub civ6_addon: bool,
     #[serde(default)]
+    pub game_presets: Vec<String>,
+    #[serde(default)]
     pub host_virtual_ip: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
@@ -136,6 +140,8 @@ pub struct RoomProfileInput {
     pub use_public_relays: bool,
     #[serde(default)]
     pub civ6_addon: bool,
+    #[serde(default)]
+    pub game_presets: Vec<String>,
     #[serde(default)]
     pub host_virtual_ip: Option<String>,
 }
@@ -458,6 +464,13 @@ pub struct UserSettings {
     /// When true, closing the window while connected minimizes LanLink to the Windows system tray.
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Optional desktop UI zoom factor (0.85..=1.25, default 1.0).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f64,
+}
+
+fn default_ui_scale() -> f64 {
+    1.0
 }
 
 impl Default for UserSettings {
@@ -472,6 +485,7 @@ impl Default for UserSettings {
             relay_feed_url: String::new(),
             nickname_customized: false,
             close_to_tray: true,
+            ui_scale: 1.0,
         }
     }
 }

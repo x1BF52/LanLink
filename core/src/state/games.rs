@@ -62,6 +62,15 @@ impl AppState {
                         added = true;
                     }
                 }
+                // Remember bound preset on the active room profile so switching rooms restores it
+                if let Some(active_id) = cfg.active_room_id.clone() {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                        if !room.game_presets.iter().any(|p| p == preset_id) {
+                            room.game_presets.push(preset_id.to_string());
+                            added = true;
+                        }
+                    }
+                }
                 (added, added.then(|| cfg.clone()))
             } else {
                 let before = cfg.port_forwards.len();
@@ -75,7 +84,16 @@ impl AppState {
                             && r.name.starts_with(&preset.name_zh)
                     })
                 });
-                let removed = cfg.port_forwards.len() != before;
+                let mut removed = cfg.port_forwards.len() != before;
+                if let Some(active_id) = cfg.active_room_id.clone() {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                        let room_before = room.game_presets.len();
+                        room.game_presets.retain(|p| p != preset_id);
+                        if room.game_presets.len() != room_before {
+                            removed = true;
+                        }
+                    }
+                }
                 (removed, removed.then(|| cfg.clone()))
             }
         };

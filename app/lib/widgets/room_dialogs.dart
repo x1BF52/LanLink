@@ -160,8 +160,8 @@ Future<void> showRoomEditorDialog(
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
             title: Text(
               isEdit
-                  ? s.t('编辑车队房间', 'Edit Squad Room')
-                  : s.t('新建固定车队', 'New Squad Room'),
+                  ? s.t('编辑房间', 'Edit Room')
+                  : s.t('新建房间', 'New Room'),
             ),
             content: SizedBox(
               width: 460,
@@ -174,8 +174,8 @@ Future<void> showRoomEditorDialog(
                       controller: labelCtrl,
                       autofocus: !isEdit,
                       decoration: InputDecoration(
-                        labelText: s.t('车队名称', 'Squad Name'),
-                        hintText: s.t('例如：周末 MC 车队 / 老友开黑', 'e.g. Weekend MC Squad'),
+                        labelText: s.t('房间名称', 'Room Name'),
+                        hintText: s.t('例如：周末 MC 房 / 老友开黑', 'e.g. Weekend MC Room'),
                         prefixIcon: const Icon(Icons.label_outline_rounded),
                       ),
                     ),
@@ -411,6 +411,7 @@ Future<void> showRoomEditorDialog(
           peerUris: peers,
           usePublicRelays: usePublicRelays,
           civ6Addon: existing?.civ6Addon ?? false,
+          gamePresets: existing?.gamePresets ?? const [],
           hostVirtualIp: hostIpCtrl.text.trim().isEmpty
               ? null
               : hostIpCtrl.text.trim(),
@@ -702,7 +703,7 @@ Future<void> _executeImportAction(
       context.showToast(
         started
             ? s.t('已同步房间配置并正在连接', 'Synced & connecting')
-            : s.t('已保存好友车队', 'Squad saved'),
+            : s.t('已保存好友房间', 'Room saved'),
       );
     }
   } catch (e) {

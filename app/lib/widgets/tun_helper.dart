@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
+import 'md3_motion.dart';
 
 /// Direct one-click TUN mode switcher (no redundant extra confirmation dialog before Windows UAC):
 /// - While disconnected: toggles the room to TUN immediately without nagging; UAC is requested
@@ -99,19 +100,58 @@ Future<bool> ensureCoreElevatedForRoom(
   }
 
   final s = controller.strings;
+  var elevated = false;
   try {
-    final ok = await controller.elevateCoreInPlaceWindows();
-    if (!ok && context.mounted) {
-      context.showToast(
-        s.t(
-          '已取消 TUN 授权，可关闭 TUN 用免权限模式',
-          'TUN UAC cancelled; turn off TUN for No-TUN mode',
-        ),
-      );
-    }
-    return ok;
-  } catch (e) {
-    if (context.mounted) context.showToast(e.toString());
-    return false;
+    elevated = await controller.elevateCoreInPlaceWindows();
+  } catch (_) {
+    elevated = false;
   }
+  if (elevated) {
+    return true;
+  }
+  if (!context.mounted) return false;
+
+  // Seamless fallback for non-admin accounts or cancelled UAC: offer 1-click No-TUN join!
+  final fallbackNoTun = await showMd3Dialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: const Icon(Icons.admin_panel_settings_outlined),
+      title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
+      content: SizedBox(
+        width: 400,
+        child: Text(
+          s.t(
+            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分游戏需在「游戏」页开端口）。',
+            'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text(s.t('取消', 'Cancel')),
+        ),
+        FilledButton.icon(
+          onPressed: () => Navigator.pop(ctx, true),
+          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+          label: Text(s.t('免权限模式加入', 'Join in No-TUN Mode')),
+        ),
+      ],
+    ),
+  );
+
+  if (fallbackNoTun == true) {
+    try {
+      await controller.downgradeRoomToNoTun(roomId: roomId);
+      if (context.mounted) {
+        context.showToast(
+          s.t('已切换为免权限模式并继续连接', 'Switched to No-TUN mode'),
+        );
+      }
+      return true;
+    } catch (e) {
+      if (context.mounted) context.showToast(e.toString());
+    }
+  }
+  return false;
 }
