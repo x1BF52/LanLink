@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'pages/dashboard_page.dart';
 import 'pages/games_page.dart';
+import 'pages/live_room_page.dart';
 import 'pages/relays_page.dart';
 import 'pages/settings_page.dart';
 import 'state/app_controller.dart';
@@ -20,6 +21,9 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const LanLinkApp());
 }
+
+/// Strongly typed navigation tabs (avoids fragile integer indexing when the live Room tab appears/disappears).
+enum NavTab { connect, liveRoom, games, relays, settings }
 
 class LanLinkApp extends StatefulWidget {
   const LanLinkApp({super.key});
@@ -117,10 +121,11 @@ class _LanLinkAppState extends State<LanLinkApp> {
   }
 }
 
-/// Streamlined 4-tab MD3 Desktop Shell:
-/// - Native Windows dark title bar sync
-/// - Auto-clipboard invite link detection on launch & window focus (zero self-prompting)
-/// - Scroll-safe responsive rail + single dominant primary FAB
+/// Dynamic MD3 Desktop Shell:
+/// - Disconnected: 4 clean tabs (`联机` · `游戏` · `节点` · `设置`)
+/// - Connected: dynamically reveals a live `房间` tab with member-count badge right between
+///   `联机` and `游戏`, auto-focuses it once on connect, lets user switch freely without disconnecting,
+///   and disappears cleanly on stop!
 class LanLinkShell extends StatefulWidget {
   const LanLinkShell({super.key, required this.controller});
 
@@ -132,7 +137,8 @@ class LanLinkShell extends StatefulWidget {
 
 class _LanLinkShellState extends State<LanLinkShell>
     with WidgetsBindingObserver {
-  int _selectedIndex = 0;
+  NavTab _activeTab = NavTab.connect;
+  bool _wasConnected = false;
   Brightness? _lastSyncedBrightness;
   int? _lastSyncedSurfaceArgb;
 
@@ -144,6 +150,10 @@ class _LanLinkShellState extends State<LanLinkShell>
   @override
   void initState() {
     super.initState();
+    _wasConnected = widget.controller.snapshot.session.isConnected;
+    if (_wasConnected) {
+      _activeTab = NavTab.liveRoom;
+    }
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerUpdated);
   }
@@ -156,11 +166,28 @@ class _LanLinkShellState extends State<LanLinkShell>
   }
 
   void _onControllerUpdated() {
-    if (!_didInitialClipboardCheck && widget.controller.coreConnected) {
+    final c = widget.controller;
+    if (!_didInitialClipboardCheck && c.coreConnected) {
       _didInitialClipboardCheck = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_checkClipboardForInvite());
       });
+    }
+
+    final isNowConnected = c.snapshot.session.isConnected;
+    if (isNowConnected != _wasConnected) {
+      _wasConnected = isNowConnected;
+      if (mounted) {
+        setState(() {
+          if (isNowConnected) {
+            // Auto-focus the newly appeared live Room tab once on connect
+            _activeTab = NavTab.liveRoom;
+          } else if (_activeTab == NavTab.liveRoom) {
+            // Return cleanly to Connect lobby when session stops
+            _activeTab = NavTab.connect;
+          }
+        });
+      }
     }
   }
 
@@ -171,8 +198,6 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
-  /// Automatically checks clipboard for a fresh `lanlink://v1/...` invite link when
-  /// LanLink launches or regains window focus, and prompts the user to connect in 1 click.
   Future<void> _checkClipboardForInvite() async {
     final c = widget.controller;
     if (!mounted ||
@@ -211,9 +236,9 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
-  void _goTo(int index) {
-    if (_selectedIndex != index) {
-      setState(() => _selectedIndex = index);
+  void _selectTab(NavTab tab) {
+    if (_activeTab != tab) {
+      setState(() => _activeTab = tab);
     }
   }
 
@@ -258,40 +283,90 @@ class _LanLinkShellState extends State<LanLinkShell>
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final session = c.snapshot.session;
+    final isConnected = session.isConnected;
+    final playerCount = c.snapshot.playerPeers.length;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isCompactWidth = screenWidth < 660;
     final showActionLabels = screenWidth >= 820;
 
-    final navItems = <(IconData, IconData, String)>[
-      (Icons.hub_outlined, Icons.hub_rounded, s.navConnect),
-      (Icons.sports_esports_outlined, Icons.sports_esports_rounded, s.navGames),
-      (Icons.dns_outlined, Icons.dns_rounded, s.navRelays),
-      (Icons.settings_outlined, Icons.settings_rounded, s.navSettings),
+    final visibleTabs = <NavTab>[
+      NavTab.connect,
+      if (isConnected) NavTab.liveRoom,
+      NavTab.games,
+      NavTab.relays,
+      NavTab.settings,
     ];
 
-    final pageTitles = [
-      s.navConnect,
-      s.navGames,
-      s.navRelays,
-      s.navSettings,
-    ];
+    final effectiveTab =
+        visibleTabs.contains(_activeTab) ? _activeTab : NavTab.connect;
+    final selectedIndex = visibleTabs.indexOf(effectiveTab);
 
-    Widget currentPage() {
-      switch (_selectedIndex) {
-        case 0:
-          return DashboardPage(
-            key: const ValueKey(0),
-            controller: c,
-            onNavigate: _goTo,
-          );
-        case 1:
-          return GamesPage(key: const ValueKey(1), controller: c);
-        case 2:
-          return RelaysPage(key: const ValueKey(2), controller: c);
-        default:
-          return SettingsPage(key: const ValueKey(3), controller: c);
+    String titleFor(NavTab tab) => switch (tab) {
+          NavTab.connect => s.navConnect,
+          NavTab.liveRoom =>
+            c.activeRoom?.label ?? s.navLiveRoom,
+          NavTab.games => s.navGames,
+          NavTab.relays => s.navRelays,
+          NavTab.settings => s.navSettings,
+        };
+
+    String labelFor(NavTab tab) => switch (tab) {
+          NavTab.connect => s.navConnect,
+          NavTab.liveRoom => s.navLiveRoom,
+          NavTab.games => s.navGames,
+          NavTab.relays => s.navRelays,
+          NavTab.settings => s.navSettings,
+        };
+
+    Widget iconFor(NavTab tab, {required bool selected}) {
+      if (tab == NavTab.liveRoom) {
+        return Badge.count(
+          count: playerCount,
+          backgroundColor: cs.primary,
+          textColor: cs.onPrimary,
+          child: Icon(
+            selected ? Icons.groups_rounded : Icons.groups_outlined,
+          ),
+        );
       }
+      final iconData = switch (tab) {
+        NavTab.connect => selected ? Icons.hub_rounded : Icons.hub_outlined,
+        NavTab.games => selected
+            ? Icons.sports_esports_rounded
+            : Icons.sports_esports_outlined,
+        NavTab.relays => selected ? Icons.dns_rounded : Icons.dns_outlined,
+        NavTab.settings =>
+          selected ? Icons.settings_rounded : Icons.settings_outlined,
+        NavTab.liveRoom => Icons.groups_rounded,
+      };
+      return Icon(iconData);
     }
+
+    Widget currentPage() => switch (effectiveTab) {
+          NavTab.connect => DashboardPage(
+              key: const ValueKey(NavTab.connect),
+              controller: c,
+              onOpenLiveRoom: () => _selectTab(NavTab.liveRoom),
+              onOpenGames: () => _selectTab(NavTab.games),
+              onOpenRelays: () => _selectTab(NavTab.relays),
+            ),
+          NavTab.liveRoom => LiveRoomPage(
+              key: const ValueKey(NavTab.liveRoom),
+              controller: c,
+            ),
+          NavTab.games => GamesPage(
+              key: const ValueKey(NavTab.games),
+              controller: c,
+            ),
+          NavTab.relays => RelaysPage(
+              key: const ValueKey(NavTab.relays),
+              controller: c,
+            ),
+          NavTab.settings => SettingsPage(
+              key: const ValueKey(NavTab.settings),
+              controller: c,
+            ),
+        };
 
     final appBarActions = <Widget>[
       if (showActionLabels)
@@ -339,14 +414,15 @@ class _LanLinkShellState extends State<LanLinkShell>
       const SizedBox(width: 8),
     ];
 
-    final showFab = _selectedIndex == 0;
+    final showFab =
+        effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
-            backgroundColor: session.isConnected
+            backgroundColor: isConnected
                 ? cs.errorContainer
                 : cs.primaryContainer,
-            foregroundColor: session.isConnected
+            foregroundColor: isConnected
                 ? cs.onErrorContainer
                 : cs.onPrimaryContainer,
             icon: (c.busy || session.isStarting)
@@ -355,18 +431,18 @@ class _LanLinkShellState extends State<LanLinkShell>
                     height: 18,
                     child: CircularProgressIndicator(
                       strokeWidth: 2.2,
-                      color: session.isConnected
+                      color: isConnected
                           ? cs.onErrorContainer
                           : cs.onPrimaryContainer,
                     ),
                   )
                 : Icon(
-                    session.isConnected
+                    isConnected
                         ? Icons.stop_rounded
                         : Icons.play_arrow_rounded,
                   ),
             label: Text(
-              session.isConnected
+              isConnected
                   ? s.t('停止联机', 'Stop')
                   : session.isStarting
                       ? s.t('连接中...', 'Starting...')
@@ -409,20 +485,20 @@ class _LanLinkShellState extends State<LanLinkShell>
     if (isCompactWidth) {
       return Scaffold(
         appBar: AppBar(
-          title: Text(pageTitles[_selectedIndex]),
+          title: Text(titleFor(effectiveTab)),
           actions: appBarActions,
         ),
         body: bodyContent,
         floatingActionButton: primaryFab,
         bottomNavigationBar: NavigationBar(
-          selectedIndex: _selectedIndex,
-          onDestinationSelected: _goTo,
-          destinations: navItems
+          selectedIndex: selectedIndex,
+          onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
+          destinations: visibleTabs
               .map(
-                (item) => NavigationDestination(
-                  icon: Icon(item.$1),
-                  selectedIcon: Icon(item.$2),
-                  label: item.$3,
+                (tab) => NavigationDestination(
+                  icon: iconFor(tab, selected: false),
+                  selectedIcon: iconFor(tab, selected: true),
+                  label: labelFor(tab),
                 ),
               )
               .toList(),
@@ -442,8 +518,8 @@ class _LanLinkShellState extends State<LanLinkShell>
                   child: IntrinsicHeight(
                     child: NavigationRail(
                       labelType: NavigationRailLabelType.all,
-                      selectedIndex: _selectedIndex,
-                      onDestinationSelected: _goTo,
+                      selectedIndex: selectedIndex,
+                      onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
                       leading: Padding(
                         padding: const EdgeInsets.only(top: 12, bottom: 8),
                         child: Tooltip(
@@ -452,7 +528,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                             width: 42,
                             height: 42,
                             decoration: BoxDecoration(
-                              color: session.isConnected
+                              color: isConnected
                                   ? cs.primary
                                   : cs.primaryContainer,
                               borderRadius: BorderRadius.circular(14),
@@ -460,7 +536,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                             child: Icon(
                               Icons.lan_rounded,
                               size: 22,
-                              color: session.isConnected
+                              color: isConnected
                                   ? cs.onPrimary
                                   : cs.onPrimaryContainer,
                             ),
@@ -481,12 +557,12 @@ class _LanLinkShellState extends State<LanLinkShell>
                           ),
                         ),
                       ),
-                      destinations: navItems
+                      destinations: visibleTabs
                           .map(
-                            (item) => NavigationRailDestination(
-                              icon: Icon(item.$1),
-                              selectedIcon: Icon(item.$2),
-                              label: Text(item.$3),
+                            (tab) => NavigationRailDestination(
+                              icon: iconFor(tab, selected: false),
+                              selectedIcon: iconFor(tab, selected: true),
+                              label: Text(labelFor(tab)),
                             ),
                           )
                           .toList(),
@@ -501,7 +577,7 @@ class _LanLinkShellState extends State<LanLinkShell>
             child: Column(
               children: [
                 AppBar(
-                  title: Text(pageTitles[_selectedIndex]),
+                  title: Text(titleFor(effectiveTab)),
                   actions: appBarActions,
                 ),
                 Expanded(child: bodyContent),

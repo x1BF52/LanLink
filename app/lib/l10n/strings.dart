@@ -11,8 +11,9 @@ class S {
   String get appSubtitle =>
       t('通用局域网游戏联机工具 · EasyTier', 'Universal LAN Gaming · EasyTier');
 
-  // 4 streamlined navigation destinations
+  // Streamlined navigation destinations (+ dynamic live Room tab when connected)
   String get navConnect => t('联机', 'Connect');
+  String get navLiveRoom => t('房间', 'Room');
   String get navGames => t('游戏', 'Games');
   String get navRelays => t('节点', 'Nodes');
   String get navSettings => t('设置', 'Settings');

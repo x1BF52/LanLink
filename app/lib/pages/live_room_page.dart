@@ -1,0 +1,681 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../models/app_models.dart';
+import '../state/app_controller.dart';
+import '../theme/md3_theme.dart';
+import '../utils/ui_helpers.dart';
+import '../widgets/common_card.dart';
+import '../widgets/room_dialogs.dart';
+import '../widgets/tun_helper.dart';
+
+/// Dedicated full-viewport Live Room page — appears dynamically in the nav bar ONLY while connected.
+/// Keeps a compact top session bar pinned while giving ~80% of the screen to a searchable,
+/// filterable, responsive squad member grid that handles both 2 friends and 50+ players effortlessly.
+class LiveRoomPage extends StatefulWidget {
+  const LiveRoomPage({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<LiveRoomPage> createState() => _LiveRoomPageState();
+}
+
+class _LiveRoomPageState extends State<LiveRoomPage> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _searchQuery = '';
+  String _routeFilter = 'all'; // 'all' | 'p2p' | 'relay'
+  Timer? _uptimeTimer;
+  bool _probingCiv6 = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _uptimeTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && widget.controller.snapshot.session.isConnected) {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _uptimeTimer?.cancel();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  String _formatUptime(String? startedAtIso) {
+    if (startedAtIso == null) return '00:00:00';
+    final started = DateTime.tryParse(startedAtIso);
+    if (started == null) return '00:00:00';
+    final diff = DateTime.now().toUtc().difference(started.toUtc());
+    if (diff.isNegative) return '00:00:00';
+    final h = diff.inHours.toString().padLeft(2, '0');
+    final m = (diff.inMinutes % 60).toString().padLeft(2, '0');
+    final s = (diff.inSeconds % 60).toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
+
+  List<PeerInfo> _filteredAndSortedPeers(
+    List<PeerInfo> raw,
+    String hostVirtualIp,
+  ) {
+    final q = _searchQuery.trim().toLowerCase();
+    final filtered = raw.where((p) {
+      if (_routeFilter == 'p2p' && !p.isSelf && p.routeType != 'p2p') {
+        return false;
+      }
+      if (_routeFilter == 'relay' && !p.isSelf && p.routeType == 'p2p') {
+        return false;
+      }
+      if (q.isNotEmpty) {
+        final matchName = p.hostname.toLowerCase().contains(q);
+        final matchIp = p.virtualIp.toLowerCase().contains(q);
+        if (!matchName && !matchIp) return false;
+      }
+      return true;
+    }).toList();
+
+    filtered.sort((a, b) {
+      if (a.isSelf != b.isSelf) return a.isSelf ? -1 : 1;
+      final aHost = a.virtualIp == hostVirtualIp;
+      final bHost = b.virtualIp == hostVirtualIp;
+      if (aHost != bHost) return aHost ? -1 : 1;
+      final la = a.latencyMs ?? 9999.0;
+      final lb = b.latencyMs ?? 9999.0;
+      return la.compareTo(lb);
+    });
+    return filtered;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final snap = c.snapshot;
+    final session = snap.session;
+    final allPlayers = snap.playerPeers;
+    final visiblePlayers =
+        _filteredAndSortedPeers(allPlayers, session.hostVirtualIp);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 12),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1080),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildCompactSessionBar(context, snap),
+              if (snap.broadcastRelay.enabled || snap.civ6.enabled) ...[
+                const SizedBox(height: 10),
+                _buildActiveAddonStrip(context, snap),
+              ],
+              const SizedBox(height: 12),
+              Expanded(
+                child: _buildMembersPanel(
+                  context,
+                  snap,
+                  allPlayers: allPlayers,
+                  visiblePlayers: visiblePlayers,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Pinned compact top bar: Room name, Role-aware Game IP copy, inline TUN toggle, Share link.
+  Widget _buildCompactSessionBar(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final session = snap.session;
+    final tunOn = c.isTunEnabled;
+    final isClient = session.role == 'client';
+    final roomTitle = snap.activeRoom?.label ?? session.roomName;
+
+    final gameIpLabel = isClient
+        ? (tunOn
+            ? s.t('进游戏填房主 IP', 'Host IP')
+            : s.t('本机映射地址', 'Local Addr'))
+        : s.t('房主虚拟 IP', 'Host IP');
+    final gameIpValue = isClient
+        ? (tunOn ? session.hostVirtualIp : '127.0.0.1')
+        : (session.virtualIp.isNotEmpty ? session.virtualIp : '10.144.144.1');
+
+    return CommonCard(
+      selected: true,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final wide = box.maxWidth >= 680;
+          final roomInfo = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    Icons.wifi_tethering_rounded,
+                    size: 19,
+                    color: cs.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      roomTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TonalBadge(
+                    backgroundColor: cs.secondaryContainer,
+                    foregroundColor: cs.onSecondaryContainer,
+                    label: isClient
+                        ? s.t('加入者', 'Client')
+                        : s.t('房主', 'Host'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  TonalBadge(
+                    icon: Icons.tag_rounded,
+                    label: session.roomName.isEmpty ? '-' : session.roomName,
+                  ),
+                  TonalBadge(
+                    icon: Icons.timer_outlined,
+                    label: _formatUptime(session.startedAt),
+                  ),
+                  TonalBadge(
+                    icon: Icons.swap_vert_rounded,
+                    label:
+                        '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
+                  ),
+                  if (session.connectedRelayRttMs != null)
+                    TonalBadge(
+                      icon: Icons.cloud_done_rounded,
+                      backgroundColor: cs.primaryContainer,
+                      foregroundColor: cs.onPrimaryContainer,
+                      label:
+                          '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms',
+                    ),
+                ],
+              ),
+            ],
+          );
+
+          final ipAndActions = Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: wide ? WrapAlignment.end : WrapAlignment.start,
+            children: [
+              InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () async {
+                  await Clipboard.setData(ClipboardData(text: gameIpValue));
+                  if (context.mounted) {
+                    context.showToast(
+                      s.t('已复制 $gameIpValue', 'Copied $gameIpValue'),
+                    );
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLowest,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: cs.primary.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            gameIpLabel,
+                            style: tt.labelSmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          Text(
+                            gameIpValue,
+                            style: tt.titleMedium?.copyWith(
+                              color: cs.primary,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(Icons.copy_rounded, size: 17, color: cs.primary),
+                    ],
+                  ),
+                ),
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'TUN',
+                    style: tt.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: tunOn ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  SizedBox(
+                    height: 30,
+                    child: FittedBox(
+                      fit: BoxFit.contain,
+                      child: Switch(
+                        value: tunOn,
+                        onChanged: (!c.coreConnected || c.busy)
+                            ? null
+                            : (v) => handleTunToggle(context, c, v),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () => showShareInviteDialog(context, c),
+                icon: const Icon(Icons.link_rounded, size: 17),
+                label: Text(s.t('分享链接', 'Invite')),
+              ),
+            ],
+          );
+
+          if (wide) {
+            return Row(
+              children: [
+                Expanded(child: roomInfo),
+                const SizedBox(width: 14),
+                ipAndActions,
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              roomInfo,
+              const SizedBox(height: 10),
+              ipAndActions,
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// Slim 1-line strip shown ONLY when LAN Broadcast Relay or optional Civ6 plugin is active.
+  Widget _buildActiveAddonStrip(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final relay = snap.broadcastRelay;
+    final civ6 = snap.civ6;
+
+    return CommonCard(
+      color: cs.surfaceContainerLow,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (relay.enabled)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.campaign_outlined, size: 17, color: cs.primary),
+                const SizedBox(width: 6),
+                Text(
+                  relay.lastActivity,
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onSurface,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          if (civ6.enabled)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.extension_outlined, size: 17, color: cs.primary),
+                const SizedBox(width: 6),
+                Text(
+                  civ6.gameRunning
+                      ? s.t('文明 6 插件运行中', 'Civ VI plugin running')
+                      : s.t('文明 6 插件已就绪', 'Civ VI plugin ready'),
+                  style: tt.bodySmall?.copyWith(color: cs.primary),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  onPressed: _probingCiv6
+                      ? null
+                      : () async {
+                          setState(() => _probingCiv6 = true);
+                          try {
+                            final msg = await c.probeCiv6();
+                            if (context.mounted) context.showToast(msg);
+                          } catch (e) {
+                            if (context.mounted) context.showToast(e.toString());
+                          } finally {
+                            if (mounted) setState(() => _probingCiv6 = false);
+                          }
+                        },
+                  child: Text(_probingCiv6 ? '...' : s.t('探测房间', 'Probe')),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Full remaining-height scrollable Squad Members panel with search, filter, and 2-column grid.
+  Widget _buildMembersPanel(
+    BuildContext context,
+    AppSnapshot snap, {
+    required List<PeerInfo> allPlayers,
+    required List<PeerInfo> visiblePlayers,
+  }) {
+    final s = widget.controller.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    final p2pCount =
+        allPlayers.where((p) => !p.isSelf && p.routeType == 'p2p').length;
+    final relayCount =
+        allPlayers.where((p) => !p.isSelf && p.routeType != 'p2p').length;
+    final showSearchTools = allPlayers.length >= 4 || _searchQuery.isNotEmpty;
+
+    return CommonCard(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.groups_rounded, size: 20, color: cs.primary),
+                  const SizedBox(width: 8),
+                  Text(
+                    s.t(
+                      '房间成员 (${allPlayers.length})',
+                      'Room Members (${allPlayers.length})',
+                    ),
+                    style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(width: 10),
+                  if (p2pCount > 0)
+                    TonalBadge(
+                      backgroundColor: cs.primaryContainer,
+                      foregroundColor: cs.onPrimaryContainer,
+                      label: s.t('直连 $p2pCount', 'P2P $p2pCount'),
+                    ),
+                  if (relayCount > 0) ...[
+                    const SizedBox(width: 6),
+                    TonalBadge(
+                      backgroundColor: cs.tertiaryContainer,
+                      foregroundColor: cs.onTertiaryContainer,
+                      label: s.t('中继 $relayCount', 'Relay $relayCount'),
+                    ),
+                  ],
+                ],
+              ),
+              if (showSearchTools)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: 210,
+                      height: 36,
+                      child: TextField(
+                        controller: _searchCtrl,
+                        onChanged: (v) => setState(() => _searchQuery = v),
+                        style: tt.bodySmall,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          hintText: s.t('搜索昵称或 IP...', 'Search name/IP...'),
+                          prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                          prefixIconConstraints: const BoxConstraints(
+                            minWidth: 34,
+                            minHeight: 34,
+                          ),
+                          suffixIcon: _searchQuery.isNotEmpty
+                              ? IconButton(
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(),
+                                  icon: const Icon(Icons.close_rounded, size: 15),
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    setState(() => _searchQuery = '');
+                                  },
+                                )
+                              : null,
+                        ),
+                      ),
+                    ),
+                    SegmentedButton<String>(
+                      showSelectedIcon: false,
+                      style: ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      segments: [
+                        ButtonSegment(
+                          value: 'all',
+                          label: Text(s.t('全部', 'All')),
+                        ),
+                        const ButtonSegment(value: 'p2p', label: Text('P2P')),
+                        ButtonSegment(
+                          value: 'relay',
+                          label: Text(s.t('中继', 'Relay')),
+                        ),
+                      ],
+                      selected: {_routeFilter},
+                      onSelectionChanged: (v) =>
+                          setState(() => _routeFilter = v.first),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Divider(),
+          const SizedBox(height: 10),
+          Expanded(
+            child: visiblePlayers.isEmpty
+                ? Center(
+                    child: Text(
+                      allPlayers.isEmpty
+                          ? s.t(
+                              '房间已开启！点右上角「分享链接」发给好友，好友加入后会立即出现在这里。',
+                              'Room is live! Share the invite link so friends appear here.',
+                            )
+                          : s.t('没有匹配的成员', 'No matching members'),
+                      style: tt.bodyMedium?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                : LayoutBuilder(
+                    builder: (ctx, box) {
+                      final cols = box.maxWidth >= 660 ? 2 : 1;
+                      return GridView.builder(
+                        padding: const EdgeInsets.only(bottom: 72),
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: cols,
+                          crossAxisSpacing: 10,
+                          mainAxisSpacing: 10,
+                          mainAxisExtent: 74,
+                        ),
+                        itemCount: visiblePlayers.length,
+                        itemBuilder: (ctx, i) => _buildMemberTile(
+                          context,
+                          visiblePlayers[i],
+                          hostVirtualIp: snap.session.hostVirtualIp,
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMemberTile(
+    BuildContext context,
+    PeerInfo p, {
+    required String hostVirtualIp,
+  }) {
+    final s = widget.controller.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final isP2p = p.routeType == 'p2p';
+    final isHostIp = p.virtualIp == hostVirtualIp;
+
+    final badgeBg = p.isSelf
+        ? cs.secondaryContainer
+        : isP2p
+            ? cs.primaryContainer
+            : cs.tertiaryContainer;
+    final badgeFg = p.isSelf
+        ? cs.onSecondaryContainer
+        : isP2p
+            ? cs.onPrimaryContainer
+            : cs.onTertiaryContainer;
+    final routeLabel = p.isSelf
+        ? s.t('本机', 'Self')
+        : isP2p
+            ? 'P2P'
+            : s.t('中继', 'Relay');
+
+    return CommonCard(
+      color: cs.surfaceContainerLow,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      radius: 14,
+      child: Row(
+        children: [
+          CircleAvatar(
+            radius: 18,
+            backgroundColor: badgeBg,
+            foregroundColor: badgeFg,
+            child: Icon(
+              p.isSelf ? Icons.computer_rounded : Icons.person_rounded,
+              size: 18,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        p.hostname,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tt.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    TonalBadge(
+                      label: routeLabel,
+                      backgroundColor: badgeBg,
+                      foregroundColor: badgeFg,
+                    ),
+                    if (isHostIp) ...[
+                      const SizedBox(width: 4),
+                      TonalBadge(label: s.t('房主', 'Host')),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${p.virtualIp}  ·  ${p.tunnelProto.toUpperCase()}  ·  ${p.natType}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontFeatures: kTabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (p.latencyMs != null) ...[
+            const SizedBox(width: 6),
+            Text(
+              '${p.latencyMs!.toStringAsFixed(0)} ms',
+              style: tt.titleSmall?.copyWith(
+                color: cs.primary,
+                fontWeight: FontWeight.w700,
+                fontFeatures: kTabularFigures,
+              ),
+            ),
+          ],
+          IconButton(
+            tooltip: s.t('复制虚拟 IP', 'Copy IP'),
+            visualDensity: VisualDensity.compact,
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: p.virtualIp));
+              if (context.mounted) {
+                context.showToast(
+                  s.t('已复制 ${p.virtualIp}', 'Copied ${p.virtualIp}'),
+                );
+              }
+            },
+            icon: const Icon(Icons.copy_rounded, size: 16),
+          ),
+        ],
+      ),
+    );
+  }
+}
