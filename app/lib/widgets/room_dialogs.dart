@@ -185,6 +185,10 @@ Future<void> showRoomEditorDialog(
           final customRelays =
               controller.snapshot.relays.where((r) => !r.isPublic).toList();
           return AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 20,
+            ),
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
             title: Text(
               isEdit
@@ -214,26 +218,44 @@ Future<void> showRoomEditorDialog(
                       style: Theme.of(ctx).textTheme.labelMedium,
                     ),
                     const SizedBox(height: 6),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<String>(
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(
-                            value: 'host',
-                            icon: const Icon(Icons.star_outline_rounded, size: 17),
-                            label: Text(s.t('我是房主', 'Host')),
-                          ),
-                          ButtonSegment(
-                            value: 'client',
-                            icon: const Icon(Icons.person_outline_rounded, size: 17),
-                            label: Text(s.t('我是加入者', 'Client')),
-                          ),
-                        ],
-                        selected: {role},
-                        onSelectionChanged: (v) =>
-                            setState(() => role = v.first),
-                      ),
+                    LayoutBuilder(
+                      builder: (ctx, box) {
+                        final seg = SegmentedButton<String>(
+                          showSelectedIcon: false,
+                          segments: [
+                            ButtonSegment(
+                              value: 'host',
+                              icon: box.maxWidth >= 280
+                                  ? const Icon(
+                                      Icons.star_outline_rounded,
+                                      size: 17,
+                                    )
+                                  : null,
+                              label: Text(s.t('我是房主', 'Host')),
+                            ),
+                            ButtonSegment(
+                              value: 'client',
+                              icon: box.maxWidth >= 280
+                                  ? const Icon(
+                                      Icons.person_outline_rounded,
+                                      size: 17,
+                                    )
+                                  : null,
+                              label: Text(s.t('我是加入者', 'Client')),
+                            ),
+                          ],
+                          selected: {role},
+                          onSelectionChanged: (v) =>
+                              setState(() => role = v.first),
+                        );
+                        if (box.maxWidth < 280) {
+                          return SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: seg,
+                          );
+                        }
+                        return SizedBox(width: double.infinity, child: seg);
+                      },
                     ),
                     const SizedBox(height: 6),
                     Text(
@@ -281,24 +303,35 @@ Future<void> showRoomEditorDialog(
                             ),
                           ),
                           const SizedBox(height: 6),
-                          SizedBox(
-                            width: double.infinity,
-                            child: SegmentedButton<String>(
-                              showSelectedIcon: false,
-                              segments: [
-                                ButtonSegment(
-                                  value: 'tun',
-                                  label: Text(s.t('TUN 虚拟网', 'TUN')),
-                                ),
-                                ButtonSegment(
-                                  value: 'no_tun',
-                                  label: Text(s.t('免权限隧道', 'No-TUN')),
-                                ),
-                              ],
-                              selected: {mode},
-                              onSelectionChanged: (v) =>
-                                  setState(() => mode = v.first),
-                            ),
+                          LayoutBuilder(
+                            builder: (ctx, box) {
+                              final seg = SegmentedButton<String>(
+                                showSelectedIcon: false,
+                                segments: [
+                                  ButtonSegment(
+                                    value: 'tun',
+                                    label: Text(s.t('TUN 虚拟网', 'TUN')),
+                                  ),
+                                  ButtonSegment(
+                                    value: 'no_tun',
+                                    label: Text(s.t('免权限隧道', 'No-TUN')),
+                                  ),
+                                ],
+                                selected: {mode},
+                                onSelectionChanged: (v) =>
+                                    setState(() => mode = v.first),
+                              );
+                              if (box.maxWidth < 280) {
+                                return SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: seg,
+                                );
+                              }
+                              return SizedBox(
+                                width: double.infinity,
+                                child: seg,
+                              );
+                            },
                           ),
                           const SizedBox(height: 12),
                           Row(

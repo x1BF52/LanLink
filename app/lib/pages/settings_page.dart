@@ -747,7 +747,10 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
                           'LanLink',
@@ -755,9 +758,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        const SizedBox(width: 8),
                         TonalBadge(label: 'v${snap.coreVersion}'),
-                        const SizedBox(width: 6),
                         const TonalBadge(label: 'MIT'),
                       ],
                     ),

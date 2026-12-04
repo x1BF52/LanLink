@@ -333,26 +333,30 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             color: cs.primary.withValues(alpha: 0.45),
           ),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              '$gameIpLabel ',
-              style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-            Text(
-              gameIpValue,
-              maxLines: 1,
-              softWrap: false,
-              style: tt.titleSmall?.copyWith(
-                color: cs.primary,
-                fontWeight: FontWeight.w700,
-                fontFeatures: kTabularFigures,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '$gameIpLabel ',
+                style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
               ),
-            ),
-            const SizedBox(width: 5),
-            Icon(Icons.copy_rounded, size: 14, color: cs.primary),
-          ],
+              Text(
+                gameIpValue,
+                maxLines: 1,
+                softWrap: false,
+                style: tt.titleSmall?.copyWith(
+                  color: cs.primary,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Icon(Icons.copy_rounded, size: 14, color: cs.primary),
+            ],
+          ),
         ),
       ),
     );
@@ -983,26 +987,29 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                         ),
                       ),
                     ),
-                    SegmentedButton<String>(
-                      showSelectedIcon: false,
-                      style: const ButtonStyle(
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        style: const ButtonStyle(
+                          visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        segments: [
+                          ButtonSegment(
+                            value: 'all',
+                            label: Text(s.t('全部', 'All')),
+                          ),
+                          const ButtonSegment(value: 'p2p', label: Text('P2P')),
+                          ButtonSegment(
+                            value: 'relay',
+                            label: Text(s.t('中继', 'Relay')),
+                          ),
+                        ],
+                        selected: {_routeFilter},
+                        onSelectionChanged: (v) =>
+                            setState(() => _routeFilter = v.first),
                       ),
-                      segments: [
-                        ButtonSegment(
-                          value: 'all',
-                          label: Text(s.t('全部', 'All')),
-                        ),
-                        const ButtonSegment(value: 'p2p', label: Text('P2P')),
-                        ButtonSegment(
-                          value: 'relay',
-                          label: Text(s.t('中继', 'Relay')),
-                        ),
-                      ],
-                      selected: {_routeFilter},
-                      onSelectionChanged: (v) =>
-                          setState(() => _routeFilter = v.first),
                     ),
                   ],
                 ),
@@ -1351,17 +1358,22 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     ),
                     if (narrowTile) ...[
                       const SizedBox(height: 4),
-                      Wrap(
-                        spacing: 4,
-                        runSpacing: 4,
-                        children: [
-                          TonalBadge(
-                            label: routeLabel,
-                            backgroundColor: badgeBg,
-                            foregroundColor: badgeFg,
-                          ),
-                          if (isHostIp) TonalBadge(label: s.t('房主', 'Host')),
-                        ],
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TonalBadge(
+                              label: routeLabel,
+                              backgroundColor: badgeBg,
+                              foregroundColor: badgeFg,
+                            ),
+                            if (isHostIp) ...[
+                              const SizedBox(width: 4),
+                              TonalBadge(label: s.t('房主', 'Host')),
+                            ],
+                          ],
+                        ),
                       ),
                     ],
                     const SizedBox(height: 3),
