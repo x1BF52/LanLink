@@ -127,9 +127,10 @@ void main() {
     expect(snap.session.isConnected, isTrue);
     expect(snap.session.connectedRelayName, 'PublicServer_Zkitefly-Easytier');
     expect(snap.playerPeers.length, 1);
-    expect(snap.publicServerPeers.length, 1);
+    expect(snap.peers.where((p) => p.isPublicServer).length, 1);
     expect(snap.activeRoom?.label, '我的开黑房间');
     expect(snap.relays.single.isPublic, isTrue);
+    expect(snap.relays.single.enabled, isTrue);
     expect(formatBytes(4096), '4.0 KB');
   });
 
@@ -139,7 +140,7 @@ void main() {
     final dark = buildLanLinkTheme(seedColor: seed, brightness: Brightness.dark);
     expect(light.useMaterial3, isTrue);
     expect(dark.colorScheme.brightness, Brightness.dark);
-    expect(const S('zh').navDashboard, '仪表盘');
-    expect(const S('en').navDashboard, 'Dashboard');
+    expect(const S('zh').navConnect, '联机');
+    expect(const S('en').navConnect, 'Connect');
   });
 }
