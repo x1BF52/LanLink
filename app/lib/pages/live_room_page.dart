@@ -498,7 +498,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     ),
                     SegmentedButton<String>(
                       showSelectedIcon: false,
-                      style: ButtonStyle(
+                      style: const ButtonStyle(
                         visualDensity: VisualDensity.compact,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
@@ -652,7 +652,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final lat = p.latencyMs;
     final loss = p.lossRate ?? 0.0;
     final isPoor = !p.isSelf && (lat == null || lat >= 150.0 || loss >= 8.0);
-    final isFair = !p.isSelf && !isPoor && (lat >= 60.0 || loss >= 2.0);
+    final isFair =
+        !p.isSelf && !isPoor && ((lat != null && lat >= 60.0) || loss >= 2.0);
 
     final badgeBg = p.isSelf
         ? cs.secondaryContainer
