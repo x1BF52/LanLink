@@ -13,6 +13,47 @@ typedef _FindWindowWDart = int Function(
   Pointer<Utf16> lpWindowName,
 );
 
+typedef _FindWindowExWNative = IntPtr Function(
+  IntPtr hWndParent,
+  IntPtr hWndChildAfter,
+  Pointer<Utf16> lpszClass,
+  Pointer<Utf16> lpszWindow,
+);
+typedef _FindWindowExWDart = int Function(
+  int hWndParent,
+  int hWndChildAfter,
+  Pointer<Utf16> lpszClass,
+  Pointer<Utf16> lpszWindow,
+);
+
+typedef _GetWindowThreadProcessIdNative = Uint32 Function(
+  IntPtr hWnd,
+  Pointer<Uint32> lpdwProcessId,
+);
+typedef _GetWindowThreadProcessIdDart = int Function(
+  int hWnd,
+  Pointer<Uint32> lpdwProcessId,
+);
+
+typedef _SetWindowPosNative = Int32 Function(
+  IntPtr hWnd,
+  IntPtr hWndInsertAfter,
+  Int32 x,
+  Int32 y,
+  Int32 cx,
+  Int32 cy,
+  Uint32 uFlags,
+);
+typedef _SetWindowPosDart = int Function(
+  int hWnd,
+  int hWndInsertAfter,
+  int x,
+  int y,
+  int cx,
+  int cy,
+  int uFlags,
+);
+
 typedef _GetActiveWindowNative = IntPtr Function();
 typedef _GetActiveWindowDart = int Function();
 
@@ -78,43 +119,77 @@ typedef _ShellExecuteWDart = int Function(
   int nShowCmd,
 );
 
-/// Syncs the native Windows 10/11 title bar with Flutter's active MD3 light/dark theme
-/// and surface color so dark mode never leaves a glaring white caption bar at the top.
-void applyWindowsTitleBarTheme({
+/// Locates THIS process's own Flutter Win32 window (`FLUTTER_RUNNER_WIN32_WINDOW` matching `pid`),
+/// guaranteeing we never accidentally target an Explorer folder or browser tab titled "LanLink".
+int _findOwnFlutterHwndWindows(DynamicLibrary user32, String windowTitle) {
+  final findWindowExW =
+      user32.lookupFunction<_FindWindowExWNative, _FindWindowExWDart>(
+    'FindWindowExW',
+  );
+  final getWindowThreadProcessId = user32.lookupFunction<
+      _GetWindowThreadProcessIdNative, _GetWindowThreadProcessIdDart>(
+    'GetWindowThreadProcessId',
+    isLeaf: true,
+  );
+  final getActiveWindow =
+      user32.lookupFunction<_GetActiveWindowNative, _GetActiveWindowDart>(
+    'GetActiveWindow',
+    isLeaf: true,
+  );
+
+  final classPtr = 'FLUTTER_RUNNER_WIN32_WINDOW'.toNativeUtf16();
+  final pidPtr = calloc<Uint32>();
+  try {
+    var cursor = 0;
+    for (var i = 0; i < 64; i++) {
+      final hwnd = findWindowExW(0, cursor, classPtr, nullptr);
+      if (hwnd == 0) break;
+      pidPtr.value = 0;
+      getWindowThreadProcessId(hwnd, pidPtr);
+      if (pidPtr.value == pid) {
+        return hwnd;
+      }
+      cursor = hwnd;
+    }
+    final active = getActiveWindow();
+    if (active != 0) {
+      pidPtr.value = 0;
+      getWindowThreadProcessId(active, pidPtr);
+      if (pidPtr.value == pid) {
+        return active;
+      }
+    }
+  } finally {
+    calloc.free(classPtr);
+    calloc.free(pidPtr);
+  }
+  return 0;
+}
+
+/// Syncs the native Windows 10/11 title bar & DWM outer frame with Flutter's active MD3 theme.
+/// Returns `true` if our own Flutter HWND was located and styled (false if window isn't ready yet).
+bool applyWindowsTitleBarTheme({
   required bool isDark,
   required Color surfaceColor,
   String windowTitle = 'LanLink',
 }) {
-  if (!Platform.isWindows) return;
+  if (!Platform.isWindows) return false;
 
   try {
     final user32 = DynamicLibrary.open('user32.dll');
     final dwmapi = DynamicLibrary.open('dwmapi.dll');
 
-    final findWindowW =
-        user32.lookupFunction<_FindWindowWNative, _FindWindowWDart>(
-      'FindWindowW',
-    );
-    final getActiveWindow =
-        user32.lookupFunction<_GetActiveWindowNative, _GetActiveWindowDart>(
-      'GetActiveWindow',
-    );
     final dwmSetWindowAttribute = dwmapi.lookupFunction<
         _DwmSetWindowAttributeNative, _DwmSetWindowAttributeDart>(
       'DwmSetWindowAttribute',
     );
+    final setWindowPos =
+        user32.lookupFunction<_SetWindowPosNative, _SetWindowPosDart>(
+      'SetWindowPos',
+    );
 
-    final titlePtr = windowTitle.toNativeUtf16();
-    int hwnd = 0;
-    try {
-      hwnd = findWindowW(nullptr, titlePtr);
-    } finally {
-      calloc.free(titlePtr);
-    }
-    if (hwnd == 0) {
-      hwnd = getActiveWindow();
-    }
-    if (hwnd == 0) return;
+    final hwnd = _findOwnFlutterHwndWindows(user32, windowTitle);
+    if (hwnd == 0) return false;
 
     // 1. Toggle DWMWA_USE_IMMERSIVE_DARK_MODE (attr 20 on Win10 20H1+/Win11, attr 19 on older Win10)
     final darkFlag = calloc<Uint32>()..value = isDark ? 1 : 0;
@@ -127,16 +202,19 @@ void applyWindowsTitleBarTheme({
       calloc.free(darkFlag);
     }
 
-    // 2. Match Windows 11 caption color (DWMWA_CAPTION_COLOR = 35, COLORREF = 0x00BBGGRR)
-    //    and remove the 1px dark U-shaped left/bottom/right frame border via DWMWA_BORDER_COLOR = 34
+    // 2. Keep Win11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2),
+    //    match caption color (DWMWA_CAPTION_COLOR = 35, COLORREF = 0x00BBGGRR), and strip the
+    //    1px dark U-shaped left/bottom/right frame border via DWMWA_BORDER_COLOR = 34
     //    (0xFFFFFFFE = DWMWA_COLOR_NONE on Win11; falls back to surface COLORREF if unsupported).
     final r = (surfaceColor.r * 255).round() & 0xFF;
     final g = (surfaceColor.g * 255).round() & 0xFF;
     final b = (surfaceColor.b * 255).round() & 0xFF;
     final colorRef = (b << 16) | (g << 8) | r;
+    final cornerRoundPtr = calloc<Uint32>()..value = 2;
     final colorPtr = calloc<Uint32>()..value = colorRef;
     final borderNonePtr = calloc<Uint32>()..value = 0xFFFFFFFE;
     try {
+      dwmSetWindowAttribute(hwnd, 33, cornerRoundPtr, sizeOf<Uint32>());
       dwmSetWindowAttribute(hwnd, 35, colorPtr, sizeOf<Uint32>());
       final borderHr = dwmSetWindowAttribute(
         hwnd,
@@ -147,12 +225,17 @@ void applyWindowsTitleBarTheme({
       if (borderHr != 0) {
         dwmSetWindowAttribute(hwnd, 34, colorPtr, sizeOf<Uint32>());
       }
+      // Force DWM to re-composite the non-client frame immediately (SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED = 0x0037)
+      setWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0037);
     } finally {
+      calloc.free(cornerRoundPtr);
       calloc.free(colorPtr);
       calloc.free(borderNonePtr);
     }
+    return true;
   } catch (_) {
     // Non-fatal fallback if DWM API is unavailable on older Windows builds.
+    return false;
   }
 }
 

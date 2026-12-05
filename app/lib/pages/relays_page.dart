@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
 
@@ -407,7 +408,8 @@ class _RelaysPageState extends State<RelaysPage> {
                         child: const SelectableText(
                           _dockerOpenCmd,
                           style: TextStyle(
-                            fontFamily: 'monospace',
+                            fontFamily: kLanLinkMonoFontFamily,
+                            fontFamilyFallback: kLanLinkMonoFontFallback,
                             fontSize: 12,
                           ),
                         ),
@@ -501,7 +503,8 @@ class _RelaysPageState extends State<RelaysPage> {
             overflow: TextOverflow.ellipsis,
             style: tt.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
-              fontFamily: 'monospace',
+              fontFamily: kLanLinkMonoFontFamily,
+              fontFamilyFallback: kLanLinkMonoFontFallback,
             ),
           ),
           trailing: Row(

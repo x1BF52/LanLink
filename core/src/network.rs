@@ -96,16 +96,18 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
 }
 
 /// Probe public IPv4 mapping using STUN servers concurrently and estimate NAT behavior.
+/// When a proxy TUN (e.g. FlClash/Clash `198.18.0.0/15`) is detected on Windows, binds STUN UDP
+/// sockets to the physical NIC via `IP_UNICAST_IF` so NAT detection reflects the real ISP link.
 pub async fn probe_stun_nat() -> (Option<String>, String) {
+    let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
     let mut join_set = tokio::task::JoinSet::new();
     for &server in STUN_SERVERS {
         join_set.spawn(async move {
             let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-            let addrs = timeout(Duration::from_millis(1800), tokio::net::lookup_host(server))
-                .await
-                .ok()?
-                .ok()?;
-            let target = addrs.into_iter().find(|a| a.is_ipv4())?;
+            if let Some(if_idx) = phys_if {
+                bind_udp_ipv4_if(&sock, if_idx);
+            }
+            let target = resolve_host_port_ipv4(server, phys_if).await?;
             let (req, tx_id) = build_stun_binding_request();
             sock.send_to(&req, target).await.ok()?;
             let deadline = Instant::now() + Duration::from_millis(1200);
@@ -152,7 +154,7 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
     let nat_hint = if observed.len() >= 2 {
         let all_same_port = observed.iter().all(|a| a.port() == first.port());
         if all_same_port {
-            "Cone NAT（P2P 直连打洞成功率高）".to_string()
+            "锥型 NAT（P2P 直连打洞成功率高）".to_string()
         } else {
             "对称型 NAT（P2P 打洞较难，EasyTier 将自动无缝切换至 VPS 中继）".to_string()
         }
@@ -163,10 +165,540 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
     (Some(first.to_string()), nat_hint)
 }
 
+/// True if an IPv6 address is a real public global unicast address (`2000::/3`),
+/// excluding Teredo (`2001:0000::/32`) and RFC 3849 documentation (`2001:0db8::/32`).
+pub fn is_public_global_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Exclude Teredo (2001:0000::/32) and documentation (2001:0db8::/32)
+    if seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8) {
+        return false;
+    }
+    true
+}
+
+/// True if an IPv4 address belongs to the `198.18.0.0/15` proxy Fake-IP / benchmark range.
+pub fn is_proxy_fake_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+#[cfg(windows)]
+fn utf16_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 260 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(windows)]
+fn is_virtual_or_proxy_adapter_name(friendly: &str, desc: &str) -> bool {
+    let f = friendly.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "lanlink",
+        "easytier",
+        "flclash",
+        "clash",
+        "mihomo",
+        "wintun",
+        "wireguard",
+        "zerotier",
+        "tailscale",
+        "sing-box",
+        "v2ray",
+        "nekoray",
+        "tun2socks",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "loopback",
+        "wsl",
+    ];
+    KEYWORDS.iter().any(|k| f.contains(k) || d.contains(k))
+}
+
+/// Enumerate real public global IPv6 addresses directly from UP physical adapters so
+/// FlClash/Clash TUN's ULA (`fdfe::`) default route never hides the host's real ISP IPv6.
+pub fn enumerate_global_ipv6_addrs() -> Vec<Ipv6Addr> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+            GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16384;
+        let mut buf: Vec<u8> = vec![0u8; size as usize];
+        let mut ret = ERROR_BUFFER_OVERFLOW;
+        for _ in 0..3 {
+            buf.resize(size.max(4096) as usize, 0);
+            ret = unsafe {
+                GetAdaptersAddresses(
+                    AF_INET6 as u32,
+                    flags,
+                    std::ptr::null(),
+                    buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                    &mut size,
+                )
+            };
+            if ret != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+        }
+        if ret != 0 {
+            return Vec::new();
+        }
+
+        let mut out = BTreeSet::new();
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !ptr.is_null() {
+            let adapter = unsafe { &*ptr };
+            // Skip non-UP adapters, software loopback (IfType == 24), and virtual/proxy TUNs
+            if adapter.OperStatus == IfOperStatusUp && adapter.IfType != 24 {
+                let friendly = utf16_ptr_to_string(adapter.FriendlyName);
+                let desc = utf16_ptr_to_string(adapter.Description);
+                if !is_virtual_or_proxy_adapter_name(&friendly, &desc) {
+                    let mut ua = adapter.FirstUnicastAddress;
+                    while !ua.is_null() {
+                        let unicast = unsafe { &*ua };
+                        let sa = unicast.Address.lpSockaddr;
+                        if !sa.is_null()
+                            && unicast.Address.iSockaddrLength
+                                >= std::mem::size_of::<SOCKADDR_IN6>() as i32
+                        {
+                            let sa6 = unsafe { &*(sa as *const SOCKADDR_IN6) };
+                            if sa6.sin6_family == AF_INET6 {
+                                let bytes = unsafe { sa6.sin6_addr.u.Byte };
+                                let ip6 = Ipv6Addr::from(bytes);
+                                if is_public_global_ipv6(ip6) {
+                                    out.insert(ip6);
+                                }
+                            }
+                        }
+                        ua = unicast.Next;
+                    }
+                }
+            }
+            ptr = adapter.Next;
+        }
+        out.into_iter().collect()
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut out = BTreeSet::new();
+        if let Ok(content) = std::fs::read_to_string("/proc/net/if_inet6") {
+            for line in content.lines() {
+                let Some(hex_str) = line.split_whitespace().next() else {
+                    continue;
+                };
+                if hex_str.len() != 32 {
+                    continue;
+                }
+                let mut bytes = [0u8; 16];
+                let mut ok = true;
+                for (i, slot) in bytes.iter_mut().enumerate() {
+                    if let Ok(b) = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16) {
+                        *slot = b;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let ip6 = Ipv6Addr::from(bytes);
+                    if is_public_global_ipv6(ip6) {
+                        out.insert(ip6);
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// Find the primary UP physical IPv4 interface index on Windows (excluding FlClash/Clash TUN,
+/// LanLink Wintun, loopback, and APIPA), so relay pings & STUN probes can bypass Clash TUN
+/// via `IP_UNICAST_IF` and measure true end-to-end physical latency.
+#[cfg(windows)]
+fn find_physical_ipv4_ifindex_sync() -> Option<u32> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GetIpForwardTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        MIB_IPFORWARDTABLE,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    let mut size: u32 = 16384;
+    let mut buf: Vec<u8> = vec![0u8; size as usize];
+    let mut ret = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..3 {
+        buf.resize(size.max(4096) as usize, 0);
+        ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+        if ret != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+    if ret != 0 {
+        return None;
+    }
+
+    // Map physical_if_index -> (has_gateway, ipv4_metric)
+    let mut physical_ifs: HashMap<u32, (bool, u32)> = HashMap::new();
+    let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !ptr.is_null() {
+        let adapter = unsafe { &*ptr };
+        if adapter.OperStatus == IfOperStatusUp && adapter.IfType != 24 {
+            let friendly = utf16_ptr_to_string(adapter.FriendlyName);
+            let desc = utf16_ptr_to_string(adapter.Description);
+            if !is_virtual_or_proxy_adapter_name(&friendly, &desc) {
+                let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+                let mut has_valid_v4 = false;
+                let mut has_fake_v4 = false;
+                let mut ua = adapter.FirstUnicastAddress;
+                while !ua.is_null() {
+                    let unicast = unsafe { &*ua };
+                    let sa = unicast.Address.lpSockaddr;
+                    if !sa.is_null()
+                        && unicast.Address.iSockaddrLength
+                            >= std::mem::size_of::<SOCKADDR_IN>() as i32
+                    {
+                        let sa4 = unsafe { &*(sa as *const SOCKADDR_IN) };
+                        if sa4.sin_family == AF_INET {
+                            let ip = Ipv4Addr::from(unsafe { sa4.sin_addr.S_un.S_addr }.to_ne_bytes());
+                            if is_proxy_fake_ipv4(ip) {
+                                has_fake_v4 = true;
+                            } else if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local()
+                            {
+                                has_valid_v4 = true;
+                            }
+                        }
+                    }
+                    ua = unicast.Next;
+                }
+                if if_index != 0 && has_valid_v4 && !has_fake_v4 {
+                    let has_gw = !adapter.FirstGatewayAddress.is_null();
+                    physical_ifs.insert(if_index, (has_gw, adapter.Ipv4Metric));
+                }
+            }
+        }
+        ptr = adapter.Next;
+    }
+
+    if physical_ifs.is_empty() {
+        return None;
+    }
+
+    // Prefer the physical adapter that has a 0.0.0.0/0 default route with lowest metric
+    let mut fwd_size: u32 = 4096;
+    let mut fwd_buf: Vec<u32> = Vec::new();
+    let mut fwd_ret = ERROR_INSUFFICIENT_BUFFER;
+    for _ in 0..3 {
+        let words = (fwd_size as usize).div_ceil(4).max(16);
+        fwd_buf.resize(words, 0);
+        fwd_ret = unsafe {
+            GetIpForwardTable(
+                fwd_buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE,
+                &mut fwd_size,
+                0,
+            )
+        };
+        if fwd_ret != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
+    }
+    if fwd_ret == 0 {
+        let table = fwd_buf.as_ptr() as *const MIB_IPFORWARDTABLE;
+        let count = unsafe { (*table).dwNumEntries as usize };
+        let rows = unsafe { (*table).table.as_ptr() };
+        let mut best: Option<(u32, u32)> = None; // (metric, if_index)
+        for i in 0..count {
+            let row = unsafe { &*rows.add(i) };
+            if row.dwForwardDest == 0 && row.dwForwardMask == 0 {
+                if let Some(&(has_gw, if_metric)) = physical_ifs.get(&row.dwForwardIfIndex) {
+                    let score = row
+                        .dwForwardMetric1
+                        .saturating_add(if_metric)
+                        .saturating_add(if has_gw { 0 } else { 10_000 });
+                    if best.is_none_or(|(m, _)| score < m) {
+                        best = Some((score, row.dwForwardIfIndex));
+                    }
+                }
+            }
+        }
+        if let Some((_, if_idx)) = best {
+            return Some(if_idx);
+        }
+    }
+
+    // Fallback: physical adapter with a gateway & lowest metric
+    physical_ifs
+        .into_iter()
+        .min_by_key(|(_, (has_gw, metric))| (!has_gw, *metric))
+        .map(|(idx, _)| idx)
+}
+
+async fn find_physical_ipv4_ifindex_if_proxy_tun() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(|| {
+            let ips = enumerate_local_ipv4_addrs();
+            if detect_proxy_tun_from_ips(&ips) {
+                find_physical_ipv4_ifindex_sync()
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn bind_raw_socket_ipv4_if(raw_sock: usize, if_index: u32) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET};
+    // Windows IP_UNICAST_IF expects the interface index in network byte order (big-endian).
+    let if_be = if_index.to_be();
+    unsafe {
+        setsockopt(
+            raw_sock as SOCKET,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            (&if_be as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        ) == 0
+    }
+}
+
+fn bind_udp_ipv4_if(_sock: &UdpSocket, _if_index: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        let _ = bind_raw_socket_ipv4_if(_sock.as_raw_socket() as usize, _if_index);
+    }
+}
+
+async fn connect_tcp_for_ping(addr: SocketAddr, phys_if: Option<u32>) -> std::io::Result<TcpStream> {
+    #[cfg(windows)]
+    if let (SocketAddr::V4(_), Some(if_idx)) = (addr, phys_if) {
+        use std::os::windows::io::AsRawSocket;
+        if let Ok(sock) = tokio::net::TcpSocket::new_v4() {
+            if bind_raw_socket_ipv4_if(sock.as_raw_socket() as usize, if_idx) {
+                return sock.connect(addr).await;
+            }
+        }
+    }
+    let _ = phys_if;
+    TcpStream::connect(addr).await
+}
+
+/// Build an RFC 1035 DNS A-record query for `domain` so we can resolve real IPs directly
+/// through the physical NIC whenever Clash/FlClash Fake-IP (`198.18.0.0/15`) intercepts system DNS.
+pub fn build_dns_a_query(domain: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(trimmed.len() + 18);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // Standard recursive query (RD=1)
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // QDCOUNT=1
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0x00); // Root label
+    pkt.extend_from_slice(&[0x00, 0x01]); // QTYPE = A (1)
+    pkt.extend_from_slice(&[0x00, 0x01]); // QCLASS = IN (1)
+    Some(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while pos < buf.len() && steps < 64 {
+        steps += 1;
+        let len = buf[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return (pos + 2 <= buf.len()).then_some(pos + 2);
+        }
+        pos = pos.checked_add(1 + len as usize)?;
+    }
+    None
+}
+
+/// Parse IPv4 A records from an RFC 1035 DNS response packet matching `expected_tx_id`.
+pub fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
+    if buf.len() < 12 {
+        return Vec::new();
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    // Must match tx_id, QR=1 (response), RCODE=0 (no error)
+    if tx_id != expected_tx_id || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            return Vec::new();
+        };
+        if next + 4 > buf.len() {
+            return Vec::new();
+        }
+        pos = next + 4;
+    }
+
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            break;
+        };
+        if next + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start.saturating_add(rdlen);
+        if rdata_end > buf.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                buf[rdata_start],
+                buf[rdata_start + 1],
+                buf[rdata_start + 2],
+                buf[rdata_start + 3],
+            );
+            if !is_proxy_fake_ipv4(ip) && !ip.is_unspecified() && !ip.is_loopback() {
+                out.push(ip);
+            }
+        }
+        pos = rdata_end;
+    }
+    out
+}
+
+/// Resolve a domain's real IPv4 A records directly via AliDNS / DNSPod over UDP (bypassing Clash Fake-IP).
+async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4Addr> {
+    const DNS_SERVERS: &[SocketAddr] = &[
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)), 53),
+    ];
+    let tx_id: u16 = rand::random();
+    let Some(query) = build_dns_a_query(domain, tx_id) else {
+        return Vec::new();
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return Vec::new();
+    };
+    if let Some(if_idx) = phys_if {
+        bind_udp_ipv4_if(&sock, if_idx);
+    }
+    for &srv in DNS_SERVERS {
+        let _ = sock.send_to(&query, srv).await;
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut buf = [0u8; 512];
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        match timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, src))) if DNS_SERVERS.contains(&src) => {
+                let ips = parse_dns_a_response(&buf[..n], tx_id);
+                if !ips.is_empty() {
+                    return ips;
+                }
+            }
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+fn split_host_and_port(host_port: &str) -> Option<(&str, u16)> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, port_part) = rest.split_once("]:")?;
+        let port = port_part.parse::<u16>().ok()?;
+        return Some((host, port));
+    }
+    let (host, port_str) = host_port.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((host, port))
+}
+
+async fn resolve_host_port_ipv4(host_port: &str, phys_if: Option<u32>) -> Option<SocketAddr> {
+    if let Some((host, port)) = split_host_and_port(host_port) {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            return Some(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+        if phys_if.is_some() {
+            let direct = resolve_ipv4_direct_dns(host, phys_if).await;
+            if let Some(ip) = direct.into_iter().next() {
+                return Some(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+    }
+    let addrs = timeout(Duration::from_millis(1800), tokio::net::lookup_host(host_port))
+        .await
+        .ok()?
+        .ok()?;
+    addrs
+        .into_iter()
+        .find(|a| matches!(a.ip(), IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4)))
+}
+
 /// Detect local outbound IPv4 and global IPv6 without transmitting any packets.
+/// Also enumerates UP physical adapters' global IPv6 directly so FlClash/Clash TUN ULA routes
+/// (`fdfe::`) never mask the host's real public IPv6 capability.
 pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
     let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
+    let mut v6_set: BTreeSet<String> = BTreeSet::new();
 
     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
         if s.connect("223.5.5.5:53").await.is_ok() {
@@ -178,27 +710,34 @@ pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
         }
     }
 
-    let mut has_public_v6 = false;
     if let Ok(s) = UdpSocket::bind("[::]:0").await {
         if s.connect("[2400:3200::1]:53").await.is_ok() {
             if let Ok(local) = s.local_addr() {
                 if let IpAddr::V6(ip6) = local.ip() {
-                    let seg0 = ip6.segments()[0];
-                    // Global unicast IPv6: 2000::/3
-                    if (seg0 & 0xe000) == 0x2000 {
-                        has_public_v6 = true;
-                        v6.push(ip6.to_string());
+                    if is_public_global_ipv6(ip6) {
+                        v6_set.insert(ip6.to_string());
                     }
                 }
             }
         }
     }
 
+    if let Ok(adapter_v6s) = tokio::task::spawn_blocking(enumerate_global_ipv6_addrs).await {
+        for ip6 in adapter_v6s {
+            v6_set.insert(ip6.to_string());
+        }
+    }
+
+    let v6: Vec<String> = v6_set.into_iter().collect();
+    let has_public_v6 = !v6.is_empty();
     (v4, v6, has_public_v6)
 }
 
 /// Probe reachability and real RTT (in ms) of an EasyTier relay URI.
 /// - Separates DNS resolution from transport handshake timing.
+/// - When FlClash/Clash TUN (`198.18.0.0/15`) is detected on Windows, resolves domains via direct
+///   UDP DNS and binds TCP probes to the physical NIC via `IP_UNICAST_IF`, preventing Fake-IP /
+///   local TUN SYN-ACK interception from reporting bogus `1ms` latencies!
 /// - For TCP/WS/WSS: takes the median of up to 3 TCP handshakes to the resolved endpoint to eliminate jitter.
 /// - For UDP/WG/QUIC: verifies DNS resolution cleanly without reporting a fake 0ms local `connect()` latency.
 pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
@@ -208,28 +747,65 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
     let scheme = scheme.to_ascii_lowercase();
     let host_port = rest.split('/').next().unwrap_or(rest);
 
-    // 1. Resolve DNS asynchronously first so lookup time never pollutes handshake RTT
-    let addrs: Vec<SocketAddr> =
-        match timeout(Duration::from_secs(3), tokio::net::lookup_host(host_port)).await {
-            Ok(Ok(iter)) => iter.collect(),
-            _ => return (false, None),
-        };
+    let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
+
+    // 1. Resolve target addresses (bypassing Clash Fake-IP via direct physical DNS when needed)
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    if let Some((host, port)) = split_host_and_port(host_port) {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            addrs.push(SocketAddr::new(ip, port));
+        } else if phys_if.is_some() {
+            let direct_v4 = resolve_ipv4_direct_dns(host, phys_if).await;
+            for ip in direct_v4 {
+                addrs.push(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+        }
+    }
+    if addrs.is_empty() {
+        if let Ok(Ok(iter)) = timeout(Duration::from_secs(3), tokio::net::lookup_host(host_port)).await
+        {
+            addrs = iter.collect();
+        }
+        // If system DNS returned only Clash Fake-IPs (`198.18.0.0/15`), retry direct DNS
+        let all_fake = !addrs.is_empty()
+            && addrs
+                .iter()
+                .all(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+        if all_fake {
+            if let Some((host, port)) = split_host_and_port(host_port) {
+                let direct_v4 = resolve_ipv4_direct_dns(host, phys_if).await;
+                if !direct_v4.is_empty() {
+                    addrs = direct_v4
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+                        .collect();
+                }
+            }
+        }
+    }
     if addrs.is_empty() {
         return (false, None);
     }
 
     if matches!(scheme.as_str(), "tcp" | "ws" | "wss") {
-        // Prefer first reachable address (try IPv4 first when dual-stack so RTT reflects common route)
+        // Prefer real non-Fake-IP IPv4 first so RTT reflects the physical direct route
         let mut ordered = addrs;
-        ordered.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+        ordered.sort_by_key(|a| match a.ip() {
+            IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4) => 0,
+            IpAddr::V6(_) => 1,
+            IpAddr::V4(_) => 2,
+        });
 
         let mut target: Option<SocketAddr> = None;
         let mut samples = Vec::with_capacity(3);
 
         for addr in &ordered {
             let start = Instant::now();
-            if let Ok(Ok(stream)) =
-                timeout(Duration::from_millis(2500), TcpStream::connect(addr)).await
+            if let Ok(Ok(stream)) = timeout(
+                Duration::from_millis(2500),
+                connect_tcp_for_ping(*addr, phys_if),
+            )
+            .await
             {
                 let rtt = start.elapsed().as_secs_f64() * 1000.0;
                 drop(stream);
@@ -243,11 +819,19 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
             return (false, None);
         };
 
+        // Never report a bogus `1ms` local TUN ACK when target resolved only to a Fake-IP
+        if matches!(chosen.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)) {
+            return (true, None);
+        }
+
         // Take 2 more quick samples against the winning address and return the median
         for _ in 0..2 {
             let start = Instant::now();
-            if let Ok(Ok(stream)) =
-                timeout(Duration::from_millis(2000), TcpStream::connect(chosen)).await
+            if let Ok(Ok(stream)) = timeout(
+                Duration::from_millis(2000),
+                connect_tcp_for_ping(chosen, phys_if),
+            )
+            .await
             {
                 let rtt = start.elapsed().as_secs_f64() * 1000.0;
                 drop(stream);
@@ -993,5 +1577,40 @@ mod tests {
         let resp = test_remote_port("8.8.8.8", 53, PortProtocol::Tcp).await;
         assert!(!resp.reachable);
         assert!(resp.detail.contains("拒绝公网地址"));
+    }
+
+    #[test]
+    fn test_public_ipv6_fake_ip_and_direct_dns_codec() {
+        assert!(is_public_global_ipv6("240e:3b4:1234::88".parse().unwrap()));
+        assert!(!is_public_global_ipv6("fdfe:dcba:9876::1".parse().unwrap())); // Clash ULA
+        assert!(!is_public_global_ipv6("fe80::1".parse().unwrap())); // Link-local
+        assert!(!is_public_global_ipv6("2001:db8::1".parse().unwrap())); // Documentation
+        assert!(!is_public_global_ipv6("2001::1".parse().unwrap())); // Teredo
+
+        assert!(is_proxy_fake_ipv4(Ipv4Addr::new(198, 18, 0, 42)));
+        assert!(is_proxy_fake_ipv4(Ipv4Addr::new(198, 19, 255, 1)));
+        assert!(!is_proxy_fake_ipv4(Ipv4Addr::new(183, 66, 27, 22)));
+
+        let query = build_dns_a_query("public.easytier.cn", 0x1234).unwrap();
+        assert_eq!(&query[0..2], &[0x12, 0x34]);
+
+        // Craft a minimal valid DNS A response with pointer compression (0xC0, 0x0C) -> 183.66.27.22
+        let mut resp = query.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[7] = 0x01; // ANCOUNT=1
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, // Pointer to QNAME at offset 12
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x00, 0x3C, // TTL 60s
+            0x00, 0x04, // RDLENGTH 4
+            183, 66, 27, 22,
+        ]);
+        assert_eq!(
+            parse_dns_a_response(&resp, 0x1234),
+            vec![Ipv4Addr::new(183, 66, 27, 22)]
+        );
+        assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
     }
 }

@@ -79,18 +79,51 @@ ThemeMode parseThemeMode(String mode) {
   }
 }
 
-/// Modern Windows sans-serif font stack:
-/// Crisp Latin & tabular digits via Win11 `Segoe UI Variable` (Win10 `Segoe UI`),
-/// seamlessly falling back to `Microsoft YaHei UI` for CJK glyphs with zero bundle bloat.
-const String kLanLinkFontFamily = 'Segoe UI Variable';
+/// Unified Windows CJK + Latin + digits typography stack:
+/// `Microsoft YaHei UI` on Windows 10/11 shares a single optical baseline, cap-height, and stroke
+/// weight across Chinese, English, and digits (preventing Segoe UI / YaHei baseline bounce),
+/// while `Cascadia Mono` / `Consolas` + `Microsoft YaHei UI` keeps monospace logs crisp (no SimSun).
+const String kLanLinkFontFamily = 'Microsoft YaHei UI';
 const List<String> kLanLinkFontFallback = [
   'Segoe UI',
-  'Microsoft YaHei UI',
   'Microsoft YaHei',
   'PingFang SC',
   'Noto Sans CJK SC',
   'sans-serif',
 ];
+
+const String kLanLinkMonoFontFamily = 'Cascadia Mono';
+const List<String> kLanLinkMonoFontFallback = [
+  'Consolas',
+  'Microsoft YaHei UI',
+  'Microsoft YaHei',
+  'monospace',
+];
+
+TextTheme _harmonizeTextTheme(TextTheme base) {
+  TextStyle? tune(TextStyle? style) => style?.copyWith(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
+        leadingDistribution: TextLeadingDistribution.even,
+      );
+  return base.copyWith(
+    displayLarge: tune(base.displayLarge),
+    displayMedium: tune(base.displayMedium),
+    displaySmall: tune(base.displaySmall),
+    headlineLarge: tune(base.headlineLarge),
+    headlineMedium: tune(base.headlineMedium),
+    headlineSmall: tune(base.headlineSmall),
+    titleLarge: tune(base.titleLarge),
+    titleMedium: tune(base.titleMedium),
+    titleSmall: tune(base.titleSmall),
+    bodyLarge: tune(base.bodyLarge),
+    bodyMedium: tune(base.bodyMedium),
+    bodySmall: tune(base.bodySmall),
+    labelLarge: tune(base.labelLarge),
+    labelMedium: tune(base.labelMedium),
+    labelSmall: tune(base.labelSmall),
+  );
+}
 
 /// FlClash 0.8.x-inspired Material Design 3 theme:
 /// Full readable desktop typography, crisp tonal surfaces, transparent AppBar tint, and clean outlines.
@@ -102,12 +135,15 @@ ThemeData buildLanLinkTheme({
     seedColor: seedColor,
     brightness: brightness,
   );
-
-  return ThemeData(
+  final baseTheme = ThemeData(
     useMaterial3: true,
     colorScheme: colorScheme,
     fontFamily: kLanLinkFontFamily,
     fontFamilyFallback: kLanLinkFontFallback,
+  );
+
+  return baseTheme.copyWith(
+    textTheme: _harmonizeTextTheme(baseTheme.textTheme),
     scaffoldBackgroundColor: colorScheme.surface,
     appBarTheme: AppBarTheme(
       centerTitle: false,

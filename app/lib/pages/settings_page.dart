@@ -819,8 +819,11 @@ class _SettingsPageState extends State<SettingsPage> {
                                         child: SelectableText(
                                           '$ts [${log.level.toUpperCase()}][${log.source}] ${log.message}$repeatTag',
                                           style: TextStyle(
-                                            fontFamily: 'monospace',
+                                            fontFamily: kLanLinkMonoFontFamily,
+                                            fontFamilyFallback:
+                                                kLanLinkMonoFontFallback,
                                             fontSize: 12,
+                                            height: 1.45,
                                             color: lineColor,
                                           ),
                                         ),

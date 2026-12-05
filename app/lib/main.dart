@@ -102,9 +102,32 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     );
 
     if (DesktopWindowService.instance.isDesktopWindowActive) {
+      DesktopWindowService.instance.onFrameThemeResyncRequested = () {
+        if (_cachedLightTheme != null && _cachedDarkTheme != null) {
+          _syncNativeWindowTheme(
+            parseThemeMode(_controller.settings.themeMode),
+            force: true,
+          );
+        }
+      };
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _cachedLightTheme != null && _cachedDarkTheme != null) {
+          _syncNativeWindowTheme(
+            parseThemeMode(_controller.settings.themeMode),
+            force: true,
+          );
+        }
+      });
       unawaited(
         DesktopWindowService.instance.initTray(
-          onShowRequested: () {},
+          onShowRequested: () {
+            if (_cachedLightTheme != null && _cachedDarkTheme != null) {
+              _syncNativeWindowTheme(
+                parseThemeMode(_controller.settings.themeMode),
+                force: true,
+              );
+            }
+          },
           onStopSessionRequested: () {
             unawaited(_controller.stopSession());
           },
@@ -231,7 +254,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  void _syncNativeWindowTheme(ThemeMode mode) {
+  void _syncNativeWindowTheme(ThemeMode mode, {bool force = false}) {
     if (!Platform.isWindows) return;
     final effectiveDark = mode == ThemeMode.dark ||
         (mode == ThemeMode.system &&
@@ -241,14 +264,17 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
         (effectiveDark ? _cachedDarkTheme! : _cachedLightTheme!)
             .colorScheme
             .surface;
-    if (_lastNativeTitlebarDark != effectiveDark ||
+    if (force ||
+        _lastNativeTitlebarDark != effectiveDark ||
         _lastNativeSurfaceColor != surfaceColor) {
-      _lastNativeTitlebarDark = effectiveDark;
-      _lastNativeSurfaceColor = surfaceColor;
-      applyWindowsTitleBarTheme(
+      final applied = applyWindowsTitleBarTheme(
         isDark: effectiveDark,
         surfaceColor: surfaceColor,
       );
+      if (applied) {
+        _lastNativeTitlebarDark = effectiveDark;
+        _lastNativeSurfaceColor = surfaceColor;
+      }
     }
   }
 

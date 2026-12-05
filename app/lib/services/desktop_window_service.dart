@@ -27,6 +27,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   VoidCallback? _onStopSessionRequested;
   Future<void> Function()? _onCloseRequested;
   Future<void> Function()? _onExitAppRequested;
+  VoidCallback? onFrameThemeResyncRequested;
 
   bool get isDesktopWindowActive => _initialized && Platform.isWindows;
   bool get isTrayReady => _trayReady;
@@ -322,6 +323,12 @@ class DesktopWindowService with TrayListener, WindowListener {
   void onWindowUnmaximize() {
     _isMaximized = false;
     maximizedNotifier.value = false;
+    onFrameThemeResyncRequested?.call();
+  }
+
+  @override
+  void onWindowRestore() {
+    onFrameThemeResyncRequested?.call();
   }
 
   @override

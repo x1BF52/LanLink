@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
@@ -313,7 +314,11 @@ Future<void> showProxyTunGuideDialog(
                 ),
                 child: const SelectableText(
                   kFlClashOverrideRules,
-                  style: TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  style: TextStyle(
+                    fontFamily: kLanLinkMonoFontFamily,
+                    fontFamilyFallback: kLanLinkMonoFontFallback,
+                    fontSize: 12,
+                  ),
                 ),
               ),
             ],
