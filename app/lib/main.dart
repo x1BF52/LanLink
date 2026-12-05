@@ -775,9 +775,8 @@ class _LanLinkShellState extends State<LanLinkShell>
                 onPressed: () async {
                   final report = c.buildSanitizedDiagnosticLog(errorsOnly: true);
                   await Clipboard.setData(ClipboardData(text: report));
-                  final ctx = _navKey.currentContext;
-                  if (ctx != null && ctx.mounted) {
-                    ctx.showToast(
+                  if (context.mounted) {
+                    context.showToast(
                       s.t('已复制脱敏错误日志', 'Sanitized error log copied'),
                     );
                   }
