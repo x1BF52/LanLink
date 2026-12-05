@@ -4,6 +4,7 @@ import 'dart:ui' show AppExitResponse, PlatformDispatcher;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:window_manager/window_manager.dart' show DragToResizeArea;
 
 import 'pages/dashboard_page.dart';
 import 'pages/games_page.dart';
@@ -309,28 +310,42 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           theme: _cachedLightTheme,
           darkTheme: _cachedDarkTheme,
           builder: (context, child) {
-            if (child == null || (uiScale - 1.0).abs() < 0.001) {
-              return child ?? const SizedBox.shrink();
-            }
-            final mq = MediaQuery.of(context);
-            final scaledSize = Size(
-              mq.size.width / uiScale,
-              mq.size.height / uiScale,
-            );
-            return MediaQuery(
-              data: mq.copyWith(size: scaledSize),
-              child: OverflowBox(
-                alignment: Alignment.topLeft,
-                minWidth: scaledSize.width,
-                maxWidth: scaledSize.width,
-                minHeight: scaledSize.height,
-                maxHeight: scaledSize.height,
-                child: Transform.scale(
-                  scale: uiScale,
+            Widget content = child ?? const SizedBox.shrink();
+            if (child != null && (uiScale - 1.0).abs() >= 0.001) {
+              final mq = MediaQuery.of(context);
+              final scaledSize = Size(
+                mq.size.width / uiScale,
+                mq.size.height / uiScale,
+              );
+              content = MediaQuery(
+                data: mq.copyWith(size: scaledSize),
+                child: OverflowBox(
                   alignment: Alignment.topLeft,
-                  child: child,
+                  minWidth: scaledSize.width,
+                  maxWidth: scaledSize.width,
+                  minHeight: scaledSize.height,
+                  maxHeight: scaledSize.height,
+                  child: Transform.scale(
+                    scale: uiScale,
+                    alignment: Alignment.topLeft,
+                    child: child,
+                  ),
                 ),
-              ),
+              );
+            }
+            if (!DesktopWindowService.instance.isDesktopWindowActive) {
+              return content;
+            }
+            return ValueListenableBuilder<bool>(
+              valueListenable: DesktopWindowService.instance.maximizedNotifier,
+              builder: (_, isMaximized, body) {
+                if (isMaximized) return body!;
+                return DragToResizeArea(
+                  resizeEdgeSize: 5,
+                  child: body!,
+                );
+              },
+              child: content,
             );
           },
           home: LanLinkShell(

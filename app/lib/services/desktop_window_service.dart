@@ -138,10 +138,14 @@ class DesktopWindowService with TrayListener, WindowListener {
         minimumSize: const Size(400, 480),
         center: true,
         title: 'LanLink',
-        titleBarStyle: TitleBarStyle.hidden,
         windowButtonVisibility: false,
       );
       await windowManager.waitUntilReadyToShow(options, () async {
+        // Use true frameless mode + native DWM shadow instead of `TitleBarStyle.hidden`:
+        // `window_manager` 0.5.x hardcodes an 8px left/right/bottom WM_NCCALCSIZE gutter for
+        // `TitleBarStyle.hidden`, which Windows renders as a U-shaped black outer border.
+        await windowManager.setAsFrameless();
+        await windowManager.setHasShadow(true);
         await windowManager.setPreventClose(true);
         await windowManager.show();
         await windowManager.focus();
