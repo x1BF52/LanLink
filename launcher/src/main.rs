@@ -154,6 +154,10 @@ fn is_stale_staging_dir(path: &Path) -> bool {
         .is_ok_and(|age| age > Duration::from_secs(300))
 }
 
+fn is_payload_hash_dir(name: &str) -> bool {
+    name.len() == 12 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -170,8 +174,8 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
                     if is_stale_staging_dir(&path) {
                         let _ = fs::remove_dir_all(&path);
                     }
-                } else {
-                    // Best-effort cleanup; Windows naturally refuses removal if files are in use.
+                } else if is_payload_hash_dir(name) {
+                    // Only remove recognized 12-hex version caches; Windows naturally refuses removal if in use.
                     let _ = fs::remove_dir_all(&path);
                 }
             }
@@ -200,8 +204,9 @@ fn is_bundle_intact(target_dir: &Path) -> bool {
 }
 
 fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
+    // Global runtime mutex serializes extraction & version cleanup across different versions.
     #[cfg(windows)]
-    let _extract_lock = NamedMutexGuard::acquire(&format!("Local\\LanLink_Extract_{PAYLOAD_HASH}"));
+    let _extract_lock = NamedMutexGuard::acquire("Local\\LanLink_Runtime_Lock_v1");
 
     let target_dir = root.join(PAYLOAD_HASH);
     let app_exe = target_dir.join(if cfg!(windows) {
@@ -292,6 +297,9 @@ fn main() {
     }
     if let Ok(self_exe) = std::env::current_exe() {
         cmd.env("LANLINK_LAUNCHER_EXE", self_exe);
+    }
+    if after_update {
+        cmd.env("LANLINK_AFTER_UPDATE", "1");
     }
     cmd.args(args);
 

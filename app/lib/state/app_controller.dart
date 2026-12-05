@@ -303,9 +303,15 @@ class AppController extends ChangeNotifier {
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(const Duration(seconds: 3), () async {
       if (_disposed) return;
-      if (await _client.checkHealth()) {
+      final healthy = await _client.ensureDaemonRunning();
+      if (_disposed) return;
+      if (healthy) {
         await _syncInitialData();
-        unawaited(_connectWsLoop());
+        if (_coreConnected) {
+          unawaited(_connectWsLoop());
+        } else {
+          _scheduleReconnect();
+        }
       } else {
         _scheduleReconnect();
       }

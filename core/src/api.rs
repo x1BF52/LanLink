@@ -199,6 +199,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "is_elevated_admin": crate::network::is_elevated_admin(),
         "boot_nonce": state.boot_nonce,
+        "pid": std::process::id(),
         "parent_pid": state.parent_pid,
         "auth_required": state.auth_token.is_some(),
     }))

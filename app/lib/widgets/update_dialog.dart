@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -67,9 +69,16 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
       final exitCb = widget.onExitForUpdate;
       context.showToast(res.message);
       Navigator.pop(context);
-      if (res.willRestart && exitCb != null) {
+      if (res.willRestart) {
         await Future<void>.delayed(const Duration(milliseconds: 500));
-        await exitCb();
+        if (exitCb != null) {
+          await exitCb();
+        } else {
+          await widget.controller.shutdownCleanly();
+          if (Platform.isWindows) {
+            exit(0);
+          }
+        }
       }
     } catch (e) {
       if (mounted) {

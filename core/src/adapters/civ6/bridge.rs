@@ -184,11 +184,18 @@ pub fn start_tun_l3_discovery_helper(local_vip: Ipv4Addr, host_vip: Ipv4Addr) ->
                         }
                         last_sent.insert(ephem_port, now);
 
-                        if send_l3_discovery_from_ephem(local_vip, ephem_port, host_vip).is_ok() {
-                            counters_clone.discovery_requests.fetch_add(1, Ordering::Relaxed);
-                            counters_clone.set_activity(format!(
-                                "已从 {local_vip}:{ephem_port} 向房主 {host_vip}:62900 补发房间发现包"
-                            )).await;
+                        match send_l3_discovery_from_ephem(local_vip, ephem_port, host_vip) {
+                            Ok(()) => {
+                                counters_clone.discovery_requests.fetch_add(1, Ordering::Relaxed);
+                                counters_clone.set_activity(format!(
+                                    "已从 {local_vip}:{ephem_port} 向房主 {host_vip}:62900 补发房间发现包"
+                                )).await;
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Civ6 L3 discovery bind/send from {local_vip}:{ephem_port} failed: {e}"
+                                );
+                            }
                         }
                     }
                 }
@@ -202,6 +209,15 @@ pub fn start_tun_l3_discovery_helper(local_vip: Ipv4Addr, host_vip: Ipv4Addr) ->
         mode_label: "tun_l3_discovery".to_string(),
         counters,
     }
+}
+
+fn bind_reusable_udp_v4(addr: SocketAddrV4) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
 }
 
 fn send_l3_discovery_from_ephem(
@@ -301,15 +317,16 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                 } else {
                                     let octet = ((next_fake_octet.fetch_add(1, Ordering::Relaxed) % 200) + 1) as u8;
                                     let fake_ip = Ipv4Addr::new(127, 0, 127, octet);
-                                    let bound = UdpSocket::bind(SocketAddrV4::new(fake_ip, CIV6_SESSION_PORT))
-                                        .await
-                                        .or_else(|_| {
-                                            std::net::UdpSocket::bind("127.0.0.1:0")
-                                                .and_then(|s| {
-                                                    s.set_nonblocking(true)?;
-                                                    UdpSocket::from_std(s)
-                                                })
-                                        });
+                                    let bound = bind_reusable_udp_v4(SocketAddrV4::new(
+                                        fake_ip,
+                                        CIV6_SESSION_PORT,
+                                    ))
+                                    .or_else(|_| {
+                                        std::net::UdpSocket::bind("127.0.0.1:0").and_then(|s| {
+                                            s.set_nonblocking(true)?;
+                                            UdpSocket::from_std(s)
+                                        })
+                                    });
                                     if let Ok(s) = bound {
                                         let arc_s = Arc::new(s);
                                         map.insert(client_addr, arc_s.clone());
@@ -370,18 +387,16 @@ pub async fn start_notun_client_bridge(
 ) -> Result<Civ6BridgeHandle, String> {
     let fake_host_ip = Ipv4Addr::new(127, 0, 127, 1);
     let fake_disc_sock = Arc::new(
-        UdpSocket::bind(SocketAddrV4::new(fake_host_ip, CIV6_DISCOVERY_PORT))
-            .await
-            .map_err(|e| {
+        bind_reusable_udp_v4(SocketAddrV4::new(fake_host_ip, CIV6_DISCOVERY_PORT)).map_err(
+            |e| {
                 format!("绑定假房主发现端口 {fake_host_ip}:{CIV6_DISCOVERY_PORT} 失败: {e}")
-            })?,
+            },
+        )?,
     );
     let fake_sess_sock = Arc::new(
-        UdpSocket::bind(SocketAddrV4::new(fake_host_ip, CIV6_SESSION_PORT))
-            .await
-            .map_err(|e| {
-                format!("绑定假房主会话端口 {fake_host_ip}:{CIV6_SESSION_PORT} 失败: {e}")
-            })?,
+        bind_reusable_udp_v4(SocketAddrV4::new(fake_host_ip, CIV6_SESSION_PORT)).map_err(|e| {
+            format!("绑定假房主会话端口 {fake_host_ip}:{CIV6_SESSION_PORT} 失败: {e}")
+        })?,
     );
     let tunnel_sock = Arc::new(
         UdpSocket::bind("127.0.0.1:0")

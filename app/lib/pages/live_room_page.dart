@@ -549,9 +549,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     ),
                     const SizedBox(width: 10),
                     hostIpChip,
-                    const SizedBox(width: 8),
-                    copyInviteBtn,
+                    const SizedBox(width: 4),
                     shareOptionsBtn,
+                    const SizedBox(width: 4),
+                    copyInviteBtn,
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -614,10 +615,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     runSpacing: 6,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      copyInviteBtn,
-                      shareOptionsBtn,
                       portTestBtn,
                       tunToggleRow,
+                      shareOptionsBtn,
+                      copyInviteBtn,
                     ],
                   ),
                 ],
@@ -1272,6 +1273,23 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
+  String _formatNatLabel(String raw, {required bool isZh}) {
+    final trimmed = raw.trim();
+    if (!isZh) {
+      return trimmed.isEmpty ? 'Unknown' : trimmed;
+    }
+    final normalized = trimmed.toLowerCase().replaceAll(RegExp(r'[\s_-]'), '');
+    return switch (normalized) {
+      'openinternet' => '公网直连',
+      'fullcone' => '全锥型',
+      'restricted' || 'restrictedcone' => '受限型',
+      'portrestricted' || 'portrestrictedcone' => '端口受限',
+      'symmetric' => '对称型',
+      '' || 'unknown' || 'noipv4' => '未知',
+      _ => trimmed,
+    };
+  }
+
   Widget _buildMemberTile(
     BuildContext context,
     PeerInfo p, {
@@ -1311,9 +1329,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         : hasProto
             ? protoRaw.toUpperCase()
             : (isP2p ? 'P2P' : s.t('中继转发', 'Relayed'));
+    final natLabel = _formatNatLabel(p.natType, isZh: s.isZh);
     final subtitleText = (loss >= 1.0 && !p.isSelf)
         ? '${p.virtualIp}  ·  $protoSegment  ·  ${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%'
-        : '${p.virtualIp}  ·  $protoSegment  ·  ${p.natType}';
+        : '${p.virtualIp}  ·  $protoSegment  ·  $natLabel';
 
     return CommonCard(
       color: isPoor

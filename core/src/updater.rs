@@ -511,7 +511,7 @@ fn download_and_apply_blocking(
                  $replaced = $false\n\
                  for ($i = 0; $i -lt 20; $i++) {{\n\
                      try {{\n\
-                         Copy-Item -Path $src -Destination $dst -Force -ErrorAction Stop\n\
+                         Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n\
                          $replaced = $true\n\
                          break\n\
                      }} catch {{\n\

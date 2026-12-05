@@ -196,10 +196,11 @@ pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
 /// - For TCP/WS/WSS: takes the median of up to 3 TCP handshakes to the resolved endpoint to eliminate jitter.
 /// - For UDP/WG/QUIC: verifies DNS resolution cleanly without reporting a fake 0ms local `connect()` latency.
 pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
-    let Some((scheme, host_port)) = uri.split_once("://") else {
+    let Some((scheme, rest)) = uri.split_once("://") else {
         return (false, None);
     };
     let scheme = scheme.to_ascii_lowercase();
+    let host_port = rest.split('/').next().unwrap_or(rest);
 
     // 1. Resolve DNS asynchronously first so lookup time never pollutes handshake RTT
     let addrs: Vec<SocketAddr> =
@@ -384,6 +385,13 @@ pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
             let first_row = (*table_ptr).table.as_ptr();
             for i in 0..count {
                 let row = &*first_row.add(i);
+                // Ignore disconnected/deleting Windows interfaces (MIB_IPADDR_DISCONNECTED=0x0008,
+                // MIB_IPADDR_DELETED=0x0040) so draining Wintun/VPN NICs don't trigger false conflicts.
+                const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
+                const MIB_IPADDR_DELETED: u16 = 0x0040;
+                if (row.wType & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED)) != 0 {
+                    continue;
+                }
                 // dwAddr and dwMask are in network byte order (big-endian bytes in memory)
                 let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
                 let raw_mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
@@ -705,12 +713,15 @@ pub async fn fix_windows_firewall_for_lanlink(
 
             let mut actions = Vec::new();
 
-            // 1. Set ONLY LanLink/EasyTier virtual adapters to Private network category
-            //    (strictly avoids matching FlClash's Wintun adapter or any physical Ethernet/Wi-Fi NIC)
+            // 1. Set ONLY LanLink/EasyTier virtual adapters to Private network category and raise
+            //    InterfaceMetric to 200 so Windows / FlClash auto-detect-interface never mistakes
+            //    the 10Gbps Wintun NIC for the primary Internet interface (10.144.144.0/24 still
+            //    matches unconditionally via longest-prefix routing).
             let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
                 Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
                 foreach ($item in $p) { \
-                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction Stop; \
+                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
+                    Set-NetIPInterface -InterfaceIndex $item.InterfaceIndex -AddressFamily IPv4 -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
                     Write-Output $item.InterfaceAlias \
                 }";
             if let Ok(out) = Command::new("powershell")
@@ -724,7 +735,7 @@ pub async fn fix_windows_firewall_for_lanlink(
                 }
             }
 
-            // 2. Allow easytier-core.exe outer tunnel traffic on private/public profiles
+            // 2. Allow easytier-core.exe outer tunnel traffic on all profiles (required for public-IP P2P hole-punching)
             if let Some(ref exe) = core_path_owned {
                 if exe.is_file() {
                     let exe_str = exe.to_string_lossy().to_string();
@@ -743,8 +754,7 @@ pub async fn fix_windows_firewall_for_lanlink(
                             "action=allow",
                             &format!("program={exe_str}"),
                             "enable=yes",
-                            "profile=private,public",
-                            "remoteip=localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10",
+                            "profile=any",
                         ])
                         .creation_flags(CREATE_NO_WINDOW)
                         .status()

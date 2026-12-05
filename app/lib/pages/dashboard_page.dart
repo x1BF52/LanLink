@@ -768,7 +768,7 @@ class DashboardPage extends StatelessWidget {
               padding: const EdgeInsets.symmetric(vertical: 18),
               child: Center(
                 child: Text(
-                  s.t('暂无保存的房间，点右上角「新建房间」即可创建。', 'No saved rooms yet.'),
+                  s.t('暂无保存的房间，点右侧「新建房间」即可创建。', 'No saved rooms yet.'),
                   style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 ),
               ),

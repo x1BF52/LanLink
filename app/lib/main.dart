@@ -15,6 +15,7 @@ import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
 import 'utils/ui_helpers.dart';
 import 'utils/win_titlebar.dart';
+import 'widgets/brand_logo.dart';
 import 'widgets/md3_motion.dart';
 import 'widgets/room_dialogs.dart';
 import 'widgets/tun_helper.dart';
@@ -162,46 +163,16 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   }
 
   Future<AppExitResponse> _handleExitRequested() async {
-    if (DesktopWindowService.instance.isDesktopWindowActive) {
-      unawaited(_handleWindowCloseButton());
-      return AppExitResponse.cancel;
-    }
-    if (_controller.snapshot.session.isActive) {
-      final ctx = _navKey.currentContext;
-      if (ctx == null || !ctx.mounted || _exitDialogOpen) {
-        return AppExitResponse.cancel;
+    // System-level exit (e.g. Windows logoff/shutdown or programmatic app exit):
+    // Always tear down cleanly and allow exit instead of hiding to tray or opening a modal dialog.
+    if (_exiting) return AppExitResponse.exit;
+    _exiting = true;
+    try {
+      await _controller.shutdownCleanly();
+      if (DesktopWindowService.instance.isDesktopWindowActive) {
+        await DesktopWindowService.instance.destroyAndExit();
       }
-      _exitDialogOpen = true;
-      final s = _controller.strings;
-      final confirm = await showMd3Dialog<bool>(
-        context: ctx,
-        builder: (dCtx) => AlertDialog(
-          icon: const Icon(Icons.power_settings_new_rounded),
-          title: Text(s.t('正在联机中，确认退出？', 'Active Connection — Exit?')),
-          content: Text(
-            s.t(
-              '关闭 LanLink 将断开当前虚拟局域网并清理后台进程，队友将立即掉线。',
-              'Closing LanLink will disconnect your active room and stop background processes.',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dCtx, false),
-              child: Text(s.t('保持联机', 'Stay Connected')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dCtx, true),
-              child: Text(s.t('断开并退出', 'Disconnect & Exit')),
-            ),
-          ],
-        ),
-      );
-      _exitDialogOpen = false;
-      if (confirm != true) {
-        return AppExitResponse.cancel;
-      }
-    }
-    await _controller.shutdownCleanly();
+    } catch (_) {}
     return AppExitResponse.exit;
   }
 
@@ -368,9 +339,11 @@ class _LanLinkShellState extends State<LanLinkShell>
     final c = widget.controller;
     if (!_didInitialClipboardCheck && c.coreConnected) {
       _didInitialClipboardCheck = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(_checkClipboardForInvite());
-      });
+      if (Platform.environment['LANLINK_AFTER_UPDATE'] != '1') {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          unawaited(_checkClipboardForInvite());
+        });
+      }
     }
 
     final isNowConnected = c.snapshot.session.isConnected;
@@ -462,60 +435,17 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
-  /// Crisp Material You vector logo: fixed container tone so all 6 seed colors
-  /// keep clean contrast, with a compact corner status dot that never obscures the icon.
+  /// Original geometric LanLink vector logo with corner online status indicator.
   Widget _buildAppLogo(
     BuildContext context, {
     required double size,
     required bool isConnected,
     Color? ringColor,
   }) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final dotSize = size >= 32 ? 8.0 : 6.5;
-    final dotColor =
-        isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A);
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: cs.primaryContainer,
-            borderRadius: BorderRadius.circular(size * 0.28),
-          ),
-          child: Icon(
-            Icons.lan_rounded,
-            size: size * 0.56,
-            color: cs.onPrimaryContainer,
-          ),
-        ),
-        if (isConnected)
-          Positioned(
-            right: -2,
-            bottom: -2,
-            child: Container(
-              width: dotSize + 3,
-              height: dotSize + 3,
-              decoration: BoxDecoration(
-                color: ringColor ?? cs.surfaceContainerLow,
-                shape: BoxShape.circle,
-              ),
-              child: Center(
-                child: Container(
-                  width: dotSize,
-                  height: dotSize,
-                  decoration: BoxDecoration(
-                    color: dotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
+    return LanLinkLogo(
+      size: size,
+      isConnected: isConnected,
+      ringColor: ringColor,
     );
   }
 
@@ -895,16 +825,16 @@ class _LanLinkShellState extends State<LanLinkShell>
                       leading: DesktopDragArea(
                         enableDoubleTapMaximize: true,
                         child: Padding(
-                          // NavigationRail applies 8px default top padding; +4px places the 32px
-                          // logo at y=12..44 (center y=28), sharing the exact centerline with the
-                          // 56px header title, 32px nickname button & 32px window caption buttons.
-                          padding: const EdgeInsets.only(top: 4, bottom: 6),
+                          // NavigationRail applies 8px default top padding; +7px places the 34px
+                          // logo top at y=15, cleanly top-aligned with the 23px page title in the
+                          // 56px header while keeping comfortable top breathing room.
+                          padding: const EdgeInsets.only(top: 7, bottom: 6),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               _buildAppLogo(
                                 context,
-                                size: 32,
+                                size: 34,
                                 isConnected: isConnected,
                                 ringColor: cs.surfaceContainerLow,
                               ),

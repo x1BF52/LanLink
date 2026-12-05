@@ -79,11 +79,14 @@ ThemeMode parseThemeMode(String mode) {
   }
 }
 
-/// Clean sans-serif font stack for Windows (prevents DirectWrite falling back to thin-stroke SimSun serif).
-const String kLanLinkFontFamily = 'Microsoft YaHei UI';
+/// Modern Windows sans-serif font stack:
+/// Crisp Latin & tabular digits via Win11 `Segoe UI Variable` (Win10 `Segoe UI`),
+/// seamlessly falling back to `Microsoft YaHei UI` for CJK glyphs with zero bundle bloat.
+const String kLanLinkFontFamily = 'Segoe UI Variable';
 const List<String> kLanLinkFontFallback = [
-  'Microsoft YaHei',
   'Segoe UI',
+  'Microsoft YaHei UI',
+  'Microsoft YaHei',
   'PingFang SC',
   'Noto Sans CJK SC',
   'sans-serif',
@@ -137,6 +140,22 @@ ThemeData buildLanLinkTheme({
     listTileTheme: ListTileThemeData(
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
+      ),
+    ),
+    // Override MD3's asymmetric 16/24 icon-button padding (which pulls CJK icon+label visually left)
+    // with a subtle 2px optical compensation (16/18) and 8px vertical padding so compact buttons stay 36px.
+    filledButtonTheme: FilledButtonThemeData(
+      style: ButtonStyle(
+        padding: WidgetStateProperty.all(
+          const EdgeInsets.fromLTRB(16, 8, 18, 8),
+        ),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: ButtonStyle(
+        padding: WidgetStateProperty.all(
+          const EdgeInsets.fromLTRB(16, 8, 18, 8),
+        ),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(

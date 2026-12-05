@@ -7,6 +7,7 @@ import 'package:lanlink_app/pages/live_room_page.dart';
 import 'package:lanlink_app/pages/settings_page.dart';
 import 'package:lanlink_app/state/app_controller.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
+import 'package:lanlink_app/utils/ui_helpers.dart';
 import 'package:lanlink_app/widgets/room_dialogs.dart';
 
 void main() {
@@ -163,7 +164,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     const richSnapshot = AppSnapshot(
-      coreVersion: '0.8.3',
+      coreVersion: '0.8.4',
       session: ActiveSessionInfo(
         status: 'connected',
         role: 'host',
@@ -347,7 +348,7 @@ void main() {
     // 1. Dashboard with 1 room vs 4 rooms (2 rows): top hero card Y must stay identical!
     final ctrlOne = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.3',
+        coreVersion: '0.8.4',
         rooms: [makeRoom(1)],
         activeRoomId: 'r1',
       ),
@@ -372,7 +373,7 @@ void main() {
 
     final ctrlFour = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.3',
+        coreVersion: '0.8.4',
         rooms: [makeRoom(1), makeRoom(2), makeRoom(3), makeRoom(4)],
         activeRoomId: 'r1',
       ),
@@ -402,7 +403,7 @@ void main() {
     //    and 5-tab NavigationRail must also have maxScrollExtent == 0!
     final ctrlConnected = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.8.3',
+        coreVersion: '0.8.4',
         session: ActiveSessionInfo(
           status: 'connected',
           role: 'host',
@@ -482,5 +483,60 @@ void main() {
       equals(0.0),
       reason: '5-tab NavigationRail should not scroll even at 125% UI scale',
     );
+  });
+
+  testWidgets('Desktop floating toast stays above NavigationBar on compact widths',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(480, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final theme = buildLanLinkTheme(
+      seedColor: kSeedColorPresets.first.color,
+      brightness: Brightness.dark,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => Center(
+              child: FilledButton(
+                onPressed: () => ctx.showToast('已复制邀请口令'),
+                child: const Text('触发提示'),
+              ),
+            ),
+          ),
+          bottomNavigationBar: NavigationBar(
+            height: 66,
+            destinations: const [
+              NavigationDestination(icon: Icon(Icons.home), label: '首页'),
+              NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('触发提示'));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final toastFinder = find.text('已复制邀请口令');
+    expect(toastFinder, findsOneWidget);
+    final toastRect = tester.getRect(toastFinder);
+    final navRect = tester.getRect(find.byType(NavigationBar));
+    expect(
+      toastRect.bottom,
+      lessThanOrEqualTo(navRect.top),
+      reason: 'Compact floating toast must sit above bottom NavigationBar',
+    );
+    // Let auto-dismiss timer finish cleanly before teardown
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
   });
 }

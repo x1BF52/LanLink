@@ -406,14 +406,23 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         ));
     }
 
+    // Split optional `/path` suffix (e.g. `wss://relay.example.com:443/ws`) before port validation
+    let (authority, path_suffix) = match host_port.find('/') {
+        Some(idx) => (&host_port[..idx], &host_port[idx..]),
+        None => (host_port, ""),
+    };
+    if authority.is_empty() {
+        return Err(ConfigError::InvalidRelayUri("主机地址不能为空".into()));
+    }
+
     // Bare IPv6 address without brackets (e.g. "2001:db8::1")
-    if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Ok(format!("{scheme}://[{host_port}]:11010"));
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(format!("{scheme}://[{authority}]:11010{path_suffix}"));
     }
 
     // Ensure a valid non-zero port is attached (default EasyTier port is 11010)
-    let has_port = if host_port.starts_with('[') {
-        if let Some((_, p)) = host_port.rsplit_once("]:") {
+    let has_port = if authority.starts_with('[') {
+        if let Some((_, p)) = authority.rsplit_once("]:") {
             let port = p.parse::<u16>().map_err(|_| {
                 ConfigError::InvalidRelayUri(format!("IPv6 端口无效: `{p}`"))
             })?;
@@ -424,7 +433,7 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         } else {
             false
         }
-    } else if let Some((_, p)) = host_port.rsplit_once(':') {
+    } else if let Some((_, p)) = authority.rsplit_once(':') {
         if let Ok(port) = p.parse::<u16>() {
             if port == 0 {
                 return Err(ConfigError::InvalidRelayUri("端口号不能为 0".into()));
@@ -438,9 +447,14 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
     };
 
     let normalized = if has_port {
-        format!("{scheme}://{host_port}")
+        format!("{scheme}://{authority}{path_suffix}")
     } else {
-        format!("{scheme}://{host_port}:11010")
+        let default_port = match scheme.as_str() {
+            "wss" => 443,
+            "ws" => 80,
+            _ => 11010,
+        };
+        format!("{scheme}://{authority}:{default_port}{path_suffix}")
     };
 
     Ok(normalized)
@@ -534,6 +548,14 @@ mod tests {
         assert_eq!(
             normalize_easytier_uri("2001:db8::1").unwrap(),
             "tcp://[2001:db8::1]:11010"
+        );
+        assert_eq!(
+            normalize_easytier_uri("wss://relay.example.com:443/ws").unwrap(),
+            "wss://relay.example.com:443/ws"
+        );
+        assert_eq!(
+            normalize_easytier_uri("wss://relay.example.com/ws").unwrap(),
+            "wss://relay.example.com:443/ws"
         );
         assert!(normalize_easytier_uri("http://bad.com").is_err());
     }

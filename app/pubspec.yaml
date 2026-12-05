@@ -1,7 +1,7 @@
 name: lanlink_app
 description: LanLink — Universal LAN Multiplayer Tool powered by EasyTier & Material Design 3.
 publish_to: 'none'
-version: 0.8.3+21
+version: 0.8.4+22
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

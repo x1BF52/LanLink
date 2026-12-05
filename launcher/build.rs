@@ -34,16 +34,17 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        let icon_path = PathBuf::from("../assets/app_icon.ico");
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
+        let icon_path = manifest_dir.join("../assets/app_icon.ico");
         println!("cargo:rerun-if-changed={}", icon_path.display());
         if icon_path.is_file() {
             let mut res = winresource::WindowsResource::new();
-            res.set_icon(icon_path.to_str().unwrap_or("../assets/app_icon.ico"));
+            res.set_icon(icon_path.to_str().expect("Valid UTF-8 icon path"));
             res.set("ProductName", "LanLink");
             res.set("FileDescription", "LanLink — Universal LAN Multiplayer Tool");
-            if let Err(e) = res.compile() {
-                println!("cargo:warning=Failed to embed Windows icon resource: {e}");
-            }
+            res.compile().expect("Failed to embed Windows icon resource");
+        } else if env::var("LANLINK_PAYLOAD_ZIP").is_ok() {
+            panic!("Missing required Windows icon at {}", icon_path.display());
         }
     }
 }

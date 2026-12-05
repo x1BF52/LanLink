@@ -207,7 +207,14 @@ impl LanBroadcastRelay {
             return Err("广播转发端口列表不能为空或包含 0".to_string());
         }
 
-        let local_ifaces = enumerate_local_ipv4_addrs();
+        let is_proxy_tun_ip = |ip: Ipv4Addr| -> bool {
+            let o = ip.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        };
+        let local_ifaces: Vec<Ipv4Addr> = enumerate_local_ipv4_addrs()
+            .into_iter()
+            .filter(|ip| !is_proxy_tun_ip(*ip))
+            .collect();
         let directed_virtual_broadcast =
             Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 255);
 
@@ -232,20 +239,40 @@ impl LanBroadcastRelay {
                 }
             };
 
-            // Dedicated local multicast re-injection socket with `IP_MULTICAST_LOOP=true` & `TTL=1`
-            // so Minecraft Java's LanServerDetector on the SAME machine actually receives the
-            // rewritten `[AD]<local_proxy_port>[/AD]` announce (echo is filtered via `injected_echoes`).
-            let local_mc_inject_sock = if port == 4445 {
-                bind_sender_udp(None, true).ok().map(Arc::new)
+            // Dedicated local multicast re-injection sockets with `IP_MULTICAST_LOOP=true` & `TTL=1`
+            // explicitly bound away from proxy TUN (`198.18.0.0/15`) so Minecraft Java's
+            // LanServerDetector reliably receives `[AD]<local_proxy_port>[/AD]` without touching FlClash TUN.
+            let local_mc_inject_socks: Vec<Arc<UdpSocket>> = if port == 4445 {
+                let mut socks = Vec::new();
+                if let Ok(s) = bind_sender_udp(Some(local_vip), true) {
+                    socks.push(Arc::new(s));
+                }
+                if let Some(&phys_ip) = local_ifaces.iter().find(|ip| {
+                    let o = ip.octets();
+                    !(o[0] == subnet_prefix.0 && o[1] == subnet_prefix.1 && o[2] == subnet_prefix.2)
+                }) {
+                    if let Ok(s) = bind_sender_udp(Some(phys_ip), true) {
+                        socks.push(Arc::new(s));
+                    }
+                }
+                if socks.is_empty() {
+                    if let Ok(s) = bind_sender_udp(None, true) {
+                        socks.push(Arc::new(s));
+                    }
+                }
+                socks
             } else {
-                None
+                Vec::new()
             };
 
             if port == 4445 {
                 let mc_group = Ipv4Addr::new(224, 0, 2, 60);
                 let mut joined_any = false;
+                if sock.join_multicast_v4(mc_group, local_vip).is_ok() {
+                    joined_any = true;
+                }
                 for iface in &local_ifaces {
-                    if sock.join_multicast_v4(mc_group, *iface).is_ok() {
+                    if *iface != local_vip && sock.join_multicast_v4(mc_group, *iface).is_ok() {
                         joined_any = true;
                     }
                 }
@@ -325,15 +352,13 @@ impl LanBroadcastRelay {
                             };
                             let src_v4 = *src_v4_addr.ip();
 
-                            if src_v4 == local_vip {
-                                continue;
-                            }
-
                             let octets = src_v4.octets();
-                            let from_virtual_subnet =
-                                octets[0] == subnet_prefix.0
-                                    && octets[1] == subnet_prefix.1
-                                    && octets[2] == subnet_prefix.2;
+                            // Treat packets sourced from `local_vip` as local (not remote virtual peers)
+                            // so MC Java announces sent via Wintun still forward while echoes are filtered.
+                            let from_virtual_subnet = src_v4 != local_vip
+                                && octets[0] == subnet_prefix.0
+                                && octets[1] == subnet_prefix.1
+                                && octets[2] == subnet_prefix.2;
 
                             let key = short_payload_hash(port, payload);
 
@@ -408,7 +433,7 @@ impl LanBroadcastRelay {
                                         injected_echoes.insert(key, now);
                                         injected_echoes.insert(inject_key, now);
 
-                                        if let Some(ref mc_sock) = local_mc_inject_sock {
+                                        for mc_sock in &local_mc_inject_socks {
                                             let _ = mc_sock
                                                 .send_to(
                                                     &inject_bytes,

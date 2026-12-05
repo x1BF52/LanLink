@@ -8,6 +8,7 @@ import '../services/desktop_window_service.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
+import '../widgets/brand_logo.dart';
 import '../widgets/common_card.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/update_dialog.dart';
@@ -104,18 +105,18 @@ class _SettingsPageState extends State<SettingsPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 1. MD3 Appearance & Dynamic Seed Color
+              // 1. Appearance & Language
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     CardHeader(
                       icon: Icons.palette_outlined,
-                      title: s.t('外观与语言 (Material Design 3)', 'Appearance & Language'),
+                      title: s.t('外观与语言', 'Appearance & Language'),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                     Text(
-                      s.t('主题种子色 (Material You)', 'Theme Seed Color'),
+                      s.t('主题色', 'Theme Color'),
                       style: tt.labelLarge,
                     ),
                     const SizedBox(height: 10),
@@ -140,145 +141,125 @@ class _SettingsPageState extends State<SettingsPage> {
                         );
                       }).toList(),
                     ),
-                    const SizedBox(height: 18),
-                    Wrap(
-                      spacing: 20,
-                      runSpacing: 14,
-                      children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.t('明暗主题', 'Theme Mode'),
-                              style: tt.labelLarge,
-                            ),
-                            const SizedBox(height: 8),
-                            SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: SegmentedButton<String>(
-                                showSelectedIcon: false,
-                                segments: [
-                                  ButtonSegment(
-                                    value: 'system',
-                                    icon: const Icon(
-                                      Icons.brightness_auto_rounded,
-                                      size: 16,
-                                    ),
-                                    label: Text(s.t('自动', 'Auto')),
-                                  ),
-                                  ButtonSegment(
-                                    value: 'light',
-                                    icon: const Icon(
-                                      Icons.light_mode_outlined,
-                                      size: 16,
-                                    ),
-                                    label: Text(s.t('浅色', 'Light')),
-                                  ),
-                                  ButtonSegment(
-                                    value: 'dark',
-                                    icon: const Icon(
-                                      Icons.dark_mode_outlined,
-                                      size: 16,
-                                    ),
-                                    label: Text(s.t('深色', 'Dark')),
-                                  ),
-                                ],
-                                selected: {settings.themeMode},
-                                onSelectionChanged: (v) => _applySettings(
-                                  settings.copyWith(themeMode: v.first),
-                                ),
+                    const SizedBox(height: 14),
+                    const Divider(),
+                    const SizedBox(height: 4),
+                    _buildSettingControlRow(
+                      context,
+                      label: s.t('明暗主题', 'Theme Mode'),
+                      control: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SegmentedButton<String>(
+                          showSelectedIcon: false,
+                          segments: [
+                            ButtonSegment(
+                              value: 'system',
+                              icon: const Icon(
+                                Icons.brightness_auto_rounded,
+                                size: 16,
                               ),
+                              label: Text(s.t('自动', 'Auto')),
+                            ),
+                            ButtonSegment(
+                              value: 'light',
+                              icon: const Icon(
+                                Icons.light_mode_outlined,
+                                size: 16,
+                              ),
+                              label: Text(s.t('浅色', 'Light')),
+                            ),
+                            ButtonSegment(
+                              value: 'dark',
+                              icon: const Icon(
+                                Icons.dark_mode_outlined,
+                                size: 16,
+                              ),
+                              label: Text(s.t('深色', 'Dark')),
                             ),
                           ],
+                          selected: {settings.themeMode},
+                          onSelectionChanged: (v) => _applySettings(
+                            settings.copyWith(themeMode: v.first),
+                          ),
                         ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.t('界面语言', 'Language'),
-                              style: tt.labelLarge,
-                            ),
-                            const SizedBox(height: 8),
-                            SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: SegmentedButton<String>(
-                                showSelectedIcon: false,
-                                segments: const [
-                                  ButtonSegment(value: 'zh', label: Text('简体中文')),
-                                  ButtonSegment(value: 'en', label: Text('English')),
-                                ],
-                                selected: {settings.language},
-                                onSelectionChanged: (v) => _applySettings(
-                                  settings.copyWith(language: v.first),
-                                ),
-                              ),
-                            ),
+                      ),
+                    ),
+                    const Divider(),
+                    _buildSettingControlRow(
+                      context,
+                      label: s.t('界面语言', 'Language'),
+                      control: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SegmentedButton<String>(
+                          showSelectedIcon: false,
+                          segments: const [
+                            ButtonSegment(value: 'zh', label: Text('简体中文')),
+                            ButtonSegment(value: 'en', label: Text('English')),
                           ],
+                          selected: {settings.language},
+                          onSelectionChanged: (v) => _applySettings(
+                            settings.copyWith(language: v.first),
+                          ),
                         ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.t('界面缩放', 'UI Scale'),
-                              style: tt.labelLarge,
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                SingleChildScrollView(
-                                  scrollDirection: Axis.horizontal,
-                                  child: SegmentedButton<double>(
-                                    showSelectedIcon: false,
-                                    segments: const [
-                                      ButtonSegment(value: 0.9, label: Text('90%')),
-                                      ButtonSegment(value: 1.0, label: Text('100%')),
-                                      ButtonSegment(value: 1.1, label: Text('110%')),
-                                      ButtonSegment(value: 1.25, label: Text('125%')),
-                                    ],
-                                    selected: {
-                                      _nearestUiScaleOption(settings.uiScale),
-                                    },
-                                    onSelectionChanged: (v) => _applySettings(
-                                      settings.copyWith(uiScale: v.first),
-                                    ),
-                                  ),
-                                ),
-                                if (Platform.isWindows)
-                                  OutlinedButton.icon(
-                                    style: OutlinedButton.styleFrom(
-                                      visualDensity: VisualDensity.compact,
-                                    ),
-                                    onPressed: () async {
-                                      final sz = await DesktopWindowService
-                                          .instance
-                                          .resetWindowSize();
-                                      if (context.mounted) {
-                                        final w = sz.width.round();
-                                        final h = sz.height.round();
-                                        context.showToast(
-                                          s.t(
-                                            '已还原默认窗口大小 ($w×$h)',
-                                            'Window size reset to $w×$h',
-                                          ),
-                                        );
-                                      }
-                                    },
-                                    icon: const Icon(
-                                      Icons.aspect_ratio_rounded,
-                                      size: 16,
-                                    ),
-                                    label: Text(
-                                      s.t('重置窗口大小', 'Reset Window'),
-                                    ),
-                                  ),
+                      ),
+                    ),
+                    const Divider(),
+                    _buildSettingControlRow(
+                      context,
+                      label: s.t('界面缩放', 'UI Scale'),
+                      control: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.end,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: SegmentedButton<double>(
+                              showSelectedIcon: false,
+                              segments: const [
+                                ButtonSegment(value: 0.9, label: Text('90%')),
+                                ButtonSegment(value: 1.0, label: Text('100%')),
+                                ButtonSegment(value: 1.1, label: Text('110%')),
+                                ButtonSegment(value: 1.25, label: Text('125%')),
                               ],
+                              selected: {
+                                _nearestUiScaleOption(settings.uiScale),
+                              },
+                              onSelectionChanged: (v) => _applySettings(
+                                settings.copyWith(uiScale: v.first),
+                              ),
                             ),
-                          ],
-                        ),
-                      ],
+                          ),
+                          if (Platform.isWindows)
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () async {
+                                final sz = await DesktopWindowService.instance
+                                    .resetWindowSize();
+                                if (context.mounted) {
+                                  final w = sz.width.round();
+                                  final h = sz.height.round();
+                                  context.showToast(
+                                    s.t(
+                                      '已还原默认窗口大小 ($w×$h)',
+                                      'Window size reset to $w×$h',
+                                    ),
+                                  );
+                                }
+                              },
+                              icon: const Icon(
+                                Icons.aspect_ratio_rounded,
+                                size: 16,
+                              ),
+                              label: Text(
+                                s.t('重置窗口大小', 'Reset Window'),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   ],
                 ),
@@ -365,7 +346,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
                     const Divider(),
                     const SizedBox(height: 4),
                     SwitchListTile(
@@ -391,7 +372,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                     ),
                     if (Platform.isWindows) ...[
+                      const SizedBox(height: 4),
                       const Divider(),
+                      const SizedBox(height: 4),
                       SwitchListTile(
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
@@ -418,6 +401,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ],
+                    const SizedBox(height: 4),
                     const Divider(),
                     const SizedBox(height: 12),
                     Row(
@@ -579,7 +563,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     const Divider(),
                     _diagRow(
                       context,
-                      s.t('代理 TUN / 网段冲突检测', 'Proxy TUN & Subnets'),
+                      s.t('代理 TUN 与网段检测', 'Proxy TUN & Subnets'),
                       diag.proxyTunDetected
                           ? s.t(
                               '检测到代理 TUN（规则模式下通常可直接联机，无需改订阅文件；若持续中继可点右侧看建议）',
@@ -726,19 +710,7 @@ class _SettingsPageState extends State<SettingsPage> {
         children: [
           Row(
             children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: cs.primaryContainer,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(
-                  Icons.lan_rounded,
-                  size: 22,
-                  color: cs.onPrimaryContainer,
-                ),
-              ),
+              const LanLinkLogo(size: 40),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -916,6 +888,47 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Balanced desktop setting row: left label + right control on wide screens,
+  /// cleanly stacked on narrow (< 460px) viewports so 320px/125%-scale never overflows.
+  Widget _buildSettingControlRow(
+    BuildContext context, {
+    required String label,
+    required Widget control,
+  }) {
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          if (box.maxWidth < 460) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: tt.labelLarge),
+                const SizedBox(height: 8),
+                control,
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Text(label, style: tt.labelLarge),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    Flexible(child: control),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }

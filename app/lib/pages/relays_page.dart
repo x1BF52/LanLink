@@ -168,17 +168,12 @@ class _RelaysPageState extends State<RelaysPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Action Toolbar
+              // Global Action Toolbar (custom node add button lives right inside Custom Nodes card)
               Wrap(
                 spacing: 10,
                 runSpacing: 10,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  FilledButton.icon(
-                    onPressed: c.coreConnected ? _showAddRelayDialog : null,
-                    icon: const Icon(Icons.add_rounded, size: 18),
-                    label: Text(s.t('添加节点', 'Add Node')),
-                  ),
                   FilledButton.tonalIcon(
                     onPressed: (_pingingAll || !c.coreConnected)
                         ? null
@@ -311,16 +306,30 @@ class _RelaysPageState extends State<RelaysPage> {
                     CardHeader(
                       icon: Icons.dns_outlined,
                       title: s.t('自定义节点', 'Custom Nodes'),
-                      trailing: TonalBadge(
-                        label: '${customRelays.length}',
+                      trailing: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          TonalBadge(label: '${customRelays.length}'),
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed:
+                                c.coreConnected ? _showAddRelayDialog : null,
+                            icon: const Icon(Icons.add_rounded, size: 17),
+                            label: Text(s.t('添加节点', 'Add Node')),
+                          ),
+                        ],
                       ),
                     ),
                     const SizedBox(height: 8),
                     if (customRelays.isEmpty)
                       Text(
                         s.t(
-                          '暂无自定义节点。可点上方「添加节点」加入朋友分享的节点或自有中继。',
-                          'No custom nodes yet. Click "Add Node" above to add any EasyTier node.',
+                          '暂无自定义节点。点右上角「添加节点」即可加入朋友分享的节点或自有中继。',
+                          'No custom nodes yet. Click "Add Node" on the right to add any EasyTier node.',
                         ),
                         style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                       )

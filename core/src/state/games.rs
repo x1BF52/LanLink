@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::easytier::{parse_subnet_prefix, HOST_DEFAULT_VIP};
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
-use crate::models::{AddPortForwardRequest, NetworkMode, PortForwardRule, RoomRole, SessionStatus};
+use crate::models::{
+    AddPortForwardRequest, NetworkMode, PortForwardRule, PortProtocol, RoomRole, SessionStatus,
+};
 
 use super::AppState;
 
@@ -180,6 +182,19 @@ impl AppState {
         };
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
+            let conflicts = cfg.port_forwards.iter().any(|existing| {
+                existing.enabled
+                    && existing.local_port == rule.local_port
+                    && (existing.protocol == PortProtocol::Both
+                        || rule.protocol == PortProtocol::Both
+                        || existing.protocol == rule.protocol)
+            });
+            if conflicts {
+                return Err(format!(
+                    "本地端口 {} 已被另一条已启用的映射规则占用，请先删除或更换本地端口",
+                    rule.local_port
+                ));
+            }
             cfg.port_forwards.push(rule.clone());
             cfg.clone()
         };

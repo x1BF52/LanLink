@@ -150,14 +150,14 @@ class _CaptionButtonState extends State<_CaptionButton> {
           child: AnimatedContainer(
             duration: kMd3ShortDuration,
             curve: kMd3StandardCurve,
-            width: widget.compact ? 44 : 38,
+            width: widget.compact ? 44 : 34,
             height: widget.compact ? 35 : 32,
             margin: widget.compact
                 ? EdgeInsets.zero
-                : const EdgeInsets.symmetric(horizontal: 1),
+                : const EdgeInsets.symmetric(horizontal: 1.5),
             decoration: BoxDecoration(
               color: bg,
-              borderRadius: BorderRadius.circular(widget.compact ? 0 : 10),
+              borderRadius: BorderRadius.circular(widget.compact ? 0 : 8),
             ),
             child: Icon(widget.icon, size: widget.iconSize, color: fg),
           ),

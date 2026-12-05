@@ -38,6 +38,9 @@ if (-not $asset) {
 
 $downloadUrl = $asset.browser_download_url
 if ($GithubMirror -ne "") {
+    if (-not $GithubMirror.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "GithubMirror must use https:// (got: $GithubMirror)"
+    }
     $downloadUrl = "$($GithubMirror.TrimEnd('/'))/$downloadUrl"
 }
 
@@ -48,6 +51,15 @@ $zipPath = Join-Path $tmpDir $asset.name
 try {
     Write-Host "[LanLink] Downloading $($asset.name) ($($release.tag_name)) ..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
+
+    if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+        $expectedSha = $Matches[1].ToLower()
+        $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+        if ($actualSha -ne $expectedSha) {
+            throw "EasyTier SHA-256 mismatch! expected=$expectedSha actual=$actualSha"
+        }
+        Write-Host "[LanLink] Verified EasyTier archive SHA-256 ($expectedSha)" -ForegroundColor Green
+    }
 
     Write-Host "[LanLink] Extracting ALL EasyTier executables and runtime DLLs ..." -ForegroundColor Cyan
     Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
@@ -64,6 +76,14 @@ try {
     foreach ($file in $binaries) {
         Copy-Item -Path $file.FullName -Destination (Join-Path $OutDir $file.Name) -Force
         Write-Host "  -> Copied $($file.Name) ($([Math]::Round($file.Length / 1KB, 1)) KB)" -ForegroundColor Green
+    }
+
+    $requiredFiles = @("easytier-core.exe", "Packet.dll", "wintun.dll")
+    foreach ($req in $requiredFiles) {
+        $reqPath = Join-Path $OutDir $req
+        if (-not (Test-Path $reqPath) -or (Get-Item $reqPath).Length -le 0) {
+            throw "Missing required EasyTier runtime file after extraction: $req"
+        }
     }
 }
 finally {

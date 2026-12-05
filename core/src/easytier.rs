@@ -203,13 +203,18 @@ pub fn build_easytier_toml(
 
     // In No-TUN mode, register EasyTier native port forwards for clients
     if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client {
+        let mut seen_binds: std::collections::HashSet<(&str, u16)> =
+            std::collections::HashSet::new();
         for rule in port_forwards.iter().filter(|r| r.enabled) {
             let protos: &[&str] = match rule.protocol {
                 PortProtocol::Tcp => &["tcp"],
                 PortProtocol::Udp => &["udp"],
                 PortProtocol::Both => &["tcp", "udp"],
             };
-            for proto in protos {
+            for &proto in protos {
+                if !seen_binds.insert((proto, rule.local_port)) {
+                    continue;
+                }
                 lines.push("[[port_forward]]".to_string());
                 lines.push(format!("proto = \"{proto}\""));
                 lines.push(format!("bind_addr = \"127.0.0.1:{}\"", rule.local_port));
@@ -222,13 +227,15 @@ pub fn build_easytier_toml(
         }
 
         if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
-            lines.push("[[port_forward]]".to_string());
-            lines.push("proto = \"udp\"".to_string());
-            lines.push(format!("bind_addr = \"127.0.0.1:{local_civ6_port}\""));
-            lines.push(format!(
-                "dst_addr = \"{host_virtual_ip}:{CIV6_TUNNEL_PORT}\""
-            ));
-            lines.push(String::new());
+            if seen_binds.insert(("udp", local_civ6_port)) {
+                lines.push("[[port_forward]]".to_string());
+                lines.push("proto = \"udp\"".to_string());
+                lines.push(format!("bind_addr = \"127.0.0.1:{local_civ6_port}\""));
+                lines.push(format!(
+                    "dst_addr = \"{host_virtual_ip}:{CIV6_TUNNEL_PORT}\""
+                ));
+                lines.push(String::new());
+            }
         }
     }
 
@@ -532,7 +539,9 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
 /// IP collisions can be surfaced and resolved cleanly in the UI.
 fn dedupe_player_peers(peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
     let mut result: Vec<PeerInfo> = Vec::with_capacity(peers.len());
-    let mut key_index: std::collections::HashMap<(String, String), usize> =
+    // Include `is_self` in the dedupe key so a remote Host sharing the exact same nickname & VIP
+    // is never swallowed by the local self entry, keeping dual-host IP collision detection intact.
+    let mut key_index: std::collections::HashMap<(bool, String, String), usize> =
         std::collections::HashMap::new();
 
     for peer in peers {
@@ -540,7 +549,11 @@ fn dedupe_player_peers(peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
             result.push(peer);
             continue;
         }
-        let key = (peer.virtual_ip.clone(), peer.hostname.to_ascii_lowercase());
+        let key = (
+            peer.is_self,
+            peer.virtual_ip.clone(),
+            peer.hostname.to_ascii_lowercase(),
+        );
         if let Some(&idx) = key_index.get(&key) {
             if is_healthier_peer(&peer, &result[idx]) {
                 result[idx] = peer;
@@ -667,15 +680,22 @@ mod tests {
     #[test]
     fn test_parse_easytier_cli_peers_dedupes_zombie_reconnects() {
         let sample = r#"[
+          {"id":"self-host","ipv4":"10.144.144.1/24","hostname":"Player","cost":"Local","lat_ms":"-","loss_rate":"-","rx_bytes":"0 B","tx_bytes":"0 B","tunnel_proto":"-","nat_type":"PortRestricted"},
+          {"id":"remote-same-name-host","ipv4":"10.144.144.1/24","hostname":"Player","cost":"p2p","lat_ms":"14.0","loss_rate":"0.0%","rx_bytes":"10 KB","tx_bytes":"10 KB","tunnel_proto":"udp","nat_type":"FullCone"},
           {"id":"old-zombie","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"relay","lat_ms":"-","loss_rate":"100%","rx_bytes":"0 B","tx_bytes":"0 B","tunnel_proto":"-","nat_type":"Unknown"},
           {"id":"fresh-live","ipv4":"10.144.144.23/24","hostname":"FriendPC","cost":"p2p","lat_ms":"16.2","loss_rate":"0.0%","rx_bytes":"64 KB","tx_bytes":"32 KB","tunnel_proto":"udp","nat_type":"FullCone"},
           {"id":"other-host","ipv4":"10.144.144.23/24","hostname":"SecondHost","cost":"p2p","lat_ms":"22.0","loss_rate":"0.0%","rx_bytes":"12 KB","tx_bytes":"12 KB","tunnel_proto":"udp","nat_type":"FullCone"}
         ]"#;
         let peers = parse_easytier_cli_peers(sample).unwrap();
-        // Same-name zombie was deduped, while distinct-name IP conflict was preserved for detection
-        assert_eq!(peers.len(), 2);
-        assert_eq!(peers[0].id, "fresh-live");
-        assert_eq!(peers[1].hostname, "SecondHost");
+        // Same-name zombie was deduped, while BOTH same-name dual-host (self vs remote) and
+        // distinct-name IP conflict were preserved for collision detection
+        assert_eq!(peers.len(), 4);
+        assert!(peers.iter().any(|p| p.id == "self-host" && p.is_self));
+        assert!(peers
+            .iter()
+            .any(|p| p.id == "remote-same-name-host" && !p.is_self));
+        assert!(peers.iter().any(|p| p.id == "fresh-live"));
+        assert!(peers.iter().any(|p| p.hostname == "SecondHost"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ class CoreHealthInfo {
     required this.version,
     required this.isElevatedAdmin,
     this.bootNonce = '',
+    this.pid,
     this.parentPid,
     this.authRequired = false,
   });
@@ -26,6 +27,7 @@ class CoreHealthInfo {
   final String version;
   final bool isElevatedAdmin;
   final String bootNonce;
+  final int? pid;
   final int? parentPid;
   final bool authRequired;
 }
@@ -48,7 +50,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.3';
+  static const String expectedCoreVersion = '0.8.4';
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -72,6 +74,7 @@ class CoreClient {
           version: (decoded['version'] as String?) ?? '',
           isElevatedAdmin: (decoded['is_elevated_admin'] as bool?) ?? false,
           bootNonce: (decoded['boot_nonce'] as String?) ?? '',
+          pid: (decoded['pid'] as num?)?.toInt(),
           parentPid: (decoded['parent_pid'] as num?)?.toInt(),
           authRequired: (decoded['auth_required'] as bool?) ?? false,
         );
@@ -127,16 +130,20 @@ class CoreClient {
     ];
   }
 
-  /// Last-resort cleanup on Windows when a stale/foreign `lanlink-core.exe` with an incompatible
-  /// auth token or old version cannot be stopped via `/api/v1/shutdown`.
-  Future<void> _forceStopStaleWindowsCore(CoreHealthInfo? staleInfo) async {
-    if (!Platform.isWindows) return;
-    // Never blindly taskkill without positive health confirmation of a foreign lanlink-core instance
-    if (staleInfo == null || staleInfo.parentPid == pid) return;
+  /// Last-resort cleanup on Windows when a stale/hung `lanlink-core.exe` cannot be stopped
+  /// via `/api/v1/shutdown`. Targets ONLY the exact verified PID (never blanket `/IM` killing).
+  Future<void> _forceStopStaleWindowsCore(
+    CoreHealthInfo? staleInfo, {
+    bool allowOwnChild = false,
+  }) async {
+    if (!Platform.isWindows || staleInfo == null) return;
+    if (!allowOwnChild && staleInfo.parentPid == pid) return;
+    final targetPid = staleInfo.pid ?? (allowOwnChild ? _daemonProcess?.pid : null);
+    if (targetPid == null || targetPid <= 0) return;
     try {
       await Process.run(
         'taskkill',
-        ['/F', '/IM', 'lanlink-core.exe'],
+        ['/F', '/PID', '$targetPid'],
         runInShell: false,
       ).timeout(const Duration(seconds: 3));
     } catch (_) {}
@@ -201,7 +208,7 @@ class CoreClient {
     await shutdownDaemonCleanly();
     final wentDown = await _waitUntilDown(maxAttempts: 20);
     if (!wentDown) {
-      await _forceStopStaleWindowsCore(previousInfo);
+      await _forceStopStaleWindowsCore(previousInfo, allowOwnChild: true);
       await _waitUntilDown(maxAttempts: 10);
     }
 
