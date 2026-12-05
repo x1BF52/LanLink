@@ -250,7 +250,7 @@ try {
         }
         try {
             $healthInfo = Invoke-CoreApi -Method "GET" -Path "/api/v1/health" -NoAuth -TimeoutSec 2
-            if ($healthInfo -and $healthInfo.ok) {
+            if ($healthInfo -and $healthInfo.status -eq "ok") {
                 $healthy = $true
                 break
             }
