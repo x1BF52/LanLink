@@ -358,7 +358,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: theme,
-        home: LanLinkShell(controller: ctrlOne),
+        home: LanLinkShell(
+          key: const ValueKey('one-room-shell'),
+          controller: ctrlOne,
+        ),
       ),
     );
     await tester.pump();
@@ -380,7 +383,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: theme,
-        home: LanLinkShell(controller: ctrlFour),
+        home: LanLinkShell(
+          key: const ValueKey('four-rooms-shell'),
+          controller: ctrlFour,
+        ),
       ),
     );
     await tester.pump();
@@ -430,7 +436,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: theme,
-        home: LanLinkShell(controller: ctrlConnected),
+        home: LanLinkShell(
+          key: const ValueKey('connected-shell'),
+          controller: ctrlConnected,
+        ),
       ),
     );
     await tester.pump();
@@ -466,12 +475,6 @@ void main() {
 
     // 3. Verify 5-tab NavigationRail still does NOT scroll at 125% UI scale (736x512 logical)
     tester.view.physicalSize = const Size(736, 512);
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: theme,
-        home: LanLinkShell(controller: ctrlConnected),
-      ),
-    );
     await tester.pump();
     final railScroll125 = tester.state<ScrollableState>(railScrollFinder);
     expect(
