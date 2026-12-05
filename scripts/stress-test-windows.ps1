@@ -122,7 +122,22 @@ function Invoke-CoreApi {
     } elseif ($Method -eq "POST" -or $Method -eq "PUT") {
         $req.ContentLength = 0
     }
-    $resp = $req.GetResponse()
+    try {
+        $resp = $req.GetResponse()
+    } catch [System.Net.WebException] {
+        $errBody = ""
+        if ($_.Exception.Response) {
+            try {
+                $er = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                $errBody = $er.ReadToEnd()
+                $er.Close()
+            } catch {}
+            $statusCode = [int]$_.Exception.Response.StatusCode
+            $_.Exception.Response.Close()
+            throw "HTTP $statusCode ($Method $Path): $errBody"
+        }
+        throw "HTTP Error ($Method $Path): $($_.Exception.Message)"
+    }
     try {
         $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
         $text = $reader.ReadToEnd()
@@ -313,7 +328,26 @@ try {
         $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/logs/clear" -TimeoutSec 5
 
         $swStart = [System.Diagnostics.Stopwatch]::StartNew()
-        $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/quick-host" -Body @{ mode = $testMode } -TimeoutSec 20
+        $startErr = $null
+        try {
+            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/quick-host" -Body @{ mode = $testMode } -TimeoutSec 20
+        } catch {
+            $startErr = "$_"
+        }
+        if ($startErr) {
+            $swStart.Stop()
+            Add-Result "FAIL" "第 $c 轮启动异常" $startErr
+            try {
+                $snapErr = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
+                $tailLogs = @($snapErr.recent_logs | Select-Object -Last 6)
+                foreach ($lg in $tailLogs) {
+                    Write-Host "     [log][$($lg.level)][$($lg.source)] $($lg.message)" -ForegroundColor DarkYellow
+                }
+            } catch {}
+            try { $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/stop" -TimeoutSec 15 } catch {}
+            Start-Sleep -Milliseconds 500
+            continue
+        }
         $connected = $false
         $snap = $null
         for ($w = 0; $w -lt 40; $w++) {
