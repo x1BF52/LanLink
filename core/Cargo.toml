@@ -1,6 +1,6 @@
 [package]
 name = "lanlink-core"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2021"
 description = "LanLink core engine: EasyTier-powered universal LAN multiplayer daemon with pluggable game adapters (including optional Civ VI add-on)"
 license = "MIT"
@@ -32,6 +32,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

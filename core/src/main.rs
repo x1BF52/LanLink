@@ -64,6 +64,17 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".lanlink-data")
 }
 
+async fn wait_for_external_ctrl_c() {
+    loop {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if !crate::easytier::is_sending_child_ctrl_c() {
+            break;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -123,7 +134,7 @@ async fn main() {
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = wait_for_external_ctrl_c() => {}
                 _ = shutdown_notify.notified() => {}
             }
             tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");

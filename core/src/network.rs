@@ -717,11 +717,12 @@ pub async fn fix_windows_firewall_for_lanlink(
             //    InterfaceMetric to 200 so Windows / FlClash auto-detect-interface never mistakes
             //    the 10Gbps Wintun NIC for the primary Internet interface (10.144.144.0/24 still
             //    matches unconditionally via longest-prefix routing).
-            let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+            let ps_script = "Set-NetIPInterface -InterfaceAlias 'LanLink' -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
+                $p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
                 Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
                 foreach ($item in $p) { \
                     Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
-                    Set-NetIPInterface -InterfaceIndex $item.InterfaceIndex -AddressFamily IPv4 -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
+                    Set-NetIPInterface -InterfaceIndex $item.InterfaceIndex -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
                     Write-Output $item.InterfaceAlias \
                 }";
             if let Ok(out) = Command::new("powershell")
@@ -805,6 +806,36 @@ pub async fn fix_windows_firewall_for_lanlink(
         })
         .await
         .map_err(|e| format!("防火墙修复任务异常: {e}"))?
+    }
+}
+
+/// Best-effort removal of LanLink's ephemeral virtual-subnet inbound firewall rule when a TUN
+/// session disconnects or the daemon shuts down, leaving zero subnet-wide rules behind on the host.
+pub async fn cleanup_windows_virtual_lan_firewall_rule() {
+    #[cfg(windows)]
+    {
+        if !is_elevated_admin() {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::task::spawn_blocking(|| {
+                use std::os::windows::process::CommandExt;
+                use std::process::Command;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = Command::new("netsh")
+                    .args([
+                        "advfirewall",
+                        "firewall",
+                        "delete",
+                        "rule",
+                        "name=LanLink Virtual LAN",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }),
+        )
+        .await;
     }
 }
 

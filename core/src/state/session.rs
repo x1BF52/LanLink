@@ -20,8 +20,8 @@ use crate::models::{
     SessionStatus, StartSessionRequest,
 };
 use crate::network::{
-    detect_occupied_ipv4_networks, fix_windows_firewall_for_lanlink, is_elevated_admin,
-    pick_non_conflicting_host_vip_cidr,
+    cleanup_windows_virtual_lan_firewall_rule, detect_occupied_ipv4_networks,
+    fix_windows_firewall_for_lanlink, is_elevated_admin, pick_non_conflicting_host_vip_cidr,
 };
 
 use super::AppState;
@@ -863,10 +863,18 @@ impl AppState {
             handle.abort();
         }
         let had_runner = self.runner.lock().await.take();
-        let was_running =
-            had_runner.is_some() || self.session.read().await.status != SessionStatus::Disconnected;
+        let (was_running, was_tun) = {
+            let s = self.session.read().await;
+            (
+                had_runner.is_some() || s.status != SessionStatus::Disconnected,
+                s.mode == NetworkMode::Tun,
+            )
+        };
         if let Some(mut runner) = had_runner {
             runner.stop().await;
+        }
+        if was_running && was_tun {
+            cleanup_windows_virtual_lan_firewall_rule().await;
         }
         self.civ6.lock().await.disable();
         if let Some(mut relay) = self.broadcast_relay.lock().await.take() {

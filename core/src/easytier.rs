@@ -185,6 +185,13 @@ pub fn build_easytier_toml(
     lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
     lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
     lines.push("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]".to_string());
+    // Hard network-isolation guard: lock manual routes to an empty list so EasyTier's
+    // ProxyCidrsMonitor NEVER accepts or injects remote peers' advertised subnet/exit routes
+    // (e.g. 0.0.0.0/0 or 192.168.1.0/24) into the host OS routing table. Only the adapter's
+    // own `/24` virtual LAN subnet is reachable via `LanLink`.
+    lines.push("routes = []".to_string());
+    lines.push("ipv6_public_addr_auto = false".to_string());
+    lines.push("ipv6_public_addr_provider = false".to_string());
     lines.push(String::new());
 
     lines.push("[network_identity]".to_string());
@@ -245,6 +252,8 @@ pub fn build_easytier_toml(
     lines.push(format!("enable_kcp_proxy = {}", req.enable_kcp));
     lines.push("enable_encryption = true".to_string());
     lines.push("enable_ipv6 = true".to_string());
+    lines.push("enable_exit_node = false".to_string());
+    lines.push("accept_dns = false".to_string());
     lines.push("multi_thread = true".to_string());
 
     lines.join("\n")
@@ -397,12 +406,33 @@ impl EasyTierRunner {
     }
 
     pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !already_exited {
+            // Gracefully signal `easytier-core` first so its Drop handlers run `WintunCloseAdapter()`
+            // (uninstalling the Wintun PnP device cleanly instead of leaving an orphaned adapter that
+            // stalls FlClash/Clash/WireGuard TUN creation) and remove its Windows Firewall rules.
+            #[cfg(windows)]
+            let exited_gracefully = if let Some(pid) = self.child.id() {
+                let sent = tokio::task::spawn_blocking(move || send_windows_ctrl_c(pid))
+                    .await
+                    .unwrap_or(false);
+                sent && tokio::time::timeout(Duration::from_millis(2500), self.child.wait())
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            #[cfg(not(windows))]
+            let exited_gracefully = false;
+            if !exited_gracefully {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+            }
+        }
         let _ = std::fs::remove_file(&self.config_file);
-        // Brief settle window so Windows Wintun releases the `LanLink` adapter handle cleanly
+        // Brief settle window so Windows Wintun PnP finishes releasing the `LanLink` adapter
         #[cfg(windows)]
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     /// Query structured peer info from `easytier-cli -p 127.0.0.1:<rpc_port> -o json peer`.
@@ -444,6 +474,70 @@ pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<Pee
 impl Drop for EasyTierRunner {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.config_file);
+    }
+}
+
+#[cfg(windows)]
+static CHILD_CTRL_C_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SENDING_CHILD_CTRL_C: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns true while `lanlink-core` is briefly attached to `easytier-core`'s hidden console
+/// to deliver a graceful `CTRL_C_EVENT`, so `main.rs` ignores any echoed self-Ctrl-C signal.
+pub fn is_sending_child_ctrl_c() -> bool {
+    SENDING_CHILD_CTRL_C.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Sends a graceful `CTRL_C_EVENT` to `easytier-core.exe`'s hidden console (created via `CREATE_NO_WINDOW`)
+/// when `lanlink-core.exe` itself has no attached console (`GetConsoleCP() == 0`).
+/// This allows EasyTier's `tokio::signal::ctrl_c()` handler to run `WintunCloseAdapter()` and remove
+/// its Windows Firewall rules cleanly without flashing any console window.
+#[cfg(windows)]
+fn send_windows_ctrl_c(child_pid: u32) -> bool {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleCP, SetConsoleCtrlHandler,
+        CTRL_C_EVENT,
+    };
+    struct CtrlCGuard {
+        attached: bool,
+        ignored: bool,
+    }
+    impl Drop for CtrlCGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.attached {
+                    FreeConsole();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if self.ignored {
+                    SetConsoleCtrlHandler(None, 0);
+                }
+            }
+            SENDING_CHILD_CTRL_C.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let _lock = CHILD_CTRL_C_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if GetConsoleCP() != 0 {
+            return false;
+        }
+        SENDING_CHILD_CTRL_C.store(true, Ordering::SeqCst);
+        let mut guard = CtrlCGuard {
+            attached: false,
+            ignored: false,
+        };
+        if AttachConsole(child_pid) == 0 {
+            return false;
+        }
+        guard.attached = true;
+        if SetConsoleCtrlHandler(None, 1) != 0 {
+            guard.ignored = true;
+        }
+        let sent = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
+        std::thread::sleep(Duration::from_millis(120));
+        sent
     }
 }
 
@@ -654,12 +748,17 @@ mod tests {
         assert!(toml_str.contains("enable_encryption = true"));
         assert!(toml_str.contains("bind_addr = \"127.0.0.1:25565\""));
         assert!(toml_str.contains("dst_addr = \"10.144.144.1:38669\""));
-        // Verify valid TOML syntax
+        // Verify valid TOML syntax & host-network safety locks
         let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
         assert_eq!(
             parsed["network_identity"]["network_name"].as_str(),
             Some("lan-party")
         );
+        assert_eq!(parsed["routes"].as_array().map(|a| a.len()), Some(0));
+        assert_eq!(parsed["ipv6_public_addr_auto"].as_bool(), Some(false));
+        assert_eq!(parsed["ipv6_public_addr_provider"].as_bool(), Some(false));
+        assert_eq!(parsed["flags"]["enable_exit_node"].as_bool(), Some(false));
+        assert_eq!(parsed["flags"]["accept_dns"].as_bool(), Some(false));
     }
 
     #[test]

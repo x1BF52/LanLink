@@ -50,7 +50,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.4';
+  static const String expectedCoreVersion = '0.8.5';
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -323,8 +323,9 @@ class CoreClient {
       await resp.drain<void>();
     } catch (_) {}
     await closeWebSocket();
-    // Give lanlink-core a brief grace window to finish stop_session() before force-killing child handle
-    final exitedCleanly = await _waitUntilDown(maxAttempts: 8);
+    // Give lanlink-core enough time (~4s max; exits immediately once down) to let easytier-core
+    // gracefully run WintunCloseAdapter() & clean up Windows Firewall rules before force-killing.
+    final exitedCleanly = await _waitUntilDown(maxAttempts: 25);
     if (!exitedCleanly) {
       try {
         _daemonProcess?.kill();
