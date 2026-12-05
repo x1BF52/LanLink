@@ -462,16 +462,20 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
   }
 
-  /// Crisp Material You vector logo: fixed container tone so all 6 seed colors (including greens)
-  /// keep unmistakable contrast for the cutout-ring `primary` online status dot at bottom-right.
+  /// Crisp Material You vector logo: fixed container tone so all 6 seed colors
+  /// keep clean contrast, with a compact corner status dot that never obscures the icon.
   Widget _buildAppLogo(
     BuildContext context, {
     required double size,
     required bool isConnected,
     Color? ringColor,
   }) {
-    final cs = Theme.of(context).colorScheme;
-    final dotSize = (size * 0.28).clamp(6.0, 9.0);
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final dotSize = size >= 32 ? 8.0 : 6.5;
+    final dotColor =
+        isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A);
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -480,28 +484,34 @@ class _LanLinkShellState extends State<LanLinkShell>
           height: size,
           decoration: BoxDecoration(
             color: cs.primaryContainer,
-            borderRadius: BorderRadius.circular(size * 0.30),
+            borderRadius: BorderRadius.circular(size * 0.28),
           ),
           child: Icon(
             Icons.lan_rounded,
-            size: size * 0.58,
+            size: size * 0.56,
             color: cs.onPrimaryContainer,
           ),
         ),
         if (isConnected)
           Positioned(
-            right: -2.5,
-            bottom: -2.5,
+            right: -2,
+            bottom: -2,
             child: Container(
-              padding: const EdgeInsets.all(1.8),
+              width: dotSize + 3,
+              height: dotSize + 3,
               decoration: BoxDecoration(
                 color: ringColor ?? cs.surfaceContainerLow,
                 shape: BoxShape.circle,
               ),
-              child: Md3PulseDot(
-                active: true,
-                color: cs.primary,
-                size: dotSize,
+              child: Center(
+                child: Container(
+                  width: dotSize,
+                  height: dotSize,
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
               ),
             ),
           ),
@@ -515,15 +525,12 @@ class _LanLinkShellState extends State<LanLinkShell>
     final c = widget.controller;
     final s = c.strings;
     final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
     final session = c.snapshot.session;
     final isConnected = session.isConnected;
     final playerCount = c.snapshot.playerPeers.length;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isCompactWidth = screenWidth < 620;
     final showActionLabels = screenWidth >= 820;
-    final hasDesktopCaptionBar =
-        DesktopWindowService.instance.isDesktopWindowActive;
 
     final keepLiveTab =
         isConnected || session.isStarting || (_activeTab == NavTab.liveRoom && c.busy);
@@ -644,7 +651,12 @@ class _LanLinkShellState extends State<LanLinkShell>
         ),
       if (showActionLabels)
         TextButton.icon(
-          style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+          style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            minimumSize: const Size(0, 32),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
@@ -663,84 +675,58 @@ class _LanLinkShellState extends State<LanLinkShell>
               : null,
           icon: const Icon(Icons.badge_outlined, size: 19),
         ),
-      IconButton(
-        tooltip: isDark
-            ? s.t('切换到浅色主题', 'Light Mode')
-            : s.t('切换到深色主题', 'Dark Mode'),
-        visualDensity: VisualDensity.compact,
-        onPressed: () => c.toggleQuickBrightness(isDark),
-        icon: Icon(
-          isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-          size: 19,
-        ),
-      ),
     ];
 
-    /// Page header row below the layered desktop caption bar (strictly aligned with NavigationRail top!).
-    Widget buildPageHeader({required bool showInlineBrand}) {
+    /// Single-row seamless desktop header bar (52px):
+    /// Full drag area on the title region + quick actions + native-feel window controls on the right.
+    /// Avoids stacking a second 36px caption bar above the header, saving vertical space for content.
+    Widget buildSeamlessTopBar({required bool showInlineBrand}) {
       return Container(
-        height: 50,
+        height: 52,
         color: cs.surface,
-        padding: const EdgeInsets.only(left: 18, right: 12),
+        padding: const EdgeInsets.only(left: 18, right: 10),
         child: Row(
           children: [
             Expanded(
-              child: Row(
-                children: [
-                  if (showInlineBrand) ...[
-                    _buildAppLogo(
-                      context,
-                      size: 24,
-                      isConnected: isConnected,
-                      ringColor: cs.surface,
-                    ),
-                    const SizedBox(width: 10),
-                  ],
-                  Flexible(
-                    child: Text(
-                      titleFor(effectiveTab),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.2,
+              child: DesktopDragArea(
+                enableDoubleTapMaximize: true,
+                child: SizedBox(
+                  height: 52,
+                  child: Row(
+                    children: [
+                      if (showInlineBrand) ...[
+                        _buildAppLogo(
+                          context,
+                          size: 26,
+                          isConnected: isConnected,
+                          ringColor: cs.surface,
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                      Flexible(
+                        child: Text(
+                          titleFor(effectiveTab),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontSize: 23,
+                            height: 1.15,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
                       ),
-                    ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
             ...appBarActions,
+            DesktopWindowControls(isZh: s.isZh),
           ],
         ),
       );
     }
-
-    final Widget? topCaptionBar = hasDesktopCaptionBar
-        ? DesktopCaptionBar(
-            isZh: s.isZh,
-            leading: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _buildAppLogo(
-                  context,
-                  size: 20,
-                  isConnected: isConnected,
-                  ringColor: cs.surfaceContainerLow,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  'LanLink',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.1,
-                    color: cs.onSurface,
-                  ),
-                ),
-              ],
-            ),
-          )
-        : null;
 
     // Persistent FlClash-style bottom-right Start/Stop capsule FAB on Connect & LiveRoom tabs.
     final showFab =
@@ -827,6 +813,18 @@ class _LanLinkShellState extends State<LanLinkShell>
             reverseDuration: kMd3ShortDuration,
             switchInCurve: kMd3EmphasizedDecelerate,
             switchOutCurve: Curves.easeInCubic,
+            // CRITICAL: Use StackFit.expand + topCenter instead of Flutter's default
+            // `Stack(alignment: Alignment.center, fit: StackFit.loose)` so short pages
+            // stay pinned cleanly to the top instead of floating down and jumping when
+            // more cards/rooms are added!
+            layoutBuilder: (currentChild, previousChildren) => Stack(
+              fit: StackFit.expand,
+              alignment: Alignment.topCenter,
+              children: [
+                ...previousChildren,
+                if (currentChild != null) currentChild,
+              ],
+            ),
             transitionBuilder: (child, animation) {
               final slide = Tween<Offset>(
                 begin: const Offset(0, 0.018),
@@ -854,8 +852,7 @@ class _LanLinkShellState extends State<LanLinkShell>
       return Scaffold(
         body: Column(
           children: [
-            if (topCaptionBar != null) topCaptionBar,
-            buildPageHeader(showInlineBrand: !hasDesktopCaptionBar),
+            buildSeamlessTopBar(showInlineBrand: true),
             Expanded(child: bodyContent),
           ],
         ),
@@ -878,102 +875,84 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     return Scaffold(
       floatingActionButton: primaryFab,
-      body: Column(
+      body: Row(
         children: [
-          if (topCaptionBar != null) topCaptionBar,
-          Expanded(
-            child: Row(
-              children: [
-                LayoutBuilder(
-                  builder: (ctx, constraints) {
-                    return SingleChildScrollView(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          minHeight: constraints.maxHeight,
-                        ),
-                        child: IntrinsicHeight(
-                          child: NavigationRail(
-                            labelType: NavigationRailLabelType.all,
-                            selectedIndex: selectedIndex,
-                            onDestinationSelected: (i) =>
-                                _selectTab(visibleTabs[i]),
-                            leading: hasDesktopCaptionBar
-                                ? const SizedBox(height: 6)
-                                : Padding(
-                                    padding: const EdgeInsets.only(
-                                      top: 2,
-                                      bottom: 14,
-                                    ),
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        _buildAppLogo(
-                                          context,
-                                          size: 32,
-                                          isConnected: isConnected,
-                                          ringColor: cs.surfaceContainerLow,
-                                        ),
-                                        const SizedBox(height: 5),
-                                        Text(
-                                          'LanLink',
-                                          style: theme.textTheme.labelMedium
-                                              ?.copyWith(
-                                            fontWeight: FontWeight.w800,
-                                            letterSpacing: -0.2,
-                                            color: cs.onSurface,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 10),
-                                        Container(
-                                          width: 28,
-                                          height: 1,
-                                          color: cs.outlineVariant
-                                              .withValues(alpha: 0.55),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                            trailing: Expanded(
-                              child: Align(
-                                alignment: Alignment.bottomCenter,
-                                child: Padding(
-                                  padding: const EdgeInsets.only(
-                                    top: 8,
-                                    bottom: 12,
-                                  ),
-                                  child: Text(
-                                    'v${c.snapshot.coreVersion}',
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      color: cs.onSurfaceVariant,
-                                    ),
-                                  ),
+          // Full-height unified left sidebar: Logo + brand at top, compact destinations that never
+          // overflow or scroll even with 5 tabs (Live Room active) at 125% UI scale.
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              return SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: constraints.maxHeight,
+                  ),
+                  child: IntrinsicHeight(
+                    child: NavigationRail(
+                      labelType: NavigationRailLabelType.all,
+                      selectedIndex: selectedIndex,
+                      onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
+                      leading: DesktopDragArea(
+                        enableDoubleTapMaximize: true,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 10, bottom: 6),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _buildAppLogo(
+                                context,
+                                size: 34,
+                                isConnected: isConnected,
+                                ringColor: cs.surfaceContainerLow,
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'LanLink',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: -0.2,
+                                  color: cs.onSurface,
                                 ),
                               ),
-                            ),
-                            destinations: visibleTabs
-                                .map(
-                                  (tab) => NavigationRailDestination(
-                                    icon: iconFor(tab, selected: false),
-                                    selectedIcon: iconFor(tab, selected: true),
-                                    label: Text(labelFor(tab)),
-                                  ),
-                                )
-                                .toList(),
+                            ],
                           ),
                         ),
                       ),
-                    );
-                  },
-                ),
-                const VerticalDivider(width: 1),
-                Expanded(
-                  child: Column(
-                    children: [
-                      buildPageHeader(showInlineBrand: false),
-                      Expanded(child: bodyContent),
-                    ],
+                      trailing: Expanded(
+                        child: Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 4, bottom: 10),
+                            child: Text(
+                              'v${c.snapshot.coreVersion}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      destinations: visibleTabs
+                          .map(
+                            (tab) => NavigationRailDestination(
+                              padding: EdgeInsets.zero,
+                              icon: iconFor(tab, selected: false),
+                              selectedIcon: iconFor(tab, selected: true),
+                              label: Text(labelFor(tab)),
+                            ),
+                          )
+                          .toList(),
+                    ),
                   ),
                 ),
+              );
+            },
+          ),
+          const VerticalDivider(width: 1),
+          Expanded(
+            child: Column(
+              children: [
+                buildSeamlessTopBar(showInlineBrand: false),
+                Expanded(child: bodyContent),
               ],
             ),
           ),

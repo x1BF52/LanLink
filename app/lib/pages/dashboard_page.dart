@@ -46,11 +46,13 @@ class DashboardPage extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (ctx, box) {
-        // Avoid adding an artificial 88px empty scroll tail when 1-2 rooms already fit cleanly above the FAB.
-        final needsFabClearance =
-            snap.rooms.length > 2 || box.maxWidth < 620 || box.maxHeight < 520;
+        // Only add extra bottom scroll tail when cards would approach the bottom-right FAB.
+        final needsFabClearance = snap.rooms.length > 2 ||
+            (snap.rooms.length >= 2 && box.maxHeight < 560) ||
+            box.maxWidth < 620 ||
+            box.maxHeight < 480;
         return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(18, 6, 18, needsFabClearance ? 84 : 20),
+          padding: EdgeInsets.fromLTRB(18, 6, 18, needsFabClearance ? 84 : 16),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 1020),

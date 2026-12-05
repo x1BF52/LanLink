@@ -1019,62 +1019,76 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           const Divider(),
           const SizedBox(height: 10),
           Expanded(
-            child: visiblePlayers.isEmpty
-                ? _buildWaitingOnboardingCard(context, snap, onlySelf: false)
-                : (allPlayers.length <= 1 && _searchQuery.isEmpty)
-                    ? SingleChildScrollView(
-                        padding: const EdgeInsets.only(bottom: 72),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 74),
-                              child: _buildMemberTile(
-                                context,
-                                visiblePlayers.first,
-                                hostVirtualIp: snap.session.hostVirtualIp,
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-                            _buildWaitingOnboardingCard(
-                              context,
-                              snap,
-                              onlySelf: true,
-                            ),
-                          ],
+            child: LayoutBuilder(
+              builder: (ctx, box) {
+                if (visiblePlayers.isEmpty) {
+                  return _buildWaitingOnboardingCard(
+                    context,
+                    snap,
+                    onlySelf: false,
+                    availableHeight: box.maxHeight,
+                  );
+                }
+                if (allPlayers.length <= 1 && _searchQuery.isEmpty) {
+                  // Only add bottom FAB clearance on very short viewports so the waiting
+                  // onboarding card never triggers needless slight scrolling on normal windows.
+                  final bottomPad = box.maxHeight < 250 ? 68.0 : 8.0;
+                  return SingleChildScrollView(
+                    padding: EdgeInsets.only(bottom: bottomPad),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 74),
+                          child: _buildMemberTile(
+                            context,
+                            visiblePlayers.first,
+                            hostVirtualIp: snap.session.hostVirtualIp,
+                          ),
                         ),
-                      )
-                    : LayoutBuilder(
-                        builder: (ctx, box) {
-                          final cols = box.maxWidth >= 660 ? 2 : 1;
-                          final tileWidth =
-                              (box.maxWidth - (cols - 1) * 10) / cols;
-                          // Narrow cards wrap badges onto a second line and need ~96px height.
-                          final tileExtent = tileWidth < 380 ? 98.0 : 74.0;
-                          return GridView.builder(
-                            padding: const EdgeInsets.only(bottom: 72),
-                            gridDelegate:
-                                SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: cols,
-                              crossAxisSpacing: 10,
-                              mainAxisSpacing: 10,
-                              mainAxisExtent: tileExtent,
-                            ),
-                            itemCount: visiblePlayers.length,
-                            itemBuilder: (ctx, i) {
-                              final peer = visiblePlayers[i];
-                              return Md3EntranceItem(
-                                key: ValueKey(peer.id),
-                                child: _buildMemberTile(
-                                  context,
-                                  peer,
-                                  hostVirtualIp: snap.session.hostVirtualIp,
-                                ),
-                              );
-                            },
-                          );
-                        },
+                        const SizedBox(height: 12),
+                        _buildWaitingOnboardingCard(
+                          context,
+                          snap,
+                          onlySelf: true,
+                          availableHeight: box.maxHeight,
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                final cols = box.maxWidth >= 660 ? 2 : 1;
+                final tileWidth = (box.maxWidth - (cols - 1) * 10) / cols;
+                // Narrow cards wrap badges onto a second line and need ~98px height.
+                final tileExtent = tileWidth < 380 ? 98.0 : 74.0;
+                final rows = (visiblePlayers.length / cols).ceil();
+                final contentHeight = rows * tileExtent + (rows - 1) * 10;
+                final needsFabPad = contentHeight > box.maxHeight - 84;
+
+                return GridView.builder(
+                  padding: EdgeInsets.only(bottom: needsFabPad ? 72 : 12),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: cols,
+                    crossAxisSpacing: 10,
+                    mainAxisSpacing: 10,
+                    mainAxisExtent: tileExtent,
+                  ),
+                  itemCount: visiblePlayers.length,
+                  itemBuilder: (ctx, i) {
+                    final peer = visiblePlayers[i];
+                    return Md3EntranceItem(
+                      key: ValueKey(peer.id),
+                      child: _buildMemberTile(
+                        context,
+                        peer,
+                        hostVirtualIp: snap.session.hostVirtualIp,
                       ),
+                    );
+                  },
+                );
+              },
+            ),
           ),
         ],
       ),
@@ -1087,6 +1101,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     BuildContext context,
     AppSnapshot snap, {
     required bool onlySelf,
+    double availableHeight = 360,
   }) {
     final c = widget.controller;
     final s = c.strings;
@@ -1112,7 +1127,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 560),
         child: Container(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             color: cs.primaryContainer.withValues(alpha: 0.28),
             borderRadius: BorderRadius.circular(18),
@@ -1128,7 +1143,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 children: [
                   Icon(
                     Icons.waving_hand_rounded,
-                    size: 20,
+                    size: 19,
                     color: cs.primary,
                   ),
                   const SizedBox(width: 8),
@@ -1145,7 +1160,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Text(
                 isHost
                     ? s.t(
@@ -1160,14 +1175,17 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
-                  height: 1.55,
+                  height: 1.48,
                 ),
               ),
               if (isHost) ...[
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
                   onPressed: () => copyFriendlyInviteMessage(context, c),
-                  icon: const Icon(Icons.copy_rounded, size: 17),
+                  icon: const Icon(Icons.copy_rounded, size: 16),
                   label: Text(
                     s.t('复制邀请口令发给好友', 'Copy Invite Message'),
                   ),
@@ -1181,7 +1199,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     if (onlySelf) return card;
     return SingleChildScrollView(
-      padding: const EdgeInsets.only(bottom: 72),
+      padding: EdgeInsets.only(bottom: availableHeight < 210 ? 64 : 8),
       child: card,
     );
   }

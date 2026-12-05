@@ -212,6 +212,24 @@ class _GamesPageState extends State<GamesPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final tunOn = c.isTunEnabled;
+    final hostIp = c.snapshot.session.hostVirtualIp.isNotEmpty
+        ? c.snapshot.session.hostVirtualIp
+        : '10.144.144.1';
+
+    final actionWidget = !tunOn
+        ? FilledButton.tonalIcon(
+            onPressed: (!c.coreConnected || c.busy)
+                ? null
+                : () => handleTunToggle(context, c, true),
+            icon: const Icon(Icons.bolt_rounded, size: 17),
+            label: Text(s.t('一键切到 TUN', 'Switch to TUN')),
+          )
+        : TonalBadge(
+            icon: Icons.check_circle_outline_rounded,
+            backgroundColor: cs.primaryContainer,
+            foregroundColor: cs.onPrimaryContainer,
+            label: s.t('免配端口', 'Zero-Config'),
+          );
 
     return CommonCard(
       color: tunOn
@@ -219,63 +237,69 @@ class _GamesPageState extends State<GamesPage> {
           : cs.surfaceContainerLow,
       borderColor:
           tunOn ? cs.primary.withValues(alpha: 0.45) : cs.outlineVariant,
-      child: Row(
-        children: [
-          CircleAvatar(
-            radius: 20,
-            backgroundColor:
-                tunOn ? cs.primaryContainer : cs.secondaryContainer,
-            foregroundColor:
-                tunOn ? cs.onPrimaryContainer : cs.onSecondaryContainer,
-            child: Icon(
-              tunOn ? Icons.router_outlined : Icons.swap_horiz_rounded,
-              size: 20,
-            ),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  tunOn
-                      ? s.t('当前为虚拟局域网 (TUN) 模式', 'Virtual LAN (TUN) Active')
-                      : s.t('当前为免权限端口隧道模式', 'Driver-free No-TUN Active'),
-                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final isNarrow = box.maxWidth < 460;
+          final headerRow = Row(
+            children: [
+              CircleAvatar(
+                radius: 20,
+                backgroundColor:
+                    tunOn ? cs.primaryContainer : cs.secondaryContainer,
+                foregroundColor:
+                    tunOn ? cs.onPrimaryContainer : cs.onSecondaryContainer,
+                child: Icon(
+                  tunOn ? Icons.router_outlined : Icons.swap_horiz_rounded,
+                  size: 20,
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  tunOn
-                      ? s.t(
-                          '所有局域网游戏可直接填房主虚拟 IP（10.144.144.1）联机；需要自动搜房时打开下方广播转发即可。',
-                          'All LAN games connect directly via virtual IP (10.144.144.1).',
-                        )
-                      : s.t(
-                          '免权限模式下，打开下方游戏开关会自动添加端口映射并热重载（也推荐点右侧一键切到 TUN 省去端口配置）。',
-                          'Toggle any game below to auto-forward its ports, or switch to TUN with one click.',
-                        ),
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      tunOn
+                          ? s.t('当前为虚拟局域网 (TUN) 模式', 'Virtual LAN (TUN) Active')
+                          : s.t('当前为免权限端口隧道模式', 'Driver-free No-TUN Active'),
+                      style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      tunOn
+                          ? s.t(
+                              '所有局域网游戏可直接填房主虚拟 IP（$hostIp）联机；需要自动搜房时打开下方广播转发即可。',
+                              'All LAN games connect directly via virtual IP ($hostIp).',
+                            )
+                          : s.t(
+                              '免权限模式下，打开下方游戏开关会自动添加端口映射并热重载（也推荐一键切到 TUN 省去端口配置）。',
+                              'Toggle any game below to auto-forward its ports, or switch to TUN with one click.',
+                            ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
                 ),
+              ),
+              if (!isNarrow) ...[
+                const SizedBox(width: 12),
+                actionWidget,
               ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          if (!tunOn)
-            FilledButton.tonalIcon(
-              onPressed: (!c.coreConnected || c.busy)
-                  ? null
-                  : () => handleTunToggle(context, c, true),
-              icon: const Icon(Icons.bolt_rounded, size: 17),
-              label: Text(s.t('一键切到 TUN', 'Switch to TUN')),
-            )
-          else
-            TonalBadge(
-              icon: Icons.check_circle_outline_rounded,
-              backgroundColor: cs.primaryContainer,
-              foregroundColor: cs.onPrimaryContainer,
-              label: s.t('免配端口', 'Zero-Config'),
-            ),
-        ],
+            ],
+          );
+
+          if (!isNarrow) return headerRow;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              headerRow,
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerRight,
+                child: actionWidget,
+              ),
+            ],
+          );
+        },
       ),
     );
   }

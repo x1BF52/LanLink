@@ -30,58 +30,6 @@ class DesktopDragArea extends StatelessWidget {
   }
 }
 
-/// FlClash 0.8.99-inspired dedicated full-width thin window caption strip:
-/// separates OS window controls (drag, minimize, maximize/restore, close) cleanly above
-/// both the left NavigationRail and the right content header so tab titles and sidebar icons
-/// share the exact same top baseline.
-class DesktopCaptionBar extends StatelessWidget {
-  const DesktopCaptionBar({
-    super.key,
-    required this.isZh,
-    this.leading,
-  });
-
-  final bool isZh;
-  final Widget? leading;
-
-  @override
-  Widget build(BuildContext context) {
-    final svc = DesktopWindowService.instance;
-    if (!svc.isDesktopWindowActive) {
-      return const SizedBox.shrink();
-    }
-    final cs = Theme.of(context).colorScheme;
-
-    return Container(
-      height: 36,
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
-        border: Border(
-          bottom: BorderSide(
-            color: cs.outlineVariant.withValues(alpha: 0.45),
-          ),
-        ),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: DesktopDragArea(
-              enableDoubleTapMaximize: true,
-              child: Container(
-                height: 36,
-                padding: const EdgeInsets.only(left: 12),
-                alignment: Alignment.centerLeft,
-                child: leading ?? const SizedBox.shrink(),
-              ),
-            ),
-          ),
-          DesktopWindowControls(isZh: isZh, showDivider: false, compact: true),
-        ],
-      ),
-    );
-  }
-}
-
 /// Clean MD3-styled Windows caption buttons (Minimize / Maximize-Restore / Close).
 class DesktopWindowControls extends StatelessWidget {
   const DesktopWindowControls({

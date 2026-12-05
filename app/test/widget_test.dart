@@ -163,7 +163,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     const richSnapshot = AppSnapshot(
-      coreVersion: '0.8.1',
+      coreVersion: '0.8.2',
       session: ActiveSessionInfo(
         status: 'connected',
         role: 'host',
@@ -320,5 +320,164 @@ void main() {
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Dashboard top stays pinned (1 room vs 4 rooms), Waiting Room & 5-tab Rail have zero needless scroll',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(920, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final theme = buildLanLinkTheme(
+      seedColor: kSeedColorPresets.first.color,
+      brightness: Brightness.dark,
+    );
+
+    RoomProfile makeRoom(int i) => RoomProfile(
+          id: 'r$i',
+          label: '开黑房间 $i',
+          role: 'host',
+          mode: 'tun',
+          roomName: 'lan-00$i',
+          roomSecret: 'sec$i',
+        );
+
+    // 1. Dashboard with 1 room vs 4 rooms (2 rows): top hero card Y must stay identical!
+    final ctrlOne = AppController(
+      initialSnapshot: AppSnapshot(
+        coreVersion: '0.8.2',
+        rooms: [makeRoom(1)],
+        activeRoomId: 'r1',
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(ctrlOne.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: ctrlOne),
+      ),
+    );
+    await tester.pump();
+    final topYOneRoom = tester.getTopLeft(find.text('加入好友房间')).dy;
+    // Header theme toggle icon should be removed (only in Settings now)
+    expect(find.byIcon(Icons.light_mode_outlined), findsNothing);
+    expect(find.byIcon(Icons.dark_mode_outlined), findsNothing);
+
+    final ctrlFour = AppController(
+      initialSnapshot: AppSnapshot(
+        coreVersion: '0.8.2',
+        rooms: [makeRoom(1), makeRoom(2), makeRoom(3), makeRoom(4)],
+        activeRoomId: 'r1',
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(ctrlFour.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: ctrlFour),
+      ),
+    );
+    await tester.pump();
+    final topYFourRooms = tester.getTopLeft(find.text('加入好友房间')).dy;
+    expect(
+      (topYOneRoom - topYFourRooms).abs(),
+      lessThan(0.5),
+      reason: 'Dashboard hero cards must stay top-pinned regardless of room count',
+    );
+
+    // 2. Connected LiveRoomPage with only self (1 player) + waiting invite card:
+    //    member panel Scrollable must have maxScrollExtent == 0 at 920x640,
+    //    and 5-tab NavigationRail must also have maxScrollExtent == 0!
+    final ctrlConnected = AppController(
+      initialSnapshot: const AppSnapshot(
+        coreVersion: '0.8.2',
+        session: ActiveSessionInfo(
+          status: 'connected',
+          role: 'host',
+          mode: 'tun',
+          nickname: '房主小明',
+          roomName: 'lan-solo',
+          virtualIp: '10.144.144.1',
+          hostVirtualIp: '10.144.144.1',
+        ),
+        peers: [
+          PeerInfo(
+            id: 'self-1',
+            hostname: '房主小明',
+            virtualIp: '10.144.144.1',
+            routeType: 'local',
+            tunnelProto: 'local',
+            isSelf: true,
+          ),
+        ],
+        broadcastRelay: BroadcastRelayStatus(
+          enabled: true,
+          ports: [4445],
+          boundPorts: [4445],
+          lastActivity: '局域网广播转发运行中 · 监听 UDP 4445',
+        ),
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(ctrlConnected.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: ctrlConnected),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('房间已就绪，等待好友加入…'), findsOneWidget);
+
+    // Verify left NavigationRail wrapper does not scroll even with 5 tabs active
+    final railScrollFinder = find.ancestor(
+      of: find.byType(NavigationRail),
+      matching: find.byType(Scrollable),
+    );
+    expect(railScrollFinder, findsOneWidget);
+    final railScrollState = tester.state<ScrollableState>(railScrollFinder);
+    expect(
+      railScrollState.position.maxScrollExtent,
+      equals(0.0),
+      reason: '5-tab NavigationRail should not scroll at 920x640',
+    );
+
+    // Verify member panel waiting card does not cause needless vertical scrolling
+    final waitingScrollFinder = find.ancestor(
+      of: find.text('房间已就绪，等待好友加入…'),
+      matching: find.byType(Scrollable),
+    );
+    expect(waitingScrollFinder, findsOneWidget);
+    final waitingScrollState =
+        tester.state<ScrollableState>(waitingScrollFinder);
+    expect(
+      waitingScrollState.position.maxScrollExtent,
+      equals(0.0),
+      reason: 'Waiting onboarding card in 1-player room should not cause scroll',
+    );
+
+    // 3. Verify 5-tab NavigationRail still does NOT scroll at 125% UI scale (736x512 logical)
+    tester.view.physicalSize = const Size(736, 512);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: ctrlConnected),
+      ),
+    );
+    await tester.pump();
+    final railScroll125 = tester.state<ScrollableState>(railScrollFinder);
+    expect(
+      railScroll125.position.maxScrollExtent,
+      equals(0.0),
+      reason: '5-tab NavigationRail should not scroll even at 125% UI scale',
+    );
   });
 }
