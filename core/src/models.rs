@@ -440,6 +440,10 @@ pub struct DiagnosticReport {
     pub notes: Vec<String>,
 }
 
+fn default_repeat_count() -> u32 {
+    1
+}
+
 /// Structured log entry streamed to Flutter UI over WebSocket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -448,6 +452,8 @@ pub struct LogEntry {
     pub level: String,
     pub source: String,
     pub message: String,
+    #[serde(default = "default_repeat_count")]
+    pub repeat_count: u32,
 }
 
 /// User preferences persisted to disk.

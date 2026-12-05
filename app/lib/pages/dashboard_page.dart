@@ -61,18 +61,24 @@ class DashboardPage extends StatelessWidget {
                 children: [
                   Md3FadeSlideReveal(
                     visible: session.isError && session.errorMessage != null,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child:
-                          _buildErrorBanner(context, session.errorMessage ?? ''),
-                    ),
+                    child: (session.isError && session.errorMessage != null)
+                        ? Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: _buildErrorBanner(
+                              context,
+                              session.errorMessage!,
+                            ),
+                          )
+                        : const SizedBox.shrink(),
                   ),
                   Md3FadeSlideReveal(
                     visible: controller.shouldPromptNickname,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: _buildNicknameNudgeBanner(context),
-                    ),
+                    child: controller.shouldPromptNickname
+                        ? Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: _buildNicknameNudgeBanner(context),
+                          )
+                        : const SizedBox.shrink(),
                   ),
 
                   // Row 1: Single-line readiness strip + TUN toggle
@@ -144,6 +150,7 @@ class DashboardPage extends StatelessWidget {
   }
 
   Widget _buildErrorBanner(BuildContext context, String message) {
+    final s = controller.strings;
     final cs = Theme.of(context).colorScheme;
     return CommonCard(
       color: cs.errorContainer,
@@ -165,6 +172,25 @@ class DashboardPage extends StatelessWidget {
                     fontWeight: FontWeight.w500,
                   ),
             ),
+          ),
+          const SizedBox(width: 8),
+          TextButton.icon(
+            style: TextButton.styleFrom(
+              foregroundColor: cs.onErrorContainer,
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: () async {
+              final report =
+                  controller.buildSanitizedDiagnosticLog(errorsOnly: true);
+              await Clipboard.setData(ClipboardData(text: report));
+              if (context.mounted) {
+                context.showToast(
+                  s.t('已复制脱敏错误报告', 'Sanitized error report copied'),
+                );
+              }
+            },
+            icon: const Icon(Icons.copy_rounded, size: 15),
+            label: Text(s.t('复制错误', 'Copy Error')),
           ),
         ],
       ),

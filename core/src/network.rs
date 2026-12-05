@@ -95,45 +95,51 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
     None
 }
 
-/// Probe public IPv4 mapping using STUN servers and estimate NAT behavior.
+/// Probe public IPv4 mapping using STUN servers concurrently and estimate NAT behavior.
 pub async fn probe_stun_nat() -> (Option<String>, String) {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
-        return (None, "无法绑定本地 UDP 端口".to_string());
-    };
+    let mut join_set = tokio::task::JoinSet::new();
+    for &server in STUN_SERVERS {
+        join_set.spawn(async move {
+            let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+            let addrs = timeout(Duration::from_millis(1800), tokio::net::lookup_host(server))
+                .await
+                .ok()?
+                .ok()?;
+            let target = addrs.into_iter().find(|a| a.is_ipv4())?;
+            let (req, tx_id) = build_stun_binding_request();
+            sock.send_to(&req, target).await.ok()?;
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            let mut buf = [0u8; 512];
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                if remaining.is_zero() {
+                    break;
+                }
+                match timeout(remaining, sock.recv_from(&mut buf)).await {
+                    Ok(Ok((n, src))) => {
+                        if src != target {
+                            continue;
+                        }
+                        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                            return Some(mapped);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            None
+        });
+    }
 
     let mut observed: Vec<SocketAddr> = Vec::new();
-    for server in STUN_SERVERS {
-        let Ok(Ok(addrs)) = timeout(Duration::from_secs(2), tokio::net::lookup_host(*server)).await
-        else {
-            continue;
-        };
-        let Some(target) = addrs.into_iter().find(|a| a.is_ipv4()) else {
-            continue;
-        };
-        let (req, tx_id) = build_stun_binding_request();
-        if sock.send_to(&req, target).await.is_err() {
-            continue;
-        }
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        let mut buf = [0u8; 512];
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            if remaining.is_zero() {
-                break;
-            }
-            match timeout(remaining, sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, src))) => {
-                    if src != target {
-                        continue;
-                    }
-                    if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
-                        observed.push(mapped);
-                        break;
-                    }
-                }
-                _ => break,
+    let _ = timeout(Duration::from_millis(3200), async {
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(mapped)) = res {
+                observed.push(mapped);
             }
         }
-    }
+    })
+    .await;
+    join_set.abort_all();
 
     if observed.is_empty() {
         return (
@@ -471,7 +477,7 @@ pub fn pick_non_conflicting_host_vip_cidr(
 
     if let Some(pref) = preferred_host_ip {
         if let Ok(ip) = pref.trim().parse::<Ipv4Addr>() {
-            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+            if ip.is_private() && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
                 // Always normalize host virtual IP to `.1` on its /24 subnet so EasyTier Host VIP
                 // (`assign_virtual_ip`) matches invite links and No-TUN port-forward targets.
                 let o = ip.octets();
@@ -717,14 +723,23 @@ pub async fn fix_windows_firewall_for_lanlink(
             //    InterfaceMetric to 200 so Windows / FlClash auto-detect-interface never mistakes
             //    the 10Gbps Wintun NIC for the primary Internet interface (10.144.144.0/24 still
             //    matches unconditionally via longest-prefix routing).
-            let ps_script = "Set-NetIPInterface -InterfaceAlias 'LanLink' -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
-                $p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-                Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
-                foreach ($item in $p) { \
-                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
-                    Set-NetIPInterface -InterfaceIndex $item.InterfaceIndex -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
-                    Write-Output $item.InterfaceAlias \
-                }";
+            //    Poll up to 3 times (600ms apart) in case Windows NLA is slow registering Wintun.
+            let ps_script = "$matched = @(); \
+                for ($i = 0; $i -lt 3; $i++) { \
+                    Set-NetIPInterface -InterfaceAlias 'LanLink' -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
+                    $p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+                        Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
+                    if ($p) { \
+                        foreach ($item in $p) { \
+                            Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
+                            Set-NetIPInterface -InterfaceIndex $item.InterfaceIndex -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
+                            $matched += $item.InterfaceAlias \
+                        }; \
+                        break \
+                    }; \
+                    if ($i -lt 2) { Start-Sleep -Milliseconds 600 } \
+                }; \
+                $matched | Select-Object -Unique";
             if let Ok(out) = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
                 .creation_flags(CREATE_NO_WINDOW)

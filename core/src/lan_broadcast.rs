@@ -125,6 +125,7 @@ async fn spawn_mc_local_tcp_proxy(
     let target = SocketAddrV4::new(remote_ip, remote_port);
 
     let accept_task = tokio::spawn(async move {
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -138,13 +139,15 @@ async fn spawn_mc_local_tcp_proxy(
                     };
                     // Only allow connections originating from THIS machine (loopback or one of our
                     // own local/virtual interfaces) so physical LAN neighbors cannot reach the room.
-                    // Refresh local interface list on cache miss so mid-session VPN/Wi-Fi changes never fail.
+                    // Refresh local interface list off the async runtime on cache miss.
                     let is_local_origin = match peer_addr.ip() {
                         std::net::IpAddr::V4(v4) => {
                             if v4.is_loopback() || v4 == local_vip || allowed_local_ips.contains(&v4) {
                                 true
                             } else {
-                                let fresh = enumerate_local_ipv4_addrs();
+                                let fresh = tokio::task::spawn_blocking(enumerate_local_ipv4_addrs)
+                                    .await
+                                    .unwrap_or_default();
                                 if fresh.contains(&v4) {
                                     allowed_local_ips = fresh;
                                     if !allowed_local_ips.contains(&local_vip) {
@@ -163,12 +166,25 @@ async fn spawn_mc_local_tcp_proxy(
                         drop(inbound);
                         continue;
                     }
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(inbound);
+                        continue;
+                    };
+                    let mut conn_shutdown = shutdown_rx.clone();
                     tokio::spawn(async move {
-                        if let Ok(Ok(mut outbound)) = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            TcpStream::connect(target),
-                        ).await {
-                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        let _permit = permit;
+                        let connected = tokio::select! {
+                            _ = conn_shutdown.changed() => None,
+                            res = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                TcpStream::connect(target),
+                            ) => res.ok().and_then(|r| r.ok()),
+                        };
+                        if let Some(mut outbound) = connected {
+                            tokio::select! {
+                                _ = conn_shutdown.changed() => {}
+                                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                            }
                         }
                     });
                 }

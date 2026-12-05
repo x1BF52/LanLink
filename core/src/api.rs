@@ -142,6 +142,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/shutdown", post(shutdown_daemon))
         .route("/api/v1/snapshot", get(get_snapshot))
+        .route("/api/v1/logs/clear", post(clear_logs_handler))
         .route("/api/v1/rooms", post(create_room))
         .route("/api/v1/rooms/quick", post(create_quick_room))
         .route("/api/v1/rooms/start-active", post(start_active_room))
@@ -215,6 +216,11 @@ async fn get_snapshot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.snapshot().await)
 }
 
+async fn clear_logs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.clear_logs().await;
+    Json(serde_json::json!({"ok": true}))
+}
+
 async fn create_room(
     State(state): State<Arc<AppState>>,
     Json(input): Json<RoomProfileInput>,
@@ -283,7 +289,11 @@ async fn start_active_room(
     body: Option<Json<StartActiveRoomRequest>>,
 ) -> impl IntoResponse {
     let room_id = body.and_then(|b| b.0.room_id);
-    match state.start_active_room(room_id.as_deref()).await {
+    // Run inside a detached task so an HTTP client disconnect can never cancel EasyTier start/cleanup mid-await.
+    let res = tokio::spawn(async move { state.start_active_room(room_id.as_deref()).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -293,7 +303,10 @@ async fn start_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartSessionRequest>,
 ) -> impl IntoResponse {
-    match state.start_session(req).await {
+    let res = tokio::spawn(async move { state.start_session(req).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -309,7 +322,10 @@ async fn start_quick_ephemeral_host(
     body: Option<Json<QuickHostSessionRequest>>,
 ) -> impl IntoResponse {
     let mode = body.and_then(|b| b.0.mode);
-    match state.start_quick_ephemeral_host(mode).await {
+    let res = tokio::spawn(async move { state.start_quick_ephemeral_host(mode).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -332,7 +348,11 @@ async fn save_current_session(
 }
 
 async fn stop_session(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.stop_session().await;
+    // Shield stop_session() from HTTP client cancellation so Wintun & firewall cleanup always completes.
+    let _ = tokio::spawn(async move {
+        state.stop_session().await;
+    })
+    .await;
     Json(serde_json::json!({"ok": true}))
 }
 
@@ -405,7 +425,10 @@ async fn get_plugins_dir(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 async fn switch_to_client(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.switch_active_role_to_client().await {
+    let res = tokio::spawn(async move { state.switch_active_role_to_client().await })
+        .await
+        .unwrap_or_else(|e| Err(format!("切换角色任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -430,7 +453,11 @@ async fn switch_session_mode(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SwitchModeRequest>,
 ) -> impl IntoResponse {
-    match state.switch_network_mode(req.mode).await {
+    let mode = req.mode;
+    let res = tokio::spawn(async move { state.switch_network_mode(mode).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("切换模式任务异常: {e}")));
+    match res {
         Ok(restarted) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "restarted": restarted})),

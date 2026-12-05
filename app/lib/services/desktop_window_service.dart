@@ -17,6 +17,8 @@ class DesktopWindowService with TrayListener, WindowListener {
   bool _trayReady = false;
   bool _isMaximized = false;
   String _lastMenuSignature = '';
+  String _desiredMenuSignature = '';
+  int _trayUpdateGen = 0;
   Timer? _resizeSaveTimer;
 
   final ValueNotifier<bool> maximizedNotifier = ValueNotifier<bool>(false);
@@ -183,6 +185,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   }
 
   /// Dynamically syncs tray tooltip & context menu when connection state changes.
+  /// Generation-guarded so rapid concurrent notifications never finish out of order.
   Future<void> updateTrayStatus({
     required bool isConnected,
     required String? roomLabel,
@@ -191,7 +194,9 @@ class DesktopWindowService with TrayListener, WindowListener {
   }) async {
     if (!_trayReady) return;
     final sig = '$isConnected|${roomLabel ?? ""}|$playerCount|$isZh';
-    if (sig == _lastMenuSignature) return;
+    if (sig == _lastMenuSignature && sig == _desiredMenuSignature) return;
+    _desiredMenuSignature = sig;
+    final myGen = ++_trayUpdateGen;
 
     final statusText = isConnected
         ? (isZh
@@ -201,6 +206,7 @@ class DesktopWindowService with TrayListener, WindowListener {
 
     try {
       await trayManager.setToolTip('LanLink — $statusText');
+      if (myGen != _trayUpdateGen || !_trayReady) return;
       await trayManager.setContextMenu(
         Menu(
           items: [
@@ -227,7 +233,9 @@ class DesktopWindowService with TrayListener, WindowListener {
           ],
         ),
       );
-      _lastMenuSignature = sig;
+      if (myGen == _trayUpdateGen) {
+        _lastMenuSignature = sig;
+      }
     } catch (_) {}
   }
 

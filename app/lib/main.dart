@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show AppExitResponse;
+import 'dart:ui' show AppExitResponse, PlatformDispatcher;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -24,7 +24,44 @@ import 'widgets/window_title_bar.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  final prevOnError = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    final stackFirst = details.stack
+            ?.toString()
+            .split('\n')
+            .take(3)
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .join(' | ') ??
+        '';
+    AppController.recordGlobalClientError(
+      stackFirst.isEmpty
+          ? 'FlutterError: ${details.exceptionAsString()}'
+          : 'FlutterError: ${details.exceptionAsString()} @ $stackFirst',
+    );
+    prevOnError?.call(details);
+  };
+  final prevPlatformOnError = PlatformDispatcher.instance.onError;
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    final stackFirst = stack
+        .toString()
+        .split('\n')
+        .take(3)
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .join(' | ');
+    AppController.recordGlobalClientError(
+      stackFirst.isEmpty
+          ? 'UnhandledError: $error'
+          : 'UnhandledError: $error @ $stackFirst',
+    );
+    return prevPlatformOnError?.call(error, stack) ?? false;
+  };
   if (Platform.isWindows) {
+    // Prevent warm double-clicks from spawning a second GUI instance racing for port 17890.
+    if (!acquireSingleInstanceWindows()) {
+      exit(0);
+    }
     await DesktopWindowService.instance.initWindow();
   }
   runApp(const LanLinkApp());
@@ -156,6 +193,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     if (_exiting) return;
     _exiting = true;
     await _controller.shutdownCleanly();
+    releaseSingleInstanceWindows();
     await DesktopWindowService.instance.destroyAndExit();
     if (Platform.isWindows) {
       exit(0);
@@ -169,6 +207,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     _exiting = true;
     try {
       await _controller.shutdownCleanly();
+      releaseSingleInstanceWindows();
       if (DesktopWindowService.instance.isDesktopWindowActive) {
         await DesktopWindowService.instance.destroyAndExit();
       }
@@ -732,6 +771,20 @@ class _LanLinkShellState extends State<LanLinkShell>
               color: cs.onErrorContainer,
             ),
             actions: [
+              TextButton.icon(
+                onPressed: () async {
+                  final report = c.buildSanitizedDiagnosticLog(errorsOnly: true);
+                  await Clipboard.setData(ClipboardData(text: report));
+                  final ctx = _navKey.currentContext;
+                  if (ctx != null && ctx.mounted) {
+                    ctx.showToast(
+                      s.t('已复制脱敏错误日志', 'Sanitized error log copied'),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy_rounded, size: 15),
+                label: Text(s.t('复制错误', 'Copy Error')),
+              ),
               TextButton(
                 onPressed: c.busy ? null : c.retryConnect,
                 child: Text(s.t('重试', 'Retry')),

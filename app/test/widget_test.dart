@@ -164,7 +164,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     const richSnapshot = AppSnapshot(
-      coreVersion: '0.8.5',
+      coreVersion: '0.8.6',
       session: ActiveSessionInfo(
         status: 'connected',
         role: 'host',
@@ -348,7 +348,7 @@ void main() {
     // 1. Dashboard with 1 room vs 4 rooms (2 rows): top hero card Y must stay identical!
     final ctrlOne = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.5',
+        coreVersion: '0.8.6',
         rooms: [makeRoom(1)],
         activeRoomId: 'r1',
       ),
@@ -373,7 +373,7 @@ void main() {
 
     final ctrlFour = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.5',
+        coreVersion: '0.8.6',
         rooms: [makeRoom(1), makeRoom(2), makeRoom(3), makeRoom(4)],
         activeRoomId: 'r1',
       ),
@@ -403,7 +403,7 @@ void main() {
     //    and 5-tab NavigationRail must also have maxScrollExtent == 0!
     final ctrlConnected = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.8.5',
+        coreVersion: '0.8.6',
         session: ActiveSessionInfo(
           status: 'connected',
           role: 'host',
@@ -538,5 +538,81 @@ void main() {
     // Let auto-dismiss timer finish cleanly before teardown
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'Dashboard error banner and Settings log card render cleanly at narrow width',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(420, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = AppController(
+      initialSnapshot: const AppSnapshot(
+        coreVersion: '0.8.6',
+        session: ActiveSessionInfo(
+          status: 'error',
+          role: 'host',
+          mode: 'tun',
+          roomName: 'friday-lan',
+          errorMessage:
+              'easytier-core 启动失败：无法创建 LanLink 虚拟网卡，请确认管理员权限或切换至免权限端口隧道模式重试。',
+        ),
+        recentLogs: [
+          LogEntry(
+            id: 1,
+            timestamp: '2026-12-05T10:00:01Z',
+            level: 'ok',
+            source: 'room',
+            message: '成员「好友A」(10.144.144.8) 已进入房间（P2P 直连 16ms）',
+          ),
+          LogEntry(
+            id: 2,
+            timestamp: '2026-12-05T10:00:15Z',
+            level: 'warn',
+            source: 'easytier',
+            message: 'peer handshake retry timeout on relay node',
+            repeatCount: 8,
+          ),
+          LogEntry(
+            id: 3,
+            timestamp: '2026-12-05T10:00:30Z',
+            level: 'error',
+            source: 'session',
+            message: 'easytier-core 意外退出 (exit code 1)',
+          ),
+        ],
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(controller.dispose);
+
+    final theme = buildLanLinkTheme(
+      seedColor: parseSeedColor('#1A73E8'),
+      brightness: Brightness.light,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: controller),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('复制错误'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Switch to Settings tab and verify log filter chips + folded entries render without overflow
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('导出报告'), findsOneWidget);
+    expect(find.textContaining('(×8)'), findsOneWidget);
+
+    await tester.ensureVisible(find.textContaining('仅错误与警告'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('仅错误与警告'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('easytier-core 意外退出'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

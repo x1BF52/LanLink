@@ -328,10 +328,14 @@ impl EasyTierRunner {
             cmd.current_dir(bin_dir);
         }
         // Pass `--rpc-portal` explicitly on CLI: EasyTier v2.6+ ignores `rpc_portal` inside `-c` TOML files.
+        // Set `--console-log-level warn` so EasyTier stops flooding UI logs with periodic idle/heartbeat INFO spam.
         cmd.arg("--rpc-portal")
             .arg(format!("127.0.0.1:{rpc_port}"))
+            .arg("--console-log-level")
+            .arg("warn")
             .arg("-c")
             .arg(&config_file)
+            .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -356,9 +360,8 @@ impl EasyTierRunner {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let _ = tx.send(("info".to_string(), trimmed.to_string()));
+                    if let Some((lvl, cleaned)) = classify_easytier_log_line(&line, false) {
+                        let _ = tx.send((lvl, cleaned));
                     }
                 }
             });
@@ -369,9 +372,8 @@ impl EasyTierRunner {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let _ = tx.send(("warn".to_string(), trimmed.to_string()));
+                    if let Some((lvl, cleaned)) = classify_easytier_log_line(&line, true) {
+                        let _ = tx.send((lvl, cleaned));
                     }
                 }
             });
@@ -416,9 +418,10 @@ impl EasyTierRunner {
                 let sent = tokio::task::spawn_blocking(move || send_windows_ctrl_c(pid))
                     .await
                     .unwrap_or(false);
-                sent && tokio::time::timeout(Duration::from_millis(2500), self.child.wait())
-                    .await
-                    .is_ok()
+                sent && matches!(
+                    tokio::time::timeout(Duration::from_millis(2500), self.child.wait()).await,
+                    Ok(Ok(_))
+                )
             } else {
                 false
             };
@@ -479,13 +482,22 @@ impl Drop for EasyTierRunner {
 
 #[cfg(windows)]
 static CHILD_CTRL_C_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static SENDING_CHILD_CTRL_C: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static CTRL_C_SUPPRESS_UNTIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Returns true while `lanlink-core` is briefly attached to `easytier-core`'s hidden console
-/// to deliver a graceful `CTRL_C_EVENT`, so `main.rs` ignores any echoed self-Ctrl-C signal.
+/// (plus a 600ms grace window after detach) to deliver a graceful `CTRL_C_EVENT`, so `main.rs`
+/// ignores any echoed or scheduler-delayed self-Ctrl-C signal.
 pub fn is_sending_child_ctrl_c() -> bool {
-    SENDING_CHILD_CTRL_C.load(std::sync::atomic::Ordering::SeqCst)
+    let until = CTRL_C_SUPPRESS_UNTIL_MS.load(std::sync::atomic::Ordering::SeqCst);
+    until > 0 && now_epoch_ms() <= until
 }
 
 /// Sends a graceful `CTRL_C_EVENT` to `easytier-core.exe`'s hidden console (created via `CREATE_NO_WINDOW`)
@@ -514,7 +526,9 @@ fn send_windows_ctrl_c(child_pid: u32) -> bool {
                     SetConsoleCtrlHandler(None, 0);
                 }
             }
-            SENDING_CHILD_CTRL_C.store(false, Ordering::SeqCst);
+            // Keep suppression active briefly past detach so any delayed Tokio ctrl_c() wakeup
+            // cannot mistake our own echoed signal for an external shutdown request.
+            CTRL_C_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(600), Ordering::SeqCst);
         }
     }
 
@@ -523,7 +537,7 @@ fn send_windows_ctrl_c(child_pid: u32) -> bool {
         if GetConsoleCP() != 0 {
             return false;
         }
-        SENDING_CHILD_CTRL_C.store(true, Ordering::SeqCst);
+        CTRL_C_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(5000), Ordering::SeqCst);
         let mut guard = CtrlCGuard {
             attached: false,
             ignored: false,
@@ -539,6 +553,73 @@ fn send_windows_ctrl_c(child_pid: u32) -> bool {
         std::thread::sleep(Duration::from_millis(120));
         sent
     }
+}
+
+/// Strip ANSI escape sequences (e.g. `\x1b[32m`) so EasyTier output stays clean in UI and text exports.
+pub fn strip_ansi_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !ch.is_control() || ch == '\t' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Clean an EasyTier stdout/stderr line, detect its real severity level, and drop low-value DEBUG/TRACE chatter.
+pub fn classify_easytier_log_line(raw: &str, is_stderr: bool) -> Option<(String, String)> {
+    let cleaned = strip_ansi_codes(raw).trim().to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let upper = cleaned.to_ascii_uppercase();
+    // Classify ERROR/WARN before dropping DEBUG/TRACE so an error message that mentions
+    // "DEBUG" or "TRACE" in its body is never silently discarded.
+    let level = if upper.contains(" ERROR ")
+        || upper.starts_with("ERROR ")
+        || upper.contains("[ERROR]")
+        || upper.contains("PANIC")
+        || upper.contains("FATAL")
+    {
+        "error"
+    } else if upper.contains(" WARN ")
+        || upper.starts_with("WARN ")
+        || upper.contains("[WARN]")
+    {
+        "warn"
+    } else if upper.contains(" DEBUG ")
+        || upper.contains(" TRACE ")
+        || upper.starts_with("DEBUG ")
+        || upper.starts_with("TRACE ")
+        || upper.contains("[DEBUG]")
+        || upper.contains("[TRACE]")
+    {
+        return None;
+    } else if upper.contains(" INFO ")
+        || upper.starts_with("INFO ")
+        || upper.contains("[INFO]")
+    {
+        "info"
+    } else if is_stderr {
+        "warn"
+    } else {
+        "info"
+    };
+
+    Some((level.to_string(), cleaned))
 }
 
 /// Parse `easytier-cli -o json peer` JSON array into normalized `PeerInfo` entries.
@@ -816,5 +897,35 @@ mod tests {
         assert_eq!(parsed["flags"]["enable_encryption"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["no_tun"].as_bool(), Some(false));
         assert!(parsed.get("evil").is_none());
+    }
+
+    #[test]
+    fn test_strip_ansi_and_classify_easytier_log_line() {
+        assert_eq!(
+            classify_easytier_log_line("\x1b[31m2026-12-05 ERROR easytier: tun failed\x1b[0m", false),
+            Some((
+                "error".to_string(),
+                "2026-12-05 ERROR easytier: tun failed".to_string()
+            ))
+        );
+        assert_eq!(
+            classify_easytier_log_line("\x1b[33m2026-12-05 WARN peer retry\x1b[0m", false),
+            Some(("warn".to_string(), "2026-12-05 WARN peer retry".to_string()))
+        );
+        assert_eq!(
+            classify_easytier_log_line("2026-12-05 DEBUG noisy heartbeat", false),
+            None
+        );
+        assert_eq!(
+            classify_easytier_log_line("2026-12-05 ERROR failed while reading DEBUG info", false),
+            Some((
+                "error".to_string(),
+                "2026-12-05 ERROR failed while reading DEBUG info".to_string()
+            ))
+        );
+        assert_eq!(
+            classify_easytier_log_line("   \x1b[0m  ", true),
+            None
+        );
     }
 }

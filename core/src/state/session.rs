@@ -343,6 +343,10 @@ impl AppState {
         let mut initial_peers: Option<Vec<PeerInfo>> = None;
         for _ in 0..9 {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            if self.is_shutting_down() {
+                runner.stop().await;
+                return Err("核心引擎正在退出，已中止启动".to_string());
+            }
             if let Some(exit_err) = runner.try_check_exited() {
                 runner.stop().await;
                 let friendly = if normalized_req.mode == NetworkMode::Tun
@@ -361,6 +365,16 @@ impl AppState {
                 self.append_log("error", "easytier", &friendly).await;
                 self.broadcast_snapshot().await;
                 return Err(friendly);
+            }
+            // Fast TCP readiness probe (~5ms) before spawning `easytier-cli.exe`
+            let rpc_ready = tokio::time::timeout(
+                Duration::from_millis(150),
+                tokio::net::TcpStream::connect(("127.0.0.1", runner.rpc_port)),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if !rpc_ready {
+                continue;
             }
             if let Some(p) = runner.query_peers_json().await {
                 initial_peers = Some(p);
@@ -473,12 +487,18 @@ impl AppState {
             let state_fw = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
+                let _fw_guard = state_fw.firewall_op_lock.lock().await;
                 if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
                 if let Ok(msg) =
                     fix_windows_firewall_for_lanlink(core_bin.as_deref(), Some(&subnet_cidr)).await
                 {
+                    if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
+                        // Session stopped while netsh was running: clean up immediately.
+                        cleanup_windows_virtual_lan_firewall_rule().await;
+                        return;
+                    }
                     state_fw.append_log("info", "firewall", msg).await;
                 }
             });
@@ -513,18 +533,40 @@ impl AppState {
                     Err(err) => {
                         let dead_runner = {
                             let mut guard = state_poll.runner.lock().await;
-                            // Re-verify generation under runner lock so a stale poller can never
-                            // tear down a newly started EasyTier runner!
-                            if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                            // Atomically advance session_gen under runner lock so any pending
+                            // background firewall task (`state_fw`) immediately aborts instead of
+                            // re-adding firewall rules after a crash!
+                            if state_poll
+                                .session_gen
+                                .compare_exchange(
+                                    my_gen,
+                                    my_gen.wrapping_add(1),
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                )
+                                .is_err()
+                            {
                                 break;
                             }
                             guard.take()
                         };
+                        let crashed_gen = my_gen.wrapping_add(1);
                         if let Some(mut r) = dead_runner {
                             r.stop().await;
                         }
-                        if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                        if state_poll.session_gen.load(Ordering::SeqCst) != crashed_gen {
                             break;
+                        }
+                        state_poll.civ6.lock().await.disable();
+                        if let Some(mut relay) = state_poll.broadcast_relay.lock().await.take() {
+                            relay.stop();
+                        }
+                        let was_tun = state_poll.session.read().await.mode == NetworkMode::Tun;
+                        if was_tun {
+                            let _fw_guard = state_poll.firewall_op_lock.lock().await;
+                            if state_poll.session_gen.load(Ordering::SeqCst) == crashed_gen {
+                                cleanup_windows_virtual_lan_firewall_rule().await;
+                            }
                         }
                         *state_poll.peers.write().await = Vec::new();
                         *state_poll.peer_vips_shared.write().await = Vec::new();
@@ -544,8 +586,10 @@ impl AppState {
                                 break;
                             }
                             consecutive_cli_failures = 0;
-                            state_poll.apply_peers_update(peers).await;
-                            state_poll.broadcast_snapshot().await;
+                            let changed = state_poll.apply_peers_update(peers).await;
+                            if changed {
+                                state_poll.broadcast_snapshot().await;
+                            }
                         } else {
                             consecutive_cli_failures = consecutive_cli_failures.saturating_add(1);
                             if consecutive_cli_failures == 3 {
@@ -568,7 +612,7 @@ impl AppState {
         Ok(())
     }
 
-    async fn apply_peers_update(self: &Arc<Self>, peers: Vec<PeerInfo>) {
+    async fn apply_peers_update(self: &Arc<Self>, peers: Vec<PeerInfo>) -> bool {
         let (is_tun_mode, my_vip) = {
             let s = self.session.read().await;
             (s.mode == NetworkMode::Tun, s.virtual_ip.clone())
@@ -620,10 +664,21 @@ impl AppState {
         }
 
         let mut synced_host_vip: Option<String> = None;
+        let mut session_changed = false;
         {
             let mut s = self.session.write().await;
-            s.connected_relay_name = pub_srv.map(|p| p.hostname.clone());
-            s.connected_relay_rtt_ms = pub_srv.and_then(|p| p.latency_ms);
+            let next_relay_name = pub_srv.map(|p| p.hostname.clone());
+            let next_relay_rtt = pub_srv.and_then(|p| p.latency_ms);
+            if s.connected_relay_name != next_relay_name
+                || s.connected_relay_rtt_ms != next_relay_rtt
+                || s.total_rx_bytes != total_rx
+                || s.total_tx_bytes != total_tx
+                || s.ip_conflict_warning != conflict_warning
+            {
+                session_changed = true;
+            }
+            s.connected_relay_name = next_relay_name;
+            s.connected_relay_rtt_ms = next_relay_rtt;
             s.total_rx_bytes = total_rx;
             s.total_tx_bytes = total_tx;
             s.ip_conflict_warning = conflict_warning;
@@ -649,6 +704,7 @@ impl AppState {
                     let next_vip = dot1_remotes[0].virtual_ip.clone();
                     s.host_virtual_ip = next_vip.clone();
                     synced_host_vip = Some(next_vip);
+                    session_changed = true;
                 }
             }
         }
@@ -678,7 +734,83 @@ impl AppState {
                 });
             }
         }
-        *self.peers.write().await = peers;
+        // Emit concise Chinese lifecycle logs ONLY when a remote player joins, leaves, or upgrades to P2P
+        let (prev_players, peers_changed): (HashMap<String, (String, String, String)>, bool) = {
+            let prev = self.peers.read().await;
+            let same_peers = prev.len() == peers.len()
+                && prev.iter().zip(peers.iter()).all(|(a, b)| {
+                    a.id == b.id
+                        && a.hostname == b.hostname
+                        && a.virtual_ip == b.virtual_ip
+                        && a.route_type == b.route_type
+                        && a.tunnel_proto == b.tunnel_proto
+                        && a.latency_ms == b.latency_ms
+                        && a.loss_rate == b.loss_rate
+                        && a.rx_bytes == b.rx_bytes
+                        && a.tx_bytes == b.tx_bytes
+                        && a.nat_type == b.nat_type
+                        && a.is_self == b.is_self
+                        && a.is_public_server == b.is_public_server
+                });
+            let map = prev
+                .iter()
+                .filter(|p| !p.is_self && !p.is_public_server && !p.virtual_ip.is_empty())
+                .map(|p| {
+                    (
+                        format!("{}|{}", p.hostname.to_ascii_lowercase(), p.virtual_ip),
+                        (p.hostname.clone(), p.virtual_ip.clone(), p.route_type.clone()),
+                    )
+                })
+                .collect();
+            (map, !same_peers)
+        };
+        let next_players: HashMap<String, &PeerInfo> = peers
+            .iter()
+            .filter(|p| !p.is_self && !p.is_public_server && !p.virtual_ip.is_empty())
+            .map(|p| (format!("{}|{}", p.hostname.to_ascii_lowercase(), p.virtual_ip), p))
+            .collect();
+
+        let mut peer_events: Vec<(&'static str, String)> = Vec::new();
+        for (key, p) in &next_players {
+            let lat_desc = p
+                .latency_ms
+                .map(|ms| format!(" {:.0}ms", ms))
+                .unwrap_or_default();
+            match prev_players.get(key) {
+                None => {
+                    let route_label = if p.route_type == "p2p" {
+                        format!("P2P 直连{lat_desc}")
+                    } else {
+                        format!("中继转发{lat_desc}")
+                    };
+                    peer_events.push((
+                        "ok",
+                        format!("成员「{}」({}) 已进入房间（{}）", p.hostname, p.virtual_ip, route_label),
+                    ));
+                }
+                Some((_, _, prev_route)) if prev_route != "p2p" && p.route_type == "p2p" => {
+                    peer_events.push((
+                        "ok",
+                        format!("与「{}」已升级为 P2P 直连{}", p.hostname, lat_desc),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for (key, (name, vip, _)) in &prev_players {
+            if !next_players.contains_key(key) {
+                peer_events.push(("info", format!("成员「{}」({}) 已离开房间", name, vip)));
+            }
+        }
+
+        if peers_changed {
+            *self.peers.write().await = peers;
+        }
+        let has_events = !peer_events.is_empty();
+        for (lvl, msg) in peer_events {
+            self.append_log(lvl, "room", msg).await;
+        }
+        session_changed || peers_changed || has_events
     }
 
     /// Start an ephemeral (temporary) quick Host room without cluttering Saved Rooms.
@@ -874,6 +1006,7 @@ impl AppState {
             runner.stop().await;
         }
         if was_running && was_tun {
+            let _fw_guard = self.firewall_op_lock.lock().await;
             cleanup_windows_virtual_lan_firewall_rule().await;
         }
         self.civ6.lock().await.disable();

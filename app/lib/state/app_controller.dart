@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../l10n/strings.dart';
 import '../models/app_models.dart';
 import '../services/core_client.dart';
+import '../utils/win_titlebar.dart';
 
 /// Central reactive state controller syncing with `lanlink-core` over WebSocket.
 class AppController extends ChangeNotifier {
@@ -18,13 +19,45 @@ class AppController extends ChangeNotifier {
   })  : _client = client ?? CoreClient(),
         _snapshot = initialSnapshot ?? const AppSnapshot(),
         _presets = initialPresets ?? const [],
-        _coreConnected = initialCoreConnected;
+        _logs = initialSnapshot?.recentLogs ?? const [],
+        _coreConnected = initialCoreConnected {
+    _client.onClientLog = addLocalClientLog;
+  }
+
+  /// Global process-wide buffer for uncaught Flutter/Platform errors before or after controller init.
+  static final List<LogEntry> _globalClientErrors = <LogEntry>[];
+  static int _globalClientErrorsVersion = 0;
+  static int _localLogSeq = -1;
+
+  static void recordGlobalClientError(String message) {
+    final trimmed = message.trim();
+    if (trimmed.isEmpty) return;
+    _globalClientErrors.add(
+      LogEntry(
+        id: _localLogSeq--,
+        timestamp: DateTime.now().toUtc().toIso8601String(),
+        level: 'error',
+        source: 'gui',
+        message: trimmed,
+      ),
+    );
+    if (_globalClientErrors.length > 30) {
+      _globalClientErrors.removeAt(0);
+    }
+    _globalClientErrorsVersion++;
+  }
 
   final CoreClient _client;
 
   AppSnapshot _snapshot;
   List<GamePreset> _presets;
   List<LogEntry> _logs = const [];
+  final List<LogEntry> _localLogs = <LogEntry>[];
+  List<LogEntry>? _cachedMergedLogs;
+  int _cachedGlobalErrorsVersion = -1;
+  UserSettings? _pendingOfflineSettings;
+  int _settingsRevision = 0;
+  bool _settingsWriteInFlight = false;
 
   bool _coreConnected;
   bool _busy = false;
@@ -61,7 +94,70 @@ class AppController extends ChangeNotifier {
 
   AppSnapshot get snapshot => _snapshot;
   List<GamePreset> get presets => _presets;
-  List<LogEntry> get logs => _logs;
+
+  void _invalidateMergedLogs() {
+    _cachedMergedLogs = null;
+  }
+
+  /// Unified timeline combining core logs + local GUI/startup logs + uncaught client errors.
+  /// Cached between mutations to avoid redundant list copies and sorts during UI rebuilds.
+  List<LogEntry> get logs {
+    if (_localLogs.isEmpty && _globalClientErrors.isEmpty) {
+      return _logs;
+    }
+    if (_cachedMergedLogs != null &&
+        _cachedGlobalErrorsVersion == _globalClientErrorsVersion) {
+      return _cachedMergedLogs!;
+    }
+    final merged = <LogEntry>[
+      ..._logs,
+      ..._localLogs,
+      ..._globalClientErrors,
+    ]..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    _cachedMergedLogs = merged;
+    _cachedGlobalErrorsVersion = _globalClientErrorsVersion;
+    return merged;
+  }
+
+  int get errorAndWarningCount => logs
+      .where((l) => l.level == 'error' || l.level == 'warn')
+      .length;
+
+  void addLocalClientLog(String level, String message) {
+    final trimmed = message.trim();
+    if (trimmed.isEmpty) return;
+    final now = DateTime.now().toUtc().toIso8601String();
+    if (_localLogs.isNotEmpty &&
+        _localLogs.last.level == level &&
+        _localLogs.last.message == trimmed) {
+      final prev = _localLogs.last;
+      _localLogs[_localLogs.length - 1] = LogEntry(
+        id: prev.id,
+        timestamp: now,
+        level: prev.level,
+        source: prev.source,
+        message: prev.message,
+        repeatCount: prev.repeatCount + 1,
+      );
+    } else {
+      _localLogs.add(
+        LogEntry(
+          id: _localLogSeq--,
+          timestamp: now,
+          level: level,
+          source: 'gui',
+          message: trimmed,
+        ),
+      );
+      if (_localLogs.length > 60) {
+        _localLogs.removeAt(0);
+      }
+    }
+    _invalidateMergedLogs();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
   bool get coreConnected => _coreConnected;
   bool get busy => _busy;
   bool get checkingUpdate => _checkingUpdate;
@@ -168,6 +264,21 @@ class AppController extends ChangeNotifier {
 
   Future<void> _syncInitialData() async {
     try {
+      final pending = _pendingOfflineSettings;
+      if (pending != null) {
+        final replayRev = _settingsRevision;
+        _settingsWriteInFlight = true;
+        try {
+          await _client.updateSettings(pending);
+          if (_settingsRevision == replayRev) {
+            _pendingOfflineSettings = null;
+          }
+        } catch (e) {
+          addLocalClientLog('warn', '重连回放离线设置失败: $e');
+        } finally {
+          _settingsWriteInFlight = false;
+        }
+      }
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
       _applyIncomingSnapshot(snap, allowNotifications: false);
@@ -178,6 +289,7 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       _coreConnected = false;
       _connectionBannerError = '连接核心引擎失败: $e';
+      addLocalClientLog('error', '连接核心引擎失败: $e');
       notifyListeners();
     }
   }
@@ -210,10 +322,19 @@ class AppController extends ChangeNotifier {
             } else if (type == 'log' && msg['entry'] is Map<String, dynamic>) {
               final entry =
                   LogEntry.fromJson(msg['entry'] as Map<String, dynamic>);
-              _logs = [..._logs, entry];
-              if (_logs.length > 200) {
-                _logs = _logs.sublist(_logs.length - 200);
+              final existingIdx =
+                  _logs.lastIndexWhere((e) => e.id == entry.id);
+              if (existingIdx >= 0) {
+                final updated = [..._logs];
+                updated[existingIdx] = entry;
+                _logs = updated;
+              } else {
+                _logs = [..._logs, entry];
+                if (_logs.length > 200) {
+                  _logs = _logs.sublist(_logs.length - 200);
+                }
               }
+              _invalidateMergedLogs();
               notifyListeners();
             }
           } catch (_) {}
@@ -231,8 +352,13 @@ class AppController extends ChangeNotifier {
     required bool allowNotifications,
   }) {
     final wasConnected = _snapshot.session.isConnected;
-    _snapshot = snap;
+    final preservedSettings =
+        (_pendingOfflineSettings != null || _settingsWriteInFlight)
+            ? _snapshot.settings
+            : snap.settings;
+    _snapshot = snap.copyWith(settings: preservedSettings);
     _logs = snap.recentLogs;
+    _invalidateMergedLogs();
 
     if (!snap.session.isConnected) {
       _peerBaselineReady = false;
@@ -796,39 +922,299 @@ class AppController extends ChangeNotifier {
 
   Future<void> updateSettings(UserSettings next) async {
     final previous = _snapshot.settings;
+    final myRev = ++_settingsRevision;
     _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
     notifyListeners();
     if (_coreConnected) {
+      _pendingOfflineSettings = null;
+      _settingsWriteInFlight = true;
       try {
         await _client.updateSettings(next);
       } catch (_) {
-        _snapshot = _snapshot.copyWith(settings: previous, recentLogs: _logs);
-        notifyListeners();
+        // Only rollback if no newer edit has superseded this write.
+        if (_settingsRevision == myRev) {
+          if (!_coreConnected) {
+            _pendingOfflineSettings = next;
+          } else {
+            _snapshot =
+                _snapshot.copyWith(settings: previous, recentLogs: _logs);
+            notifyListeners();
+          }
+        }
         rethrow;
+      } finally {
+        if (_settingsRevision == myRev) {
+          _settingsWriteInFlight = false;
+        }
       }
+    } else {
+      // Preserve offline edits and replay once core reconnects.
+      _pendingOfflineSettings = next;
     }
   }
 
-  /// Build a sanitized plain-text diagnostics report for quick troubleshooting.
-  String buildSanitizedDiagnosticLog() {
+  /// Clear on-screen logs (full rolling history remains on disk in `lanlink-core.log`).
+  Future<void> clearLogs() async {
+    _localLogs.clear();
+    _globalClientErrors.clear();
+    _globalClientErrorsVersion++;
+    _logs = const [];
+    _invalidateMergedLogs();
+    notifyListeners();
+    if (_coreConnected) {
+      try {
+        await _client.clearLogs();
+      } catch (_) {}
+    }
+  }
+
+  static final RegExp _inviteUriRe = RegExp(r'lanlink://\S+', caseSensitive: false);
+  static final RegExp _transportUriRe = RegExp(
+    r'\b(tcp|udp|ws|wss|quic|ring)://(\[[^\]]+\]|[^/\s:"\x27,;\)\]]+)(:\d+)?',
+    caseSensitive: false,
+  );
+  static final RegExp _winUserPathRe =
+      RegExp(r'([A-Za-z]:\\Users\\)([^\\/\s"\x27<>|]+)', caseSensitive: false);
+  static final RegExp _unixUserPathRe =
+      RegExp(r'(/(?:Users|home)/)([^/\s"\x27]+)');
+  static final RegExp _ipv4Re =
+      RegExp(r'\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b');
+  static final RegExp _ipv6CandidateRe = RegExp(
+    r'(?<![0-9a-fA-F:])[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?![0-9a-fA-F:])',
+  );
+
+  static bool _isSafeNonPublicIpv4(int a, int b, int c, int d) {
+    if (a == 10 || a == 127 || a == 0) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 100 && b >= 64 && b <= 127) return true;
+    if (a == 198 && (b == 18 || b == 19)) return true;
+    if (a == 169 && b == 254) return true;
+    if (a >= 224) return true; // Multicast & broadcast
+    return false;
+  }
+
+  static bool _isSafeLocalHost(String host) {
+    final cleaned = host.replaceAll('[', '').replaceAll(']', '').toLowerCase();
+    if (cleaned == 'localhost' || cleaned == '::1' || cleaned == '0.0.0.0') {
+      return true;
+    }
+    final m = _ipv4Re.firstMatch(cleaned);
+    if (m != null && m.group(0) == cleaned) {
+      final a = int.tryParse(m.group(1)!) ?? 999;
+      final b = int.tryParse(m.group(2)!) ?? 999;
+      final c = int.tryParse(m.group(3)!) ?? 999;
+      final d = int.tryParse(m.group(4)!) ?? 999;
+      return a <= 255 &&
+          b <= 255 &&
+          c <= 255 &&
+          d <= 255 &&
+          _isSafeNonPublicIpv4(a, b, c, d);
+    }
+    return false;
+  }
+
+  /// Sanitize free-form diagnostic text before copying or exporting:
+  /// - Masks public IPv4 (`114.222.*.*`) while preserving virtual/private LAN CIDRs (`10.x`, `192.168.x`, `198.18.x`).
+  /// - Masks non-local IPv6 addresses, non-local relay URIs/domains, `lanlink://` invite links,
+  ///   OS usernames in file paths, and room credentials.
+  static String sanitizeDiagnosticText(
+    String input, {
+    Iterable<String> sensitiveLiterals = const [],
+  }) {
+    var out = input;
+    for (final secret in sensitiveLiterals) {
+      final trimmed = secret.trim();
+      if (trimmed.length >= 3) {
+        out = out.replaceAll(trimmed, '[REDACTED]');
+      }
+    }
+    out = out.replaceAll(_inviteUriRe, 'lanlink://[REDACTED]');
+    out = out.replaceAllMapped(_transportUriRe, (m) {
+      final scheme = m.group(1)!;
+      final host = m.group(2)!;
+      final port = m.group(3) ?? '';
+      if (_isSafeLocalHost(host)) {
+        return m.group(0)!;
+      }
+      return '$scheme://[REDACTED_HOST]$port';
+    });
+    out = out.replaceAllMapped(_winUserPathRe, (m) => '${m.group(1)}***');
+    out = out.replaceAllMapped(_unixUserPathRe, (m) => '${m.group(1)}***');
+    out = out.replaceAllMapped(_ipv4Re, (m) {
+      final a = int.tryParse(m.group(1)!) ?? 999;
+      final b = int.tryParse(m.group(2)!) ?? 999;
+      final c = int.tryParse(m.group(3)!) ?? 999;
+      final d = int.tryParse(m.group(4)!) ?? 999;
+      if (a > 255 || b > 255 || c > 255 || d > 255) {
+        return m.group(0)!;
+      }
+      if (_isSafeNonPublicIpv4(a, b, c, d)) {
+        return m.group(0)!;
+      }
+      return '$a.$b.*.*';
+    });
+    out = out.replaceAllMapped(_ipv6CandidateRe, (m) {
+      final token = m.group(0)!;
+      // Skip HH:mm:ss timestamps & short colon strings: valid IPv6 has `::` or 7 colons.
+      if (!token.contains('::') && ':'.allMatches(token).length != 7) {
+        return token;
+      }
+      final parsed = InternetAddress.tryParse(token);
+      if (parsed == null ||
+          parsed.type != InternetAddressType.IPv6 ||
+          parsed.isLoopback ||
+          parsed.isLinkLocal) {
+        return token;
+      }
+      return '[IPv6]';
+    });
+    return out;
+  }
+
+  static String? _extractUriHost(String uri) {
+    final idx = uri.indexOf('://');
+    if (idx < 0) return null;
+    final rest = uri.substring(idx + 3).split('/').first;
+    if (rest.startsWith('[')) {
+      final end = rest.indexOf(']');
+      return end > 1 ? rest.substring(1, end) : null;
+    }
+    final host = rest.split(':').first.trim();
+    return host.isEmpty ? null : host;
+  }
+
+  static String formatLogTime(String isoTimestamp) {
+    final parsed = DateTime.tryParse(isoTimestamp)?.toLocal();
+    if (parsed == null) return '--:--:--';
+    final h = parsed.hour.toString().padLeft(2, '0');
+    final m = parsed.minute.toString().padLeft(2, '0');
+    final s = parsed.second.toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
+
+  static String _formatLogLine(LogEntry l) {
+    final ts = formatLogTime(l.timestamp);
+    final suffix = l.repeatCount > 1 ? ' (×${l.repeatCount})' : '';
+    return '$ts [${l.level.toUpperCase()}][${l.source}] ${l.message}$suffix';
+  }
+
+  /// Build a truly sanitized, 4-section plain-text diagnostics report for troubleshooting.
+  String buildSanitizedDiagnosticLog({bool errorsOnly = false}) {
     final diag = _snapshot.diagnostics;
     final sess = _snapshot.session;
+    final allLogs = logs;
+    final errorEntries = allLogs
+        .where((l) => l.level == 'error' || l.level == 'warn')
+        .toList();
+
+    final sensitive = <String>[
+      if (sess.roomName.trim().isNotEmpty) sess.roomName.trim(),
+      for (final r in _snapshot.rooms) ...[
+        if (r.roomName.trim().isNotEmpty) r.roomName.trim(),
+        if (r.roomSecret.trim().isNotEmpty) r.roomSecret.trim(),
+      ],
+      for (final relay in _snapshot.relays)
+        if (!relay.isPublic) ...[
+          if (_extractUriHost(relay.uri) case final host?
+              when !_isSafeLocalHost(host))
+            host,
+        ],
+    ];
+
     final buf = StringBuffer()
-      ..writeln('=== LanLink v${_snapshot.coreVersion} 诊断报告 ===')
+      ..writeln('=== LanLink v${_snapshot.coreVersion} 脱敏诊断报告 ===')
       ..writeln(
-        '模式: ${sess.mode} | 状态: ${sess.status} | 角色: ${sess.role} | 管理员权限: ${diag.isElevatedAdmin}',
+        '生成时间: ${DateTime.now().toLocal().toIso8601String()} | OS: ${Platform.operatingSystem} (${Platform.operatingSystemVersion})',
       )
       ..writeln(
-        'EasyTier: ${diag.easytierFound} | IPv6: ${diag.hasPublicIpv6} | NAT: ${diag.natHint}',
+        '引擎连接: $_coreConnected | 模式: ${sess.mode} | 状态: ${sess.status} | 角色: ${sess.role} | 管理员权限: ${diag.isElevatedAdmin}',
+      )
+      ..writeln(
+        'EasyTier: ${diag.easytierFound} | 代理TUN(FlClash等): ${diag.proxyTunDetected} | IPv6: ${diag.hasPublicIpv6} | NAT: ${diag.natHint}',
+      )
+      ..writeln(
+        '虚拟IP: ${sess.virtualIp.isEmpty ? '-' : sess.virtualIp} (房主: ${sess.hostVirtualIp.isEmpty ? '-' : sess.hostVirtualIp}, 避让冲突: ${sess.subnetAvoidedConflict})',
+      )
+      ..writeln(
+        '占用网段: ${diag.occupiedSubnets.isEmpty ? '无' : diag.occupiedSubnets.join(', ')}',
       )
       ..writeln(
         '启用节点数: ${_snapshot.relays.where((r) => r.enabled).length}/${_snapshot.relays.length}',
-      )
-      ..writeln('--- 最近日志 (${_logs.length} 条) ---');
-    for (final l in _logs.reversed.take(60).toList().reversed) {
-      buf.writeln('[${l.level.toUpperCase()}][${l.source}] ${l.message}');
+      );
+
+    if (_connectionBannerError != null && _connectionBannerError!.isNotEmpty) {
+      buf.writeln('引擎连接异常: $_connectionBannerError');
     }
-    return buf.toString();
+    if (sess.errorMessage != null && sess.errorMessage!.isNotEmpty) {
+      buf.writeln('当前会话报错: ${sess.errorMessage}');
+    }
+    if (sess.ipConflictWarning != null && sess.ipConflictWarning!.isNotEmpty) {
+      buf.writeln('虚拟IP冲突告警: ${sess.ipConflictWarning}');
+    }
+
+    final players = _snapshot.playerPeers;
+    if (players.isNotEmpty) {
+      buf.writeln('--- 房间成员快照 (${players.length}) ---');
+      for (final p in players) {
+        final lat = p.latencyMs != null ? '${p.latencyMs!.toStringAsFixed(0)}ms' : '-';
+        final loss = p.lossRate != null
+            ? '${(p.lossRate! * 100).toStringAsFixed(1)}%'
+            : '-';
+        buf.writeln(
+          '- ${p.isSelf ? '[本机] ' : ''}${p.virtualIp} | ${p.routeType}/${p.tunnelProto} | 延迟:$lat | 丢包:$loss | NAT:${p.natType}',
+        );
+      }
+    }
+
+    buf.writeln('--- 关键错误与警告 (${errorEntries.length} 条) ---');
+    if (errorEntries.isEmpty) {
+      buf.writeln('(无错误或警告)');
+    } else {
+      for (final l in errorEntries.reversed.take(40).toList().reversed) {
+        buf.writeln(_formatLogLine(l));
+      }
+    }
+
+    if (!errorsOnly) {
+      final tail = allLogs.reversed.take(100).toList().reversed;
+      buf.writeln('--- 最近时间线日志 (显示 ${tail.length}/${allLogs.length} 条) ---');
+      for (final l in tail) {
+        buf.writeln(_formatLogLine(l));
+      }
+    }
+
+    return sanitizeDiagnosticText(
+      buf.toString(),
+      sensitiveLiterals: sensitive,
+    );
+  }
+
+  /// Export a sanitized diagnostic report `.txt` file into the logs directory (or temp dir fallback)
+  /// and reveal it in the OS file manager. Returns the saved file path.
+  Future<String> exportSanitizedDiagnosticReport() async {
+    final report = buildSanitizedDiagnosticLog();
+    String targetDir;
+    final logFile = _snapshot.diagnostics.logFilePath;
+    if (logFile != null && logFile.isNotEmpty) {
+      targetDir = File(logFile).parent.path;
+    } else if (Platform.isWindows &&
+        (Platform.environment['LOCALAPPDATA']?.isNotEmpty ?? false)) {
+      targetDir = '${Platform.environment['LOCALAPPDATA']}\\LanLink\\logs';
+    } else {
+      targetDir = Directory.systemTemp.path;
+    }
+
+    await Directory(targetDir).create(recursive: true);
+    final now = DateTime.now();
+    String p2(int v) => v.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year}${p2(now.month)}${p2(now.day)}-${p2(now.hour)}${p2(now.minute)}${p2(now.second)}';
+    final sep = Platform.pathSeparator;
+    final outPath = '$targetDir${sep}LanLink-diag-$stamp.txt';
+    await File(outPath).writeAsString(report, encoding: utf8, flush: true);
+    await revealFileInOsManager(outPath);
+    return outPath;
   }
 
   @override

@@ -138,10 +138,12 @@ async fn main() {
                 _ = shutdown_notify.notified() => {}
             }
             tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");
-            // Spawn hard-exit watchdog BEFORE stop_session() so an in-flight start_session
-            // holding session_op_lock or a hung WebSocket can never wedge daemon exit.
+            // Signal any in-flight start_session verification loop to abort immediately.
+            shutdown_state.mark_shutting_down();
+            // Spawn hard-exit watchdog BEFORE stop_session() so an in-flight operation
+            // or a hung WebSocket can never wedge daemon exit (8s covers graceful Wintun + firewall cleanup).
             tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                 std::process::exit(0);
             });
             shutdown_state.stop_session().await;

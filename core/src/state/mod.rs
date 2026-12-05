@@ -4,8 +4,8 @@ mod rooms;
 mod session;
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,6 +51,18 @@ impl SessionTrafficTracker {
     }
 
     pub fn update(&mut self, peers: &[PeerInfo]) -> (u64, u64) {
+        let active_keys: std::collections::HashSet<String> = peers
+            .iter()
+            .filter(|p| !p.is_self)
+            .map(|p| {
+                if !p.id.is_empty() {
+                    p.id.clone()
+                } else {
+                    format!("{}@{}", p.hostname, p.virtual_ip)
+                }
+            })
+            .collect();
+
         for p in peers.iter().filter(|p| !p.is_self) {
             let key = if !p.id.is_empty() {
                 p.id.clone()
@@ -71,9 +83,21 @@ impl SessionTrafficTracker {
             };
             self.accum_rx = self.accum_rx.saturating_add(delta_rx);
             self.accum_tx = self.accum_tx.saturating_add(delta_tx);
-            if self.peer_last.len() < 512 || self.peer_last.contains_key(&key) {
-                self.peer_last.insert(key, (p.rx_bytes, p.tx_bytes));
+            if !self.peer_last.contains_key(&key) && self.peer_last.len() >= 512 {
+                // Evict departed peers first so active peers are ALWAYS tracked and never double-counted.
+                self.peer_last.retain(|k, _| active_keys.contains(k));
+                if self.peer_last.len() >= 512 {
+                    if let Some(evict_key) = self
+                        .peer_last
+                        .keys()
+                        .find(|k| *k != &key)
+                        .cloned()
+                    {
+                        self.peer_last.remove(&evict_key);
+                    }
+                }
             }
+            self.peer_last.insert(key, (p.rx_bytes, p.tx_bytes));
         }
         (self.accum_rx, self.accum_tx)
     }
@@ -87,12 +111,14 @@ pub struct AppState {
     pub parent_pid: Option<u32>,
     pub launcher_exe: Option<PathBuf>,
     pub log_file_path: PathBuf,
-    log_file_tx: mpsc::UnboundedSender<String>,
+    log_file_tx: mpsc::Sender<String>,
     pub persisted: RwLock<PersistedConfig>,
     save_mutex: Mutex<()>,
     pub(crate) session_op_lock: Mutex<()>,
+    pub(crate) firewall_op_lock: Mutex<()>,
     pub(crate) session_gen: AtomicU64,
     pub(crate) session_is_ephemeral: AtomicBool,
+    pub(crate) shutting_down: AtomicBool,
     pub(crate) traffic_tracker: RwLock<SessionTrafficTracker>,
     pub session: RwLock<ActiveSessionInfo>,
     pub active_room_secret: RwLock<Option<String>>,
@@ -141,27 +167,58 @@ impl AppState {
         let logs_dir = store.data_dir().join("logs");
         let _ = fs::create_dir_all(&logs_dir);
         let log_file_path = logs_dir.join("lanlink-core.log");
-        let (log_file_tx, mut log_file_rx) = mpsc::unbounded_channel::<String>();
+        let (log_file_tx, mut log_file_rx) = mpsc::channel::<String>(4096);
 
-        // Lightweight background rolling file logger (non-blocking, auto-rotates at 1 MB)
+        // Lightweight background rolling file logger (bounded queue, batched flush, auto-rotates at 1 MB)
         let writer_path = log_file_path.clone();
         std::thread::Builder::new()
             .name("lanlink-log-writer".to_string())
             .spawn(move || {
-                while let Some(line) = log_file_rx.blocking_recv() {
-                    if let Ok(meta) = fs::metadata(&writer_path) {
-                        if meta.len() >= MAX_LOG_FILE_BYTES {
-                            let prev = writer_path.with_extension("prev.log");
-                            let _ = fs::remove_file(&prev);
-                            let _ = fs::rename(&writer_path, &prev);
-                        }
-                    }
-                    if let Ok(mut f) = OpenOptions::new()
+                let open_writer = || -> Option<(BufWriter<File>, u64)> {
+                    let file = OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&writer_path)
-                    {
-                        let _ = writeln!(f, "{line}");
+                        .ok()?;
+                    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    Some((BufWriter::new(file), len))
+                };
+                let mut active = open_writer();
+                let mut batch: Vec<String> = Vec::with_capacity(64);
+                while let Some(first_line) = log_file_rx.blocking_recv() {
+                    batch.clear();
+                    batch.push(first_line);
+                    while batch.len() < 64 {
+                        match log_file_rx.try_recv() {
+                            Ok(next_line) => batch.push(next_line),
+                            Err(_) => break,
+                        }
+                    }
+
+                    for line in &batch {
+                        if let Some((_, len)) = &active {
+                            if *len >= MAX_LOG_FILE_BYTES {
+                                active = None;
+                                let prev = writer_path.with_extension("prev.log");
+                                let _ = fs::remove_file(&prev);
+                                let _ = fs::rename(&writer_path, &prev);
+                            }
+                        }
+                        if active.is_none() {
+                            active = open_writer();
+                        }
+                        if let Some((ref mut w, ref mut len)) = active {
+                            if writeln!(w, "{line}").is_ok() {
+                                *len = len.saturating_add(line.len() as u64 + 1);
+                            } else {
+                                active = None;
+                            }
+                        }
+                    }
+                    if let Some((ref mut w, _)) = active {
+                        if w.flush().is_err() {
+                            active = None;
+                        }
                     }
                 }
             })
@@ -181,7 +238,7 @@ impl AppState {
         let mut next_log_seq = 1u64;
         if let Some(warn_msg) = load_warning {
             let now = Utc::now();
-            let _ = log_file_tx.send(format!(
+            let _ = log_file_tx.try_send(format!(
                 "{} [WARN][config] {}",
                 now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 warn_msg
@@ -192,6 +249,7 @@ impl AppState {
                 level: "warn".to_string(),
                 source: "config".to_string(),
                 message: warn_msg,
+                repeat_count: 1,
             });
             next_log_seq += 1;
         }
@@ -212,8 +270,10 @@ impl AppState {
             persisted: RwLock::new(persisted),
             save_mutex: Mutex::new(()),
             session_op_lock: Mutex::new(()),
+            firewall_op_lock: Mutex::new(()),
             session_gen: AtomicU64::new(0),
             session_is_ephemeral: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             traffic_tracker: RwLock::new(SessionTrafficTracker::default()),
             session: RwLock::new(ActiveSessionInfo::default()),
             active_room_secret: RwLock::new(None),
@@ -246,31 +306,92 @@ impl AppState {
             .map_err(|e| e.to_string())
     }
 
+    fn should_broadcast_repeat_count(count: u32) -> bool {
+        matches!(count, 1 | 2 | 5 | 10 | 20 | 50) || (count > 50 && count.is_multiple_of(50))
+    }
+
     pub async fn append_log(&self, level: &str, source: &str, message: impl Into<String>) {
         let msg = message.into();
         let now = Utc::now();
-        let _ = self.log_file_tx.send(format!(
-            "{} [{}][{}] {}",
-            now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            level.to_ascii_uppercase(),
-            source,
-            msg
-        ));
-        let entry = LogEntry {
-            id: self.log_seq.fetch_add(1, Ordering::Relaxed),
-            timestamp: now,
-            level: level.to_string(),
-            source: source.to_string(),
-            message: msg,
-        };
-        {
+
+        let (entry, should_broadcast_ws, should_write_disk) = {
             let mut q = self.logs.write().await;
-            if q.len() >= MAX_RECENT_LOGS {
-                q.pop_front();
+
+            // Fold consecutive identical entries (and for noisy `easytier` engine logs, also fold
+            // identical messages that appeared in the last 6 entries within 30 seconds).
+            let fold_idx = if q
+                .back()
+                .is_some_and(|last| last.level == level && last.source == source && last.message == msg)
+            {
+                Some(q.len() - 1)
+            } else if source == "easytier" {
+                let start = q.len().saturating_sub(6);
+                (start..q.len()).rev().find(|&idx| {
+                    let e = &q[idx];
+                    e.source == source
+                        && e.level == level
+                        && e.message == msg
+                        && (now - e.timestamp).num_seconds().abs() <= 30
+                })
+            } else {
+                None
+            };
+
+            if let Some(idx) = fold_idx {
+                let e = &mut q[idx];
+                e.repeat_count = e.repeat_count.saturating_add(1);
+                e.timestamp = now;
+                let count = e.repeat_count;
+                let cloned = e.clone();
+                let emit = Self::should_broadcast_repeat_count(count);
+                (cloned, emit, emit)
+            } else {
+                if q.len() >= MAX_RECENT_LOGS {
+                    // Prefer evicting the oldest routine info/ok entry so warn/error diagnostics
+                    // survive long idle waits instead of being flushed out by routine chatter.
+                    let evict_idx = q
+                        .iter()
+                        .position(|e| !matches!(e.level.as_str(), "error" | "warn"))
+                        .unwrap_or(0);
+                    q.remove(evict_idx);
+                }
+                let entry = LogEntry {
+                    id: self.log_seq.fetch_add(1, Ordering::Relaxed),
+                    timestamp: now,
+                    level: level.to_string(),
+                    source: source.to_string(),
+                    message: msg.clone(),
+                    repeat_count: 1,
+                };
+                q.push_back(entry.clone());
+                (entry, true, true)
             }
-            q.push_back(entry.clone());
+        };
+
+        if should_write_disk {
+            let suffix = if entry.repeat_count > 1 {
+                format!(" (×{})", entry.repeat_count)
+            } else {
+                String::new()
+            };
+            let _ = self.log_file_tx.try_send(format!(
+                "{} [{}][{}] {}{}",
+                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                level.to_ascii_uppercase(),
+                source,
+                msg,
+                suffix
+            ));
         }
-        let _ = self.ws_tx.send(WsEvent::Log { entry });
+
+        if should_broadcast_ws {
+            let _ = self.ws_tx.send(WsEvent::Log { entry });
+        }
+    }
+
+    pub async fn clear_logs(&self) {
+        self.logs.write().await.clear();
+        self.broadcast_snapshot().await;
     }
 
     pub async fn snapshot(&self) -> AppSnapshot {
@@ -393,6 +514,7 @@ impl AppState {
     }
 
     pub async fn fix_firewall(&self) -> Result<String, String> {
+        let _fw_guard = self.firewall_op_lock.lock().await;
         let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
         let subnet_cidr = {
             let s = self.session.read().await;
@@ -481,7 +603,16 @@ impl AppState {
         Ok(res)
     }
 
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     pub fn request_shutdown(&self) {
+        self.mark_shutting_down();
         self.shutdown_notify.notify_one();
     }
 }
@@ -523,5 +654,53 @@ mod tests {
         // Reset on session stop
         t.reset();
         assert_eq!(t.update(&[mk_peer("p1_new", 50, 25, false)]), (50, 25));
+    }
+
+    #[test]
+    fn test_session_traffic_tracker_no_double_count_over_512_peers() {
+        let mut t = SessionTrafficTracker::default();
+        // Churn through 600 distinct departed peers
+        for i in 0..600 {
+            let _ = t.update(&[mk_peer(&format!("old-{i}"), 10, 5, false)]);
+        }
+        // Now a long-lived active peer stays across multiple polls: must NOT double-count!
+        let (rx1, tx1) = t.update(&[mk_peer("active-peer", 1000, 500, false)]);
+        let (rx2, tx2) = t.update(&[mk_peer("active-peer", 1000, 500, false)]);
+        assert_eq!((rx1, tx1), (rx2, tx2));
+        let (rx3, tx3) = t.update(&[mk_peer("active-peer", 1250, 600, false)]);
+        assert_eq!((rx3 - rx2, tx3 - tx2), (250, 100));
+    }
+
+    #[tokio::test]
+    async fn test_append_log_folding_error_retention_and_clear() {
+        let dir = std::env::temp_dir().join(format!("lanlink-log-test-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(dir.clone(), None, Arc::new(Notify::new())).unwrap();
+
+        state.append_log("error", "session", "critical startup failure").await;
+        for _ in 0..10 {
+            state.append_log("warn", "easytier", "waiting for peer").await;
+        }
+        {
+            let logs = state.logs.read().await;
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[1].repeat_count, 10);
+        }
+
+        // Flood with 220 distinct routine info entries -> error/warn entries must be preserved!
+        for i in 0..220 {
+            state
+                .append_log("info", "session", format!("routine event {i}"))
+                .await;
+        }
+        {
+            let logs = state.logs.read().await;
+            assert_eq!(logs.len(), MAX_RECENT_LOGS);
+            assert!(logs.iter().any(|e| e.message == "critical startup failure"));
+            assert!(logs.iter().any(|e| e.message == "waiting for peer"));
+        }
+
+        state.clear_logs().await;
+        assert!(state.logs.read().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

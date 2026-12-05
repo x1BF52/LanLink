@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lanlink_app/l10n/strings.dart';
 import 'package:lanlink_app/models/app_models.dart';
+import 'package:lanlink_app/state/app_controller.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 
 void main() {
@@ -197,5 +198,66 @@ void main() {
     expect(snap.updateInfo?.hasUpdate, isTrue);
     expect(snap.updateInfo?.latestVersion, '0.7.0');
     expect(snap.updateInfo?.checkedVia, 'gh-proxy.com');
+  });
+
+  test('Diagnostic log sanitization masks secrets/public IPs while preserving virtual LAN', () {
+    const raw =
+        '19:14:02 Peer 114.222.88.99 -> 10.144.144.1 (FlClash 198.18.0.1, LAN 192.168.1.5) '
+        'relay tcp://my-private-vps.example.com:11010 local tcp://127.0.0.1:15888 '
+        'IPv6 240e:3b4:1234::88 ula fd12:3456:789a::1 '
+        'path C:\\Users\\Alice\\AppData\\Local\\LanLink '
+        'invite lanlink://v1/eyJyb29tIjoidGVzdCJ9 room=MySecretRoom pass=SuperPass123';
+    final clean = AppController.sanitizeDiagnosticText(
+      raw,
+      sensitiveLiterals: const ['MySecretRoom', 'SuperPass123'],
+    );
+    expect(clean, contains('19:14:02'));
+    expect(clean, isNot(contains('114.222.88.99')));
+    expect(clean, contains('114.222.*.*'));
+    expect(clean, contains('10.144.144.1'));
+    expect(clean, contains('198.18.0.1'));
+    expect(clean, contains('192.168.1.5'));
+    expect(clean, isNot(contains('my-private-vps.example.com')));
+    expect(clean, contains('tcp://[REDACTED_HOST]:11010'));
+    expect(clean, contains('tcp://127.0.0.1:15888'));
+    expect(clean, isNot(contains('240e:3b4:1234::88')));
+    expect(clean, isNot(contains('fd12:3456:789a::1')));
+    expect(clean, contains('[IPv6]'));
+    expect(clean, isNot(contains('Alice')));
+    expect(clean, contains('C:\\Users\\***\\AppData'));
+    expect(clean, contains('lanlink://[REDACTED]'));
+    expect(clean, isNot(contains('MySecretRoom')));
+    expect(clean, isNot(contains('SuperPass123')));
+
+    final entry = LogEntry.fromJson(const {
+      'id': 7,
+      'timestamp': '2026-12-05T10:00:00Z',
+      'level': 'warn',
+      'source': 'easytier',
+      'message': 'peer timeout',
+      'repeat_count': 12,
+    });
+    expect(entry.repeatCount, 12);
+
+    final controller = AppController(
+      initialSnapshot: AppSnapshot(
+        coreVersion: '0.8.6',
+        session: const ActiveSessionInfo(
+          status: 'error',
+          roomName: 'MySecretRoom',
+          virtualIp: '10.144.144.1',
+          errorMessage: 'connect 114.222.88.99 failed',
+        ),
+        recentLogs: [entry],
+      ),
+      initialCoreConnected: false,
+    );
+    controller.addLocalClientLog('error', 'core stderr at C:\\Users\\Alice\\bin');
+    final report = controller.buildSanitizedDiagnosticLog();
+    expect(report, contains('关键错误与警告 (2 条)'));
+    expect(report, contains('(×12)'));
+    expect(report, isNot(contains('MySecretRoom')));
+    expect(report, isNot(contains('114.222.88.99')));
+    expect(report, isNot(contains('Alice')));
   });
 }

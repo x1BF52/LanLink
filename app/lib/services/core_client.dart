@@ -50,7 +50,48 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.5';
+  static const String expectedCoreVersion = '0.8.6';
+
+  /// Optional client-side log hook so daemon launch failures / early exits are captured
+  /// in diagnostic exports even if `lanlink-core.exe` never came online.
+  void Function(String level, String message)? onClientLog;
+
+  Future<bool>? _ensureDaemonInFlight;
+
+  void _logClient(String level, String message) {
+    onClientLog?.call(level, message);
+  }
+
+  /// Proper Windows `CommandLineToArgvW`-compliant argument quoting (handles spaces, embedded
+  /// quotes, and trailing backslashes such as `C:\Users\Foo\`).
+  static String quoteWindowsArg(String arg) {
+    if (arg.isEmpty) return '""';
+    final needsQuotes = arg.contains(' ') || arg.contains('\t') || arg.contains('"');
+    if (!needsQuotes) return arg;
+    final buf = StringBuffer('"');
+    var backslashes = 0;
+    for (var i = 0; i < arg.length; i++) {
+      final ch = arg[i];
+      if (ch == '\\') {
+        backslashes++;
+      } else if (ch == '"') {
+        buf.write('\\' * (backslashes * 2 + 1));
+        buf.write('"');
+        backslashes = 0;
+      } else {
+        if (backslashes > 0) {
+          buf.write('\\' * backslashes);
+          backslashes = 0;
+        }
+        buf.write(ch);
+      }
+    }
+    if (backslashes > 0) {
+      buf.write('\\' * (backslashes * 2));
+    }
+    buf.write('"');
+    return buf.toString();
+  }
 
   static String _generateSessionToken() {
     final rng = Random.secure();
@@ -63,7 +104,7 @@ class CoreClient {
     try {
       final req = await _http.getUrl(Uri.parse('$baseUrl/api/v1/health'));
       final resp = await req.close().timeout(const Duration(seconds: 2));
-      final raw = await utf8.decodeStream(resp);
+      final raw = await utf8.decodeStream(resp).timeout(const Duration(seconds: 2));
       if (resp.statusCode != 200) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
@@ -151,7 +192,21 @@ class CoreClient {
 
   /// Auto-launch the bundled `lanlink-core` with `--parent-pid` and per-session `--auth-token`
   /// so the daemon automatically exits when the GUI closes and rejects unauthorized local/browser callers.
-  Future<bool> ensureDaemonRunning() async {
+  /// Re-entrancy guarded so concurrent `init()` + reconnect timer never double-spawn the daemon.
+  Future<bool> ensureDaemonRunning() {
+    final existing = _ensureDaemonInFlight;
+    if (existing != null) return existing;
+    final fut = _ensureDaemonRunningInternal();
+    _ensureDaemonInFlight = fut;
+    fut.whenComplete(() {
+      if (identical(_ensureDaemonInFlight, fut)) {
+        _ensureDaemonInFlight = null;
+      }
+    });
+    return fut;
+  }
+
+  Future<bool> _ensureDaemonRunningInternal() async {
     final running = await fetchHealthInfo();
     if (running != null) {
       if (running.version == expectedCoreVersion &&
@@ -168,17 +223,46 @@ class CoreClient {
     }
     final exePath = _findCoreExecutable();
     if (exePath == null) {
+      _logClient('error', '未找到本地核心程序 lanlink-core.exe（请检查解压目录或杀软隔离区）');
       return await checkHealth();
     }
     try {
-      _daemonProcess = await Process.start(
+      final proc = await Process.start(
         exePath,
         _buildCoreArgs(exePath),
         workingDirectory: File(exePath).parent.path,
         runInShell: false,
       );
-      return await _waitUntilHealthy(verifyAuth: true);
-    } catch (_) {
+      _daemonProcess = proc;
+      _logClient('info', '已拉起核心引擎 (PID: ${proc.pid})');
+      // Drain stdout so the child can never block on a full 64 KB pipe buffer.
+      unawaited(proc.stdout.drain<void>().catchError((_) {}));
+      proc.stderr
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+        final trimmed = line.trim();
+        if (trimmed.isNotEmpty) {
+          _logClient('warn', 'core stderr: $trimmed');
+        }
+      }, onError: (_) {});
+      unawaited(
+        proc.exitCode.then((code) {
+          if (_daemonProcess == proc) {
+            _logClient(
+              code == 0 ? 'info' : 'error',
+              '核心引擎已退出 (exitCode=$code)',
+            );
+          }
+        }),
+      );
+      final healthy = await _waitUntilHealthy(verifyAuth: true);
+      if (!healthy) {
+        _logClient('error', '核心引擎启动超时或健康检查未通过 (127.0.0.1:$port)');
+      }
+      return healthy;
+    } catch (e) {
+      _logClient('error', '拉起 lanlink-core 异常: $e');
       return false;
     }
   }
@@ -198,12 +282,7 @@ class CoreClient {
 
     final coreDir = File(exePath).parent.path;
     final args = _buildCoreArgs(exePath);
-    final quotedArgs = args.map((a) {
-      if (a.contains(' ') || a.contains('"')) {
-        return '"${a.replaceAll('"', '\\"')}"';
-      }
-      return a;
-    }).join(' ');
+    final quotedArgs = args.map(quoteWindowsArg).join(' ');
 
     await shutdownDaemonCleanly();
     final wentDown = await _waitUntilDown(maxAttempts: 20);
@@ -354,7 +433,7 @@ class CoreClient {
       req.write(jsonEncode(body));
     }
     final resp = await req.close().timeout(timeout);
-    final raw = await utf8.decodeStream(resp);
+    final raw = await utf8.decodeStream(resp).timeout(timeout);
     dynamic decoded;
     if (raw.isNotEmpty) {
       try {
@@ -375,6 +454,10 @@ class CoreClient {
   Future<AppSnapshot> fetchSnapshot() async {
     final data = await _request('GET', '/api/v1/snapshot');
     return AppSnapshot.fromJson(data as Map<String, dynamic>);
+  }
+
+  Future<void> clearLogs() async {
+    await _request('POST', '/api/v1/logs/clear');
   }
 
   Future<List<GamePreset>> fetchGamePresets() async {

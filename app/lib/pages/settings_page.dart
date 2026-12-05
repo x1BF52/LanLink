@@ -27,6 +27,8 @@ class SettingsPage extends StatefulWidget {
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
+enum _LogFilterMode { all, errors, coreOnly }
+
 class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _nicknameCtrl;
   late final TextEditingController _feedUrlCtrl;
@@ -35,6 +37,8 @@ class _SettingsPageState extends State<SettingsPage> {
   String _syncedNickname = '';
   String _syncedFeedValue = '';
   bool _fixingFirewall = false;
+  bool _exportingLog = false;
+  _LogFilterMode _logFilter = _LogFilterMode.all;
 
   @override
   void initState() {
@@ -603,89 +607,232 @@ class _SettingsPageState extends State<SettingsPage> {
               _buildUpdateCard(context, snap),
               const SizedBox(height: 14),
 
-              // 5. Live Core Logs with 1-click Copy Sanitized Diagnostics
-              CommonCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    CardHeader(
-                      icon: Icons.receipt_long_outlined,
-                      title: s.t('实时引擎日志', 'Live Core Logs'),
-                      trailing: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          TonalBadge(label: 'Core v${snap.coreVersion}'),
-                          if (diag.logFilePath != null)
-                            OutlinedButton.icon(
-                              onPressed: () => controller.openLogsDirectory(),
-                              icon: const Icon(
-                                Icons.folder_open_rounded,
-                                size: 16,
-                              ),
-                              label: Text(s.t('日志目录', 'Log Folder')),
-                            ),
-                          OutlinedButton.icon(
-                            onPressed: () async {
-                              final report =
-                                  controller.buildSanitizedDiagnosticLog();
-                              await Clipboard.setData(
-                                ClipboardData(text: report),
-                              );
-                              if (context.mounted) {
-                                context.showToast(
-                                  s.t('已复制脱敏诊断日志', 'Sanitized logs copied'),
-                                );
-                              }
-                            },
-                            icon: const Icon(Icons.copy_rounded, size: 16),
-                            label: Text(s.t('复制日志', 'Copy Logs')),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Container(
-                      height: 210,
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: cs.surfaceContainerLow,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: controller.logs.isEmpty
-                          ? Center(
-                              child: Text(
-                                s.t('暂无日志输出', 'No log entries yet'),
-                                style: tt.bodySmall
-                                    ?.copyWith(color: cs.onSurfaceVariant),
-                              ),
-                            )
-                          : ListView.builder(
-                              reverse: true,
-                              itemCount: controller.logs.length,
-                              itemBuilder: (ctx, idx) {
-                                final LogEntry log = controller
-                                    .logs[controller.logs.length - 1 - idx];
-                                return Padding(
-                                  padding: const EdgeInsets.only(bottom: 4),
-                                  child: SelectableText(
-                                    '[${log.level.toUpperCase()}][${log.source}] ${log.message}',
-                                    style: TextStyle(
-                                      fontFamily: 'monospace',
-                                      fontSize: 12,
-                                      color: log.level == 'error'
-                                          ? cs.error
-                                          : cs.onSurface,
-                                    ),
+              // 5. Live Core Logs with Filter, Sanitized Copy & .txt Diagnostic Report Export
+              Builder(
+                builder: (context) {
+                  final allLogs = controller.logs;
+                  final errorCount = allLogs
+                      .where((l) => l.level == 'error' || l.level == 'warn')
+                      .length;
+                  final filteredLogs = switch (_logFilter) {
+                    _LogFilterMode.all => allLogs,
+                    _LogFilterMode.errors => allLogs
+                        .where((l) => l.level == 'error' || l.level == 'warn')
+                        .toList(),
+                    _LogFilterMode.coreOnly => allLogs
+                        .where((l) => l.source != 'easytier')
+                        .toList(),
+                  };
+
+                  return CommonCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        CardHeader(
+                          icon: Icons.receipt_long_outlined,
+                          title: s.t('实时运行日志', 'Live Logs'),
+                          trailing: Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              TonalBadge(label: 'Core v${snap.coreVersion}'),
+                              if (diag.logFilePath != null)
+                                OutlinedButton.icon(
+                                  onPressed: () => controller.openLogsDirectory(),
+                                  icon: const Icon(
+                                    Icons.folder_open_rounded,
+                                    size: 16,
                                   ),
-                                );
-                              },
+                                  label: Text(s.t('日志目录', 'Log Folder')),
+                                ),
+                              OutlinedButton.icon(
+                                onPressed: () async {
+                                  final report =
+                                      controller.buildSanitizedDiagnosticLog(
+                                    errorsOnly:
+                                        _logFilter == _LogFilterMode.errors,
+                                  );
+                                  await Clipboard.setData(
+                                    ClipboardData(text: report),
+                                  );
+                                  if (context.mounted) {
+                                    context.showToast(
+                                      _logFilter == _LogFilterMode.errors
+                                          ? s.t(
+                                              '已复制脱敏错误报告',
+                                              'Sanitized error report copied',
+                                            )
+                                          : s.t(
+                                              '已复制脱敏诊断日志',
+                                              'Sanitized logs copied',
+                                            ),
+                                    );
+                                  }
+                                },
+                                icon: const Icon(Icons.copy_rounded, size: 16),
+                                label: Text(s.t('复制日志', 'Copy Logs')),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: _exportingLog
+                                    ? null
+                                    : () async {
+                                        setState(() => _exportingLog = true);
+                                        try {
+                                          final savedPath = await controller
+                                              .exportSanitizedDiagnosticReport();
+                                          if (context.mounted) {
+                                            final fileName = savedPath
+                                                .split(Platform.pathSeparator)
+                                                .last;
+                                            context.showToast(
+                                              s.t(
+                                                '已导出脱敏诊断报告：$fileName',
+                                                'Exported report: $fileName',
+                                              ),
+                                            );
+                                          }
+                                        } catch (e) {
+                                          if (context.mounted) {
+                                            context.showToast(
+                                              s.t('导出失败: $e', 'Export failed: $e'),
+                                            );
+                                          }
+                                        } finally {
+                                          if (mounted) {
+                                            setState(() => _exportingLog = false);
+                                          }
+                                        }
+                                      },
+                                icon: _exportingLog
+                                    ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.download_rounded,
+                                        size: 16,
+                                      ),
+                                label: Text(s.t('导出报告', 'Export .txt')),
+                              ),
+                              IconButton(
+                                tooltip: s.t('清空当前视图日志', 'Clear log view'),
+                                visualDensity: VisualDensity.compact,
+                                onPressed: allLogs.isEmpty
+                                    ? null
+                                    : () => controller.clearLogs(),
+                                icon: const Icon(
+                                  Icons.delete_sweep_outlined,
+                                  size: 18,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                s.t(
+                                  '全部 (${allLogs.length})',
+                                  'All (${allLogs.length})',
+                                ),
+                              ),
+                              selected: _logFilter == _LogFilterMode.all,
+                              onSelected: (_) => setState(
+                                () => _logFilter = _LogFilterMode.all,
+                              ),
                             ),
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                s.t(
+                                  '仅错误与警告 ($errorCount)',
+                                  'Errors & Warnings ($errorCount)',
+                                ),
+                              ),
+                              selected: _logFilter == _LogFilterMode.errors,
+                              onSelected: (_) => setState(
+                                () => _logFilter = _LogFilterMode.errors,
+                              ),
+                            ),
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(s.t('仅核心事件', 'Events Only')),
+                              selected: _logFilter == _LogFilterMode.coreOnly,
+                              onSelected: (_) => setState(
+                                () => _logFilter = _LogFilterMode.coreOnly,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Container(
+                          height: 210,
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: filteredLogs.isEmpty
+                              ? Center(
+                                  child: Text(
+                                    _logFilter == _LogFilterMode.errors
+                                        ? s.t(
+                                            '当前无错误或警告记录',
+                                            'No errors or warnings recorded',
+                                          )
+                                        : s.t('暂无日志输出', 'No log entries yet'),
+                                    style: tt.bodySmall
+                                        ?.copyWith(color: cs.onSurfaceVariant),
+                                  ),
+                                )
+                              : RepaintBoundary(
+                                  child: ListView.builder(
+                                    reverse: true,
+                                    itemCount: filteredLogs.length,
+                                    itemBuilder: (ctx, idx) {
+                                      final LogEntry log = filteredLogs[
+                                          filteredLogs.length - 1 - idx];
+                                      final ts = AppController.formatLogTime(
+                                        log.timestamp,
+                                      );
+                                      final repeatTag = log.repeatCount > 1
+                                          ? '  (×${log.repeatCount})'
+                                          : '';
+                                      final Color lineColor = switch (log.level) {
+                                        'error' => cs.error,
+                                        'warn' => cs.tertiary,
+                                        'ok' => cs.primary,
+                                        _ => cs.onSurface,
+                                      };
+                                      return Padding(
+                                        padding: const EdgeInsets.only(bottom: 4),
+                                        child: SelectableText(
+                                          '$ts [${log.level.toUpperCase()}][${log.source}] ${log.message}$repeatTag',
+                                          style: TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontSize: 12,
+                                            color: lineColor,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                  );
+                },
               ),
               const SizedBox(height: 14),
 
