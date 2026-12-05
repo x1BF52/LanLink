@@ -98,6 +98,7 @@ async fn main() {
         cli.auth_token,
         cli.parent_pid,
         cli.launcher_exe,
+        cli.port,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -141,12 +142,13 @@ async fn main() {
             // Signal any in-flight start_session verification loop to abort immediately.
             shutdown_state.mark_shutting_down();
             // Spawn hard-exit watchdog BEFORE stop_session() so an in-flight operation
-            // or a hung WebSocket can never wedge daemon exit (8s covers graceful Wintun + firewall cleanup).
-            tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            // or a hung WebSocket can never wedge daemon exit (15s covers worst-case stop + cleanup).
+            let watchdog = tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 std::process::exit(0);
             });
             shutdown_state.stop_session().await;
+            watchdog.abort();
         })
         .await
         .expect("Axum server exited with error");

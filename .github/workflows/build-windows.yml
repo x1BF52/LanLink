@@ -115,6 +115,24 @@ jobs:
           Set-Content -Path "dist/LanLink.exe.sha256" -Value "$sha  LanLink.exe" -NoNewline
           Get-Item "dist/LanLink.exe", "dist/LanLink.exe.sha256", "dist/LanLink-windows-x64.zip" | Select-Object Name, Length
 
+      - name: Sign LanLink.exe with Ed25519 Release Key
+        shell: pwsh
+        env:
+          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:LANLINK_SIGNING_KEY)) {
+            if ($env:GITHUB_REF -like "refs/tags/v*") {
+              throw "Missing LANLINK_SIGNING_KEY secret for tagged release!"
+            }
+            Write-Host "LANLINK_SIGNING_KEY not set (non-tag build); skipping Ed25519 signature." -ForegroundColor Yellow
+            exit 0
+          }
+          & "core/target/release/lanlink-sign.exe" sign "dist/LanLink.exe" "dist/LanLink.exe.sig"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "core/target/release/lanlink-sign.exe" verify "dist/LanLink.exe" "dist/LanLink.exe.sig" "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload Single-File Portable EXE
         uses: actions/upload-artifact@v4
         with:
@@ -122,6 +140,8 @@ jobs:
           path: |
             dist/LanLink.exe
             dist/LanLink.exe.sha256
+            dist/LanLink.exe.sig
+          if-no-files-found: warn
 
       - name: Upload Portable ZIP
         uses: actions/upload-artifact@v4
@@ -149,5 +169,6 @@ jobs:
           files: |
             dist/LanLink.exe
             dist/LanLink.exe.sha256
+            dist/LanLink.exe.sig
             dist/LanLink-windows-x64.zip
           generate_release_notes: true

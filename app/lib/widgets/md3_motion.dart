@@ -35,6 +35,36 @@ Future<T?> showMd3Dialog<T>({
   );
 }
 
+/// Owns dialog-scoped [ChangeNotifier]s (e.g. [TextEditingController]s) and disposes them
+/// inside [State.dispose] — strictly AFTER the dialog's reverse close animation finishes and
+/// the route is completely unmounted. Zero timers, zero `used after being disposed` crashes.
+class DialogControllerScope extends StatefulWidget {
+  const DialogControllerScope({
+    super.key,
+    required this.notifiers,
+    required this.child,
+  });
+
+  final List<ChangeNotifier> notifiers;
+  final Widget child;
+
+  @override
+  State<DialogControllerScope> createState() => _DialogControllerScopeState();
+}
+
+class _DialogControllerScopeState extends State<DialogControllerScope> {
+  @override
+  void dispose() {
+    for (final n in widget.notifiers) {
+      n.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 /// Smoothly expands/collapses conditional banners or strips without abrupt layout jumps.
 class Md3FadeSlideReveal extends StatelessWidget {
   const Md3FadeSlideReveal({

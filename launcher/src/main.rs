@@ -158,6 +158,44 @@ fn is_payload_hash_dir(name: &str) -> bool {
     name.len() == 12 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Show a native Windows error dialog so silent GUI-subsystem failures never appear as "no response".
+#[cfg(windows)]
+fn show_error_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title: Vec<u16> = "LanLink 启动失败\0".encode_utf16().collect();
+    let body: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(message: &str) {
+    eprintln!("LanLink launcher error: {message}");
+}
+
+/// On Windows, check whether an older extracted runtime directory still has a running
+/// `lanlink_app.exe` or `lanlink-core.exe` by attempting to open it for write access.
+/// Windows denies write-open on active mapped executables, preventing us from deleting
+/// non-mapped assets (`icudtl.dat`, `data/`) out from under a tray-hidden older version.
+fn is_version_dir_in_use(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        for exe_name in ["lanlink_app.exe", "lanlink-core.exe"] {
+            let p = dir.join(exe_name);
+            if p.is_file() && fs::OpenOptions::new().write(true).open(&p).is_err() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -175,8 +213,10 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
                         let _ = fs::remove_dir_all(&path);
                     }
                 } else if is_payload_hash_dir(name) {
-                    // Only remove recognized 12-hex version caches; Windows naturally refuses removal if in use.
-                    let _ = fs::remove_dir_all(&path);
+                    // Skip any older version folder that still has a running executable!
+                    if !is_version_dir_in_use(&path) {
+                        let _ = fs::remove_dir_all(&path);
+                    }
                 }
             }
         }
@@ -196,6 +236,9 @@ fn is_bundle_intact(target_dir: &Path) -> bool {
         target_dir.join("lanlink_app.exe").is_file()
             && target_dir.join("lanlink-core.exe").is_file()
             && target_dir.join("flutter_windows.dll").is_file()
+            && target_dir.join("data").join("icudtl.dat").is_file()
+            && target_dir.join("bin").join("easytier-core.exe").is_file()
+            && target_dir.join("bin").join("wintun.dll").is_file()
     }
     #[cfg(not(windows))]
     {
@@ -286,7 +329,9 @@ fn main() {
     let app_exe = match ensure_extracted(&root) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("LanLink launcher extraction failed: {e}");
+            show_error_dialog(&format!(
+                "解压运行文件失败：{e}\n\n请检查磁盘空间或安全软件是否拦截了 %LOCALAPPDATA%\\LanLink\\runtime 目录。"
+            ));
             std::process::exit(1);
         }
     };
@@ -304,7 +349,10 @@ fn main() {
     cmd.args(args);
 
     if let Err(e) = cmd.spawn() {
-        eprintln!("Failed to launch {}: {e}", app_exe.display());
+        show_error_dialog(&format!(
+            "无法启动主程序 {}：{e}\n\n请检查安全软件是否误删了运行文件。",
+            app_exe.display()
+        ));
         std::process::exit(1);
     }
 }

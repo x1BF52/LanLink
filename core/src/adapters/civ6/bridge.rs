@@ -252,7 +252,15 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
         ))
         .await;
 
-    let peer_sessions: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
+    const MAX_PEER_SESSIONS: usize = 64;
+    const PEER_SESSION_IDLE_TTL: Duration = Duration::from_secs(180);
+    struct PeerSessionEntry {
+        sock: Arc<UdpSocket>,
+        last_seen: Instant,
+        reader_task: JoinHandle<()>,
+    }
+
+    let peer_sessions: Arc<Mutex<HashMap<SocketAddr, PeerSessionEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let next_fake_octet = Arc::new(AtomicU64::new(1));
 
@@ -310,17 +318,45 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                         }
                         FRAME_SESSION => {
                             counters_loop.session_rx_packets.fetch_add(1, Ordering::Relaxed);
+                            let now = Instant::now();
                             let sess_sock = {
                                 let mut map = sessions_loop.lock().await;
-                                if let Some(s) = map.get(&client_addr) {
-                                    Some(s.clone())
+                                // Evict idle peer sessions so churned ports never leak sockets/tasks
+                                let expired: Vec<SocketAddr> = map
+                                    .iter()
+                                    .filter(|(_, entry)| now.duration_since(entry.last_seen) > PEER_SESSION_IDLE_TTL)
+                                    .map(|(k, _)| *k)
+                                    .collect();
+                                for k in expired {
+                                    if let Some(removed) = map.remove(&k) {
+                                        removed.reader_task.abort();
+                                    }
+                                }
+                                if let Some(entry) = map.get_mut(&client_addr) {
+                                    entry.last_seen = now;
+                                    Some(entry.sock.clone())
                                 } else {
+                                    if map.len() >= MAX_PEER_SESSIONS {
+                                        if let Some(oldest_key) = map
+                                            .iter()
+                                            .min_by_key(|(_, e)| e.last_seen)
+                                            .map(|(k, _)| *k)
+                                        {
+                                            if let Some(evicted) = map.remove(&oldest_key) {
+                                                evicted.reader_task.abort();
+                                            }
+                                        }
+                                    }
                                     let octet = ((next_fake_octet.fetch_add(1, Ordering::Relaxed) % 200) + 1) as u8;
                                     let fake_ip = Ipv4Addr::new(127, 0, 127, octet);
-                                    let bound = bind_reusable_udp_v4(SocketAddrV4::new(
+                                    let bound = std::net::UdpSocket::bind(SocketAddrV4::new(
                                         fake_ip,
                                         CIV6_SESSION_PORT,
                                     ))
+                                    .and_then(|s| {
+                                        s.set_nonblocking(true)?;
+                                        UdpSocket::from_std(s)
+                                    })
                                     .or_else(|_| {
                                         std::net::UdpSocket::bind("127.0.0.1:0").and_then(|s| {
                                             s.set_nonblocking(true)?;
@@ -329,13 +365,12 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                     });
                                     if let Ok(s) = bound {
                                         let arc_s = Arc::new(s);
-                                        map.insert(client_addr, arc_s.clone());
                                         // Spawn reverse reader: local Civ6 -> tunnel client
                                         let reader_s = arc_s.clone();
                                         let back_tunnel = sock_loop.clone();
                                         let c = counters_loop.clone();
                                         let mut s_rx = shutdown_clone.clone();
-                                        tokio::spawn(async move {
+                                        let reader_task = tokio::spawn(async move {
                                             let mut sbuf = [0u8; 8192];
                                             loop {
                                                 tokio::select! {
@@ -352,6 +387,14 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                                 }
                                             }
                                         });
+                                        map.insert(
+                                            client_addr,
+                                            PeerSessionEntry {
+                                                sock: arc_s.clone(),
+                                                last_seen: now,
+                                                reader_task,
+                                            },
+                                        );
                                         Some(arc_s)
                                     } else {
                                         None
@@ -414,11 +457,13 @@ pub async fn start_notun_client_bridge(
         .await;
 
     let last_game_sess_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+    let known_ephem_ports: Arc<RwLock<HashSet<u16>>> = Arc::new(RwLock::new(HashSet::new()));
 
     // Task 1: Watch Civ6 ephemeral ports -> send DISC_REQ to host over tunnel
     let mut rx1 = shutdown_rx.clone();
     let t_sock1 = tunnel_sock.clone();
     let c1 = counters.clone();
+    let ephem_ports1 = known_ephem_ports.clone();
     let watch_task = tokio::spawn(async move {
         let mut baseline_done = false;
         let mut known: HashSet<(u32, u16)> = HashSet::new();
@@ -430,10 +475,18 @@ pub async fn start_notun_client_bridge(
                     let insp = inspect_local_civ6();
                     if !insp.running {
                         known.clear();
+                        ephem_ports1.write().await.clear();
                         baseline_done = false;
                         continue;
                     }
                     let cur: HashSet<(u32, u16)> = insp.candidates.keys().copied().collect();
+                    {
+                        let mut port_set = ephem_ports1.write().await;
+                        port_set.clear();
+                        for &(_, p) in &cur {
+                            port_set.insert(p);
+                        }
+                    }
                     if !baseline_done {
                         known = cur;
                         baseline_done = true;
@@ -483,19 +536,30 @@ pub async fn start_notun_client_bridge(
     let f_disc3 = fake_disc_sock.clone();
     let f_sess3 = fake_sess_sock.clone();
     let game_addr3 = last_game_sess_addr.clone();
+    let ephem_ports3 = known_ephem_ports;
     let c3 = counters.clone();
+    let expected_tunnel_src = SocketAddr::V4(tunnel_dst);
     let tunnel_recv_task = tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
             tokio::select! {
                 _ = rx3.changed() => { if *rx3.borrow() { break; } }
                 res = t_sock3.recv_from(&mut buf) => {
-                    let Ok((n, _)) = res else { continue };
+                    let Ok((n, src)) = res else { continue };
+                    // Only accept frames coming from the local EasyTier tunnel endpoint
+                    if src != expected_tunnel_src {
+                        continue;
+                    }
                     let Some((kind, ephem_port, _req_id, payload)) = decode_tunnel_frame(&buf[..n]) else {
                         continue;
                     };
                     match kind {
                         FRAME_DISC_RESP if ephem_port > 0 => {
+                            // Strictly validate `ephem_port` against known local Civ6 UDP ports
+                            // so a malicious peer cannot inject UDP packets to arbitrary loopback ports.
+                            if !ephem_ports3.read().await.contains(&ephem_port) {
+                                continue;
+                            }
                             let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ephem_port);
                             if f_disc3.send_to(payload, target).await.is_ok() {
                                 c3.discovery_responses.fetch_add(1, Ordering::Relaxed);

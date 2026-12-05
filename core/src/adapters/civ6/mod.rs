@@ -3,12 +3,13 @@ pub mod detector;
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use crate::adapters::civ6::bridge::{
     probe_host_civ6_room, start_notun_client_bridge, start_notun_host_bridge,
     start_tun_l3_discovery_helper, Civ6BridgeHandle,
 };
-use crate::adapters::civ6::detector::inspect_local_civ6;
+use crate::adapters::civ6::detector::{inspect_local_civ6, Civ6LocalInspection};
 use crate::models::{Civ6AdapterState, NetworkMode, RoomRole};
 
 /// Manages the optional Civilization VI add-on lifecycle.
@@ -18,6 +19,7 @@ pub struct Civ6AddonManager {
     target_host_ip: String,
     active_handle: Option<Civ6BridgeHandle>,
     last_manual_note: String,
+    cached_inspection: tokio::sync::Mutex<Option<(Instant, Civ6LocalInspection)>>,
 }
 
 impl Default for Civ6AddonManager {
@@ -27,6 +29,7 @@ impl Default for Civ6AddonManager {
             target_host_ip: "10.144.144.1".to_string(),
             active_handle: None,
             last_manual_note: "未启用（可选游戏增强模块）".to_string(),
+            cached_inspection: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -110,9 +113,20 @@ impl Civ6AddonManager {
 
     pub async fn snapshot(&self) -> Civ6AdapterState {
         let insp = if self.enabled {
-            tokio::task::spawn_blocking(inspect_local_civ6)
-                .await
-                .unwrap_or_default()
+            let mut cache = self.cached_inspection.lock().await;
+            let fresh = cache
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed() < Duration::from_millis(1500))
+                .map(|(_, data)| data.clone());
+            if let Some(data) = fresh {
+                data
+            } else {
+                let data = tokio::task::spawn_blocking(inspect_local_civ6)
+                    .await
+                    .unwrap_or_default();
+                *cache = Some((Instant::now(), data.clone()));
+                data
+            }
         } else {
             Default::default()
         };

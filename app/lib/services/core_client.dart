@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import '../models/app_models.dart';
@@ -50,7 +51,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.10';
+  static const String expectedCoreVersion = '0.8.11';
 
   /// Optional client-side log hook so daemon launch failures / early exits are captured
   /// in diagnostic exports even if `lanlink-core.exe` never came online.
@@ -110,11 +111,13 @@ class CoreClient {
       if (resp.statusCode != 200) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
-        if (decoded['service'] != null && decoded['service'] != 'lanlink-core') {
+        if (decoded['service'] != 'lanlink-core') {
           return null;
         }
+        final ver = (decoded['version'] as String?) ?? '';
+        if (ver.isEmpty) return null;
         return CoreHealthInfo(
-          version: (decoded['version'] as String?) ?? '',
+          version: ver,
           isElevatedAdmin: (decoded['is_elevated_admin'] as bool?) ?? false,
           bootNonce: (decoded['boot_nonce'] as String?) ?? '',
           pid: (decoded['pid'] as num?)?.toInt(),
@@ -122,16 +125,20 @@ class CoreClient {
           authRequired: (decoded['auth_required'] as bool?) ?? false,
         );
       }
-      return const CoreHealthInfo(version: '', isElevatedAdmin: false);
+      return null;
     } catch (_) {
       return null;
     }
   }
 
-  /// Verify that the running daemon accepts our per-session auth token.
+  /// Verify that the running daemon accepts our per-session auth token (strict short timeout).
   Future<bool> _verifyAuthenticatedAccess() async {
     try {
-      await _request('GET', '/api/v1/snapshot');
+      await _request(
+        'GET',
+        '/api/v1/snapshot',
+        timeout: const Duration(milliseconds: 1200),
+      );
       return true;
     } catch (_) {
       return false;
@@ -219,7 +226,7 @@ class CoreClient {
       await shutdownDaemonCleanly();
       final wentDown = await _waitUntilDown();
       if (!wentDown) {
-        await _forceStopStaleWindowsCore(running);
+        await _forceStopStaleWindowsCore(running, allowOwnChild: true);
         await _waitUntilDown(maxAttempts: 10);
       }
     }
@@ -293,10 +300,13 @@ class CoreClient {
       await _waitUntilDown(maxAttempts: 10);
     }
 
-    final launched = launchElevatedProcessWindows(
-      executablePath: exePath,
-      arguments: quotedArgs,
-      workingDirectory: coreDir,
+    // Run ShellExecuteW("runas") off the UI isolate so the UAC dialog never freezes Flutter frames.
+    final launched = await Isolate.run(
+      () => launchElevatedProcessWindows(
+        executablePath: exePath,
+        arguments: quotedArgs,
+        workingDirectory: coreDir,
+      ),
     );
 
     if (!launched) {
@@ -336,7 +346,9 @@ class CoreClient {
     bool requireNonEmptyBootNonce = false,
     String disallowedBootNonce = '',
   }) async {
+    final deadline = DateTime.now().add(Duration(milliseconds: maxAttempts * 450));
     for (var i = 0; i < maxAttempts; i++) {
+      if (DateTime.now().isAfter(deadline)) break;
       await Future<void>.delayed(const Duration(milliseconds: 200));
       final info = await fetchHealthInfo();
       if (info == null) continue;
@@ -423,12 +435,16 @@ class CoreClient {
       exitedCleanly = await _waitUntilDown(maxAttempts: 24);
     }
 
-    if (!exitedCleanly) {
+    if (!exitedCleanly && proc != null) {
       try {
-        proc?.kill();
+        proc.kill();
+        await proc.exitCode.timeout(const Duration(milliseconds: 800));
+        exitedCleanly = true;
       } catch (_) {}
     }
-    _daemonProcess = null;
+    if (exitedCleanly || proc == null) {
+      _daemonProcess = null;
+    }
   }
 
   void dispose() {
@@ -469,9 +485,14 @@ class CoreClient {
     return decoded;
   }
 
+  Map<String, dynamic> _expectMap(dynamic data, String label) {
+    if (data is Map<String, dynamic>) return data;
+    throw CoreApiException('核心引擎返回异常数据（$label）');
+  }
+
   Future<AppSnapshot> fetchSnapshot() async {
     final data = await _request('GET', '/api/v1/snapshot');
-    return AppSnapshot.fromJson(data as Map<String, dynamic>);
+    return AppSnapshot.fromJson(_expectMap(data, 'snapshot'));
   }
 
   Future<void> clearLogs() async {
@@ -480,7 +501,10 @@ class CoreClient {
 
   Future<List<GamePreset>> fetchGamePresets() async {
     final data = await _request('GET', '/api/v1/games/presets');
-    return (data as List)
+    if (data is! List) {
+      throw CoreApiException('核心引擎返回异常数据（game_presets）');
+    }
+    return data
         .whereType<Map<String, dynamic>>()
         .map(GamePreset.fromJson)
         .toList();
@@ -493,7 +517,7 @@ class CoreClient {
       if (label != null && label.isNotEmpty) 'label': label,
       if (mode != null && mode.isNotEmpty) 'mode': mode,
     });
-    return RoomProfile.fromJson(data as Map<String, dynamic>);
+    return RoomProfile.fromJson(_expectMap(data, 'createQuickRoom'));
   }
 
   Future<RoomProfile> createRoom({
@@ -521,7 +545,7 @@ class CoreClient {
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
     });
-    return RoomProfile.fromJson(data as Map<String, dynamic>);
+    return RoomProfile.fromJson(_expectMap(data, 'createRoom'));
   }
 
   Future<RoomProfile> updateRoom({
@@ -550,7 +574,7 @@ class CoreClient {
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
     });
-    return RoomProfile.fromJson(data as Map<String, dynamic>);
+    return RoomProfile.fromJson(_expectMap(data, 'updateRoom'));
   }
 
   Future<void> selectRoom(String id) async {
@@ -602,7 +626,7 @@ class CoreClient {
     final data = await _request('POST', '/api/v1/session/save-current', body: {
       if (label != null && label.trim().isNotEmpty) 'label': label.trim(),
     });
-    return RoomProfile.fromJson(data as Map<String, dynamic>);
+    return RoomProfile.fromJson(_expectMap(data, 'saveCurrentSessionAsRoom'));
   }
 
   Future<void> stopSession() async {
@@ -611,9 +635,10 @@ class CoreClient {
 
   /// Switch active room mode (`tun` / `no_tun`), auto-restarting EasyTier if currently connected.
   Future<bool> switchNetworkMode(String mode) async {
-    final data = await _request('POST', '/api/v1/session/mode', body: {
-      'mode': mode,
-    }) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/session/mode', body: {'mode': mode}),
+      'switchNetworkMode',
+    );
     return (data['restarted'] as bool?) ?? false;
   }
 
@@ -622,8 +647,10 @@ class CoreClient {
   }
 
   Future<String> fetchPluginsDir() async {
-    final data =
-        await _request('GET', '/api/v1/games/plugins-dir') as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('GET', '/api/v1/games/plugins-dir'),
+      'fetchPluginsDir',
+    );
     return (data['path'] as String?) ?? '';
   }
 
@@ -644,15 +671,18 @@ class CoreClient {
     required String action,
     String? targetHostIp,
   }) async {
-    final data = await _request(
-      'POST',
-      '/api/v1/adapters/$adapterId/action',
-      body: {
-        'action': action,
-        if (targetHostIp != null && targetHostIp.isNotEmpty)
-          'target_host_ip': targetHostIp,
-      },
-    ) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request(
+        'POST',
+        '/api/v1/adapters/$adapterId/action',
+        body: {
+          'action': action,
+          if (targetHostIp != null && targetHostIp.isNotEmpty)
+            'target_host_ip': targetHostIp,
+        },
+      ),
+      'runAdapterAction',
+    );
     return (data['message'] as String?) ?? 'OK';
   }
 
@@ -661,18 +691,24 @@ class CoreClient {
     required bool includeRelays,
     String? roomId,
   }) async {
-    final data = await _request('POST', '/api/v1/invite/generate', body: {
-      'include_secret': includeSecret,
-      'include_relays': includeRelays,
-      if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
-    }) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/invite/generate', body: {
+        'include_secret': includeSecret,
+        'include_relays': includeRelays,
+        if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
+      }),
+      'generateInvite',
+    );
     return (data['invite_code'] as String?) ?? '';
   }
 
   Future<InvitePayload> parseInvite(String code) async {
-    final data = await _request('POST', '/api/v1/invite/parse', body: {
-      'invite_code': code,
-    }) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/invite/parse', body: {
+        'invite_code': code,
+      }),
+      'parseInvite',
+    );
     return InvitePayload.fromJson(data);
   }
 
@@ -695,15 +731,20 @@ class CoreClient {
   }
 
   Future<RelayNode> toggleRelay(String id, bool enabled) async {
-    final data = await _request('POST', '/api/v1/relays/$id/toggle', body: {
-      'enabled': enabled,
-    }) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/relays/$id/toggle', body: {
+        'enabled': enabled,
+      }),
+      'toggleRelay',
+    );
     return RelayNode.fromJson(data);
   }
 
   Future<RelayNode> pingRelay(String id) async {
-    final data = await _request('POST', '/api/v1/relays/$id/ping')
-        as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/relays/$id/ping'),
+      'pingRelay',
+    );
     return RelayNode.fromJson(data);
   }
 
@@ -769,10 +810,13 @@ class CoreClient {
   }
 
   Future<String> probeCiv6({String? targetHostIp}) async {
-    final data = await _request('POST', '/api/v1/adapters/civ6/probe', body: {
-      if (targetHostIp != null && targetHostIp.isNotEmpty)
-        'target_host_ip': targetHostIp,
-    }) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/adapters/civ6/probe', body: {
+        if (targetHostIp != null && targetHostIp.isNotEmpty)
+          'target_host_ip': targetHostIp,
+      }),
+      'probeCiv6',
+    );
     return (data['message'] as String?) ?? 'OK';
   }
 
@@ -781,9 +825,10 @@ class CoreClient {
   }
 
   Future<String> fixWindowsFirewall() async {
-    final data =
-        await _request('POST', '/api/v1/diagnostics/fix-firewall')
-            as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/diagnostics/fix-firewall'),
+      'fixWindowsFirewall',
+    );
     return (data['message'] as String?) ?? 'OK';
   }
 
@@ -792,29 +837,38 @@ class CoreClient {
     required int port,
     String protocol = 'tcp',
   }) async {
-    final data = await _request('POST', '/api/v1/diagnostics/test-port', body: {
-      'target_ip': targetIp,
-      'port': port,
-      'protocol': protocol,
-    }) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request('POST', '/api/v1/diagnostics/test-port', body: {
+        'target_ip': targetIp,
+        'port': port,
+        'protocol': protocol,
+      }),
+      'testRemotePort',
+    );
     return PortTestResult.fromJson(data);
   }
 
   Future<UpdateInfo> checkUpdate() async {
-    final data = await _request(
-      'GET',
-      '/api/v1/update/check',
-      timeout: const Duration(seconds: 25),
-    ) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request(
+        'GET',
+        '/api/v1/update/check',
+        timeout: const Duration(seconds: 25),
+      ),
+      'checkUpdate',
+    );
     return UpdateInfo.fromJson(data);
   }
 
   Future<ApplyUpdateResponse> applyUpdate() async {
-    final data = await _request(
-      'POST',
-      '/api/v1/update/apply',
-      timeout: const Duration(seconds: 180),
-    ) as Map<String, dynamic>;
+    final data = _expectMap(
+      await _request(
+        'POST',
+        '/api/v1/update/apply',
+        timeout: const Duration(seconds: 180),
+      ),
+      'applyUpdate',
+    );
     return ApplyUpdateResponse.fromJson(data);
   }
 

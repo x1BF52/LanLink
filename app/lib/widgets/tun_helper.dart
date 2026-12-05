@@ -152,6 +152,11 @@ Future<String?> resolveElevatedModeForTemporarySession(
     ),
   );
   if (fallbackNoTun == true) {
+    try {
+      await controller.updateSettings(
+        controller.settings.copyWith(preferredMode: 'no_tun'),
+      );
+    } catch (_) {}
     if (context.mounted) {
       context.showToast(
         s.t('已切换为免权限模式并继续连接', 'Switched to No-TUN mode'),

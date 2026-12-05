@@ -18,10 +18,11 @@ Future<void> showPortTestDialog(
   bool testing = false;
   PortTestResult? result;
 
-  try {
-    await showMd3Dialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
+  await showMd3Dialog<void>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [ipCtrl, portCtrl],
+      child: StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
           final tt = Theme.of(ctx).textTheme;
@@ -187,9 +188,6 @@ Future<void> showPortTestDialog(
           );
         },
       ),
-    );
-  } finally {
-    ipCtrl.dispose();
-    portCtrl.dispose();
-  }
+    ),
+  );
 }

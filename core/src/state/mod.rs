@@ -106,6 +106,7 @@ impl SessionTrafficTracker {
 pub struct AppState {
     pub store: Arc<ConfigStore>,
     pub easytier_dir: Option<PathBuf>,
+    pub listen_port: u16,
     pub boot_nonce: String,
     pub auth_token: Option<String>,
     pub parent_pid: Option<u32>,
@@ -116,8 +117,11 @@ pub struct AppState {
     save_mutex: Mutex<()>,
     pub(crate) session_op_lock: Mutex<()>,
     pub(crate) firewall_op_lock: Mutex<()>,
+    pub(crate) update_op_lock: Mutex<()>,
     pub(crate) session_gen: AtomicU64,
     pub(crate) session_is_ephemeral: AtomicBool,
+    pub(crate) seen_expected_host: AtomicBool,
+    pub(crate) virtual_lan_fw_rule_added: AtomicBool,
     pub(crate) shutting_down: AtomicBool,
     pub(crate) traffic_tracker: RwLock<SessionTrafficTracker>,
     pub session: RwLock<ActiveSessionInfo>,
@@ -145,7 +149,15 @@ impl AppState {
         easytier_dir: Option<PathBuf>,
         shutdown_notify: Arc<Notify>,
     ) -> Result<Arc<Self>, String> {
-        Self::new_with_options(data_dir, easytier_dir, shutdown_notify, None, None, None)
+        Self::new_with_options(
+            data_dir,
+            easytier_dir,
+            shutdown_notify,
+            None,
+            None,
+            None,
+            17890,
+        )
     }
 
     pub fn new_with_options(
@@ -155,10 +167,13 @@ impl AppState {
         auth_token: Option<String>,
         parent_pid: Option<u32>,
         launcher_exe: Option<PathBuf>,
+        listen_port: u16,
     ) -> Result<Arc<Self>, String> {
         let store =
             Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
         cleanup_stale_runtime_configs(store.data_dir());
+        let cur_installer = format!("LanLink-v{}.exe", env!("CARGO_PKG_VERSION"));
+        crate::updater::cleanup_old_updates(store.data_dir(), &[cur_installer.as_str()]);
         let _ = ensure_plugins_dir(store.data_dir());
         let (persisted, load_warning) = store
             .load_with_warning()
@@ -261,6 +276,7 @@ impl AppState {
         Ok(Arc::new(Self {
             store,
             easytier_dir,
+            listen_port,
             boot_nonce: uuid::Uuid::new_v4().to_string(),
             auth_token: normalized_token,
             parent_pid,
@@ -271,8 +287,11 @@ impl AppState {
             save_mutex: Mutex::new(()),
             session_op_lock: Mutex::new(()),
             firewall_op_lock: Mutex::new(()),
+            update_op_lock: Mutex::new(()),
             session_gen: AtomicU64::new(0),
             session_is_ephemeral: AtomicBool::new(false),
+            seen_expected_host: AtomicBool::new(false),
+            virtual_lan_fw_rule_added: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             traffic_tracker: RwLock::new(SessionTrafficTracker::default()),
             session: RwLock::new(ActiveSessionInfo::default()),
@@ -311,7 +330,9 @@ impl AppState {
     }
 
     pub async fn append_log(&self, level: &str, source: &str, message: impl Into<String>) {
-        let msg = message.into();
+        // Bound single log line length so malformed/oversized input can never bloat WS snapshots
+        let raw_msg = message.into();
+        let msg = crate::models::truncate_chars(&raw_msg, 1024);
         let now = Utc::now();
 
         let (entry, should_broadcast_ws, should_write_disk) = {
@@ -529,12 +550,16 @@ impl AppState {
         };
         let res =
             fix_windows_firewall_for_lanlink(bins.core_path.as_deref(), Some(&subnet_cidr)).await;
+        if res.is_ok() {
+            self.virtual_lan_fw_rule_added.store(true, Ordering::SeqCst);
+        }
         // If a session stopped while this manual fix held `firewall_op_lock` (and stop_session's
         // 2s lock wait timed out), remove the ephemeral virtual-LAN rule immediately so nothing leaks.
         if self.session_gen.load(Ordering::SeqCst) != gen_before
             && self.session.read().await.status == SessionStatus::Disconnected
         {
             crate::network::cleanup_windows_virtual_lan_firewall_rule().await;
+            self.virtual_lan_fw_rule_added.store(false, Ordering::SeqCst);
         }
         let msg = res?;
         self.append_log("ok", "firewall", &msg).await;
@@ -543,6 +568,19 @@ impl AppState {
     }
 
     pub async fn update_settings(&self, mut new_settings: UserSettings) -> Result<(), String> {
+        let nick = new_settings.nickname.trim().to_string();
+        if nick.is_empty() || nick.chars().count() > 32 {
+            return Err("联机昵称长度需在 1~32 个字符之间".into());
+        }
+        if crate::models::has_forbidden_control_or_format_chars(&nick) {
+            return Err("联机昵称不能包含控制字符或隐藏格式字符".into());
+        }
+        new_settings.nickname = nick;
+        if new_settings.relay_feed_url.len() > 512
+            || crate::models::has_forbidden_control_or_format_chars(&new_settings.relay_feed_url)
+        {
+            return Err("公共节点源地址格式无效或过长".into());
+        }
         if !new_settings.ui_scale.is_finite() {
             new_settings.ui_scale = 1.0;
         }
@@ -585,6 +623,9 @@ impl AppState {
     }
 
     pub async fn apply_update(&self) -> Result<ApplyUpdateResponse, String> {
+        let Ok(_update_guard) = self.update_op_lock.try_lock() else {
+            return Err("正在下载更新中，请勿重复点击".into());
+        };
         let cached = self.update_info.read().await.clone();
         let info = match cached {
             Some(i) if i.has_update => i,

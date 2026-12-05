@@ -496,8 +496,29 @@ class _SettingsPageState extends State<SettingsPage> {
                             OutlinedButton.icon(
                               onPressed: controller.busy
                                   ? null
-                                  : () =>
-                                      controller.elevateCoreInPlaceWindows(),
+                                  : () async {
+                                      try {
+                                        final ok = await controller
+                                            .elevateCoreInPlaceWindows();
+                                        if (context.mounted) {
+                                          context.showToast(
+                                            ok
+                                                ? s.t(
+                                                    '已获取 TUN 管理员权限',
+                                                    'TUN elevated successfully',
+                                                  )
+                                                : s.t(
+                                                    '未获取到管理员权限（已取消或被拦截）',
+                                                    'Elevation cancelled or denied',
+                                                  ),
+                                          );
+                                        }
+                                      } catch (e) {
+                                        if (context.mounted) {
+                                          context.showToast(e.toString());
+                                        }
+                                      }
+                                    },
                               icon: const Icon(Icons.shield_outlined, size: 17),
                               label: Text(s.t('授权 TUN 权限', 'Authorize TUN')),
                             ),

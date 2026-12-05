@@ -1,9 +1,14 @@
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -14,14 +19,26 @@ const GITHUB_API_LATEST: &str = "https://api.github.com/repos/x1BF52/LanLink/rel
 const GITHUB_WEB_LATEST: &str = "https://github.com/x1BF52/LanLink/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/x1BF52/LanLink/releases/download/";
 
-/// Verified working public GitHub acceleration mirrors (probed live against LanLink Releases).
-/// Always falls back to official direct GitHub if mirrors are unavailable.
+/// Embedded Ed25519 public key used to cryptographically verify `LanLink.exe.sig`
+/// regardless of which mirror or proxy delivered the binary.
+pub const LANLINK_RELEASE_PUBLIC_KEY_B64: &str = "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ=";
+const RELEASE_SIGN_DOMAIN: &[u8] = b"LanLink-Release-v1\n";
+
+/// Verified public GitHub acceleration mirrors + direct GitHub for concurrent racing.
 const DEFAULT_GH_DOWNLOAD_MIRRORS: &[(&str, &str)] = &[
+    ("edgeone.gh-proxy.com", "https://edgeone.gh-proxy.com/"),
+    ("ghfast.top", "https://ghfast.top/"),
     ("gh-proxy.com", "https://gh-proxy.com/"),
     ("hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
-    ("ghfast.top", "https://ghfast.top/"),
+    ("gh-proxy.org", "https://gh-proxy.org/"),
     ("GitHub 直连", ""),
 ];
+
+const RACE_PROBE_BYTES: u64 = 256 * 1024;
+const PARALLEL_WORKERS: usize = 4;
+const MIN_PARALLEL_SIZE: u64 = 2 * 1024 * 1024;
+const TARGET_CHUNK_SIZE: u64 = 3 * 1024 * 1024;
+const SLOW_CIRCUIT_MIN_BPS: u64 = 45 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ApplyUpdateResponse {
@@ -104,10 +121,96 @@ pub fn parse_sha256_hex(raw: &str) -> Option<String> {
     }
 }
 
+/// Parse a `v1:<base64_64bytes>` Ed25519 signature text into raw 64-byte signature.
+pub fn parse_release_signature(raw: &str) -> Option<Signature> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let b64 = trimmed.strip_prefix("v1:").unwrap_or(trimmed).trim();
+    let bytes = B64.decode(b64).ok()?;
+    let arr: [u8; 64] = bytes.try_into().ok()?;
+    Some(Signature::from_bytes(&arr))
+}
+
+/// Verify an Ed25519 release signature against the embedded `LANLINK_RELEASE_PUBLIC_KEY_B64`
+/// (or a custom key in tests) over `b"LanLink-Release-v1\n" || sha256_hex_lowercase`.
+pub fn verify_release_signature_with_key(
+    sha256_hex: &str,
+    sig_text: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    let pub_bytes = B64
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("内置公钥解码失败: {e}"))?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .try_into()
+        .map_err(|_| "内置公钥长度错误".to_string())?;
+    let verifying =
+        VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("内置公钥无效: {e}"))?;
+    let sig = parse_release_signature(sig_text).ok_or_else(|| "签名文件格式无效".to_string())?;
+    let normalized_hex = sha256_hex.trim().to_ascii_lowercase();
+    let mut payload = Vec::with_capacity(RELEASE_SIGN_DOMAIN.len() + normalized_hex.len());
+    payload.extend_from_slice(RELEASE_SIGN_DOMAIN);
+    payload.extend_from_slice(normalized_hex.as_bytes());
+    verifying
+        .verify(&payload, &sig)
+        .map_err(|_| "Ed25519 官方数字签名校验不通过（安装包可能已被篡改）".to_string())
+}
+
+pub fn verify_release_signature(sha256_hex: &str, sig_text: &str) -> Result<(), String> {
+    verify_release_signature_with_key(sha256_hex, sig_text, LANLINK_RELEASE_PUBLIC_KEY_B64)
+}
+
 fn is_pinned_release_url(url: &str) -> bool {
     url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
         && !url.contains("..")
         && !url.chars().any(char::is_control)
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    // e.g. "bytes 0-262143/29850123"
+    let (_, total_part) = header.trim().rsplit_once('/')?;
+    total_part.trim().parse::<u64>().ok().filter(|&n| n >= 1024 * 1024)
+}
+
+/// Remove stale `.part`, `.chunk.*`, old `apply-update*.ps1`, and outdated `LanLink-v*.exe` files
+/// from `<data_dir>/updates/` so repeated updates never accumulate hundreds of megabytes.
+pub fn cleanup_old_updates(data_dir: &Path, keep_file_names: &[&str]) {
+    let updates_dir = data_dir.join("updates");
+    let Ok(entries) = fs::read_dir(&updates_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if keep_file_names.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let age_secs = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+
+        let lower = name.to_ascii_lowercase();
+        let is_stale_temp =
+            (lower.ends_with(".part") || lower.contains(".chunk.") || lower.ends_with(".ps1"))
+                && age_secs >= 120;
+        let is_old_installer =
+            lower.starts_with("lanlink-v") && lower.ends_with(".exe") && age_secs >= 60;
+        if is_stale_temp || is_old_installer {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Query latest LanLink GitHub Release:
@@ -133,7 +236,17 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
     }
     // 1. Official GitHub API first with crisp 3.5s timeout (authoritative metadata + asset digest)
     endpoints.push(("GitHub 官方".to_string(), GITHUB_API_LATEST.to_string(), 4));
-    // 2. Domestic mirror fallbacks when direct GitHub is unreachable
+    // 2. Verified fast domestic mirror fallbacks when direct GitHub is unreachable
+    endpoints.push((
+        "edgeone.gh-proxy.com".to_string(),
+        format!("https://edgeone.gh-proxy.com/{GITHUB_API_LATEST}"),
+        6,
+    ));
+    endpoints.push((
+        "gh-proxy.org".to_string(),
+        format!("https://gh-proxy.org/{GITHUB_API_LATEST}"),
+        6,
+    ));
     endpoints.push((
         "gh-proxy.com".to_string(),
         format!("https://gh-proxy.com/{GITHUB_API_LATEST}"),
@@ -199,9 +312,15 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
             .filter(|u| is_pinned_release_url(u))
             .unwrap_or(canonical_exe_url);
 
-        let sha256 = exe_asset
-            .and_then(|a| a.digest.as_deref())
-            .and_then(parse_sha256_hex);
+        // Only trust API-inline digest when it came directly from official GitHub API!
+        // Never allow a third-party mirror's JSON response to self-attest a SHA-256 hash.
+        let sha256 = if label == "GitHub 官方" {
+            exe_asset
+                .and_then(|a| a.digest.as_deref())
+                .and_then(parse_sha256_hex)
+        } else {
+            None
+        };
         let sha256_url = rel
             .assets
             .iter()
@@ -211,6 +330,17 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
             .or_else(|| {
                 Some(format!(
                     "https://github.com/{GITHUB_REPO}/releases/download/{tag}/LanLink.exe.sha256"
+                ))
+            });
+        let sig_url = rel
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe.sig"))
+            .map(|a| a.browser_download_url.clone())
+            .filter(|u| is_pinned_release_url(u))
+            .or_else(|| {
+                Some(format!(
+                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/LanLink.exe.sig"
                 ))
             });
 
@@ -229,6 +359,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
             asset_name: "LanLink.exe".to_string(),
             sha256,
             sha256_url,
+            sig_url,
             published_at: rel.published_at,
             checked_via: label,
         });
@@ -237,46 +368,50 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
     Err(format!("检查更新失败（{last_err}）"))
 }
 
-fn fetch_expected_sha256(
-    sha256_url: &str,
-    custom_mirror: Option<&str>,
-    ua: &str,
-) -> Option<(String, bool)> {
+/// Fetch official SHA-256 ONLY from direct GitHub (used as secondary check / legacy fallback).
+fn fetch_official_sha256(sha256_url: &str, ua: &str) -> Option<String> {
     if !is_pinned_release_url(sha256_url) {
         return None;
     }
-    // 1. Prefer authoritative official GitHub checksum first
     let direct_agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(3500))
         .timeout(Duration::from_secs(5))
         .build();
-    if let Ok(resp) = direct_agent.get(sha256_url).set("User-Agent", ua).call() {
-        if let Ok(text) = resp.into_string() {
-            if let Some(hash) = parse_sha256_hex(&text) {
-                return Some((hash, true));
-            }
-        }
-    }
+    let resp = direct_agent.get(sha256_url).set("User-Agent", ua).call().ok()?;
+    let text = resp.into_string().ok()?;
+    parse_sha256_hex(&text)
+}
 
-    // 2. Fallback to mirrors (marked non-authoritative so binary can be verified across mirrors)
-    let mut mirror_urls: Vec<String> = Vec::new();
+/// Fetch `LanLink.exe.sig` from official GitHub or any mirror.
+/// Fetching through a mirror is cryptographically safe because the signature is verified
+/// against the hardcoded `LANLINK_RELEASE_PUBLIC_KEY_B64` embedded in the binary.
+fn fetch_release_signature_text(
+    sig_url: &str,
+    custom_mirror: Option<&str>,
+    ua: &str,
+) -> Option<String> {
+    if !is_pinned_release_url(sig_url) {
+        return None;
+    }
+    let mut urls: Vec<String> = Vec::new();
+    urls.push(sig_url.to_string());
     if let Some(prefix) = custom_mirror.and_then(normalize_mirror_prefix) {
-        mirror_urls.push(format!("{prefix}{sha256_url}"));
+        urls.push(format!("{prefix}{sig_url}"));
     }
     for &(_, prefix) in DEFAULT_GH_DOWNLOAD_MIRRORS {
         if !prefix.is_empty() {
-            mirror_urls.push(format!("{prefix}{sha256_url}"));
+            urls.push(format!("{prefix}{sig_url}"));
         }
     }
-    for url in mirror_urls {
+    for url in urls {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
+            .timeout_connect(Duration::from_secs(4))
             .timeout(Duration::from_secs(6))
             .build();
         if let Ok(resp) = agent.get(&url).set("User-Agent", ua).call() {
             if let Ok(text) = resp.into_string() {
-                if let Some(hash) = parse_sha256_hex(&text) {
-                    return Some((hash, false));
+                if parse_release_signature(&text).is_some() {
+                    return Some(text.trim().to_string());
                 }
             }
         }
@@ -284,11 +419,438 @@ fn fetch_expected_sha256(
     None
 }
 
+#[derive(Debug, Clone)]
+struct MirrorCandidate {
+    label: String,
+    url: String,
+    is_official_direct: bool,
+    probe_bps: u64,
+    supports_range: bool,
+    total_bytes: Option<u64>,
+}
+
+/// Concurrently probe all candidate mirrors with a 256 KB Range request to measure real throughput
+/// and Range support on the user's current ISP/proxy setup (~1.5-3.5s wall-clock).
+fn race_download_mirrors(
+    download_url: &str,
+    custom_mirror: Option<&str>,
+    ua: &str,
+) -> Vec<MirrorCandidate> {
+    let mut raw_candidates: Vec<(String, String, bool)> = Vec::new();
+    if let Some(prefix) = custom_mirror.and_then(normalize_mirror_prefix) {
+        raw_candidates.push((
+            "自定义镜像".to_string(),
+            format!("{prefix}{download_url}"),
+            false,
+        ));
+    }
+    for &(label, prefix) in DEFAULT_GH_DOWNLOAD_MIRRORS {
+        raw_candidates.push((
+            label.to_string(),
+            format!("{prefix}{download_url}"),
+            prefix.is_empty(),
+        ));
+    }
+
+    let handles: Vec<_> = raw_candidates
+        .into_iter()
+        .map(|(label, url, is_official_direct)| {
+            let ua_owned = ua.to_string();
+            std::thread::spawn(move || {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_millis(3200))
+                    .timeout_read(Duration::from_millis(4000))
+                    .build();
+                let start = Instant::now();
+                let resp = match agent
+                    .get(&url)
+                    .set("User-Agent", &ua_owned)
+                    .set("Range", &format!("bytes=0-{}", RACE_PROBE_BYTES - 1))
+                    .call()
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return MirrorCandidate {
+                            label,
+                            url,
+                            is_official_direct,
+                            probe_bps: 0,
+                            supports_range: false,
+                            total_bytes: None,
+                        };
+                    }
+                };
+                let status = resp.status();
+                let content_range = resp.header("Content-Range").map(str::to_string);
+                let content_len = resp
+                    .header("Content-Length")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&n| n >= 1024 * 1024);
+                let total_bytes = content_range
+                    .as_deref()
+                    .and_then(parse_content_range_total)
+                    .or(if status == 200 { content_len } else { None });
+                let supports_range = status == 206 && total_bytes.is_some();
+
+                let mut reader = resp.into_reader();
+                let mut header = [0u8; 2];
+                if reader.read_exact(&mut header).is_err() || &header != b"MZ" {
+                    return MirrorCandidate {
+                        label,
+                        url,
+                        is_official_direct,
+                        probe_bps: 0,
+                        supports_range: false,
+                        total_bytes: None,
+                    };
+                }
+                let mut total_read: u64 = 2;
+                let mut buf = [0u8; 32 * 1024];
+                while total_read < RACE_PROBE_BYTES && start.elapsed() < Duration::from_millis(3800) {
+                    let want = ((RACE_PROBE_BYTES - total_read) as usize).min(buf.len());
+                    match reader.read(&mut buf[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => total_read += n as u64,
+                        Err(_) => break,
+                    }
+                }
+                let elapsed_secs = start.elapsed().as_secs_f64().max(0.02);
+                let probe_bps = if total_read >= 32 * 1024 {
+                    (total_read as f64 / elapsed_secs) as u64
+                } else {
+                    0
+                };
+                MirrorCandidate {
+                    label,
+                    url,
+                    is_official_direct,
+                    probe_bps,
+                    supports_range,
+                    total_bytes,
+                }
+            })
+        })
+        .collect();
+
+    let mut ranked: Vec<MirrorCandidate> = handles
+        .into_iter()
+        .filter_map(|h| h.join().ok())
+        .collect();
+    // Sort fastest verified mirrors first; unprobed mirrors stay at the end as fallback
+    ranked.sort_by_key(|m| std::cmp::Reverse(m.probe_bps));
+    ranked
+}
+
+type ProgressEmitter<'a> = &'a (dyn Fn(u64, Option<u64>, &str, &str, Option<u64>) + Send + Sync);
+
+#[derive(Debug, Clone)]
+struct ChunkJob {
+    index: usize,
+    start: u64,
+    end: u64,
+    mirror_attempt: usize,
+}
+
+/// Download file in parallel using 4 workers over Range-capable mirrors with per-chunk slow-speed
+/// circuit breaker and automatic mirror failover.
+fn download_parallel_range(
+    updates_dir: &Path,
+    part_path: &Path,
+    total_bytes: u64,
+    range_mirrors: &[MirrorCandidate],
+    ua: &str,
+    emit: ProgressEmitter<'_>,
+) -> Result<(u64, String, String, bool), String> {
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let num_chunks = total_bytes.div_ceil(TARGET_CHUNK_SIZE).clamp(4, 12) as usize;
+    let chunk_size = total_bytes.div_ceil(num_chunks as u64);
+
+    let mut initial_jobs = VecDeque::with_capacity(num_chunks);
+    let mut chunk_paths = Vec::with_capacity(num_chunks);
+    for i in 0..num_chunks {
+        let start = i as u64 * chunk_size;
+        if start >= total_bytes {
+            break;
+        }
+        let end = ((i as u64 + 1) * chunk_size).min(total_bytes) - 1;
+        chunk_paths.push(updates_dir.join(format!(".chunk-{run_id}-{i}.part")));
+        initial_jobs.push_back(ChunkJob {
+            index: i,
+            start,
+            end,
+            mirror_attempt: 0,
+        });
+    }
+
+    let primary_label = range_mirrors[0].label.clone();
+    let queue = Arc::new(Mutex::new(initial_jobs));
+    let downloaded_global = Arc::new(AtomicU64::new(0));
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let all_official = Arc::new(AtomicBool::new(true));
+    let last_err = Arc::new(Mutex::new(String::new()));
+    let active_label = Arc::new(Mutex::new(primary_label.clone()));
+
+    let worker_count = PARALLEL_WORKERS.min(chunk_paths.len());
+    let ua_arc = Arc::new(ua.to_string());
+    let mirrors_arc = Arc::new(range_mirrors.to_vec());
+    let chunk_paths_arc = Arc::new(chunk_paths.clone());
+
+    let speed_done = Arc::new(AtomicBool::new(false));
+
+    let dl_result: Result<(), String> = std::thread::scope(|s| {
+        // Periodic progress + real-time sliding-window speed emitter
+        let dl_for_emit = Arc::clone(&downloaded_global);
+        let done_for_emit = Arc::clone(&speed_done);
+        let label_for_emit = Arc::clone(&active_label);
+        let emitter = s.spawn(move || {
+            let mut window: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
+            window.push_back((Instant::now(), 0));
+            while !done_for_emit.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(180));
+                if done_for_emit.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = Instant::now();
+                let cur = dl_for_emit.load(Ordering::Relaxed).min(total_bytes);
+                window.push_back((now, cur));
+                while window.len() > 2
+                    && now.duration_since(window[0].0) > Duration::from_secs(2)
+                {
+                    window.pop_front();
+                }
+                let (t0, b0) = window[0];
+                let dt = now.duration_since(t0).as_secs_f64();
+                let speed = if dt >= 0.15 {
+                    Some((cur.saturating_sub(b0) as f64 / dt) as u64)
+                } else {
+                    None
+                };
+                let lbl = label_for_emit
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| primary_label.clone());
+                emit(cur, Some(total_bytes), &lbl, "downloading", speed);
+            }
+        });
+
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue);
+            let dl_counter = Arc::clone(&downloaded_global);
+            let abort = Arc::clone(&abort_flag);
+            let err_slot = Arc::clone(&last_err);
+            let mirrors = Arc::clone(&mirrors_arc);
+            let paths = Arc::clone(&chunk_paths_arc);
+            let ua_s = Arc::clone(&ua_arc);
+            let off_flag = Arc::clone(&all_official);
+            let lbl_slot = Arc::clone(&active_label);
+
+            workers.push(s.spawn(move || {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(6))
+                    .timeout_read(Duration::from_secs(12))
+                    .build();
+
+                loop {
+                    if abort.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let job = {
+                        let Ok(mut guard) = q.lock() else {
+                            return;
+                        };
+                        guard.pop_front()
+                    };
+                    let Some(job) = job else {
+                        return;
+                    };
+
+                    let expected_chunk_len = job.end - job.start + 1;
+                    let mirror_idx = job.mirror_attempt % mirrors.len();
+                    let mirror = &mirrors[mirror_idx];
+                    if !mirror.is_official_direct {
+                        off_flag.store(false, Ordering::Relaxed);
+                    }
+                    if let Ok(mut g) = lbl_slot.lock() {
+                        *g = mirror.label.clone();
+                    }
+
+                    let chunk_path = &paths[job.index];
+                    let _ = fs::remove_file(chunk_path);
+                    let mut chunk_written: u64 = 0;
+
+                    let attempt_res: Result<(), String> = (|| {
+                        let resp = agent
+                            .get(&mirror.url)
+                            .set("User-Agent", &ua_s)
+                            .set("Range", &format!("bytes={}-{}", job.start, job.end))
+                            .call()
+                            .map_err(|e| format!("{}: {e}", mirror.label))?;
+                        if resp.status() != 206 {
+                            return Err(format!("{}: 未返回 206 分片响应", mirror.label));
+                        }
+                        let mut reader = resp.into_reader();
+                        let mut file = File::create(chunk_path)
+                            .map_err(|e| format!("创建分片文件失败: {e}"))?;
+                        let mut buf = [0u8; 64 * 1024];
+                        let chunk_started = Instant::now();
+                        let mut win_start = Instant::now();
+                        let mut win_bytes: u64 = 0;
+
+                        while chunk_written < expected_chunk_len {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err("已中止".to_string());
+                            }
+                            let remain = (expected_chunk_len - chunk_written) as usize;
+                            let want = remain.min(buf.len());
+                            let n = reader
+                                .read(&mut buf[..want])
+                                .map_err(|e| format!("{}: 读取分片超时/中断 ({e})", mirror.label))?;
+                            if n == 0 {
+                                break;
+                            }
+                            file.write_all(&buf[..n])
+                                .map_err(|e| format!("写入分片失败: {e}"))?;
+                            let n64 = n as u64;
+                            chunk_written += n64;
+                            win_bytes += n64;
+                            dl_counter.fetch_add(n64, Ordering::Relaxed);
+
+                            // Slow-speed circuit breaker: if sustained < 45 KB/s for 6s, switch mirror
+                            if chunk_started.elapsed() >= Duration::from_secs(2)
+                                && win_start.elapsed() >= Duration::from_secs(6)
+                            {
+                                let bps =
+                                    (win_bytes as f64 / win_start.elapsed().as_secs_f64()) as u64;
+                                if bps < SLOW_CIRCUIT_MIN_BPS && mirrors.len() > 1 {
+                                    return Err(format!(
+                                        "{}: 分片速度过慢 ({} KB/s)，熔断切换镜像",
+                                        mirror.label,
+                                        bps / 1024
+                                    ));
+                                }
+                                win_start = Instant::now();
+                                win_bytes = 0;
+                            }
+                        }
+
+                        if chunk_written != expected_chunk_len {
+                            return Err(format!(
+                                "{}: 分片不完整 ({chunk_written}/{expected_chunk_len})",
+                                mirror.label
+                            ));
+                        }
+                        Ok(())
+                    })();
+
+                    if let Err(e) = attempt_res {
+                        // Roll back bytes from failed chunk attempt so progress stays accurate
+                        let _ = dl_counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                            Some(v.saturating_sub(chunk_written))
+                        });
+                        let _ = fs::remove_file(chunk_path);
+                        let max_retries = (mirrors.len() * 2).max(3);
+                        if job.mirror_attempt + 1 < max_retries && !abort.load(Ordering::Relaxed) {
+                            if let Ok(mut guard) = q.lock() {
+                                guard.push_back(ChunkJob {
+                                    mirror_attempt: job.mirror_attempt + 1,
+                                    ..job
+                                });
+                            }
+                        } else {
+                            if let Ok(mut g) = err_slot.lock() {
+                                *g = e;
+                            }
+                            abort.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }));
+        }
+
+        for w in workers {
+            let _ = w.join();
+        }
+        speed_done.store(true, Ordering::Relaxed);
+        let _ = emitter.join();
+
+        if abort_flag.load(Ordering::Relaxed) {
+            let msg = last_err
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "分片并发下载失败".to_string());
+            Err(msg)
+        } else {
+            Ok(())
+        }
+    });
+
+    if let Err(e) = dl_result {
+        for p in &chunk_paths {
+            let _ = fs::remove_file(p);
+        }
+        return Err(e);
+    }
+
+    // Assemble chunks sequentially into `part_path` while hashing SHA-256
+    let final_label = active_label
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| range_mirrors[0].label.clone());
+    emit(total_bytes, Some(total_bytes), &final_label, "verifying", None);
+
+    let assemble_res: Result<(u64, String), String> = (|| {
+        let mut out = File::create(part_path).map_err(|e| format!("创建组装文件失败: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut assembled: u64 = 0;
+        let mut checked_mz = false;
+
+        for p in &chunk_paths {
+            let mut cf = File::open(p).map_err(|e| format!("读取分片失败: {e}"))?;
+            loop {
+                let n = cf.read(&mut buf).map_err(|e| format!("读取分片错误: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if !checked_mz {
+                    if n < 2 || &buf[..2] != b"MZ" {
+                        return Err("组装文件头校验失败（非有效 Windows 可执行文件）".to_string());
+                    }
+                    checked_mz = true;
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("写入组装文件失败: {e}"))?;
+                hasher.update(&buf[..n]);
+                assembled = assembled.saturating_add(n as u64);
+            }
+        }
+        out.sync_all().map_err(|e| format!("同步落盘失败: {e}"))?;
+        if assembled != total_bytes {
+            return Err(format!("文件总大小不匹配 ({assembled}/{total_bytes})"));
+        }
+        Ok((assembled, hex::encode(hasher.finalize())))
+    })();
+
+    for p in &chunk_paths {
+        let _ = fs::remove_file(p);
+    }
+
+    let (bytes, sha_hex) = assemble_res?;
+    Ok((
+        bytes,
+        sha_hex,
+        format!("{final_label} ({worker_count}线程)"),
+        all_official.load(Ordering::Relaxed),
+    ))
+}
+
 pub type UpdateProgressCallback = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
 
-/// Download the latest single-file `LanLink.exe` via accelerated mirrors, verify Windows PE header,
-/// file size, and SHA-256 checksum, and (on Windows portable SFX launches) schedule automatic
-/// replacement + relaunch cleanly after the current GUI process exits.
+/// Download the latest single-file `LanLink.exe` via concurrent mirror racing + 4-thread Range
+/// chunking, verify Windows PE header, file size, and embedded-key Ed25519 signature, and
+/// (on Windows portable SFX launches) schedule automatic replacement + relaunch cleanly.
 pub async fn download_and_apply_update(
     data_dir: PathBuf,
     info: UpdateInfo,
@@ -319,13 +881,18 @@ fn download_and_apply_blocking(
     parent_gui_pid: Option<u32>,
     on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
-    let emit = |downloaded_bytes: u64, total_bytes: Option<u64>, mirror: &str, stage: &str| {
+    let emit = |downloaded_bytes: u64,
+                total_bytes: Option<u64>,
+                mirror: &str,
+                stage: &str,
+                speed_bps: Option<u64>| {
         if let Some(cb) = on_progress {
             cb(UpdateProgress {
                 downloaded_bytes,
                 total_bytes,
                 mirror: mirror.to_string(),
                 stage: stage.to_string(),
+                speed_bps,
             });
         }
     };
@@ -341,170 +908,288 @@ fn download_and_apply_blocking(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
-    let final_path = updates_dir.join(format!("LanLink-v{safe_ver}.exe"));
+    let final_name = format!("LanLink-v{safe_ver}.exe");
+    let current_name = format!("LanLink-v{}.exe", env!("CARGO_PKG_VERSION"));
+    cleanup_old_updates(data_dir, &[final_name.as_str(), current_name.as_str()]);
+
+    let final_path = updates_dir.join(&final_name);
     let part_path = updates_dir.join(format!(
         "LanLink-v{safe_ver}.{}.part",
-        uuid::Uuid::new_v4()
+        uuid::Uuid::new_v4().simple()
     ));
 
     let ua = format!("LanLink/{}", env!("CARGO_PKG_VERSION"));
-    let expected_sha256_info: Option<(String, bool)> = info
-        .sha256
+
+    // 1. Fetch cryptographic Ed25519 signature (safe over any mirror because verified against embedded pubkey)
+    emit(0, None, "正在获取签名与测速...", "racing", None);
+    let release_sig: Option<String> = info
+        .sig_url
         .as_deref()
-        .and_then(parse_sha256_hex)
-        .map(|h| (h, info.checked_via == "GitHub 官方"))
-        .or_else(|| {
-            info.sha256_url
-                .as_deref()
-                .and_then(|u| fetch_expected_sha256(u, custom_mirror, &ua))
-        });
-    let expected_sha256 = expected_sha256_info.as_ref().map(|(h, _)| h.clone());
-    let sha_authoritative = expected_sha256_info.is_some_and(|(_, auth)| auth);
+        .and_then(|u| fetch_release_signature_text(u, custom_mirror, &ua));
 
-    let mut candidates: Vec<(String, String, bool)> = Vec::new();
-    if let Some(prefix) = custom_mirror.and_then(normalize_mirror_prefix) {
-        candidates.push((
-            "自定义镜像".to_string(),
-            format!("{prefix}{}", info.download_url),
-            false,
-        ));
+    // Secondary authoritative official SHA-256 (only from direct official GitHub!)
+    let official_sha256: Option<String> = if info.checked_via == "GitHub 官方" {
+        info.sha256.as_deref().and_then(parse_sha256_hex)
+    } else {
+        None
     }
-    for &(label, prefix) in DEFAULT_GH_DOWNLOAD_MIRRORS {
-        candidates.push((
-            label.to_string(),
-            format!("{prefix}{}", info.download_url),
-            prefix.is_empty(),
-        ));
-    }
+    .or_else(|| {
+        info.sha256_url
+            .as_deref()
+            .and_then(|u| fetch_official_sha256(u, &ua))
+    });
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    // 2. Concurrent mirror racing (~1.5-3.5s) to pick the fastest live source for this ISP
+    let ranked = race_download_mirrors(info.download_url.trim(), custom_mirror, &ua);
+
+    let verify_and_commit = |actual_sha: &str,
+                             is_official_direct: bool,
+                             label: &str|
+     -> Result<&'static str, String> {
+        // Hard rule: NEVER install an unsigned binary from a third-party mirror!
+        if let Some(ref sig) = release_sig {
+            verify_release_signature(actual_sha, sig)?;
+            if let Some(ref exp_sha) = official_sha256 {
+                if actual_sha != *exp_sha {
+                    return Err(format!("{label}: 官方 SHA-256 与签名摘要不一致，已拒绝"));
+                }
+            }
+            Ok("（Ed25519 官方数字签名校验通过）")
+        } else if is_official_direct {
+            if let Some(ref exp_sha) = official_sha256 {
+                if actual_sha != *exp_sha {
+                    return Err(format!("{label}: 官方 SHA-256 完整性校验不匹配，已拒绝"));
+                }
+                Ok("（GitHub 官方 SHA-256 校验通过）")
+            } else {
+                Ok("（GitHub 官方 HTTPS 直连）")
+            }
+        } else {
+            Err(format!(
+                "{label}: 未能获取官方 Ed25519 签名文件，已拒绝未签名第三方镜像以防篡改"
+            ))
+        }
+    };
+
+    let commit_part_to_final = |part: &Path, dst: &Path, label: &str| -> Result<(), String> {
+        if fs::rename(part, dst).is_err() {
+            if let Err(e) = fs::copy(part, dst) {
+                let _ = fs::remove_file(dst);
+                let _ = fs::remove_file(part);
+                return Err(format!("{label}: 落盘失败 ({e})"));
+            }
+            let _ = fs::remove_file(part);
+        }
+        Ok(())
+    };
 
     let mut used_mirror = String::new();
-    let mut sha_verified = false;
+    let mut verify_tag = "";
     let mut last_err = String::from("所有下载镜像均失败");
 
-    for (label, url, is_official_direct) in candidates {
-        // Never install an unverified binary from a third-party mirror if SHA-256 could not be obtained.
-        if !is_official_direct && expected_sha256.is_none() {
-            last_err = format!(
-                "{label}: 未获取到 SHA-256 校验值，已跳过第三方镜像以防篡改"
-            );
-            continue;
+    // 3. Prefer 4-thread Range chunked download when verified Range mirrors responded
+    //    (and either Ed25519 signature is available OR only GitHub direct is used).
+    let range_mirrors: Vec<MirrorCandidate> = ranked
+        .iter()
+        .filter(|m| {
+            m.supports_range
+                && m.probe_bps > 0
+                && m.total_bytes.is_some_and(|n| n >= MIN_PARALLEL_SIZE)
+                && (release_sig.is_some() || m.is_official_direct)
+        })
+        .cloned()
+        .collect();
+
+    if !range_mirrors.is_empty() {
+        if let Some(total_bytes) = range_mirrors[0].total_bytes {
+            match download_parallel_range(
+                &updates_dir,
+                &part_path,
+                total_bytes,
+                &range_mirrors,
+                &ua,
+                &emit,
+            ) {
+                Ok((_, actual_sha, label, all_official)) => {
+                    match verify_and_commit(&actual_sha, all_official, &label) {
+                        Ok(tag) => match commit_part_to_final(&part_path, &final_path, &label) {
+                            Ok(()) => {
+                                used_mirror = label;
+                                verify_tag = tag;
+                            }
+                            Err(e) => last_err = e,
+                        },
+                        Err(e) => {
+                            let _ = fs::remove_file(&part_path);
+                            last_err = e;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&part_path);
+                    last_err = e;
+                }
+            }
         }
-        let _ = fs::remove_file(&part_path);
-        emit(0, None, &label, "connecting");
-        let resp = match agent.get(&url).set("User-Agent", &ua).call() {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = format!("{label}: {e}");
+    }
+
+    // 4. Fallback: single-stream sequential download across ranked mirrors with slow-speed circuit breaker
+    if used_mirror.is_empty() {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout_read(Duration::from_secs(20))
+            .build();
+
+        let candidate_count = ranked.len();
+        for (idx, cand) in ranked.into_iter().enumerate() {
+            if !cand.is_official_direct && release_sig.is_none() {
+                last_err = format!(
+                    "{}: 未获取到官方 Ed25519 签名，已跳过第三方镜像以防篡改",
+                    cand.label
+                );
                 continue;
             }
-        };
-
-        let expected_len = resp
-            .header("Content-Length")
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&n| n >= 1024 * 1024);
-        emit(0, expected_len, &label, "downloading");
-
-        let mut reader = resp.into_reader();
-        let mut header = [0u8; 2];
-        if reader.read_exact(&mut header).is_err() || &header != b"MZ" {
-            last_err = format!("{label}: 返回内容不是有效的 Windows 可执行文件（可能镜像限流）");
-            continue;
-        }
-
-        let write_res = (|| -> std::io::Result<(u64, String)> {
-            let mut f = File::create(&part_path)?;
-            let mut hasher = Sha256::new();
-            f.write_all(&header)?;
-            hasher.update(header);
-            let mut total: u64 = 2;
-            let mut last_emit = Instant::now();
-            let mut last_emit_bytes: u64 = 0;
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
+            let _ = fs::remove_file(&part_path);
+            emit(0, cand.total_bytes, &cand.label, "connecting", None);
+            let resp = match agent.get(&cand.url).set("User-Agent", &ua).call() {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("{}: {e}", cand.label);
+                    continue;
                 }
-                f.write_all(&buf[..n])?;
-                hasher.update(&buf[..n]);
-                total = total.saturating_add(n as u64);
-                if last_emit.elapsed() >= Duration::from_millis(120)
-                    || total.saturating_sub(last_emit_bytes) >= 256 * 1024
-                {
-                    emit(total, expected_len, &label, "downloading");
-                    last_emit = Instant::now();
-                    last_emit_bytes = total;
-                }
-            }
-            emit(total, expected_len.or(Some(total)), &label, "verifying");
-            f.sync_all()?;
-            Ok((total, hex::encode(hasher.finalize())))
-        })();
+            };
 
-        match write_res {
-            Ok((total_bytes, _)) if expected_len.is_some_and(|exp| total_bytes != exp) => {
-                let _ = fs::remove_file(&part_path);
+            let expected_len = resp
+                .header("Content-Length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n >= 1024 * 1024)
+                .or(cand.total_bytes);
+            emit(0, expected_len, &cand.label, "downloading", None);
+
+            let mut reader = resp.into_reader();
+            let mut header = [0u8; 2];
+            if reader.read_exact(&mut header).is_err() || &header != b"MZ" {
                 last_err = format!(
-                    "{label}: 下载不完整 ({total_bytes} / {} 字节)，已切换下一镜像",
-                    expected_len.unwrap_or(0)
+                    "{}: 返回内容不是有效的 Windows 可执行文件（可能镜像限流）",
+                    cand.label
                 );
+                continue;
             }
-            Ok((total_bytes, _)) if total_bytes < 1024 * 1024 => {
-                let _ = fs::remove_file(&part_path);
-                last_err = format!("{label}: 下载文件过小 ({total_bytes} 字节)，已跳过");
-            }
-            Ok((_, actual_sha)) => {
-                if let Some(ref exp_sha) = expected_sha256 {
-                    if actual_sha != *exp_sha {
-                        let _ = fs::remove_file(&part_path);
-                        last_err = format!(
-                            "{label}: SHA-256 完整性校验不匹配，已拒绝该镜像文件"
-                        );
-                        continue;
+
+            let has_more_mirrors = idx + 1 < candidate_count;
+            let write_res = (|| -> Result<(u64, String), String> {
+                let mut f =
+                    File::create(&part_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
+                let mut hasher = Sha256::new();
+                f.write_all(&header)
+                    .map_err(|e| format!("写入失败: {e}"))?;
+                hasher.update(header);
+                let mut total: u64 = 2;
+                let started = Instant::now();
+                let mut last_emit = Instant::now();
+                let mut speed_win_t = Instant::now();
+                let mut speed_win_b: u64 = 0;
+                let mut slow_win_t = Instant::now();
+                let mut slow_win_b: u64 = 0;
+                let mut cur_speed: Option<u64> = None;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = reader
+                        .read(&mut buf)
+                        .map_err(|e| format!("读取中断: {e}"))?;
+                    if n == 0 {
+                        break;
                     }
-                    sha_verified = true;
+                    f.write_all(&buf[..n])
+                        .map_err(|e| format!("写入失败: {e}"))?;
+                    hasher.update(&buf[..n]);
+                    let n64 = n as u64;
+                    total = total.saturating_add(n64);
+                    speed_win_b = speed_win_b.saturating_add(n64);
+                    slow_win_b = slow_win_b.saturating_add(n64);
+
+                    if speed_win_t.elapsed() >= Duration::from_millis(500) {
+                        let dt = speed_win_t.elapsed().as_secs_f64();
+                        cur_speed = Some((speed_win_b as f64 / dt) as u64);
+                        speed_win_t = Instant::now();
+                        speed_win_b = 0;
+                    }
+                    if last_emit.elapsed() >= Duration::from_millis(160) {
+                        emit(total, expected_len, &cand.label, "downloading", cur_speed);
+                        last_emit = Instant::now();
+                    }
+                    if has_more_mirrors
+                        && started.elapsed() >= Duration::from_secs(3)
+                        && slow_win_t.elapsed() >= Duration::from_secs(6)
+                    {
+                        let bps =
+                            (slow_win_b as f64 / slow_win_t.elapsed().as_secs_f64()) as u64;
+                        if bps < SLOW_CIRCUIT_MIN_BPS {
+                            return Err(format!(
+                                "下载速度过慢 ({} KB/s)，已熔断切换下一个镜像",
+                                bps / 1024
+                            ));
+                        }
+                        slow_win_t = Instant::now();
+                        slow_win_b = 0;
+                    }
                 }
-                if fs::rename(&part_path, &final_path).is_err() {
-                    // Fallback copy if target already exists and locked
-                    if let Err(e) = fs::copy(&part_path, &final_path) {
-                        let _ = fs::remove_file(&part_path);
-                        last_err = format!("{label}: 落盘失败 ({e})");
-                        continue;
-                    }
+                emit(total, expected_len.or(Some(total)), &cand.label, "verifying", None);
+                f.sync_all().map_err(|e| format!("同步落盘失败: {e}"))?;
+                Ok((total, hex::encode(hasher.finalize())))
+            })();
+
+            match write_res {
+                Ok((total_bytes, _)) if expected_len.is_some_and(|exp| total_bytes != exp) => {
                     let _ = fs::remove_file(&part_path);
+                    last_err = format!(
+                        "{}: 下载不完整 ({total_bytes} / {} 字节)，已切换下一镜像",
+                        cand.label,
+                        expected_len.unwrap_or(0)
+                    );
                 }
-                used_mirror = label;
-                break;
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&part_path);
-                last_err = format!("{label}: 写入失败 ({e})");
+                Ok((total_bytes, _)) if total_bytes < 1024 * 1024 => {
+                    let _ = fs::remove_file(&part_path);
+                    last_err = format!("{}: 下载文件过小 ({total_bytes} 字节)，已跳过", cand.label);
+                }
+                Ok((_, actual_sha)) => {
+                    match verify_and_commit(&actual_sha, cand.is_official_direct, &cand.label) {
+                        Ok(tag) => match commit_part_to_final(&part_path, &final_path, &cand.label)
+                        {
+                            Ok(()) => {
+                                used_mirror = cand.label;
+                                verify_tag = tag;
+                                break;
+                            }
+                            Err(e) => last_err = e,
+                        },
+                        Err(e) => {
+                            let _ = fs::remove_file(&part_path);
+                            last_err = e;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&part_path);
+                    last_err = format!("{}: {e}", cand.label);
+                }
             }
         }
     }
 
     if used_mirror.is_empty() || !final_path.is_file() {
-        return Err(format!("自动下载新版失败（{last_err}），可改用浏览器打开 Release 页面下载"));
+        return Err(format!(
+            "自动下载新版失败（{last_err}），可改用浏览器打开 Release 页面下载"
+        ));
     }
 
-    let verify_tag = if sha_verified && sha_authoritative {
-        "（官方 SHA-256 校验通过）"
-    } else if sha_verified {
-        "（SHA-256 校验通过）"
-    } else {
-        "（GitHub 官方 HTTPS 直连）"
-    };
+    // Final cleanup pass so only the new version remains in updates/
+    cleanup_old_updates(data_dir, &[final_name.as_str()]);
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let launcher_exe = launcher_exe_override
@@ -518,7 +1203,10 @@ fn download_and_apply_blocking(
             });
 
         if let Some(target_exe) = launcher_exe {
-            let script_path = updates_dir.join("apply-update.ps1");
+            let script_path = updates_dir.join(format!(
+                "apply-update-{}.ps1",
+                uuid::Uuid::new_v4().simple()
+            ));
             let src_esc = final_path.to_string_lossy().replace('\'', "''");
             let dst_esc = target_exe.to_string_lossy().replace('\'', "''");
             let gui_pid = parent_gui_pid.unwrap_or(0);
@@ -565,6 +1253,9 @@ fn download_and_apply_blocking(
                         "-File",
                         script_arg.as_str(),
                     ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
                     .is_ok()
@@ -584,7 +1275,12 @@ fn download_and_apply_blocking(
         }
 
         // Portable ZIP launch or read-only folder: launch downloaded single-file EXE directly
-        let _ = Command::new(&final_path).arg("--after-update").spawn();
+        let _ = Command::new(&final_path)
+            .arg("--after-update")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
         let message = format!(
             "已通过 {used_mirror} 下载新版{verify_tag}至 {} 并启动新版！",
             final_path.display()
@@ -618,6 +1314,7 @@ fn download_and_apply_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
     fn test_semver_comparison() {
@@ -632,12 +1329,48 @@ mod tests {
     #[test]
     fn test_sha256_parsing_and_url_pinning() {
         let hex64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        assert_eq!(parse_sha256_hex(&format!("sha256:{hex64}")).as_deref(), Some(hex64));
-        assert_eq!(parse_sha256_hex(&format!("{}  LanLink.exe\n", hex64.to_uppercase())).as_deref(), Some(hex64));
+        assert_eq!(
+            parse_sha256_hex(&format!("sha256:{hex64}")).as_deref(),
+            Some(hex64)
+        );
+        assert_eq!(
+            parse_sha256_hex(&format!("{}  LanLink.exe\n", hex64.to_uppercase())).as_deref(),
+            Some(hex64)
+        );
         assert!(parse_sha256_hex("not-a-hash").is_none());
         assert!(is_pinned_release_url(
             "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/LanLink.exe"
         ));
         assert!(!is_pinned_release_url("https://evil.com/LanLink.exe"));
+        assert_eq!(
+            parse_content_range_total("bytes 0-262143/29850123"),
+            Some(29850123)
+        );
+    }
+
+    #[test]
+    fn test_ed25519_release_signature_verification() {
+        // Ensure embedded public key decodes cleanly to a valid Ed25519 verifying key
+        let pub_bytes = B64.decode(LANLINK_RELEASE_PUBLIC_KEY_B64).unwrap();
+        let pub_arr: [u8; 32] = pub_bytes.try_into().unwrap();
+        assert!(VerifyingKey::from_bytes(&pub_arr).is_ok());
+
+        // Sign & verify roundtrip with ephemeral test key
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_b64 = B64.encode(signing.verifying_key().to_bytes());
+        let sha_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut msg = Vec::new();
+        msg.extend_from_slice(RELEASE_SIGN_DOMAIN);
+        msg.extend_from_slice(sha_hex.as_bytes());
+        let sig_text = format!("v1:{}", B64.encode(signing.sign(&msg).to_bytes()));
+
+        assert!(verify_release_signature_with_key(sha_hex, &sig_text, &pub_b64).is_ok());
+        // Tampered hash MUST fail
+        let bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(verify_release_signature_with_key(bad_sha, &sig_text, &pub_b64).is_err());
+        // Wrong public key (real embedded key vs test key) MUST fail
+        assert!(verify_release_signature(sha_hex, &sig_text).is_err());
+        // Garbage signature MUST fail
+        assert!(verify_release_signature_with_key(sha_hex, "v1:not-valid", &pub_b64).is_err());
     }
 }

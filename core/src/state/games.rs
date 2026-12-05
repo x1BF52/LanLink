@@ -167,13 +167,25 @@ impl AppState {
         if req.local_port == 0 || req.remote_port == 0 {
             return Err("端口号必须在 1~65535 之间".into());
         }
+        if req.local_port == self.listen_port {
+            return Err(format!(
+                "本地端口 {} 为 LanLink 内核服务端口，不能用于游戏端口映射",
+                self.listen_port
+            ));
+        }
+        let name = if req.name.trim().is_empty() {
+            format!("Port {}", req.remote_port)
+        } else {
+            req.name.trim().to_string()
+        };
+        if name.chars().count() > 64
+            || crate::models::has_forbidden_control_or_format_chars(&name)
+        {
+            return Err("映射名称最多 64 个字符且不能包含控制或隐藏格式字符".into());
+        }
         let rule = PortForwardRule {
             id: uuid::Uuid::new_v4().to_string(),
-            name: if req.name.trim().is_empty() {
-                format!("Port {}", req.remote_port)
-            } else {
-                req.name.trim().to_string()
-            },
+            name,
             protocol: req.protocol,
             local_port: req.local_port,
             remote_port: req.remote_port,
@@ -182,6 +194,9 @@ impl AppState {
         };
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
+            if cfg.port_forwards.len() >= 64 {
+                return Err("端口映射规则数量已达上限（最多 64 条）".into());
+            }
             let conflicts = cfg.port_forwards.iter().any(|existing| {
                 existing.enabled
                     && existing.local_port == rule.local_port
@@ -242,11 +257,11 @@ impl AppState {
         };
 
         let mut guard = self.broadcast_relay.lock().await;
-        if let Some(mut existing) = guard.take() {
-            existing.stop();
-        }
         if enable {
             if !is_session_connected {
+                if let Some(mut existing) = guard.take() {
+                    existing.stop();
+                }
                 drop(guard);
                 self.append_log(
                     "info",
@@ -257,9 +272,21 @@ impl AppState {
                 self.broadcast_snapshot().await;
                 return Ok(());
             }
-            let mut ports = custom_ports
+            let mut ports: Vec<u16> = Vec::new();
+            let source_ports = custom_ports
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
+            for p in source_ports {
+                if p != 0 && !ports.contains(&p) {
+                    ports.push(p);
+                }
+                if ports.len() >= 16 {
+                    break;
+                }
+            }
+            if ports.is_empty() {
+                return Err("请至少提供一个有效的 UDP 广播端口（1~65535）".into());
+            }
             // Always merge enabled game presets' broadcast ports so re-enabling relay preserves them
             {
                 let cfg = self.persisted.read().await;
@@ -270,6 +297,9 @@ impl AppState {
                     .filter_map(|r| r.preset_id.as_deref())
                     .collect();
                 for p in self.all_game_presets() {
+                    if ports.len() >= 16 {
+                        break;
+                    }
                     if enabled_preset_ids.contains(p.id.as_str()) {
                         if let Some(bp) = p.broadcast_port {
                             if bp != 0 && !ports.contains(&bp) {
@@ -292,12 +322,32 @@ impl AppState {
                     .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
                 (vip, prefix)
             };
-            let relay = LanBroadcastRelay::start(
+            let prev_ports = guard.as_ref().map(|r| r.bound_ports.clone());
+            if let Some(mut existing) = guard.take() {
+                existing.stop();
+            }
+            let relay = match LanBroadcastRelay::start(
                 ports.clone(),
                 self.peer_vips_shared.clone(),
                 local_vip,
                 subnet_prefix,
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Best-effort restore previous working relay so a bad port edit never breaks discovery
+                    if let Some(old_ports) = prev_ports.filter(|p| !p.is_empty()) {
+                        if let Ok(restored) = LanBroadcastRelay::start(
+                            old_ports,
+                            self.peer_vips_shared.clone(),
+                            local_vip,
+                            subnet_prefix,
+                        ) {
+                            *guard = Some(restored);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             let bound = relay.bound_ports.clone();
             let failed = relay.failed_ports.clone();
             *guard = Some(relay);
@@ -321,6 +371,9 @@ impl AppState {
                 .await;
             }
         } else {
+            if let Some(mut existing) = guard.take() {
+                existing.stop();
+            }
             drop(guard);
             self.append_log("info", "broadcast", "已关闭通用局域网广播转发（已记住设置）")
                 .await;

@@ -223,15 +223,34 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             };
             let id = p.id.trim().to_string();
             let name_zh = p.name_zh.trim().to_string();
+            let has_bad_text = |s: &str| crate::models::has_forbidden_control_or_format_chars(s);
             if id.is_empty()
                 || name_zh.is_empty()
-                || id.chars().any(char::is_control)
-                || name_zh.chars().any(char::is_control)
-                || p.name_en.chars().any(char::is_control)
-                || p.description_zh.chars().any(char::is_control)
-                || p.description_en.chars().any(char::is_control)
+                || id.chars().count() > 64
+                || name_zh.chars().count() > 80
+                || p.name_en.chars().count() > 80
+                || p.description_zh.chars().count() > 300
+                || p.description_en.chars().count() > 300
+                || p.category.chars().count() > 32
+                || has_bad_text(&id)
+                || has_bad_text(&name_zh)
+                || has_bad_text(&p.name_en)
+                || has_bad_text(&p.description_zh)
+                || has_bad_text(&p.description_en)
+                || has_bad_text(&p.category)
+                || p.ports
+                    .iter()
+                    .any(|port| port.label.chars().count() > 64 || has_bad_text(&port.label))
             {
-                tracing::warn!("Skipping plugin with empty or control-char fields: {}", path.display());
+                tracing::warn!("Skipping plugin with empty, oversized, or control/format-char fields: {}", path.display());
+                continue;
+            }
+            if p.ports.len() > 32 {
+                tracing::warn!(
+                    "Skipping external plugin `{id}` with too many ports ({} > 32) (file: {})",
+                    p.ports.len(),
+                    path.display()
+                );
                 continue;
             }
             if builtin_ids.contains(&id) {

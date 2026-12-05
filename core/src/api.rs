@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
@@ -79,16 +81,47 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn extract_query_token(query: Option<&str>) -> Option<&str> {
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<String> {
     let q = query?;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "token" && !v.is_empty() {
-                return Some(v);
+                return Some(percent_decode(v));
             }
         }
     }
     None
+}
+
+/// Strictly parse an optional JSON request body:
+/// empty/whitespace-only body yields `T::default()`, while malformed JSON returns HTTP 400
+/// instead of silently falling back to defaults.
+fn parse_optional_json<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, String> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice::<T>(body).map_err(|e| format!("请求体 JSON 格式错误: {e}"))
 }
 
 async fn local_security_middleware(
@@ -112,13 +145,20 @@ async fn local_security_middleware(
         return next.run(req).await;
     }
 
-    // 3. Enforce per-session auth token when configured
+    // 3. Enforce per-session auth token when configured.
+    //    Query-string `?token=` is accepted ONLY for WebSocket upgrade (`/api/v1/ws`) because
+    //    browser/client WS handshakes may pass it in URL; all HTTP routes require `X-LanLink-Token`.
     if let Some(ref expected) = state.auth_token {
         let header_token = req
             .headers()
             .get("x-lanlink-token")
-            .and_then(|v| v.to_str().ok());
-        let query_token = extract_query_token(req.uri().query());
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let query_token = if path == "/api/v1/ws" {
+            extract_query_token(req.uri().query())
+        } else {
+            None
+        };
         let provided = header_token.or(query_token);
         let ok = provided.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()));
         if !ok {
@@ -185,6 +225,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/update/apply", post(apply_update_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             local_security_middleware,
@@ -286,9 +327,13 @@ struct StartActiveRoomRequest {
 
 async fn start_active_room(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<StartActiveRoomRequest>>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let room_id = body.and_then(|b| b.0.room_id);
+    let req = match parse_optional_json::<StartActiveRoomRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let room_id = req.room_id;
     // Run inside a detached task so an HTTP client disconnect can never cancel EasyTier start/cleanup mid-await.
     let res = tokio::spawn(async move { state.start_active_room(room_id.as_deref()).await })
         .await
@@ -319,9 +364,13 @@ struct QuickHostSessionRequest {
 
 async fn start_quick_ephemeral_host(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<QuickHostSessionRequest>>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let mode = body.and_then(|b| b.0.mode);
+    let req = match parse_optional_json::<QuickHostSessionRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let mode = req.mode;
     let res = tokio::spawn(async move { state.start_quick_ephemeral_host(mode).await })
         .await
         .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
@@ -338,9 +387,13 @@ struct SaveCurrentSessionRequest {
 
 async fn save_current_session(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<SaveCurrentSessionRequest>>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let label = body.and_then(|b| b.0.label);
+    let req = match parse_optional_json::<SaveCurrentSessionRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let label = req.label;
     match state.save_current_session_as_room(label).await {
         Ok(room) => (StatusCode::OK, Json(room)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
@@ -860,7 +913,20 @@ mod tests {
         assert!(constant_time_eq(b"abc123", b"abc123"));
         assert!(!constant_time_eq(b"abc123", b"abc124"));
         assert!(!constant_time_eq(b"abc", b"abc1"));
-        assert_eq!(extract_query_token(Some("foo=1&token=xyz999&bar=2")), Some("xyz999"));
+        assert_eq!(
+            extract_query_token(Some("foo=1&token=xyz999&bar=2")).as_deref(),
+            Some("xyz999")
+        );
+        assert_eq!(
+            extract_query_token(Some("token=abc%2B123%3D")).as_deref(),
+            Some("abc+123=")
+        );
+        assert!(parse_optional_json::<QuickHostSessionRequest>(&Bytes::new()).is_ok());
+        assert!(parse_optional_json::<QuickHostSessionRequest>(&Bytes::from_static(b"   ")).is_ok());
+        assert!(parse_optional_json::<QuickHostSessionRequest>(&Bytes::from_static(
+            br#"{"mode":"banana"}"#
+        ))
+        .is_err());
         assert_eq!(extract_query_token(Some("token=")), None);
     }
 }

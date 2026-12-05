@@ -182,14 +182,17 @@ Future<void> showRoomEditorDialog(
   var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
   var obscure = isEdit;
+  var submitting = false;
+  String? submitError;
   final selectedCustomPeers = <String>{
     ...(existing?.peerUris ?? const <String>[]),
   };
 
-  try {
-    final saved = await showMd3Dialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
+  final saved = await showMd3Dialog<bool>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [labelCtrl, roomNameCtrl, secretCtrl, extraPeerCtrl, hostIpCtrl],
+      child: StatefulBuilder(
         builder: (ctx, setState) {
           final customRelays =
               controller.snapshot.relays.where((r) => !r.isPublic).toList();
@@ -464,63 +467,83 @@ Future<void> showRoomEditorDialog(
                         ],
                       ),
                     ),
+                    if (submitError != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        submitError!,
+                        style: TextStyle(
+                          color: Theme.of(ctx).colorScheme.error,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
                 child: Text(s.t('取消', 'Cancel')),
               ),
               FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text(s.t('保存房间', 'Save')),
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final peers = <String>[
+                          ...selectedCustomPeers,
+                          if (extraPeerCtrl.text.trim().isNotEmpty)
+                            extraPeerCtrl.text.trim(),
+                        ];
+                        setState(() {
+                          submitting = true;
+                          submitError = null;
+                        });
+                        try {
+                          await controller.saveRoom(
+                            id: existing?.id,
+                            label: labelCtrl.text.trim(),
+                            role: role,
+                            mode: mode,
+                            roomName: roomNameCtrl.text.trim(),
+                            roomSecret: secretCtrl.text.trim(),
+                            peerUris: peers,
+                            usePublicRelays: usePublicRelays,
+                            civ6Addon: existing?.civ6Addon ?? false,
+                            gamePresets: existing?.gamePresets ?? const [],
+                            hostVirtualIp: hostIpCtrl.text.trim().isEmpty
+                                ? null
+                                : hostIpCtrl.text.trim(),
+                          );
+                          if (ctx.mounted) {
+                            Navigator.pop(ctx, true);
+                          }
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setState(() {
+                              submitting = false;
+                              submitError = e.toString();
+                            });
+                          }
+                        }
+                      },
+                child: Text(
+                  submitting ? s.t('保存中...', 'Saving...') : s.t('保存房间', 'Save'),
+                ),
               ),
             ],
           );
         },
       ),
-    );
+    ),
+  );
 
-    if (saved == true) {
-      final peers = <String>[
-        ...selectedCustomPeers,
-        if (extraPeerCtrl.text.trim().isNotEmpty) extraPeerCtrl.text.trim(),
-      ];
-      try {
-        await controller.saveRoom(
-          id: existing?.id,
-          label: labelCtrl.text.trim(),
-          role: role,
-          mode: mode,
-          roomName: roomNameCtrl.text.trim(),
-          roomSecret: secretCtrl.text.trim(),
-          peerUris: peers,
-          usePublicRelays: usePublicRelays,
-          civ6Addon: existing?.civ6Addon ?? false,
-          gamePresets: existing?.gamePresets ?? const [],
-          hostVirtualIp: hostIpCtrl.text.trim().isEmpty
-              ? null
-              : hostIpCtrl.text.trim(),
-        );
-        if (context.mounted) {
-          context.showToast(
-            isEdit
-                ? s.t('房间配置已更新', 'Room updated')
-                : s.t('已创建新房间', 'Room created'),
-          );
-        }
-      } catch (e) {
-        if (context.mounted) context.showToast(e.toString());
-      }
-    }
-  } finally {
-    labelCtrl.dispose();
-    roomNameCtrl.dispose();
-    secretCtrl.dispose();
-    extraPeerCtrl.dispose();
-    hostIpCtrl.dispose();
+  if (saved == true && context.mounted) {
+    context.showToast(
+      isEdit
+          ? s.t('房间配置已更新', 'Room updated')
+          : s.t('已创建新房间', 'Room created'),
+    );
   }
 }
 
@@ -568,112 +591,145 @@ Future<void> showNicknameDialog(
 ) async {
   final s = controller.strings;
   final ctrl = TextEditingController(text: controller.settings.nickname);
+  var submitting = false;
+  String? errorMsg;
 
-  try {
-    final saved = await showMd3Dialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.badge_outlined),
-        title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                s.t(
-                  '好友在房间成员列表中看到的名字：',
-                  'Name displayed to friends in the room:',
-                ),
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: ctrl,
-                      autofocus: true,
-                      maxLength: 24,
-                      decoration: InputDecoration(
-                        labelText: s.t('联机昵称', 'Nickname'),
-                        hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
-                        prefixIcon: const Icon(
-                          Icons.badge_outlined,
-                          size: 20,
-                        ),
-                        counterText: '',
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filledTonal(
-                    tooltip: s.t('随机昵称', 'Random nickname'),
-                    onPressed: () {
-                      ctrl.text = pickRandomFriendlyNickname(
-                        s.isZh,
-                        avoid: ctrl.text,
-                      );
-                    },
-                    icon: const Icon(Icons.auto_awesome_outlined, size: 20),
-                  ),
-                ],
-              ),
-              if (controller.snapshot.session.isActive) ...[
-                const SizedBox(height: 8),
+  final savedNick = await showMd3Dialog<String>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [ctrl],
+      child: StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          icon: const Icon(Icons.badge_outlined),
+          title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 Text(
                   s.t(
-                    '提示：当前已联机，新昵称将在下次重连时同步给房间内队友。',
-                    'Note: takes effect on next reconnect.',
+                    '好友在房间成员列表中看到的名字：',
+                    'Name displayed to friends in the room:',
                   ),
                   style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                        color: Theme.of(ctx).colorScheme.primary,
+                        color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                       ),
                 ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: ctrl,
+                        autofocus: true,
+                        maxLength: 24,
+                        onChanged: (_) {
+                          if (errorMsg != null) {
+                            setState(() => errorMsg = null);
+                          }
+                        },
+                        decoration: InputDecoration(
+                          labelText: s.t('联机昵称', 'Nickname'),
+                          hintText:
+                              s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
+                          prefixIcon: const Icon(
+                            Icons.badge_outlined,
+                            size: 20,
+                          ),
+                          counterText: '',
+                          errorText: errorMsg,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      tooltip: s.t('随机昵称', 'Random nickname'),
+                      onPressed: submitting
+                          ? null
+                          : () {
+                              ctrl.text = pickRandomFriendlyNickname(
+                                s.isZh,
+                                avoid: ctrl.text,
+                              );
+                              if (errorMsg != null) {
+                                setState(() => errorMsg = null);
+                              }
+                            },
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 20),
+                    ),
+                  ],
+                ),
+                if (controller.snapshot.session.isActive) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    s.t(
+                      '提示：当前已联机，新昵称将在下次重连时同步给房间内队友。',
+                      'Note: takes effect on next reconnect.',
+                    ),
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(ctx).colorScheme.primary,
+                        ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: submitting ? null : () => Navigator.pop(ctx),
+              child: Text(s.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed: submitting
+                  ? null
+                  : () async {
+                      final next = ctrl.text.trim();
+                      if (next.isEmpty) {
+                        setState(
+                          () => errorMsg =
+                              s.t('昵称不能为空', 'Nickname cannot be empty'),
+                        );
+                        return;
+                      }
+                      setState(() {
+                        submitting = true;
+                        errorMsg = null;
+                      });
+                      try {
+                        await controller.updateSettings(
+                          controller.settings.copyWith(
+                            nickname: next,
+                            nicknameCustomized: true,
+                          ),
+                        );
+                        if (ctx.mounted) {
+                          Navigator.pop(ctx, next);
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setState(() {
+                            submitting = false;
+                            errorMsg = e.toString();
+                          });
+                        }
+                      }
+                    },
+              child: Text(
+                submitting ? s.t('保存中...', 'Saving...') : s.t('保存昵称', 'Save'),
+              ),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(s.t('取消', 'Cancel')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(s.t('保存昵称', 'Save')),
-          ),
-        ],
       ),
-    );
+    ),
+  );
 
-    if (saved == true) {
-      final next = ctrl.text.trim();
-      if (next.isEmpty) {
-        if (context.mounted) {
-          context.showToast(s.t('昵称不能为空', 'Nickname cannot be empty'));
-        }
-        return;
-      }
-      try {
-        await controller.updateSettings(
-          controller.settings.copyWith(
-            nickname: next,
-            nicknameCustomized: true,
-          ),
-        );
-        if (context.mounted) {
-          context.showToast(s.t('昵称已更新为「$next」', 'Nickname saved: $next'));
-        }
-      } catch (e) {
-        if (context.mounted) context.showToast(e.toString());
-      }
-    }
-  } finally {
-    ctrl.dispose();
+  if (savedNick != null && context.mounted) {
+    context.showToast(
+      s.t('昵称已更新为「$savedNick」', 'Nickname saved: $savedNick'),
+    );
   }
 }
 
@@ -853,11 +909,13 @@ Future<void> showClipboardInvitePromptDialog(
       payload.roomSecret == null || payload.roomSecret!.isEmpty;
   final secretCtrl = TextEditingController();
   var saveToRooms = false;
+  var popped = false;
 
-  try {
-    final action = await showMd3Dialog<String>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
+  final result = await showMd3Dialog<(String, String)>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [secretCtrl],
+      child: StatefulBuilder(
         builder: (ctx, setState) => AlertDialog(
           icon: const Icon(Icons.content_paste_go_rounded),
           title: Text(s.t('检测到剪贴板联机链接', 'Invite Link Detected in Clipboard')),
@@ -911,35 +969,46 @@ Future<void> showClipboardInvitePromptDialog(
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: () {
+                if (popped) return;
+                popped = true;
+                Navigator.pop(ctx);
+              },
               child: Text(s.t('忽略', 'Ignore')),
             ),
             OutlinedButton(
-              onPressed: () => Navigator.pop(ctx, 'save'),
+              onPressed: () {
+                if (popped) return;
+                popped = true;
+                Navigator.pop(ctx, ('save', secretCtrl.text.trim()));
+              },
               child: Text(s.t('仅保存', 'Save')),
             ),
             FilledButton.icon(
-              onPressed: () => Navigator.pop(ctx, 'connect'),
+              onPressed: () {
+                if (popped) return;
+                popped = true;
+                Navigator.pop(ctx, ('connect', secretCtrl.text.trim()));
+              },
               icon: const Icon(Icons.bolt_rounded, size: 18),
               label: Text(s.t('立即加入', 'Join Now')),
             ),
           ],
         ),
       ),
-    );
+    ),
+  );
 
-    if ((action == 'save' || action == 'connect') && context.mounted) {
-      await _executeImportAction(
-        context,
-        controller,
-        payload,
-        action: action!,
-        secretOverride: secretCtrl.text.trim(),
-        saveToRooms: saveToRooms,
-      );
-    }
-  } finally {
-    secretCtrl.dispose();
+  if (result != null && context.mounted) {
+    final (action, secret) = result;
+    await _executeImportAction(
+      context,
+      controller,
+      payload,
+      action: action,
+      secretOverride: secret,
+      saveToRooms: saveToRooms,
+    );
   }
 }
 
@@ -972,17 +1041,19 @@ Future<void> showImportInviteDialog(
 
   var parseSeq = 0;
   var saveToRooms = false;
+  var popped = false;
 
-  try {
-    final action = await showMd3Dialog<String>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
+  final result = await showMd3Dialog<(String, String)>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [inputCtrl, secretCtrl],
+      child: StatefulBuilder(
         builder: (ctx, setState) {
           Future<void> tryParse() async {
             final seq = ++parseSeq;
+            if (!ctx.mounted) return;
             final raw = extractInviteCode(inputCtrl.text) ?? inputCtrl.text.trim();
             if (raw.isEmpty) {
-              if (!ctx.mounted) return;
               setState(() {
                 parsed = null;
                 errorMsg = null;
@@ -1030,13 +1101,16 @@ Future<void> showImportInviteDialog(
                         suffixIcon: IconButton(
                           tooltip: s.t('从剪贴板粘贴', 'Paste'),
                           onPressed: () async {
-                            final clip =
-                                await Clipboard.getData(Clipboard.kTextPlain);
-                            final txt = clip?.text?.trim();
-                            if (txt != null && txt.isNotEmpty) {
-                              inputCtrl.text = extractInviteCode(txt) ?? txt;
-                              await tryParse();
-                            }
+                            try {
+                              final clip =
+                                  await Clipboard.getData(Clipboard.kTextPlain);
+                              if (!ctx.mounted) return;
+                              final txt = clip?.text?.trim();
+                              if (txt != null && txt.isNotEmpty) {
+                                inputCtrl.text = extractInviteCode(txt) ?? txt;
+                                await tryParse();
+                              }
+                            } catch (_) {}
                           },
                           icon: const Icon(Icons.content_paste_rounded, size: 18),
                         ),
@@ -1080,16 +1154,28 @@ Future<void> showImportInviteDialog(
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(ctx),
+                onPressed: () {
+                  if (popped) return;
+                  popped = true;
+                  Navigator.pop(ctx);
+                },
                 child: Text(s.t('取消', 'Cancel')),
               ),
               if (parsed != null) ...[
                 OutlinedButton(
-                  onPressed: () => Navigator.pop(ctx, 'save'),
+                  onPressed: () {
+                    if (popped) return;
+                    popped = true;
+                    Navigator.pop(ctx, ('save', secretCtrl.text.trim()));
+                  },
                   child: Text(s.t('仅保存', 'Save')),
                 ),
                 FilledButton.icon(
-                  onPressed: () => Navigator.pop(ctx, 'connect'),
+                  onPressed: () {
+                    if (popped) return;
+                    popped = true;
+                    Navigator.pop(ctx, ('connect', secretCtrl.text.trim()));
+                  },
                   icon: const Icon(Icons.bolt_rounded, size: 18),
                   label: Text(s.t('立即加入', 'Join Now')),
                 ),
@@ -1098,23 +1184,19 @@ Future<void> showImportInviteDialog(
           );
         },
       ),
-    );
+    ),
+  );
 
-    if (parsed != null &&
-        (action == 'save' || action == 'connect') &&
-        context.mounted) {
-      await _executeImportAction(
-        context,
-        controller,
-        parsed!,
-        action: action!,
-        secretOverride: secretCtrl.text.trim(),
-        saveToRooms: saveToRooms,
-      );
-    }
-  } finally {
-    inputCtrl.dispose();
-    secretCtrl.dispose();
+  if (parsed != null && result != null && context.mounted) {
+    final (action, secret) = result;
+    await _executeImportAction(
+      context,
+      controller,
+      parsed!,
+      action: action,
+      secretOverride: secret,
+      saveToRooms: saveToRooms,
+    );
   }
 }
 
@@ -1151,6 +1233,7 @@ Future<void> showShareInviteDialog(
   final isTun = controller.isTunEnabled;
 
   var regenSeq = 0;
+  var regenerating = false;
 
   await showMd3Dialog<void>(
     context: context,
@@ -1161,16 +1244,26 @@ Future<void> showShareInviteDialog(
 
         Future<void> regen() async {
           final seq = ++regenSeq;
+          setState(() {
+            regenerating = true;
+            generated = null;
+            errorMsg = null;
+          });
           try {
             final code = await buildNow();
             if (!ctx.mounted || seq != regenSeq) return;
             setState(() {
               generated = code;
               errorMsg = null;
+              regenerating = false;
             });
           } catch (e) {
             if (!ctx.mounted || seq != regenSeq) return;
-            setState(() => errorMsg = e.toString());
+            setState(() {
+              generated = null;
+              errorMsg = e.toString();
+              regenerating = false;
+            });
           }
         }
 
@@ -1225,10 +1318,12 @@ Future<void> showShareInviteDialog(
                   contentPadding: EdgeInsets.zero,
                   dense: true,
                   value: includeSecret,
-                  onChanged: (v) async {
-                    includeSecret = v;
-                    await regen();
-                  },
+                  onChanged: regenerating
+                      ? null
+                      : (v) async {
+                          setState(() => includeSecret = v);
+                          await regen();
+                        },
                   title: Text(s.t('包含房间密码（免手动输入）', 'Include room password')),
                   subtitle: Text(
                     s.t(
@@ -1241,10 +1336,12 @@ Future<void> showShareInviteDialog(
                   contentPadding: EdgeInsets.zero,
                   dense: true,
                   value: includeRelays,
-                  onChanged: (v) async {
-                    includeRelays = v;
-                    await regen();
-                  },
+                  onChanged: regenerating
+                      ? null
+                      : (v) async {
+                          setState(() => includeRelays = v);
+                          await regen();
+                        },
                   title: Text(s.t('同步最优可用节点（推荐）', 'Sync fastest nodes')),
                   subtitle: Text(
                     s.t(
@@ -1254,7 +1351,12 @@ Future<void> showShareInviteDialog(
                   ),
                 ),
                 const SizedBox(height: 10),
-                if (errorMsg != null)
+                if (regenerating)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: LinearProgressIndicator(minHeight: 3),
+                  )
+                else if (errorMsg != null)
                   Text(errorMsg!, style: TextStyle(color: cs.error))
                 else if (generated != null)
                   Container(
@@ -1286,19 +1388,25 @@ Future<void> showShareInviteDialog(
               child: Text(s.t('关闭', 'Close')),
             ),
             FilledButton.icon(
-              onPressed: generated == null
+              onPressed: (regenerating || generated == null)
                   ? null
                   : () async {
-                      controller.markInviteCopied(generated!);
+                      final codeToCopy = generated!;
+                      controller.markInviteCopied(codeToCopy);
                       final msg = buildFriendlyInviteMessage(
-                        generated!,
+                        codeToCopy,
                         isZh: s.isZh,
                         roomLabel: resolveInviteRoomLabel(
                           controller,
                           roomId: roomId,
                         ),
                       );
-                      await Clipboard.setData(ClipboardData(text: msg));
+                      try {
+                        await Clipboard.setData(ClipboardData(text: msg));
+                      } catch (e) {
+                        if (context.mounted) context.showToast(e.toString());
+                        return;
+                      }
                       if (ctx.mounted) {
                         Navigator.pop(ctx);
                       }

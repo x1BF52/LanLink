@@ -48,13 +48,43 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
             .name("parent-pid-watchdog".to_string())
             .spawn(move || {
                 use windows_sys::Win32::Foundation::{
-                    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER,
+                    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME,
                 };
                 use windows_sys::Win32::System::Threading::{
-                    OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+                    GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject, INFINITE,
+                    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
                 };
+                fn ft_to_u64(ft: FILETIME) -> u64 {
+                    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+                }
                 unsafe {
-                    let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
+                    let mut self_create: FILETIME = std::mem::zeroed();
+                    let mut dummy1: FILETIME = std::mem::zeroed();
+                    let mut dummy2: FILETIME = std::mem::zeroed();
+                    let mut dummy3: FILETIME = std::mem::zeroed();
+                    let self_created_at = if GetProcessTimes(
+                        GetCurrentProcess(),
+                        &mut self_create,
+                        &mut dummy1,
+                        &mut dummy2,
+                        &mut dummy3,
+                    ) != 0
+                    {
+                        Some(ft_to_u64(self_create))
+                    } else {
+                        None
+                    };
+
+                    let mut handle = OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        parent_pid,
+                    );
+                    let mut can_query_times = !handle.is_null();
+                    if handle.is_null() {
+                        handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
+                        can_query_times = false;
+                    }
                     if handle.is_null() {
                         let err = GetLastError();
                         if err != ERROR_INVALID_PARAMETER {
@@ -63,12 +93,46 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
                             tracing::warn!(
                                 "OpenProcess(PROCESS_SYNCHRONIZE, pid={parent_pid}) failed (err={err}); falling back to PID polling"
                             );
-                            while is_windows_pid_alive(parent_pid).unwrap_or(true) {
-                                std::thread::sleep(std::time::Duration::from_secs(1));
+                            let mut snapshot_failures: u8 = 0;
+                            loop {
+                                match is_windows_pid_alive(parent_pid) {
+                                    Some(true) => {
+                                        snapshot_failures = 0;
+                                        std::thread::sleep(std::time::Duration::from_secs(1));
+                                    }
+                                    Some(false) => break,
+                                    None => {
+                                        snapshot_failures = snapshot_failures.saturating_add(1);
+                                        if snapshot_failures >= 10 {
+                                            break;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_secs(1));
+                                    }
+                                }
                             }
                         }
                         shutdown_notify.notify_one();
                         return;
+                    }
+                    // Guard against PID reuse: if the process holding `parent_pid` was created
+                    // AFTER this daemon started, the original parent already exited.
+                    if can_query_times {
+                        let mut p_create: FILETIME = std::mem::zeroed();
+                        if let Some(self_ts) = self_created_at {
+                            if GetProcessTimes(
+                                handle,
+                                &mut p_create,
+                                &mut dummy1,
+                                &mut dummy2,
+                                &mut dummy3,
+                            ) != 0
+                                && ft_to_u64(p_create) > self_ts
+                            {
+                                CloseHandle(handle);
+                                shutdown_notify.notify_one();
+                                return;
+                            }
+                        }
                     }
                     let _ = WaitForSingleObject(handle, INFINITE);
                     CloseHandle(handle);

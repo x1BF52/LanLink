@@ -339,10 +339,11 @@ impl AppState {
             }
         };
 
-        // Startup verification: wait up to 2.2s checking that easytier-core stays alive
+        // Startup verification: wait up to 3.5s checking that easytier-core stays alive
         // and its RPC portal responds before flipping UI to Connected.
         let mut initial_peers: Option<Vec<PeerInfo>> = None;
-        for _ in 0..9 {
+        let mut rpc_ever_ready = false;
+        for _ in 0..14 {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if self.is_shutting_down() {
                 runner.stop().await;
@@ -377,21 +378,38 @@ impl AppState {
             if !rpc_ready {
                 continue;
             }
+            rpc_ever_ready = true;
             if let Some(p) = runner.query_peers_json().await {
                 initial_peers = Some(p);
                 break;
             }
         }
 
+        if !rpc_ever_ready {
+            runner.stop().await;
+            let err_msg =
+                "EasyTier 内核 RPC 接口在 3.5 秒内未就绪（可能被安全软件拦截或端口异常），请重试。"
+                    .to_string();
+            {
+                let mut s = self.session.write().await;
+                s.status = SessionStatus::Error;
+                s.error_message = Some(err_msg.clone());
+            }
+            self.append_log("error", "easytier", &err_msg).await;
+            self.broadcast_snapshot().await;
+            return Err(err_msg);
+        }
+
         let rpc_port = runner.rpc_port;
         *self.runner.lock().await = Some(runner);
+        self.seen_expected_host.store(false, Ordering::SeqCst);
 
         {
             let mut s = self.session.write().await;
             s.status = SessionStatus::Connected;
         }
         if let Some(peers) = initial_peers {
-            self.apply_peers_update(peers).await;
+            self.apply_peers_update(peers, false).await;
         }
         self.append_log(
             "ok",
@@ -510,9 +528,17 @@ impl AppState {
                 }
                 let fw_res =
                     fix_windows_firewall_for_lanlink(core_bin.as_deref(), Some(&subnet_cidr)).await;
+                if fw_res.is_ok() {
+                    state_fw
+                        .virtual_lan_fw_rule_added
+                        .store(true, Ordering::SeqCst);
+                }
                 if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
                     // Session stopped while firewall setup was running: always clean up immediately.
                     cleanup_windows_virtual_lan_firewall_rule().await;
+                    state_fw
+                        .virtual_lan_fw_rule_added
+                        .store(false, Ordering::SeqCst);
                     return;
                 }
                 if let Ok(msg) = fw_res {
@@ -609,7 +635,7 @@ impl AppState {
                                 break;
                             }
                             consecutive_cli_failures = 0;
-                            let changed = state_poll.apply_peers_update(peers).await;
+                            let changed = state_poll.apply_peers_update(peers, true).await;
                             if changed {
                                 state_poll.broadcast_snapshot().await;
                             }
@@ -635,7 +661,11 @@ impl AppState {
         Ok(())
     }
 
-    async fn apply_peers_update(self: &Arc<Self>, peers: Vec<PeerInfo>) -> bool {
+    async fn apply_peers_update(
+        self: &Arc<Self>,
+        peers: Vec<PeerInfo>,
+        allow_auto_reload: bool,
+    ) -> bool {
         let (is_tun_mode, my_vip) = {
             let s = self.session.read().await;
             (s.mode == NetworkMode::Tun, s.virtual_ip.clone())
@@ -705,12 +735,19 @@ impl AppState {
             s.total_rx_bytes = total_rx;
             s.total_tx_bytes = total_tx;
             s.ip_conflict_warning = conflict_warning;
+            let expected_host_visible = peers
+                .iter()
+                .any(|p| !p.is_self && !p.is_public_server && p.virtual_ip == s.host_virtual_ip);
+            if expected_host_visible {
+                self.seen_expected_host.store(true, Ordering::SeqCst);
+            }
             // If Client joined an offline-generated invite whose Host later shifted subnet (e.g. .1 on another /24),
-            // auto-sync `host_virtual_ip` when a unique remote `.1` peer is visible and current `host_virtual_ip` isn't.
-            if s.role == RoomRole::Client
-                && !peers
-                    .iter()
-                    .any(|p| !p.is_self && !p.is_public_server && p.virtual_ip == s.host_virtual_ip)
+            // auto-sync `host_virtual_ip` ONLY if the expected host has NEVER been seen in this session
+            // (so a transient drop of the real Host can never hijack traffic to another `.1` peer).
+            if allow_auto_reload
+                && s.role == RoomRole::Client
+                && !expected_host_visible
+                && !self.seen_expected_host.load(Ordering::SeqCst)
             {
                 let dot1_remotes: Vec<&PeerInfo> = peers
                     .iter()
@@ -1028,7 +1065,7 @@ impl AppState {
         if let Some(mut runner) = had_runner {
             runner.stop().await;
         }
-        if was_running && was_tun {
+        if (was_running && was_tun) || self.virtual_lan_fw_rule_added.load(Ordering::SeqCst) {
             // Bound wait on firewall_op_lock so disconnect can NEVER deadlock even if a manual
             // firewall fix is still in progress; if we acquire it, clean up immediately.
             if let Ok(_fw_guard) = tokio::time::timeout(
@@ -1038,6 +1075,8 @@ impl AppState {
             .await
             {
                 cleanup_windows_virtual_lan_firewall_rule().await;
+                self.virtual_lan_fw_rule_added
+                    .store(false, Ordering::SeqCst);
             }
         }
         self.civ6.lock().await.disable();
@@ -1050,6 +1089,7 @@ impl AppState {
         *self.active_room_secret.write().await = None;
         *self.last_session_req.write().await = None;
         self.session_is_ephemeral.store(false, Ordering::SeqCst);
+        self.seen_expected_host.store(false, Ordering::SeqCst);
         self.traffic_tracker.write().await.reset();
 
         {

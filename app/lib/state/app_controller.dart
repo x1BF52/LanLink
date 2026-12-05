@@ -208,12 +208,15 @@ class AppController extends ChangeNotifier {
   bool get shouldPromptNickname =>
       _coreConnected && !settings.nicknameCustomized;
 
+  DateTime? _logsClearedAtUtc;
+
   /// List of currently active generic game presets.
   List<GamePreset> get activeGenericPresets => _presets
       .where((p) => !p.requiresSpecialAdapter && isPresetEnabled(p))
       .toList();
 
   Future<void> init() async {
+    _reconnectTimer?.cancel();
     _busy = true;
     notifyListeners();
 
@@ -248,6 +251,7 @@ class AppController extends ChangeNotifier {
   /// In-place UAC elevation for `lanlink-core.exe` on Windows (GUI stays open, zero flicker).
   Future<bool> elevateCoreInPlaceWindows() async {
     if (!Platform.isWindows) return false;
+    _reconnectTimer?.cancel();
     _busy = true;
     notifyListeners();
     try {
@@ -255,31 +259,51 @@ class AppController extends ChangeNotifier {
       await _wsSub?.cancel();
       final ok = await _client.elevateCoreInPlaceWindows();
       await _syncInitialData();
-      unawaited(_connectWsLoop());
+      if (_coreConnected) {
+        unawaited(_connectWsLoop());
+      } else {
+        _scheduleReconnect();
+      }
       return ok && _snapshot.diagnostics.isElevatedAdmin;
+    } catch (e) {
+      addLocalClientLog('error', '提权流程异常: $e');
+      await _syncInitialData();
+      if (_coreConnected) {
+        unawaited(_connectWsLoop());
+      } else {
+        _scheduleReconnect();
+      }
+      rethrow;
     } finally {
       _busy = false;
       notifyListeners();
     }
   }
 
+  Future<void> _flushPendingOfflineSettings() async {
+    while (!_disposed &&
+        _pendingOfflineSettings != null &&
+        !_settingsWriteInFlight) {
+      final pending = _pendingOfflineSettings!;
+      final replayRev = _settingsRevision;
+      _settingsWriteInFlight = true;
+      try {
+        await _client.updateSettings(pending);
+        if (_settingsRevision == replayRev) {
+          _pendingOfflineSettings = null;
+        }
+      } catch (e) {
+        addLocalClientLog('warn', '重连回放离线设置失败: $e');
+        break;
+      } finally {
+        _settingsWriteInFlight = false;
+      }
+    }
+  }
+
   Future<void> _syncInitialData() async {
     try {
-      final pending = _pendingOfflineSettings;
-      if (pending != null) {
-        final replayRev = _settingsRevision;
-        _settingsWriteInFlight = true;
-        try {
-          await _client.updateSettings(pending);
-          if (_settingsRevision == replayRev) {
-            _pendingOfflineSettings = null;
-          }
-        } catch (e) {
-          addLocalClientLog('warn', '重连回放离线设置失败: $e');
-        } finally {
-          _settingsWriteInFlight = false;
-        }
-      }
+      await _flushPendingOfflineSettings();
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
       _applyIncomingSnapshot(snap, allowNotifications: false);
@@ -287,6 +311,10 @@ class AppController extends ChangeNotifier {
       _coreConnected = true;
       _connectionBannerError = null;
       notifyListeners();
+      // Drain any offline setting edit that occurred while _syncInitialData was awaiting snapshot
+      if (_pendingOfflineSettings != null) {
+        unawaited(_flushPendingOfflineSettings());
+      }
     } catch (e) {
       _coreConnected = false;
       _connectionBannerError = '连接核心引擎失败: $e';
@@ -297,6 +325,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _connectWsLoop() async {
     if (_disposed) return;
+    _reconnectTimer?.cancel();
     final gen = ++_wsGeneration;
     try {
       final WebSocket ws = await _client.connectWebSocket();
@@ -363,9 +392,35 @@ class AppController extends ChangeNotifier {
         (_pendingOfflineSettings != null || _settingsWriteInFlight)
             ? _snapshot.settings
             : snap.settings;
-    _snapshot = snap.copyWith(settings: preservedSettings);
-    _logs = snap.recentLogs;
-    _invalidateMergedLogs();
+    final preservedUpdateInfo = snap.updateInfo ?? _snapshot.updateInfo;
+    _snapshot = snap.copyWith(
+      settings: preservedSettings,
+      updateInfo: preservedUpdateInfo,
+    );
+    // Avoid letting an already-in-flight snapshot repopulate logs immediately after clearLogs()
+    final recentlyCleared = _logsClearedAtUtc != null &&
+        DateTime.now().toUtc().difference(_logsClearedAtUtc!) <
+            const Duration(milliseconds: 1200);
+    if (!recentlyCleared || snap.recentLogs.isEmpty) {
+      if (snap.recentLogs.isEmpty) {
+        _logs = const [];
+      } else {
+        final mergedById = <int, LogEntry>{
+          for (final e in snap.recentLogs) e.id: e,
+        };
+        for (final e in _logs) {
+          if (e.id > snap.recentLogs.last.id) {
+            mergedById[e.id] = e;
+          }
+        }
+        final mergedList = mergedById.values.toList()
+          ..sort((a, b) => a.id.compareTo(b.id));
+        _logs = mergedList.length > 200
+            ? mergedList.sublist(mergedList.length - 200)
+            : mergedList;
+      }
+      _invalidateMergedLogs();
+    }
 
     if (!snap.session.isConnected) {
       _peerBaselineReady = false;
@@ -868,6 +923,9 @@ class AppController extends ChangeNotifier {
       );
 
   Future<UpdateInfo> checkUpdate() async {
+    if (_checkingUpdate && _snapshot.updateInfo != null) {
+      return _snapshot.updateInfo!;
+    }
     _checkingUpdate = true;
     notifyListeners();
     try {
@@ -882,8 +940,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<ApplyUpdateResponse> applyUpdate() async {
+    if (_applyingUpdate) {
+      throw CoreApiException('正在下载更新中，请勿重复点击');
+    }
     _applyingUpdate = true;
-    _updateProgress = const UpdateProgress(stage: 'connecting');
+    _updateProgress = const UpdateProgress(stage: 'racing');
     notifyListeners();
     try {
       return await _client.applyUpdate();
@@ -964,6 +1025,7 @@ class AppController extends ChangeNotifier {
 
   /// Clear on-screen logs (full rolling history remains on disk in `lanlink-core.log`).
   Future<void> clearLogs() async {
+    _logsClearedAtUtc = DateTime.now().toUtc();
     _localLogs.clear();
     _globalClientErrors.clear();
     _globalClientErrorsVersion++;
@@ -1239,6 +1301,7 @@ class AppController extends ChangeNotifier {
     _wsGeneration++;
     _reconnectTimer?.cancel();
     _wsSub?.cancel();
+    _client.onClientLog = null;
     _client.dispose();
     super.dispose();
   }

@@ -6,6 +6,7 @@ import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
+import '../widgets/md3_motion.dart';
 
 class RelaysPage extends StatefulWidget {
   const RelaysPage({super.key, required this.controller});
@@ -18,6 +19,7 @@ class RelaysPage extends StatefulWidget {
 
 class _RelaysPageState extends State<RelaysPage> {
   final Set<String> _pingingIds = {};
+  final Set<String> _busyRelayIds = {};
   bool _pingingAll = false;
   bool _syncingPublic = false;
 
@@ -32,11 +34,13 @@ class _RelaysPageState extends State<RelaysPage> {
     final uriCtrl = TextEditingController();
     final notesCtrl = TextEditingController();
 
-    try {
-      String? uriError;
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(
+    String? uriError;
+    var submitting = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => DialogControllerScope(
+        notifiers: [nameCtrl, uriCtrl, notesCtrl],
+        child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
             icon: const Icon(Icons.dns_rounded),
             title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
@@ -86,66 +90,74 @@ class _RelaysPageState extends State<RelaysPage> {
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
                 child: Text(s.t('取消', 'Cancel')),
               ),
               FilledButton(
-                onPressed: () {
-                  final raw = uriCtrl.text.trim();
-                  if (raw.isEmpty) {
-                    setDialogState(
-                      () => uriError = s.t('请填写节点地址', 'Node URI is required'),
-                    );
-                    return;
-                  }
-                  if (raw.contains('://')) {
-                    final scheme = raw.split('://').first.toLowerCase();
-                    const allowed = {
-                      'tcp',
-                      'udp',
-                      'ws',
-                      'wss',
-                      'wg',
-                      'quic',
-                      'faketcp',
-                    };
-                    if (!allowed.contains(scheme)) {
-                      setDialogState(
-                        () => uriError = s.t(
-                          '不支持的协议 $scheme://（仅支持 tcp/udp/ws/wss/wg/quic）',
-                          'Unsupported scheme $scheme://',
-                        ),
-                      );
-                      return;
-                    }
-                  }
-                  Navigator.pop(ctx, true);
-                },
-                child: Text(s.t('保存节点', 'Save')),
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final raw = uriCtrl.text.trim();
+                        if (raw.isEmpty) {
+                          setDialogState(
+                            () => uriError =
+                                s.t('请填写节点地址', 'Node URI is required'),
+                          );
+                          return;
+                        }
+                        if (raw.contains('://')) {
+                          final scheme = raw.split('://').first.toLowerCase();
+                          const allowed = {
+                            'tcp',
+                            'udp',
+                            'ws',
+                            'wss',
+                            'wg',
+                            'quic',
+                            'faketcp',
+                          };
+                          if (!allowed.contains(scheme)) {
+                            setDialogState(
+                              () => uriError = s.t(
+                                '不支持的协议 $scheme://（仅支持 tcp/udp/ws/wss/wg/quic）',
+                                'Unsupported scheme $scheme://',
+                              ),
+                            );
+                            return;
+                          }
+                        }
+                        setDialogState(() {
+                          submitting = true;
+                          uriError = null;
+                        });
+                        try {
+                          await c.addRelay(
+                            name: nameCtrl.text.trim(),
+                            uri: raw,
+                            notes: notesCtrl.text.trim(),
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() {
+                              submitting = false;
+                              uriError = e.toString();
+                            });
+                          }
+                        }
+                      },
+                child: Text(
+                  submitting ? s.t('保存中...', 'Saving...') : s.t('保存节点', 'Save'),
+                ),
               ),
             ],
           ),
         ),
-      );
+      ),
+    );
 
-      if (ok == true && uriCtrl.text.trim().isNotEmpty) {
-        try {
-          await c.addRelay(
-            name: nameCtrl.text.trim(),
-            uri: uriCtrl.text.trim(),
-            notes: notesCtrl.text.trim(),
-          );
-          if (mounted) {
-            context.showToast(s.t('已添加节点', 'Node saved'));
-          }
-        } catch (e) {
-          if (mounted) context.showToast(e.toString());
-        }
-      }
-    } finally {
-      nameCtrl.dispose();
-      uriCtrl.dispose();
-      notesCtrl.dispose();
+    if (ok == true && mounted) {
+      context.showToast(s.t('已添加节点', 'Node saved'));
     }
   }
 
@@ -604,7 +616,20 @@ class _RelaysPageState extends State<RelaysPage> {
               if (!node.isBuiltin)
                 IconButton(
                   tooltip: s.t('删除', 'Delete'),
-                  onPressed: () => c.removeRelay(node.id),
+                  onPressed: _busyRelayIds.contains(node.id)
+                      ? null
+                      : () async {
+                          setState(() => _busyRelayIds.add(node.id));
+                          try {
+                            await c.removeRelay(node.id);
+                          } catch (e) {
+                            if (context.mounted) context.showToast(e.toString());
+                          } finally {
+                            if (mounted) {
+                              setState(() => _busyRelayIds.remove(node.id));
+                            }
+                          }
+                        },
                   icon: const Icon(Icons.delete_outline_rounded, size: 18),
                 ),
               SizedBox(
@@ -613,8 +638,22 @@ class _RelaysPageState extends State<RelaysPage> {
                   fit: BoxFit.contain,
                   child: Switch(
                     value: node.enabled,
-                    onChanged: c.coreConnected
-                        ? (v) => c.toggleRelay(node.id, v)
+                    onChanged: (c.coreConnected &&
+                            !_busyRelayIds.contains(node.id))
+                        ? (v) async {
+                            setState(() => _busyRelayIds.add(node.id));
+                            try {
+                              await c.toggleRelay(node.id, v);
+                            } catch (e) {
+                              if (context.mounted) {
+                                context.showToast(e.toString());
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _busyRelayIds.remove(node.id));
+                              }
+                            }
+                          }
                         : null,
                   ),
                 ),

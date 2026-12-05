@@ -12,17 +12,33 @@ use super::AppState;
 
 impl AppState {
     pub async fn add_relay(&self, input: RelayNodeInput) -> Result<RelayNode, String> {
+        if input.uri.len() > 256
+            || crate::models::has_forbidden_control_or_format_chars(&input.uri)
+        {
+            return Err("节点地址过长或包含非法字符".into());
+        }
         let normalized_uri = normalize_easytier_uri(&input.uri).map_err(|e| e.to_string())?;
         let name = if input.name.trim().is_empty() {
             normalized_uri.clone()
         } else {
             input.name.trim().to_string()
         };
+        if name.chars().count() > 64
+            || crate::models::has_forbidden_control_or_format_chars(&name)
+        {
+            return Err("节点名称最多 64 个字符且不能包含控制或隐藏格式字符".into());
+        }
+        let notes = input.notes.trim().to_string();
+        if notes.chars().count() > 200
+            || crate::models::has_forbidden_control_or_format_chars(&notes)
+        {
+            return Err("节点备注最多 200 个字符且不能包含控制或隐藏格式字符".into());
+        }
         let node = RelayNode {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             uri: normalized_uri,
-            notes: input.notes.trim().to_string(),
+            notes,
             is_public: false,
             is_builtin: false,
             enabled: true,

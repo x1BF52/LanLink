@@ -213,25 +213,38 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _exitAppCompletely() async {
-    if (_exiting) return;
+  Future<void>? _exitFuture;
+
+  Future<void> _exitAppCompletely() {
+    final existing = _exitFuture;
+    if (existing != null) return existing;
     _exiting = true;
-    // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
-    if (DesktopWindowService.instance.isDesktopWindowActive) {
-      await DesktopWindowService.instance.hideToTray();
-    }
-    await _controller.shutdownCleanly();
-    releaseSingleInstanceWindows();
-    await DesktopWindowService.instance.destroyAndExit();
-    if (Platform.isWindows) {
-      exit(0);
-    }
+    final fut = () async {
+      // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
+      if (DesktopWindowService.instance.isDesktopWindowActive) {
+        await DesktopWindowService.instance.hideToTray();
+      }
+      await _controller.shutdownCleanly();
+      releaseSingleInstanceWindows();
+      await DesktopWindowService.instance.destroyAndExit();
+      if (Platform.isWindows) {
+        exit(0);
+      }
+    }();
+    _exitFuture = fut;
+    return fut;
   }
 
   Future<AppExitResponse> _handleExitRequested() async {
     // System-level exit (e.g. Windows logoff/shutdown or programmatic app exit):
-    // Always tear down cleanly and allow exit instead of hiding to tray or opening a modal dialog.
-    if (_exiting) return AppExitResponse.exit;
+    // Always await any in-flight teardown instead of exiting early while core/EasyTier is stopping.
+    final inFlight = _exitFuture;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {}
+      return AppExitResponse.exit;
+    }
     _exiting = true;
     try {
       await _controller.shutdownCleanly();
@@ -252,6 +265,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    DesktopWindowService.instance.onFrameThemeResyncRequested = null;
     WidgetsBinding.instance.removeObserver(this);
     _controller.removeListener(_syncTrayStatus);
     _lifecycleListener.dispose();

@@ -280,10 +280,11 @@ pub fn enumerate_global_ipv6_addrs() -> Vec<Ipv6Addr> {
 
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size: u32 = 16384;
-        let mut buf: Vec<u8> = vec![0u8; size as usize];
+        let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
         let mut ret = ERROR_BUFFER_OVERFLOW;
         for _ in 0..3 {
-            buf.resize(size.max(4096) as usize, 0);
+            buf.resize((size.max(4096) as usize).div_ceil(8), 0);
+            size = (buf.len() * 8) as u32;
             ret = unsafe {
                 GetAdaptersAddresses(
                     AF_INET6 as u32,
@@ -389,10 +390,11 @@ fn find_physical_ipv4_ifindex_sync() -> Option<u32> {
         | GAA_FLAG_SKIP_DNS_SERVER
         | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut size: u32 = 16384;
-    let mut buf: Vec<u8> = vec![0u8; size as usize];
+    let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
     let mut ret = ERROR_BUFFER_OVERFLOW;
     for _ in 0..3 {
-        buf.resize(size.max(4096) as usize, 0);
+        buf.resize((size.max(4096) as usize).div_ceil(8), 0);
+        size = (buf.len() * 8) as u32;
         ret = unsafe {
             GetAdaptersAddresses(
                 AF_INET as u32,

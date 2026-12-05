@@ -324,6 +324,8 @@ pub struct UpdateInfo {
     #[serde(default)]
     pub sha256_url: Option<String>,
     #[serde(default)]
+    pub sig_url: Option<String>,
+    #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
     pub checked_via: String,
@@ -611,6 +613,33 @@ pub struct UpdateProgress {
     pub total_bytes: Option<u64>,
     pub mirror: String,
     pub stage: String,
+    #[serde(default)]
+    pub speed_bps: Option<u64>,
+}
+
+/// Returns true if `s` contains ASCII/Unicode control characters or invisible/spoofing format
+/// characters (such as BiDi override `U+202E`, zero-width space `U+200B`, BOM `U+FEFF`).
+pub fn has_forbidden_control_or_format_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
+/// Truncate a string cleanly at a Unicode scalar boundary to at most `max_chars` characters.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// WebSocket envelope sent from Rust core to Flutter client.

@@ -57,16 +57,19 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
         for dir in &search_dirs {
             let candidate = dir.join(name);
             if candidate.is_file() {
-                return Some(candidate);
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
             }
         }
-        // Fallback: check PATH
+        // Fallback: check PATH (skip empty PATH entries to avoid bare relative names)
         if let Ok(path_env) = std::env::var("PATH") {
             let sep = if cfg!(windows) { ';' } else { ':' };
             for p in path_env.split(sep) {
+                if p.trim().is_empty() {
+                    continue;
+                }
                 let candidate = PathBuf::from(p).join(name);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
                 }
             }
         }
@@ -97,15 +100,21 @@ pub fn assign_virtual_ip(
     subnet_prefix: (u8, u8, u8),
     override_ip: Option<&str>,
 ) -> String {
+    let (a, b, c) = subnet_prefix;
     if let Some(ip) = override_ip {
         let trimmed = ip.trim();
         if let Ok(parsed) = trimmed.parse::<std::net::Ipv4Addr>() {
-            if !parsed.is_unspecified() && !parsed.is_loopback() && !parsed.is_multicast() {
+            let o = parsed.octets();
+            let in_subnet = parsed.is_private() && (o[0], o[1], o[2]) == (a, b, c);
+            let valid_host_octet = match role {
+                RoomRole::Host => o[3] == 1,
+                RoomRole::Client => (2..=254).contains(&o[3]),
+            };
+            if in_subnet && valid_host_octet {
                 return parsed.to_string();
             }
         }
     }
-    let (a, b, c) = subnet_prefix;
     match role {
         RoomRole::Host => format!("{a}.{b}.{c}.1"),
         RoomRole::Client => {
@@ -328,11 +337,13 @@ impl EasyTierRunner {
 
         let mut cmd = Command::new(core_path);
         // Set working directory to core_path's folder so Windows DLL loader always finds Packet.dll & wintun.dll
-        if let Some(bin_dir) = core_path.parent() {
+        if let Some(bin_dir) = core_path.parent().filter(|d| !d.as_os_str().is_empty()) {
             cmd.current_dir(bin_dir);
         }
         // Pass `--rpc-portal` explicitly on CLI: EasyTier v2.6+ ignores `rpc_portal` inside `-c` TOML files.
         // Set `--console-log-level warn` so EasyTier stops flooding UI logs with periodic idle/heartbeat INFO spam.
+        // Always set `.stdin(Stdio::null())` so Windows never attempts to inherit a stale console handle
+        // after `AttachConsole`/`FreeConsole` (which otherwise fails with `ERROR_INVALID_HANDLE` / os error 6).
         cmd.arg("--rpc-portal")
             .arg(format!("127.0.0.1:{rpc_port}"))
             .arg("--console-log-level")
@@ -340,6 +351,7 @@ impl EasyTierRunner {
             .arg("-c")
             .arg(&config_file)
             .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -457,6 +469,7 @@ pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<Pee
         .arg("-o")
         .arg("json")
         .arg("peer")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -511,28 +524,44 @@ pub fn is_sending_child_ctrl_c() -> bool {
 #[cfg(windows)]
 fn send_windows_ctrl_c(child_pid: u32) -> bool {
     use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Console::{
-        AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleCP, SetConsoleCtrlHandler,
-        CTRL_C_EVENT,
+        AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleCP, GetStdHandle,
+        SetConsoleCtrlHandler, SetStdHandle, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
     };
     struct CtrlCGuard {
         attached: bool,
         ignored: bool,
+        sent: bool,
+        saved_stdin: HANDLE,
+        saved_stdout: HANDLE,
+        saved_stderr: HANDLE,
     }
     impl Drop for CtrlCGuard {
         fn drop(&mut self) {
             unsafe {
                 if self.attached {
                     FreeConsole();
+                    // Restore original PEB standard handles so subsequent `CreateProcessW` calls
+                    // never see dangling console handles left behind by `AttachConsole`/`FreeConsole`
+                    // (which otherwise causes `ERROR_INVALID_HANDLE` / os error 6).
+                    SetStdHandle(STD_INPUT_HANDLE, self.saved_stdin);
+                    SetStdHandle(STD_OUTPUT_HANDLE, self.saved_stdout);
+                    SetStdHandle(STD_ERROR_HANDLE, self.saved_stderr);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 if self.ignored {
                     SetConsoleCtrlHandler(None, 0);
                 }
             }
-            // Keep suppression active briefly past detach so any delayed Tokio ctrl_c() wakeup
-            // cannot mistake our own echoed signal for an external shutdown request.
-            CTRL_C_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(600), Ordering::SeqCst);
+            if self.sent {
+                // Keep suppression active briefly past detach so any delayed Tokio ctrl_c() wakeup
+                // cannot mistake our own echoed signal for an external shutdown request.
+                CTRL_C_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(250), Ordering::SeqCst);
+            } else {
+                CTRL_C_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+            }
         }
     }
 
@@ -541,20 +570,27 @@ fn send_windows_ctrl_c(child_pid: u32) -> bool {
         if GetConsoleCP() != 0 {
             return false;
         }
-        CTRL_C_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(5000), Ordering::SeqCst);
         let mut guard = CtrlCGuard {
             attached: false,
             ignored: false,
+            sent: false,
+            saved_stdin: GetStdHandle(STD_INPUT_HANDLE),
+            saved_stdout: GetStdHandle(STD_OUTPUT_HANDLE),
+            saved_stderr: GetStdHandle(STD_ERROR_HANDLE),
         };
         if AttachConsole(child_pid) == 0 {
             return false;
         }
         guard.attached = true;
+        CTRL_C_SUPPRESS_UNTIL_MS.store(now_epoch_ms().saturating_add(3000), Ordering::SeqCst);
         if SetConsoleCtrlHandler(None, 1) != 0 {
             guard.ignored = true;
         }
         let sent = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
-        std::thread::sleep(Duration::from_millis(120));
+        guard.sent = sent;
+        if sent {
+            std::thread::sleep(Duration::from_millis(120));
+        }
         sent
     }
 }

@@ -5,6 +5,7 @@ import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
+import '../widgets/md3_motion.dart';
 import '../widgets/tun_helper.dart';
 
 /// Unified Games & Add-ons page:
@@ -26,6 +27,7 @@ class _GamesPageState extends State<GamesPage> {
   // Leave empty by default so backend automatically tracks dynamic hostVirtualIp after subnet avoidance!
   final _civ6HostIpCtrl = TextEditingController();
   final Set<String> _togglingPresets = {};
+  final Set<String> _togglingAdapters = {};
   bool _probingCiv6 = false;
 
   @override
@@ -69,11 +71,14 @@ class _GamesPageState extends State<GamesPage> {
     final localPortCtrl = TextEditingController();
     final remotePortCtrl = TextEditingController();
     var proto = 'tcp';
+    var submitting = false;
+    String? errorMsg;
 
-    try {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => DialogControllerScope(
+        notifiers: [nameCtrl, localPortCtrl, remotePortCtrl],
+        child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
             icon: const Icon(Icons.add_road_rounded),
             title: Text(s.t('添加自定义游戏端口映射', 'Add Custom Port Forward')),
@@ -81,6 +86,7 @@ class _GamesPageState extends State<GamesPage> {
               width: 420,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   TextField(
                     controller: nameCtrl,
@@ -107,6 +113,11 @@ class _GamesPageState extends State<GamesPage> {
                         child: TextField(
                           controller: localPortCtrl,
                           keyboardType: TextInputType.number,
+                          onChanged: (_) {
+                            if (errorMsg != null) {
+                              setDialogState(() => errorMsg = null);
+                            }
+                          },
                           decoration: InputDecoration(
                             labelText: s.t('本机端口', 'Local Port'),
                             hintText: '25565',
@@ -118,6 +129,11 @@ class _GamesPageState extends State<GamesPage> {
                         child: TextField(
                           controller: remotePortCtrl,
                           keyboardType: TextInputType.number,
+                          onChanged: (_) {
+                            if (errorMsg != null) {
+                              setDialogState(() => errorMsg = null);
+                            }
+                          },
                           decoration: InputDecoration(
                             labelText: s.t('房主端口', 'Host Port'),
                             hintText: '25565',
@@ -126,52 +142,75 @@ class _GamesPageState extends State<GamesPage> {
                       ),
                     ],
                   ),
+                  if (errorMsg != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorMsg!,
+                      style: TextStyle(
+                        color: Theme.of(ctx).colorScheme.error,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
                 child: Text(s.t('取消', 'Cancel')),
               ),
               FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text(s.t('添加并生效', 'Add')),
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final lp = int.tryParse(localPortCtrl.text.trim()) ?? 0;
+                        final rp =
+                            int.tryParse(remotePortCtrl.text.trim()) ?? lp;
+                        if (lp <= 0 || lp > 65535 || rp <= 0 || rp > 65535) {
+                          setDialogState(
+                            () => errorMsg = s.t(
+                              '请输入有效的端口号 (1~65535)',
+                              'Invalid port (1-65535)',
+                            ),
+                          );
+                          return;
+                        }
+                        setDialogState(() {
+                          submitting = true;
+                          errorMsg = null;
+                        });
+                        try {
+                          await c.addPortForward(
+                            name: nameCtrl.text.trim(),
+                            protocol: proto,
+                            localPort: lp,
+                            remotePort: rp,
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() {
+                              submitting = false;
+                              errorMsg = e.toString();
+                            });
+                          }
+                        }
+                      },
+                child: Text(
+                  submitting ? s.t('添加中...', 'Adding...') : s.t('添加并生效', 'Add'),
+                ),
               ),
             ],
           ),
         ),
-      );
+      ),
+    );
 
-      if (ok == true) {
-        final lp = int.tryParse(localPortCtrl.text.trim()) ?? 0;
-        final rp = int.tryParse(remotePortCtrl.text.trim()) ?? lp;
-        if (lp <= 0 || rp <= 0) {
-          if (mounted) {
-            context.showToast(s.t('请输入有效的端口号 (1~65535)', 'Invalid port'));
-          }
-        } else {
-          try {
-            await c.addPortForward(
-              name: nameCtrl.text.trim(),
-              protocol: proto,
-              localPort: lp,
-              remotePort: rp,
-            );
-            if (mounted) {
-              context.showToast(
-                s.t('端口映射已添加（免权限模式自动热生效）', 'Port rule added'),
-              );
-            }
-          } catch (e) {
-            if (mounted) context.showToast(e.toString());
-          }
-        }
-      }
-    } finally {
-      nameCtrl.dispose();
-      localPortCtrl.dispose();
-      remotePortCtrl.dispose();
+    if (ok == true && mounted) {
+      context.showToast(
+        s.t('端口映射已添加（免权限模式自动热生效）', 'Port rule added'),
+      );
     }
   }
 
@@ -488,52 +527,83 @@ class _GamesPageState extends State<GamesPage> {
     final c = widget.controller;
     final s = c.strings;
     final portCtrl = TextEditingController();
-    try {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.campaign_outlined),
-          title: Text(s.t('添加局域网广播端口 (UDP)', 'Add LAN Broadcast Port')),
-          content: SizedBox(
-            width: 360,
-            child: TextField(
-              controller: portCtrl,
-              autofocus: true,
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: s.t('UDP 端口号 (1-65535)', 'UDP Port'),
-                hintText: '19132',
+    var submitting = false;
+    String? errorMsg;
+
+    final addedPort = await showDialog<int>(
+      context: context,
+      builder: (ctx) => DialogControllerScope(
+        notifiers: [portCtrl],
+        child: StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            icon: const Icon(Icons.campaign_outlined),
+            title: Text(s.t('添加局域网广播端口 (UDP)', 'Add LAN Broadcast Port')),
+            content: SizedBox(
+              width: 360,
+              child: TextField(
+                controller: portCtrl,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                onChanged: (_) {
+                  if (errorMsg != null) {
+                    setDialogState(() => errorMsg = null);
+                  }
+                },
+                decoration: InputDecoration(
+                  labelText: s.t('UDP 端口号 (1-65535)', 'UDP Port'),
+                  hintText: '19132',
+                  errorText: errorMsg,
+                ),
               ),
             ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx),
+                child: Text(s.t('取消', 'Cancel')),
+              ),
+              FilledButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        final p = int.tryParse(portCtrl.text.trim()) ?? 0;
+                        if (p < 1 || p > 65535) {
+                          setDialogState(
+                            () => errorMsg =
+                                s.t('请输入有效端口号 (1~65535)', 'Invalid port'),
+                          );
+                          return;
+                        }
+                        setDialogState(() {
+                          submitting = true;
+                          errorMsg = null;
+                        });
+                        try {
+                          final nextPorts = <int>{...relay.ports, p}.toList()
+                            ..sort();
+                          await c.toggleBroadcastRelay(true, ports: nextPorts);
+                          if (ctx.mounted) Navigator.pop(ctx, p);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() {
+                              submitting = false;
+                              errorMsg = e.toString();
+                            });
+                          }
+                        }
+                      },
+                child: Text(
+                  submitting
+                      ? s.t('应用中...', 'Applying...')
+                      : s.t('添加并启用', 'Add & Enable'),
+                ),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(s.t('取消', 'Cancel')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(s.t('添加并启用', 'Add & Enable')),
-            ),
-          ],
         ),
-      );
-      if (ok == true) {
-        final p = int.tryParse(portCtrl.text.trim()) ?? 0;
-        if (p < 1 || p > 65535) {
-          if (mounted) context.showToast(s.t('请输入有效端口号', 'Invalid port'));
-          return;
-        }
-        final nextPorts = <int>{...relay.ports, p}.toList()..sort();
-        await c.toggleBroadcastRelay(true, ports: nextPorts);
-        if (mounted) {
-          context.showToast(s.t('已添加广播端口 UDP $p', 'Added UDP $p'));
-        }
-      }
-    } catch (e) {
-      if (mounted) context.showToast(e.toString());
-    } finally {
-      portCtrl.dispose();
+      ),
+    );
+    if (addedPort != null && mounted) {
+      context.showToast(s.t('已添加广播端口 UDP $addedPort', 'Added UDP $addedPort'));
     }
   }
 
@@ -848,8 +918,10 @@ class _GamesPageState extends State<GamesPage> {
                     ),
                     Switch(
                       value: adapter.enabled,
-                      onChanged: c.coreConnected
+                      onChanged: (c.coreConnected &&
+                              !_togglingAdapters.contains(adapter.id))
                           ? (v) async {
+                              setState(() => _togglingAdapters.add(adapter.id));
                               try {
                                 await c.toggleAdapter(
                                   adapter.id,
@@ -859,6 +931,12 @@ class _GamesPageState extends State<GamesPage> {
                               } catch (e) {
                                 if (context.mounted) {
                                   context.showToast(e.toString());
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(
+                                    () => _togglingAdapters.remove(adapter.id),
+                                  );
                                 }
                               }
                             }

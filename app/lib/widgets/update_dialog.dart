@@ -69,18 +69,17 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
       if (!mounted) return;
       final exitCb = widget.onExitForUpdate;
       context.showToast(res.message);
-      Navigator.pop(context);
       if (res.willRestart) {
         await Future<void>.delayed(const Duration(milliseconds: 500));
         if (exitCb != null) {
           await exitCb();
         } else {
           await widget.controller.shutdownCleanly();
-          if (Platform.isWindows) {
-            exit(0);
-          }
+          exit(0);
         }
+        return;
       }
+      if (mounted) Navigator.pop(context);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -89,6 +88,14 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
         });
       }
     }
+  }
+
+  String _formatSpeed(int? bps) {
+    if (bps == null || bps <= 0) return '';
+    if (bps >= 1024 * 1024) {
+      return ' · ${(bps / (1024 * 1024)).toStringAsFixed(2)} MB/s';
+    }
+    return ' · ${(bps / 1024).toStringAsFixed(0)} KB/s';
   }
 
   @override
@@ -103,18 +110,23 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
         final progress = widget.controller.updateProgress;
         final fraction = progress?.fraction;
         final String progressText;
-        if (progress == null || progress.stage == 'connecting') {
-          final mirrorHint = (progress != null && progress.mirror.isNotEmpty)
+        if (progress == null || progress.stage == 'racing') {
+          progressText = t(
+            '正在并发测速选择最快镜像并获取官方签名...',
+            'Racing mirrors for fastest download & fetching signature...',
+          );
+        } else if (progress.stage == 'connecting') {
+          final mirrorHint = progress.mirror.isNotEmpty
               ? '（${progress.mirror}）'
               : '';
           progressText = t(
-            '正在连接国内高速镜像$mirrorHint...',
+            '正在连接高速镜像$mirrorHint...',
             'Connecting to mirror$mirrorHint...',
           );
         } else if (progress.stage == 'verifying') {
           progressText = t(
-            '下载完成（${formatBytes(progress.downloadedBytes)}），正在校验 SHA-256 完整性...',
-            'Downloaded (${formatBytes(progress.downloadedBytes)}), verifying SHA-256...',
+            '下载完成（${formatBytes(progress.downloadedBytes)}），正在校验 Ed25519 官方数字签名...',
+            'Downloaded (${formatBytes(progress.downloadedBytes)}), verifying Ed25519 signature...',
           );
         } else {
           final got = formatBytes(progress.downloadedBytes);
@@ -122,11 +134,12 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
               ? ' / ${formatBytes(progress.totalBytes!)}'
               : '';
           final pct = fraction != null ? ' (${(fraction * 100).round()}%)' : '';
+          final spd = _formatSpeed(progress.speedBps);
           final via =
               progress.mirror.isNotEmpty ? ' · ${progress.mirror}' : '';
           progressText = t(
-            '已下载 $got$totalStr$pct$via',
-            'Downloaded $got$totalStr$pct$via',
+            '已下载 $got$totalStr$pct$spd$via',
+            'Downloaded $got$totalStr$pct$spd$via',
           );
         }
 
@@ -222,7 +235,10 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                     ClipRRect(
                       borderRadius: BorderRadius.circular(999),
                       child: LinearProgressIndicator(
-                        value: progress?.stage == 'verifying' ? null : fraction,
+                        value: (progress?.stage == 'verifying' ||
+                                progress?.stage == 'racing')
+                            ? null
+                            : fraction,
                         minHeight: 6,
                       ),
                     ),
@@ -382,13 +398,17 @@ Future<void> showProxyTunGuideDialog(
       actions: [
         OutlinedButton.icon(
           onPressed: () async {
-            await Clipboard.setData(
-              const ClipboardData(text: kFlClashOverrideRules),
-            );
-            if (ctx.mounted) {
-              ctx.showToast(
-                s.t('已复制 2 行直连覆写规则', 'Copied 2 DIRECT override rules'),
+            try {
+              await Clipboard.setData(
+                const ClipboardData(text: kFlClashOverrideRules),
               );
+              if (ctx.mounted) {
+                ctx.showToast(
+                  s.t('已复制 2 行直连覆写规则', 'Copied 2 DIRECT override rules'),
+                );
+              }
+            } catch (e) {
+              if (ctx.mounted) ctx.showToast(e.toString());
             }
           },
           icon: const Icon(Icons.copy_rounded, size: 16),

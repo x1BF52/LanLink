@@ -473,12 +473,14 @@ class UpdateProgress {
     this.totalBytes,
     this.mirror = '',
     this.stage = 'connecting',
+    this.speedBps,
   });
 
   final int downloadedBytes;
   final int? totalBytes;
   final String mirror;
   final String stage;
+  final int? speedBps;
 
   double? get fraction {
     final total = totalBytes;
@@ -490,22 +492,24 @@ class UpdateProgress {
     return UpdateProgress(
       downloadedBytes: (json['downloaded_bytes'] as num?)?.toInt() ?? 0,
       totalBytes: (json['total_bytes'] as num?)?.toInt(),
-      mirror: (json['mirror'] as String?) ?? '',
-      stage: (json['stage'] as String?) ?? 'downloading',
+      mirror: json['mirror'] is String ? json['mirror'] as String : '',
+      stage: json['stage'] is String ? json['stage'] as String : 'downloading',
+      speedBps: (json['speed_bps'] as num?)?.toInt(),
     );
   }
 }
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.8.10',
-    this.latestVersion = '0.8.10',
+    this.currentVersion = '0.8.11',
+    this.latestVersion = '0.8.11',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
     this.releaseUrl = '',
     this.assetName = 'LanLink.exe',
     this.sha256,
+    this.sigUrl,
     this.publishedAt,
     this.checkedVia = '',
   });
@@ -518,21 +522,34 @@ class UpdateInfo {
   final String releaseUrl;
   final String assetName;
   final String? sha256;
+  final String? sigUrl;
   final String? publishedAt;
   final String checkedVia;
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: (json['current_version'] as String?) ?? '0.8.10',
-      latestVersion: (json['latest_version'] as String?) ?? '0.8.10',
+      currentVersion: json['current_version'] is String
+          ? json['current_version'] as String
+          : '0.8.11',
+      latestVersion: json['latest_version'] is String
+          ? json['latest_version'] as String
+          : '0.8.11',
       hasUpdate: (json['has_update'] as bool?) ?? false,
-      releaseNotes: (json['release_notes'] as String?) ?? '',
-      downloadUrl: (json['download_url'] as String?) ?? '',
-      releaseUrl: (json['release_url'] as String?) ?? '',
-      assetName: (json['asset_name'] as String?) ?? 'LanLink.exe',
-      sha256: json['sha256'] as String?,
-      publishedAt: json['published_at'] as String?,
-      checkedVia: (json['checked_via'] as String?) ?? '',
+      releaseNotes:
+          json['release_notes'] is String ? json['release_notes'] as String : '',
+      downloadUrl:
+          json['download_url'] is String ? json['download_url'] as String : '',
+      releaseUrl:
+          json['release_url'] is String ? json['release_url'] as String : '',
+      assetName: json['asset_name'] is String
+          ? json['asset_name'] as String
+          : 'LanLink.exe',
+      sha256: json['sha256'] is String ? json['sha256'] as String : null,
+      sigUrl: json['sig_url'] is String ? json['sig_url'] as String : null,
+      publishedAt:
+          json['published_at'] is String ? json['published_at'] as String : null,
+      checkedVia:
+          json['checked_via'] is String ? json['checked_via'] as String : '',
     );
   }
 }
@@ -842,7 +859,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.8.10',
+    this.coreVersion = '0.8.11',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -936,7 +953,9 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.8.10',
+      coreVersion: json['core_version'] is String
+          ? json['core_version'] as String
+          : '0.8.11',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

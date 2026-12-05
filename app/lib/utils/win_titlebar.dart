@@ -167,6 +167,12 @@ int _findOwnFlutterHwndWindows(DynamicLibrary user32, String windowTitle) {
 }
 
 /// Syncs the native Windows 10/11 title bar & DWM outer frame with Flutter's active MD3 theme.
+// Cache Windows system DLL handles per-isolate so repeated theme/window calls never leak LoadLibrary refcounts.
+late final DynamicLibrary _user32Dll = DynamicLibrary.open('user32.dll');
+late final DynamicLibrary _dwmapiDll = DynamicLibrary.open('dwmapi.dll');
+late final DynamicLibrary _shell32Dll = DynamicLibrary.open('shell32.dll');
+late final DynamicLibrary _kernel32Dll = DynamicLibrary.open('kernel32.dll');
+
 /// Returns `true` if our own Flutter HWND was located and styled (false if window isn't ready yet).
 bool applyWindowsTitleBarTheme({
   required bool isDark,
@@ -176,8 +182,8 @@ bool applyWindowsTitleBarTheme({
   if (!Platform.isWindows) return false;
 
   try {
-    final user32 = DynamicLibrary.open('user32.dll');
-    final dwmapi = DynamicLibrary.open('dwmapi.dll');
+    final user32 = _user32Dll;
+    final dwmapi = _dwmapiDll;
 
     final dwmSetWindowAttribute = dwmapi.lookupFunction<
         _DwmSetWindowAttributeNative, _DwmSetWindowAttributeDart>(
@@ -249,7 +255,7 @@ bool launchElevatedProcessWindows({
   if (!Platform.isWindows) return false;
 
   try {
-    final shell32 = DynamicLibrary.open('shell32.dll');
+    final shell32 = _shell32Dll;
     final shellExecuteW =
         shell32.lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>(
       'ShellExecuteW',
@@ -285,7 +291,7 @@ void releaseSingleInstanceWindows() {
   final handle = _singleInstanceMutexHandle;
   _singleInstanceMutexHandle = 0;
   try {
-    final kernel32 = DynamicLibrary.open('kernel32.dll');
+    final kernel32 = _kernel32Dll;
     final closeHandle = kernel32.lookupFunction<_CloseHandleNative, _CloseHandleDart>(
       'CloseHandle',
       isLeaf: true,
@@ -300,14 +306,14 @@ void releaseSingleInstanceWindows() {
 ///
 /// Uses `isLeaf: true` for `SetLastError` -> `CreateMutexW` -> `GetLastError` so Dart VM
 /// safepoints/GC never clobber Win32's thread-local `LastError` between calls.
-/// When launched via `--after-update` (`LANLINK_AFTER_UPDATE=1`), waits up to 4s for the
-/// previous instance to finish exiting instead of focusing the dying window and quitting.
+/// When launched via `--after-update` (`LANLINK_AFTER_UPDATE=1`), waits up to 15s for the
+/// previous instance to finish exiting instead of spawning a competing instance.
 bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
   if (!Platform.isWindows) return true;
   if (_singleInstanceMutexHandle != 0) return true;
 
   try {
-    final kernel32 = DynamicLibrary.open('kernel32.dll');
+    final kernel32 = _kernel32Dll;
     final setLastError =
         kernel32.lookupFunction<_SetLastErrorNative, _SetLastErrorDart>(
       'SetLastError',
@@ -330,7 +336,7 @@ bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
     );
 
     final isAfterUpdate = Platform.environment['LANLINK_AFTER_UPDATE'] == '1';
-    final maxAttempts = isAfterUpdate ? 20 : 1;
+    final maxAttempts = isAfterUpdate ? 75 : 1;
     final mutexName = 'Local\\LanLink_App_SingleInstance_v1'.toNativeUtf16();
     try {
       for (var attempt = 0; attempt < maxAttempts; attempt++) {
@@ -344,10 +350,6 @@ bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
           if (isAfterUpdate && attempt + 1 < maxAttempts) {
             sleep(const Duration(milliseconds: 200));
             continue;
-          }
-          if (isAfterUpdate) {
-            // Even after waiting, never discard a freshly updated instance.
-            return true;
           }
           _bringExistingWindowToFrontWindows(windowTitle);
           return false;
@@ -369,7 +371,7 @@ bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
 
 void _bringExistingWindowToFrontWindows(String windowTitle) {
   try {
-    final user32 = DynamicLibrary.open('user32.dll');
+    final user32 = _user32Dll;
     final findWindowW =
         user32.lookupFunction<_FindWindowWNative, _FindWindowWDart>(
       'FindWindowW',
@@ -397,10 +399,9 @@ void _bringExistingWindowToFrontWindows(String windowTitle) {
     final titlePtr = windowTitle.toNativeUtf16();
     int hwnd = 0;
     try {
+      // Strictly match Flutter's window class so an Explorer folder or browser tab
+      // titled "LanLink" can never be falsely focused as an existing instance.
       hwnd = findWindowW(classPtr, titlePtr);
-      if (hwnd == 0) {
-        hwnd = findWindowW(nullptr, titlePtr);
-      }
     } finally {
       calloc.free(classPtr);
       calloc.free(titlePtr);
@@ -426,7 +427,7 @@ Future<void> revealFileInOsManager(String filePath) async {
       if (file.existsSync()) {
         // Use ShellExecuteW so Explorer receives the exact `/select,"<path>"` token cleanly
         // even when filePath contains spaces or special characters.
-        final shell32 = DynamicLibrary.open('shell32.dll');
+        final shell32 = _shell32Dll;
         final shellExecuteW =
             shell32.lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>(
           'ShellExecuteW',

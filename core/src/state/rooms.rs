@@ -49,23 +49,33 @@ impl AppState {
     ) -> Result<RoomProfile, String> {
         let room_name = input.room_name.trim().to_string();
         let room_secret = input.room_secret.trim().to_string();
-        if room_name.is_empty() {
-            return Err("房间名称不能为空".into());
+        if room_name.is_empty() || room_name.chars().count() > 64 {
+            return Err("房间名称不能为空且最多 64 个字符".into());
         }
-        if room_secret.is_empty() {
-            return Err("房间密码不能为空".into());
+        if room_secret.is_empty() || room_secret.chars().count() > 128 {
+            return Err("房间密码不能为空且最多 128 个字符".into());
         }
-        if room_name.chars().any(char::is_control) || room_secret.chars().any(char::is_control) {
-            return Err("房间名称或密码不能包含控制字符或换行符".into());
+        if crate::models::has_forbidden_control_or_format_chars(&room_name)
+            || crate::models::has_forbidden_control_or_format_chars(&room_secret)
+        {
+            return Err("房间名称或密码不能包含控制字符、换行符或隐藏格式字符".into());
         }
         let label = if input.label.trim().is_empty() {
             room_name.clone()
         } else {
             input.label.trim().to_string()
         };
+        if label.chars().count() > 64
+            || crate::models::has_forbidden_control_or_format_chars(&label)
+        {
+            return Err("房间显示名称最多 64 个字符且不能包含控制或隐藏格式字符".into());
+        }
 
         let mut normalized_peers = Vec::new();
         for raw in &input.peer_uris {
+            if normalized_peers.len() >= 16 {
+                break;
+            }
             if !raw.trim().is_empty() {
                 normalized_peers.push(normalize_easytier_uri(raw).map_err(|e| e.to_string())?);
             }

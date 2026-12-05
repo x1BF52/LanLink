@@ -508,26 +508,41 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
             payload.version
         )));
     }
-    if payload.room_name.trim().is_empty() {
-        return Err(ConfigError::InvalidInvite("邀请码缺少房间名称".into()));
+    let room_name = payload.room_name.trim().to_string();
+    if room_name.is_empty() || room_name.chars().count() > 64 {
+        return Err(ConfigError::InvalidInvite("邀请码房间名称为空或过长（最多 64 字符）".into()));
     }
-    if payload.room_name.chars().any(char::is_control)
+    if crate::models::has_forbidden_control_or_format_chars(&room_name)
         || payload
             .room_secret
             .as_deref()
-            .is_some_and(|s| s.chars().any(char::is_control))
+            .is_some_and(|s| {
+                s.chars().count() > 128
+                    || crate::models::has_forbidden_control_or_format_chars(s)
+            })
     {
-        return Err(ConfigError::InvalidInvite("邀请码包含非法控制字符".into()));
+        return Err(ConfigError::InvalidInvite("邀请码包含非法字符或密码过长".into()));
     }
+    payload.room_name = room_name;
     let mut clean_uris = Vec::new();
     for raw_uri in &payload.peer_uris {
+        if clean_uris.len() >= 8 {
+            break;
+        }
         if let Ok(norm) = normalize_easytier_uri(raw_uri) {
-            if !clean_uris.contains(&norm) {
+            if is_safe_invite_relay_uri(&norm) && !clean_uris.contains(&norm) {
                 clean_uris.push(norm);
             }
         }
     }
     payload.peer_uris = clean_uris;
+    payload.game_presets.retain(|g| {
+        let t = g.trim();
+        !t.is_empty()
+            && t.len() <= 64
+            && !crate::models::has_forbidden_control_or_format_chars(t)
+    });
+    payload.game_presets.truncate(16);
     // Enforce RFC1918 private unicast IPv4 for `host_virtual_ip` so a crafted invite
     // can never redirect No-TUN port forwards or Civ6 probes toward public/loopback hosts.
     payload.host_virtual_ip = payload
@@ -545,6 +560,37 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "10.144.144.1".to_string());
     Ok(payload)
+}
+
+/// Reject loopback (`127.0.0.0/8`, `::1`, `localhost`), link-local / cloud metadata (`169.254.0.0/16`,
+/// `fe80::/10`), and unspecified (`0.0.0.0`, `::`) relay endpoints embedded inside untrusted invite codes.
+fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
+    let Some((_, rest)) = norm_uri.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
+    }
+    if let Ok(v4) = lower.parse::<std::net::Ipv4Addr>() {
+        return !v4.is_loopback()
+            && !v4.is_link_local()
+            && !v4.is_unspecified()
+            && !v4.is_multicast()
+            && !v4.is_broadcast();
+    }
+    if let Ok(v6) = lower.parse::<std::net::Ipv6Addr>() {
+        let seg0 = v6.segments()[0];
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        return !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_link_local;
+    }
+    true
 }
 
 #[cfg(test)]
