@@ -55,7 +55,7 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
                     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
                 };
                 fn ft_to_u64(ft: FILETIME) -> u64 {
-                    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+                    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
                 }
                 unsafe {
                     let mut self_create: FILETIME = std::mem::zeroed();
@@ -80,10 +80,9 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
                         0,
                         parent_pid,
                     );
-                    let mut can_query_times = !handle.is_null();
+                    let can_query_times = !handle.is_null();
                     if handle.is_null() {
                         handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
-                        can_query_times = false;
                     }
                     if handle.is_null() {
                         let err = GetLastError();
@@ -116,22 +115,20 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
                     }
                     // Guard against PID reuse: if the process holding `parent_pid` was created
                     // AFTER this daemon started, the original parent already exited.
-                    if can_query_times {
+                    if let Some(self_ts) = self_created_at.filter(|_| can_query_times) {
                         let mut p_create: FILETIME = std::mem::zeroed();
-                        if let Some(self_ts) = self_created_at {
-                            if GetProcessTimes(
-                                handle,
-                                &mut p_create,
-                                &mut dummy1,
-                                &mut dummy2,
-                                &mut dummy3,
-                            ) != 0
-                                && ft_to_u64(p_create) > self_ts
-                            {
-                                CloseHandle(handle);
-                                shutdown_notify.notify_one();
-                                return;
-                            }
+                        if GetProcessTimes(
+                            handle,
+                            &mut p_create,
+                            &mut dummy1,
+                            &mut dummy2,
+                            &mut dummy3,
+                        ) != 0
+                            && ft_to_u64(p_create) > self_ts
+                        {
+                            CloseHandle(handle);
+                            shutdown_notify.notify_one();
+                            return;
                         }
                     }
                     let _ = WaitForSingleObject(handle, INFINITE);
