@@ -493,7 +493,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
       child: LayoutBuilder(
         builder: (ctx, box) {
-          final isWideBar = box.maxWidth >= 580;
+          final isWideBar = box.maxWidth >= 680;
 
           if (isWideBar) {
             // Symmetric 2-row desktop header: zero 2-row <-> 3-row bounce, balanced left & right!
