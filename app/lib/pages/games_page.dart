@@ -86,7 +86,7 @@ class _GamesPageState extends State<GamesPage> {
                     controller: nameCtrl,
                     decoration: InputDecoration(
                       labelText: s.t('游戏 / 规则名称', 'Game / Rule Name'),
-                      hintText: 'Minecraft / Terraria / Custom',
+                      hintText: s.t('输入游戏或规则名称', 'Enter game or rule name'),
                     ),
                   ),
                   const SizedBox(height: 12),

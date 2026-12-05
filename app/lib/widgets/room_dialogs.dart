@@ -208,8 +208,11 @@ Future<void> showRoomEditorDialog(
                       autofocus: !isEdit,
                       decoration: InputDecoration(
                         labelText: s.t('房间名称', 'Room Name'),
-                        hintText: s.t('例如：周末 MC 房 / 老友开黑', 'e.g. Weekend MC Room'),
-                        prefixIcon: const Icon(Icons.label_outline_rounded),
+                        hintText: s.t('输入房间名称', 'Enter room name'),
+                        prefixIcon: const Icon(
+                          Icons.label_outline_rounded,
+                          size: 20,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 14),
@@ -341,7 +344,8 @@ Future<void> showRoomEditorDialog(
                                   controller: roomNameCtrl,
                                   decoration: InputDecoration(
                                     labelText: s.t('房间号 (双方一致)', 'Room Name'),
-                                    prefixIcon: const Icon(Icons.tag_rounded),
+                                    prefixIcon:
+                                        const Icon(Icons.tag_rounded, size: 20),
                                   ),
                                 ),
                               ),
@@ -363,7 +367,10 @@ Future<void> showRoomEditorDialog(
                             obscureText: obscure,
                             decoration: InputDecoration(
                               labelText: s.t('加密口令 (双方一致)', 'Room Secret'),
-                              prefixIcon: const Icon(Icons.lock_outline_rounded),
+                              prefixIcon: const Icon(
+                                Icons.lock_outline_rounded,
+                                size: 20,
+                              ),
                               suffixIcon: IconButton(
                                 onPressed: () =>
                                     setState(() => obscure = !obscure),
@@ -429,7 +436,8 @@ Future<void> showRoomEditorDialog(
                             decoration: InputDecoration(
                               labelText: s.t('临时节点地址（可选）', 'Ad-hoc Node URI'),
                               hintText: 'tcp://example.com:11010',
-                              prefixIcon: const Icon(Icons.dns_outlined),
+                              prefixIcon:
+                                  const Icon(Icons.dns_outlined, size: 20),
                             ),
                           ),
                           const SizedBox(height: 10),
@@ -441,7 +449,8 @@ Future<void> showRoomEditorDialog(
                                 'Custom Host Virtual IP (Optional)',
                               ),
                               hintText: '10.144.144.1',
-                              prefixIcon: const Icon(Icons.lan_outlined),
+                              prefixIcon:
+                                  const Icon(Icons.lan_outlined, size: 20),
                             ),
                           ),
                         ],
@@ -557,8 +566,8 @@ Future<void> showNicknameDialog(
             children: [
               Text(
                 s.t(
-                  '这是好友在房间成员列表里看到的名字，建议改成好认的昵称（告别 DESKTOP-XXX）：',
-                  'This is the name friends see in the room member list:',
+                  '好友在房间成员列表中看到的名字：',
+                  'Name displayed to friends in the room:',
                 ),
                 style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                       color: Theme.of(ctx).colorScheme.onSurfaceVariant,
@@ -573,20 +582,23 @@ Future<void> showNicknameDialog(
                       autofocus: true,
                       maxLength: 24,
                       decoration: InputDecoration(
-                        labelText: s.t('你的昵称', 'Nickname'),
-                        hintText: s.t('例如：小明 / 老王', 'e.g. Alex'),
-                        prefixIcon: const Icon(Icons.person_outline_rounded),
+                        labelText: s.t('联机昵称', 'Nickname'),
+                        hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
+                        prefixIcon: const Icon(
+                          Icons.person_outline_rounded,
+                          size: 20,
+                        ),
                         counterText: '',
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
                   IconButton.filledTonal(
-                    tooltip: s.t('随机起个名字', 'Random nickname'),
+                    tooltip: s.t('随机昵称', 'Random nickname'),
                     onPressed: () {
                       ctrl.text = pickRandomFriendlyNickname(s.isZh);
                     },
-                    icon: const Icon(Icons.casino_outlined),
+                    icon: const Icon(Icons.casino_outlined, size: 20),
                   ),
                 ],
               ),
@@ -854,7 +866,8 @@ Future<void> showClipboardInvitePromptDialog(
                       decoration: InputDecoration(
                         labelText:
                             s.t('请输入好友告知的房间密码', 'Room Password from Host'),
-                        prefixIcon: const Icon(Icons.lock_outline_rounded),
+                        prefixIcon:
+                            const Icon(Icons.lock_outline_rounded, size: 20),
                       ),
                     ),
                   ],
@@ -1019,7 +1032,8 @@ Future<void> showImportInviteDialog(
                         controller: secretCtrl,
                         decoration: InputDecoration(
                           labelText: s.t('好友口头告知的房间密码', 'Room Password from Host'),
-                          prefixIcon: const Icon(Icons.lock_outline_rounded),
+                          prefixIcon:
+                              const Icon(Icons.lock_outline_rounded, size: 20),
                         ),
                       ),
                     ],

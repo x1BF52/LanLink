@@ -677,12 +677,13 @@ class _LanLinkShellState extends State<LanLinkShell>
         ),
     ];
 
-    /// Single-row seamless desktop header bar (52px):
+    /// Single-row seamless desktop header bar (56px):
     /// Full drag area on the title region + quick actions + native-feel window controls on the right.
-    /// Avoids stacking a second 36px caption bar above the header, saving vertical space for content.
+    /// Aligns the left 32px Logo (y=12..44), page title, 32px nickname button & 32px window controls
+    /// along the exact same y=28 horizontal centerline while preserving 15px scroll clearance below.
     Widget buildSeamlessTopBar({required bool showInlineBrand}) {
       return Container(
-        height: 52,
+        height: 56,
         color: cs.surface,
         padding: const EdgeInsets.only(left: 18, right: 10),
         child: Row(
@@ -691,7 +692,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               child: DesktopDragArea(
                 enableDoubleTapMaximize: true,
                 child: SizedBox(
-                  height: 52,
+                  height: 56,
                   child: Row(
                     children: [
                       if (showInlineBrand) ...[
@@ -894,13 +895,16 @@ class _LanLinkShellState extends State<LanLinkShell>
                       leading: DesktopDragArea(
                         enableDoubleTapMaximize: true,
                         child: Padding(
-                          padding: const EdgeInsets.only(top: 10, bottom: 6),
+                          // NavigationRail applies 8px default top padding; +4px places the 32px
+                          // logo at y=12..44 (center y=28), sharing the exact centerline with the
+                          // 56px header title, 32px nickname button & 32px window caption buttons.
+                          padding: const EdgeInsets.only(top: 4, bottom: 6),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               _buildAppLogo(
                                 context,
-                                size: 34,
+                                size: 32,
                                 isConnected: isConnected,
                                 ringColor: cs.surfaceContainerLow,
                               ),

@@ -50,7 +50,7 @@ class _RelaysPageState extends State<RelaysPage> {
                       controller: nameCtrl,
                       decoration: InputDecoration(
                         labelText: s.t('节点名称', 'Node Name'),
-                        hintText: s.t('例如：上海节点 / 朋友中继', 'e.g. Shanghai Node'),
+                        hintText: s.t('输入节点显示名称', 'Enter node name'),
                       ),
                     ),
                     const SizedBox(height: 12),

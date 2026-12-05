@@ -303,14 +303,11 @@ class _SettingsPageState extends State<SettingsPage> {
                             focusNode: _nickFocus,
                             maxLength: 24,
                             decoration: InputDecoration(
-                              labelText: s.t(
-                                '房间内显示的联机昵称（好友看到的名称）',
-                                'Display Nickname in Rooms',
-                              ),
-                              hintText: s.t('例如：小明 / 老王', 'e.g. Alex'),
+                              labelText: s.t('联机昵称', 'Display Nickname'),
+                              hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
                               prefixIcon: const Icon(
                                 Icons.badge_outlined,
-                                size: 18,
+                                size: 20,
                               ),
                               counterText: '',
                             ),
@@ -431,16 +428,16 @@ class _SettingsPageState extends State<SettingsPage> {
                             focusNode: _feedFocus,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '自定义公共节点订阅源 URL（可选，留空使用内置社区源）',
+                                '自定义节点订阅源（留空使用内置社区节点）',
                                 'Custom Node Feed URL (Optional)',
                               ),
-                              hintText: 'https://your-api.example.com/nodes.json',
+                              hintText: 'https://.../nodes.json',
                               prefixIcon:
-                                  const Icon(Icons.rss_feed_rounded, size: 18),
+                                  const Icon(Icons.rss_feed_rounded, size: 20),
                             ),
                           ),
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 8),
                         FilledButton.tonal(
                           onPressed: !controller.coreConnected
                               ? null

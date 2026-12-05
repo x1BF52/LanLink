@@ -156,7 +156,18 @@ ThemeData buildLanLinkTheme({
         borderRadius: BorderRadius.circular(12),
         borderSide: BorderSide(color: colorScheme.primary, width: 1.8),
       ),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      prefixIconConstraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+      suffixIconConstraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+      labelStyle: const TextStyle(
+        leadingDistribution: TextLeadingDistribution.even,
+      ),
+      hintStyle: const TextStyle(
+        leadingDistribution: TextLeadingDistribution.even,
+      ),
+      floatingLabelStyle: const TextStyle(
+        leadingDistribution: TextLeadingDistribution.even,
+      ),
     ),
     navigationRailTheme: NavigationRailThemeData(
       backgroundColor: colorScheme.surfaceContainerLow,
