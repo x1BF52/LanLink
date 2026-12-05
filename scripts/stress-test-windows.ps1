@@ -97,28 +97,41 @@ function Invoke-CoreApi {
         [switch]$NoAuth
     )
     $uri = "http://127.0.0.1:$Port$Path"
-    $headers = @{}
+    $req = [System.Net.HttpWebRequest]::Create($uri)
+    $req.Method = $Method
+    $req.Proxy = $null
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.KeepAlive = $false
     if (-not $NoAuth) {
-        $headers["X-LanLink-Token"] = $script:AuthToken
+        $req.Headers["X-LanLink-Token"] = $script:AuthToken
     }
     if ($ExtraHeaders) {
         foreach ($k in $ExtraHeaders.Keys) {
-            $headers[$k] = $ExtraHeaders[$k]
+            $req.Headers[$k] = $ExtraHeaders[$k]
         }
-    }
-    $params = @{
-        Method          = $Method
-        Uri             = $uri
-        Headers         = $headers
-        TimeoutSec      = $TimeoutSec
-        UseBasicParsing = $true
     }
     if ($null -ne $Body) {
         $json = $Body | ConvertTo-Json -Depth 6 -Compress
-        $params["Body"] = [System.Text.Encoding]::UTF8.GetBytes($json)
-        $params["ContentType"] = "application/json; charset=utf-8"
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+        $req.ContentType = "application/json; charset=utf-8"
+        $req.ContentLength = $bytes.Length
+        $reqStream = $req.GetRequestStream()
+        $reqStream.Write($bytes, 0, $bytes.Length)
+        $reqStream.Close()
+    } elseif ($Method -eq "POST" -or $Method -eq "PUT") {
+        $req.ContentLength = 0
     }
-    return Invoke-RestMethod @params
+    $resp = $req.GetResponse()
+    try {
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $text = $reader.ReadToEnd()
+        $reader.Close()
+        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+        return ($text | ConvertFrom-Json)
+    } finally {
+        $resp.Close()
+    }
 }
 
 function Get-HttpStatus {
@@ -130,8 +143,10 @@ function Get-HttpStatus {
     )
     $req = [System.Net.HttpWebRequest]::Create($Url)
     $req.Method = $Method
+    $req.Proxy = $null
     $req.Timeout = $TimeoutMs
     $req.ReadWriteTimeout = $TimeoutMs
+    $req.KeepAlive = $false
     foreach ($k in $Headers.Keys) {
         if ($k -ieq "Origin") {
             $req.Headers.Add("Origin", $Headers[$k])
@@ -213,33 +228,45 @@ $script:AuthToken = [Guid]::NewGuid().ToString("N")
 $tempDataDir = Join-Path $env:TEMP ("lanlink-stress-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Path $tempDataDir -Force | Out-Null
 $coreDir = Split-Path -Parent $resolvedCore
+$easytierDir = Join-Path $coreDir "bin"
+if (-not (Test-Path $easytierDir)) { $easytierDir = $coreDir }
+$stderrLog = Join-Path $tempDataDir "core-stderr.log"
+$stdoutLog = Join-Path $tempDataDir "core-stdout.log"
 $coreProc = $null
 
 try {
     # Launch isolated lanlink-core daemon
-    $argList = @(
-        "--port", "$Port",
-        "--data-dir", "`"$tempDataDir`"",
-        "--easytier-dir", "`"$coreDir`"",
-        "--auth-token", $script:AuthToken
-    )
-    $coreProc = Start-Process -FilePath $resolvedCore -ArgumentList $argList -PassThru -WindowStyle Hidden
+    $argString = "--port $Port --data-dir `"$tempDataDir`" --easytier-dir `"$easytierDir`" --auth-token $($script:AuthToken)"
+    $coreProc = Start-Process -FilePath $resolvedCore -ArgumentList $argString -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
     $bootSw = [System.Diagnostics.Stopwatch]::StartNew()
     $healthy = $false
     $healthInfo = $null
+    $lastBootErr = ""
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 150
+        if ($coreProc.HasExited) {
+            $lastBootErr = "进程提前退出 ExitCode=$($coreProc.ExitCode)"
+            break
+        }
         try {
             $healthInfo = Invoke-CoreApi -Method "GET" -Path "/api/v1/health" -NoAuth -TimeoutSec 2
             if ($healthInfo -and $healthInfo.ok) {
                 $healthy = $true
                 break
             }
-        } catch {}
+        } catch {
+            $lastBootErr = $_.Exception.Message
+        }
     }
     $bootSw.Stop()
     if (-not $healthy) {
-        Add-Result "FAIL" "内核冷启动" "等待 6s 仍未响应 /api/v1/health (PID=$($coreProc.Id))"
+        $errDump = ""
+        if (Test-Path $stderrLog) { $errDump = (Get-Content $stderrLog -Raw -ErrorAction SilentlyContinue) }
+        $outDump = ""
+        if (Test-Path $stdoutLog) { $outDump = (Get-Content $stdoutLog -Raw -ErrorAction SilentlyContinue) }
+        Add-Result "FAIL" "内核冷启动" "未响应 /api/v1/health (PID=$($coreProc.Id), HasExited=$($coreProc.HasExited), err=$lastBootErr)"
+        if ($errDump) { Write-Host "  [stderr] $errDump" -ForegroundColor DarkRed }
+        if ($outDump) { Write-Host "  [stdout] $outDump" -ForegroundColor DarkGray }
         throw "Core failed to start"
     }
     Add-Result "PASS" "内核冷启动" "v$($healthInfo.version) 耗时 $($bootSw.ElapsedMilliseconds)ms (PID=$($coreProc.Id), admin=$($healthInfo.is_elevated_admin))"
@@ -452,13 +479,28 @@ try {
         $ps.RunspacePool = $pool
         $null = $ps.AddScript({
             param($pPort, $pToken, $pMethod, $pPath, $pBody)
-            $hdr = @{ "X-LanLink-Token" = $pToken }
-            $prm = @{ Method = $pMethod; Uri = "http://127.0.0.1:$pPort$pPath"; Headers = $hdr; TimeoutSec = 20; UseBasicParsing = $true }
-            if ($null -ne $pBody) {
-                $prm["Body"] = [System.Text.Encoding]::UTF8.GetBytes(($pBody | ConvertTo-Json -Compress))
-                $prm["ContentType"] = "application/json; charset=utf-8"
-            }
-            try { $null = Invoke-RestMethod @prm; return "OK" } catch { return "ERR:$($_.Exception.Message)" }
+            try {
+                $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$pPort$pPath")
+                $req.Method = $pMethod
+                $req.Proxy = $null
+                $req.Timeout = 20000
+                $req.ReadWriteTimeout = 20000
+                $req.KeepAlive = $false
+                $req.Headers["X-LanLink-Token"] = $pToken
+                if ($null -ne $pBody) {
+                    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($pBody | ConvertTo-Json -Compress))
+                    $req.ContentType = "application/json; charset=utf-8"
+                    $req.ContentLength = $bytes.Length
+                    $s = $req.GetRequestStream()
+                    $s.Write($bytes, 0, $bytes.Length)
+                    $s.Close()
+                } elseif ($pMethod -eq "POST") {
+                    $req.ContentLength = 0
+                }
+                $r = $req.GetResponse()
+                $r.Close()
+                return "OK"
+            } catch { return "ERR:$($_.Exception.Message)" }
         }).AddArgument($Port).AddArgument($script:AuthToken).AddArgument($act.Method).AddArgument($act.Path).AddArgument($act.Body)
         $jobs += [PSCustomObject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
     }
