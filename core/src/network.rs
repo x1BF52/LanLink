@@ -95,71 +95,110 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
     None
 }
 
-/// Probe public IPv4 mapping using STUN servers concurrently and estimate NAT behavior.
-/// When a proxy TUN (e.g. FlClash/Clash `198.18.0.0/15`) is detected on Windows, binds STUN UDP
-/// sockets to the physical NIC via `IP_UNICAST_IF` so NAT detection reflects the real ISP link.
+/// Probe public IPv4 mapping using STUN servers concurrently from ONE shared local UDP socket
+/// and accurately classify NAT behavior (same mapped port across distinct servers => Cone NAT,
+/// different mapped ports => Symmetric NAT).
+/// When a proxy TUN (e.g. FlClash/Clash `198.18.0.0/15`) is detected on Windows, binds the UDP
+/// socket to the physical NIC via `IP_UNICAST_IF` so NAT detection reflects the real ISP link.
 pub async fn probe_stun_nat() -> (Option<String>, String) {
     let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
-    let mut join_set = tokio::task::JoinSet::new();
-    for &server in STUN_SERVERS {
-        join_set.spawn(async move {
-            let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-            if let Some(if_idx) = phys_if {
-                bind_udp_ipv4_if(&sock, if_idx);
-            }
-            let target = resolve_host_port_ipv4(server, phys_if).await?;
-            let (req, tx_id) = build_stun_binding_request();
-            sock.send_to(&req, target).await.ok()?;
-            let deadline = Instant::now() + Duration::from_millis(1200);
-            let mut buf = [0u8; 512];
-            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                if remaining.is_zero() {
-                    break;
-                }
-                match timeout(remaining, sock.recv_from(&mut buf)).await {
-                    Ok(Ok((n, src))) => {
-                        if src != target {
-                            continue;
-                        }
-                        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
-                            return Some(mapped);
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            None
-        });
-    }
 
-    let mut observed: Vec<SocketAddr> = Vec::new();
-    let _ = timeout(Duration::from_millis(3200), async {
-        while let Some(res) = join_set.join_next().await {
-            if let Ok(Some(mapped)) = res {
-                observed.push(mapped);
+    // Resolve all STUN endpoints concurrently first
+    let mut resolve_set = tokio::task::JoinSet::new();
+    for &server in STUN_SERVERS {
+        resolve_set.spawn(async move { resolve_host_port_ipv4(server, phys_if).await });
+    }
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    let _ = timeout(Duration::from_millis(2200), async {
+        while let Some(res) = resolve_set.join_next().await {
+            if let Ok(Some(addr)) = res {
+                if !targets.contains(&addr) {
+                    targets.push(addr);
+                }
             }
         }
     })
     .await;
-    join_set.abort_all();
+    resolve_set.abort_all();
+
+    if targets.is_empty() {
+        return (
+            None,
+            "公网探测无响应（可能受防火墙或 DNS 限制，建议使用自建 VPS 中继）".to_string(),
+        );
+    }
+
+    // CRITICAL: Share ONE single local UDP socket across all STUN servers!
+    // Binding separate sockets would always produce different mapped ports and falsely report Symmetric NAT.
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return (None, "无法创建本地公网探测端口".to_string());
+    };
+    if let Some(if_idx) = phys_if {
+        bind_udp_ipv4_if(&sock, if_idx);
+    }
+
+    let mut pending_tx_ids: Vec<[u8; 12]> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let (req, tx_id) = build_stun_binding_request();
+        if sock.send_to(&req, target).await.is_ok() {
+            pending_tx_ids.push(tx_id);
+        }
+    }
+
+    let mut observed: Vec<SocketAddr> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(1800);
+    let mut buf = [0u8; 512];
+    let mut transient_errors: u8 = 0;
+    while !pending_tx_ids.is_empty() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, _src))) => {
+                // Match by RFC 5389 12-byte transaction ID so multi-homed / Anycast STUN servers work cleanly
+                if let Some((pos, mapped)) = pending_tx_ids
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, tx_id)| {
+                        parse_stun_binding_response(&buf[..n], tx_id).map(|m| (i, m))
+                    })
+                {
+                    observed.push(mapped);
+                    pending_tx_ids.remove(pos);
+                }
+            }
+            Ok(Err(_)) => {
+                // On Windows, an ICMP Port Unreachable from ONE STUN server yields WSAECONNRESET (10054)
+                // on the shared UDP socket; keep listening for the remaining STUN replies.
+                transient_errors = transient_errors.saturating_add(1);
+                if transient_errors >= 16 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
 
     if observed.is_empty() {
         return (
             None,
-            "STUN 探测无响应（可能受防火墙限制，建议使用自建 VPS 中继）".to_string(),
+            "公网探测无响应（可能受防火墙限制，建议使用自建 VPS 中继）".to_string(),
         );
     }
 
     let first = observed[0];
     let nat_hint = if observed.len() >= 2 {
-        let all_same_port = observed.iter().all(|a| a.port() == first.port());
-        if all_same_port {
+        let all_same_mapping = observed.iter().all(|a| *a == first);
+        if all_same_mapping {
             "锥型 NAT（P2P 直连打洞成功率高）".to_string()
         } else {
             "对称型 NAT（P2P 打洞较难，EasyTier 将自动无缝切换至 VPS 中继）".to_string()
         }
     } else {
-        "已获取公网映射（单 STUN 响应）".to_string()
+        "已获取公网映射（单点响应）".to_string()
     };
 
     (Some(first.to_string()), nat_hint)
@@ -1271,10 +1310,80 @@ pub fn sanitize_private_virtual_subnet_cidr(raw: Option<&str>) -> String {
     "10.144.144.0/24".to_string()
 }
 
-/// On Windows (when elevated), sets ONLY LanLink/EasyTier virtual adapters to `Private` profile,
-/// creates scoped Windows Firewall allow rules for `easytier-core.exe`, AND allows inbound
-/// traffic (ICMPv4 ping + TCP/UDP game servers) strictly within the encrypted virtual `/24` subnet
-/// so teammates can ping & join any hosted game without exposing the physical LAN/WAN.
+/// Instantly set `LanLink` Wintun adapter's IPv4 & IPv6 `InterfaceMetric` via Win32 IP Helper API
+/// (<1ms, zero PowerShell/WMI) so Windows & FlClash never treat the 10Gbps Wintun adapter as a
+/// higher-priority interface than the host's physical Ethernet/Wi-Fi NIC.
+pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = metric;
+        false
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            ConvertInterfaceAliasToLuid, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
+            SetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+        let alias_wide: Vec<u16> = "LanLink\0".encode_utf16().collect();
+        let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+        if unsafe { ConvertInterfaceAliasToLuid(alias_wide.as_ptr(), &mut luid) } != 0 {
+            return false;
+        }
+
+        let mut updated = false;
+        for family in [AF_INET, AF_INET6] {
+            let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+            unsafe { InitializeIpInterfaceEntry(&mut row) };
+            row.Family = family;
+            row.InterfaceLuid = luid;
+            if unsafe { GetIpInterfaceEntry(&mut row) } == 0 {
+                row.UseAutomaticMetric = 0;
+                row.Metric = metric;
+                if family == AF_INET {
+                    // Required by Windows SetIpInterfaceEntry to avoid ERROR_INVALID_PARAMETER on IPv4
+                    row.SitePrefixLength = 0;
+                }
+                if unsafe { SetIpInterfaceEntry(&mut row) } == 0 {
+                    updated = true;
+                }
+            }
+        }
+        updated
+    }
+}
+
+#[cfg(windows)]
+async fn run_win_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    max_wait: Duration,
+) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NO_WINDOW);
+
+    match timeout(max_wait, cmd.output()).await {
+        Ok(Ok(out)) => Some(out),
+        _ => None,
+    }
+}
+
+/// On Windows (when elevated), raises `LanLink` Wintun `InterfaceMetric` to 200 immediately via
+/// Win32 API, sets ONLY LanLink/EasyTier virtual adapters to `Private` profile (with strict timeout
+/// so a hung PowerShell/WMI service can never deadlock disconnect), creates scoped Windows Firewall
+/// allow rules for `easytier-core.exe`, AND allows inbound traffic strictly within the encrypted
+/// virtual `/24` subnet.
 pub async fn fix_windows_firewall_for_lanlink(
     easytier_core_path: Option<&Path>,
     virtual_subnet_cidr: Option<&str>,
@@ -1295,116 +1404,129 @@ pub async fn fix_windows_firewall_for_lanlink(
             );
         }
 
-        let core_path_owned = easytier_core_path.map(|p| p.to_path_buf());
-        tokio::task::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
-            use std::process::Command;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut actions = Vec::new();
 
-            let mut actions = Vec::new();
+        // 1. Instant Win32 native InterfaceMetric = 200 (both IPv4 & IPv6, <1ms, zero PowerShell)
+        if set_lanlink_adapter_metric_win32(200) {
+            actions.push("已降低虚拟网卡路由优先级 (Metric 200)".to_string());
+        }
 
-            // 1. Set ONLY LanLink/EasyTier virtual adapters to Private network category and raise
-            //    InterfaceMetric to 200 so Windows / FlClash auto-detect-interface never mistakes
-            //    the 10Gbps Wintun NIC for the primary Internet interface (10.144.144.0/24 still
-            //    matches unconditionally via longest-prefix routing).
-            //    Poll up to 3 times (600ms apart) in case Windows NLA is slow registering Wintun.
-            let ps_script = "$matched = @(); \
-                for ($i = 0; $i -lt 3; $i++) { \
-                    Set-NetIPInterface -InterfaceAlias 'LanLink' -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
-                    $p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-                        Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
-                    if ($p) { \
-                        foreach ($item in $p) { \
-                            Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
-                            Set-NetIPInterface -InterfaceIndex $item.InterfaceIndex -InterfaceMetric 200 -ErrorAction SilentlyContinue; \
-                            $matched += $item.InterfaceAlias \
-                        }; \
-                        break \
-                    }; \
-                    if ($i -lt 2) { Start-Sleep -Milliseconds 600 } \
-                }; \
-                $matched | Select-Object -Unique";
-            if let Ok(out) = Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                let changed = String::from_utf8_lossy(&out.stdout);
-                if out.status.success() && !changed.trim().is_empty() {
-                    actions.push("已将虚拟网卡设为「专用网络」".to_string());
-                }
+        // 2. Best-effort set ONLY LanLink/EasyTier virtual adapters to Private network category.
+        //    Strictly bounded by 3.5s timeout + kill_on_drop so a stuck WMI/NLA call can NEVER
+        //    block `firewall_op_lock` or hang session disconnect.
+        let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+            Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
+            if ($p) { \
+                foreach ($item in $p) { \
+                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
+                    $item.InterfaceAlias \
+                } \
+            }";
+        if let Some(out) = run_win_cmd_with_timeout(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps_script,
+            ],
+            Duration::from_millis(3500),
+        )
+        .await
+        {
+            let changed = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() && !changed.trim().is_empty() {
+                actions.push("已将虚拟网卡设为「专用网络」".to_string());
             }
+        }
 
-            // 2. Allow easytier-core.exe outer tunnel traffic on all profiles (required for public-IP P2P hole-punching)
-            if let Some(ref exe) = core_path_owned {
-                if exe.is_file() {
-                    let exe_str = exe.to_string_lossy().to_string();
-                    let _ = Command::new("netsh")
-                        .args(["advfirewall", "firewall", "delete", "rule", "name=LanLink EasyTier"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .status();
-                    if let Ok(st) = Command::new("netsh")
-                        .args([
-                            "advfirewall",
-                            "firewall",
-                            "add",
-                            "rule",
-                            "name=LanLink EasyTier",
-                            "dir=in",
-                            "action=allow",
-                            &format!("program={exe_str}"),
-                            "enable=yes",
-                            "profile=any",
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .status()
-                    {
-                        if st.success() {
-                            actions.push("已放行 easytier-core 隧道入站".to_string());
-                        }
+        // 3. Allow easytier-core.exe outer tunnel traffic on all profiles (required for public-IP P2P hole-punching)
+        if let Some(exe) = easytier_core_path {
+            if exe.is_file() {
+                let exe_str = exe.to_string_lossy().to_string();
+                let prog_arg = format!("program={exe_str}");
+                let _ = run_win_cmd_with_timeout(
+                    "netsh",
+                    &["advfirewall", "firewall", "delete", "rule", "name=LanLink EasyTier"],
+                    Duration::from_millis(2000),
+                )
+                .await;
+                if let Some(out) = run_win_cmd_with_timeout(
+                    "netsh",
+                    &[
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        "name=LanLink EasyTier",
+                        "dir=in",
+                        "action=allow",
+                        &prog_arg,
+                        "enable=yes",
+                        "profile=any",
+                    ],
+                    Duration::from_millis(2500),
+                )
+                .await
+                {
+                    if out.status.success() {
+                        actions.push("已放行 easytier-core 隧道入站".to_string());
                     }
                 }
             }
+        }
 
-            // 3. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
-            //    ONLY when both localip AND remoteip belong to the encrypted LanLink /24 subnet.
-            //    This fixes asymmetric ping & game-join failures caused by Windows Firewall blocking
-            //    System ICMP / third-party game EXEs on Wintun, while keeping physical NICs untouched.
-            let _ = Command::new("netsh")
-                .args(["advfirewall", "firewall", "delete", "rule", "name=LanLink Virtual LAN"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            if let Ok(st) = Command::new("netsh")
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    "name=LanLink Virtual LAN",
-                    "dir=in",
-                    "action=allow",
-                    "protocol=any",
-                    "enable=yes",
-                    "profile=any",
-                    &format!("localip={subnet_cidr}"),
-                    &format!("remoteip={subnet_cidr}"),
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-            {
-                if st.success() {
-                    actions.push(format!("已放行虚拟网段 {subnet_cidr} 内互通与 Ping"));
-                }
-            }
-
-            if actions.is_empty() {
-                Err("防火墙规则未成功应用（未匹配到虚拟网卡且 netsh 规则添加失败，请检查安全软件拦截）".to_string())
-            } else {
-                Ok(actions.join("，"))
-            }
-        })
+        // 4. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
+        //    ONLY when both localip AND remoteip belong to the encrypted LanLink /24 subnet.
+        let local_ip_arg = format!("localip={subnet_cidr}");
+        let remote_ip_arg = format!("remoteip={subnet_cidr}");
+        let _ = run_win_cmd_with_timeout(
+            "netsh",
+            &[
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=LanLink Virtual LAN",
+            ],
+            Duration::from_millis(2000),
+        )
+        .await;
+        if let Some(out) = run_win_cmd_with_timeout(
+            "netsh",
+            &[
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=LanLink Virtual LAN",
+                "dir=in",
+                "action=allow",
+                "protocol=any",
+                "enable=yes",
+                "profile=any",
+                &local_ip_arg,
+                &remote_ip_arg,
+            ],
+            Duration::from_millis(2500),
+        )
         .await
-        .map_err(|e| format!("防火墙修复任务异常: {e}"))?
+        {
+            if out.status.success() {
+                actions.push(format!("已放行虚拟网段 {subnet_cidr} 内互通与 Ping"));
+            }
+        }
+
+        if actions.is_empty() {
+            Err(
+                "防火墙规则未成功应用（未匹配到虚拟网卡且 netsh 规则添加失败，请检查安全软件拦截）"
+                    .to_string(),
+            )
+        } else {
+            Ok(actions.join("，"))
+        }
     }
 }
 
@@ -1416,23 +1538,16 @@ pub async fn cleanup_windows_virtual_lan_firewall_rule() {
         if !is_elevated_admin() {
             return;
         }
-        let _ = tokio::time::timeout(
-            Duration::from_millis(1200),
-            tokio::task::spawn_blocking(|| {
-                use std::os::windows::process::CommandExt;
-                use std::process::Command;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = Command::new("netsh")
-                    .args([
-                        "advfirewall",
-                        "firewall",
-                        "delete",
-                        "rule",
-                        "name=LanLink Virtual LAN",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-            }),
+        let _ = run_win_cmd_with_timeout(
+            "netsh",
+            &[
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=LanLink Virtual LAN",
+            ],
+            Duration::from_millis(1500),
         )
         .await;
     }

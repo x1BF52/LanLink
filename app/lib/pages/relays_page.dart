@@ -491,9 +491,10 @@ class _RelaysPageState extends State<RelaysPage> {
       if (i > 0) items.add(const Divider());
       items.add(
         ListTile(
+          visualDensity: const VisualDensity(vertical: -2),
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 8,
-            vertical: 4,
+            vertical: 0,
           ),
           leading: CircleAvatar(
             radius: 18,

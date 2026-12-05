@@ -515,6 +515,7 @@ impl AppState {
 
     pub async fn fix_firewall(&self) -> Result<String, String> {
         let _fw_guard = self.firewall_op_lock.lock().await;
+        let gen_before = self.session_gen.load(Ordering::SeqCst);
         let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
         let subnet_cidr = {
             let s = self.session.read().await;
@@ -526,8 +527,16 @@ impl AppState {
             let (a, b, c) = crate::easytier::parse_subnet_prefix(ip_str);
             format!("{a}.{b}.{c}.0/24")
         };
-        let msg =
-            fix_windows_firewall_for_lanlink(bins.core_path.as_deref(), Some(&subnet_cidr)).await?;
+        let res =
+            fix_windows_firewall_for_lanlink(bins.core_path.as_deref(), Some(&subnet_cidr)).await;
+        // If a session stopped while this manual fix held `firewall_op_lock` (and stop_session's
+        // 2s lock wait timed out), remove the ephemeral virtual-LAN rule immediately so nothing leaks.
+        if self.session_gen.load(Ordering::SeqCst) != gen_before
+            && self.session.read().await.status == SessionStatus::Disconnected
+        {
+            crate::network::cleanup_windows_virtual_lan_firewall_rule().await;
+        }
+        let msg = res?;
         self.append_log("ok", "firewall", &msg).await;
         self.broadcast_snapshot().await;
         Ok(msg)

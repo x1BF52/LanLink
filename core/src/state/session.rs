@@ -22,6 +22,7 @@ use crate::models::{
 use crate::network::{
     cleanup_windows_virtual_lan_firewall_rule, detect_occupied_ipv4_networks,
     fix_windows_firewall_for_lanlink, is_elevated_admin, pick_non_conflicting_host_vip_cidr,
+    set_lanlink_adapter_metric_win32,
 };
 
 use super::AppState;
@@ -482,6 +483,22 @@ impl AppState {
 
         // Best-effort automatic Windows Firewall private-profile + virtual subnet setup for TUN mode
         if normalized_req.mode == NetworkMode::Tun && is_elevated_admin() {
+            // Fast-poll Win32 native InterfaceMetric = 200 (<1ms per attempt, lock-free) as soon as
+            // EasyTier creates the Wintun adapter so it never briefly holds Metric 5.
+            let state_metric = Arc::clone(self);
+            tokio::spawn(async move {
+                for delay_ms in [0u64, 150, 250, 350, 450] {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    if state_metric.session_gen.load(Ordering::SeqCst) != my_gen {
+                        break;
+                    }
+                    if set_lanlink_adapter_metric_win32(200) {
+                        break;
+                    }
+                }
+            });
             let core_bin = bins.core_path.clone();
             let subnet_cidr = format!("{}.{}.{}.0/24", subnet_prefix.0, subnet_prefix.1, subnet_prefix.2);
             let state_fw = Arc::clone(self);
@@ -491,14 +508,14 @@ impl AppState {
                 if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                if let Ok(msg) =
-                    fix_windows_firewall_for_lanlink(core_bin.as_deref(), Some(&subnet_cidr)).await
-                {
-                    if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
-                        // Session stopped while netsh was running: clean up immediately.
-                        cleanup_windows_virtual_lan_firewall_rule().await;
-                        return;
-                    }
+                let fw_res =
+                    fix_windows_firewall_for_lanlink(core_bin.as_deref(), Some(&subnet_cidr)).await;
+                if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
+                    // Session stopped while firewall setup was running: always clean up immediately.
+                    cleanup_windows_virtual_lan_firewall_rule().await;
+                    return;
+                }
+                if let Ok(msg) = fw_res {
                     state_fw.append_log("info", "firewall", msg).await;
                 }
             });
@@ -563,9 +580,15 @@ impl AppState {
                         }
                         let was_tun = state_poll.session.read().await.mode == NetworkMode::Tun;
                         if was_tun {
-                            let _fw_guard = state_poll.firewall_op_lock.lock().await;
-                            if state_poll.session_gen.load(Ordering::SeqCst) == crashed_gen {
-                                cleanup_windows_virtual_lan_firewall_rule().await;
+                            if let Ok(_fw_guard) = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                state_poll.firewall_op_lock.lock(),
+                            )
+                            .await
+                            {
+                                if state_poll.session_gen.load(Ordering::SeqCst) == crashed_gen {
+                                    cleanup_windows_virtual_lan_firewall_rule().await;
+                                }
                             }
                         }
                         *state_poll.peers.write().await = Vec::new();
@@ -1006,8 +1029,16 @@ impl AppState {
             runner.stop().await;
         }
         if was_running && was_tun {
-            let _fw_guard = self.firewall_op_lock.lock().await;
-            cleanup_windows_virtual_lan_firewall_rule().await;
+            // Bound wait on firewall_op_lock so disconnect can NEVER deadlock even if a manual
+            // firewall fix is still in progress; if we acquire it, clean up immediately.
+            if let Ok(_fw_guard) = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.firewall_op_lock.lock(),
+            )
+            .await
+            {
+                cleanup_windows_virtual_lan_firewall_rule().await;
+            }
         }
         self.civ6.lock().await.disable();
         if let Some(mut relay) = self.broadcast_relay.lock().await.take() {

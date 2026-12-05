@@ -105,14 +105,30 @@ pub fn default_verified_public_relays() -> Vec<RelayNode> {
     ]
 }
 
-/// Generate a friendly random room name & secret for instant 1-click hosting.
+/// Unambiguous Base31 alphabet (omits `0/1/i/l/o` for easy human reading & sharing).
+const SAFE_ROOM_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+fn random_safe_token(len: usize) -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| {
+            let idx = rng.gen_range(0..SAFE_ROOM_ALPHABET.len());
+            SAFE_ROOM_ALPHABET[idx] as char
+        })
+        .collect()
+}
+
+/// Generate a compact, high-entropy random room name & secret for instant 1-click hosting.
+/// - `room_name`: `lan-<6 base31 chars>` (10 chars total, ~887 million combinations — compact on room cards)
+/// - `room_secret`: `xxxx-xxxx-xxxx` (12 base31 chars, ~7.8e17 combinations)
 pub fn generate_random_room_credentials() -> (String, String) {
-    let mut bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let room = format!("lan-{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2]);
+    let room = format!("lan-{}", random_safe_token(6));
     let secret = format!(
-        "{:02x}{:02x}-{:02x}{:02x}-{:02x}",
-        bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]
+        "{}-{}-{}",
+        random_safe_token(4),
+        random_safe_token(4),
+        random_safe_token(4)
     );
     (room, secret)
 }

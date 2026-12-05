@@ -682,15 +682,17 @@ class _LanLinkShellState extends State<LanLinkShell>
       if (showActionLabels)
         TextButton.icon(
           style: TextButton.styleFrom(
-            visualDensity: VisualDensity.compact,
-            minimumSize: const Size(0, 32),
-            padding: const EdgeInsets.symmetric(horizontal: 10),
+            minimumSize: const Size(0, 36),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: const Icon(Icons.account_circle_outlined, size: 18),
+          icon: Transform.translate(
+            offset: const Offset(0, -1.5),
+            child: const Icon(Icons.badge_outlined, size: 18),
+          ),
           label: Text(
             c.settings.nickname,
             overflow: TextOverflow.ellipsis,
@@ -703,7 +705,10 @@ class _LanLinkShellState extends State<LanLinkShell>
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: const Icon(Icons.account_circle_outlined, size: 19),
+          icon: Transform.translate(
+            offset: const Offset(0, -1.5),
+            child: const Icon(Icons.badge_outlined, size: 19),
+          ),
         ),
     ];
 
@@ -760,17 +765,20 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
 
     // Persistent FlClash-style bottom-right Start/Stop capsule FAB on Connect & LiveRoom tabs.
+    // Uses high-contrast `primary / onPrimary` when starting so it clearly separates from selected
+    // `secondaryContainer` room cards, and locks label width across all 4 states to avoid jitter.
     final showFab =
         effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
+    final fabBg = isConnected ? cs.errorContainer : cs.primary;
+    final fabFg = isConnected ? cs.onErrorContainer : cs.onPrimary;
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
+            elevation: 4,
+            hoverElevation: 6,
+            focusElevation: 6,
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
-            backgroundColor: isConnected
-                ? cs.errorContainer
-                : cs.primaryContainer,
-            foregroundColor: isConnected
-                ? cs.onErrorContainer
-                : cs.onPrimaryContainer,
+            backgroundColor: fabBg,
+            foregroundColor: fabFg,
             icon: AnimatedSwitcher(
               duration: kMd3ShortDuration,
               switchInCurve: kMd3EmphasizedDecelerate,
@@ -788,9 +796,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                       height: 18,
                       child: CircularProgressIndicator(
                         strokeWidth: 2.2,
-                        color: isConnected
-                            ? cs.onErrorContainer
-                            : cs.onPrimaryContainer,
+                        color: fabFg,
                       ),
                     )
                   : Icon(
@@ -800,18 +806,19 @@ class _LanLinkShellState extends State<LanLinkShell>
                           : Icons.play_arrow_rounded,
                     ),
             ),
-            label: AnimatedSize(
-              duration: kMd3ShortDuration,
-              curve: kMd3StandardCurve,
-              child: Text(
-                isConnected
-                    ? (c.busy
-                        ? s.t('断开中...', 'Stopping...')
-                        : s.t('停止联机', 'Stop'))
-                    : (session.isStarting || c.busy)
-                        ? s.t('连接中...', 'Connecting...')
-                        : s.t('启动联机', 'Start LAN'),
-                style: const TextStyle(fontWeight: FontWeight.w700),
+            label: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 68),
+              child: Center(
+                child: Text(
+                  isConnected
+                      ? (c.busy
+                          ? s.t('正在断开', 'Stopping')
+                          : s.t('停止联机', 'Stop LAN'))
+                      : (session.isStarting || c.busy)
+                          ? s.t('正在连接', 'Starting')
+                          : s.t('启动联机', 'Start LAN'),
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
               ),
             ),
           )
@@ -964,8 +971,8 @@ class _LanLinkShellState extends State<LanLinkShell>
                         child: Padding(
                           // NavigationRail applies 8px default top padding; +7px places the 34px
                           // logo top at y=15, cleanly top-aligned with the 23px page title in the
-                          // 56px header while keeping comfortable top breathing room.
-                          padding: const EdgeInsets.only(top: 7, bottom: 6),
+                          // 56px header while keeping generous separation above the first nav item.
+                          padding: const EdgeInsets.only(top: 7, bottom: 16),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [

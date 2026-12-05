@@ -106,45 +106,84 @@ class DashboardPage extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextButton(
+          onPressed: () async {
+            try {
+              await c.updateSettings(
+                c.settings.copyWith(nicknameCustomized: true),
+              );
+            } catch (e) {
+              if (context.mounted) context.showToast(e.toString());
+            }
+          },
+          child: Text(s.t('保持当前', 'Keep')),
+        ),
+        const SizedBox(width: 4),
+        FilledButton.tonal(
+          onPressed: () => showNicknameDialog(context, c),
+          child: Text(s.t('设置昵称', 'Set Name')),
+        ),
+      ],
+    );
+
     return CommonCard(
       color: cs.secondaryContainer.withValues(alpha: 0.55),
       borderColor: cs.primary.withValues(alpha: 0.35),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      child: Row(
-        children: [
-          Icon(Icons.account_circle_outlined, size: 20, color: cs.primary),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              s.t(
-                '当前昵称仍是「${c.settings.nickname}」，改个好认的名字？',
-                'Display name is still "${c.settings.nickname}". Rename?',
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final isNarrow = box.maxWidth < 420;
+          if (isNarrow) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.badge_outlined, size: 20, color: cs.primary),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '当前昵称「${c.settings.nickname}」，改成好友好认的常用名？',
+                          'Current nickname is "${c.settings.nickname}". Customize it?',
+                        ),
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSecondaryContainer,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Align(alignment: Alignment.centerRight, child: actions),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Icon(Icons.badge_outlined, size: 20, color: cs.primary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '当前昵称「${c.settings.nickname}」，改成好友好认的常用名？',
+                    'Current nickname is "${c.settings.nickname}". Customize it?',
+                  ),
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onSecondaryContainer,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
-              style: tt.bodySmall?.copyWith(
-                color: cs.onSecondaryContainer,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          TextButton(
-            onPressed: () async {
-              try {
-                await c.updateSettings(
-                  c.settings.copyWith(nicknameCustomized: true),
-                );
-              } catch (e) {
-                if (context.mounted) context.showToast(e.toString());
-              }
-            },
-            child: Text(s.t('暂不修改', 'Later')),
-          ),
-          const SizedBox(width: 4),
-          FilledButton.tonal(
-            onPressed: () => showNicknameDialog(context, c),
-            child: Text(s.t('设置昵称', 'Set Name')),
-          ),
-        ],
+              const SizedBox(width: 10),
+              actions,
+            ],
+          );
+        },
       ),
     );
   }
@@ -781,7 +820,7 @@ class DashboardPage extends StatelessWidget {
                             }
                           }
                         : null,
-                    icon: const Icon(Icons.casino_outlined, size: 17),
+                    icon: const Icon(Icons.bolt_rounded, size: 17),
                     label: Text(s.t('临时开一局', 'Quick Temp')),
                   ),
                 ],

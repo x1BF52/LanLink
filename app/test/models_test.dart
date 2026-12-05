@@ -202,16 +202,23 @@ void main() {
 
   test('Diagnostic log sanitization masks secrets/public IPs while preserving virtual LAN', () {
     const raw =
-        '19:14:02 Peer 114.222.88.99 -> 10.144.144.1 (FlClash 198.18.0.1, LAN 192.168.1.5) '
+        '2026-12-05T21:21:25+08:00 19:14:02 easytier::peers::foreign_network_client :: '
+        'Peer 114.222.88.99 -> 10.144.144.1 (FlClash 198.18.0.1, LAN 192.168.1.5) '
         'relay tcp://my-private-vps.example.com:11010 local tcp://127.0.0.1:15888 '
-        'IPv6 240e:3b4:1234::88 ula fd12:3456:789a::1 '
+        'IPv6 240e:3b4:1234::88 bracket [240e:3b4:1234::99]:11010 ula fd12:3456:789a::1 '
+        'loop ::1 linklocal fe80::1 '
         'path C:\\Users\\Alice\\AppData\\Local\\LanLink '
         'invite lanlink://v1/eyJyb29tIjoidGVzdCJ9 room=MySecretRoom pass=SuperPass123';
     final clean = AppController.sanitizeDiagnosticText(
       raw,
       sensitiveLiterals: const ['MySecretRoom', 'SuperPass123'],
     );
+    expect(clean, contains('2026-12-05T21:21:25+08:00'));
     expect(clean, contains('19:14:02'));
+    expect(clean, contains('easytier::peers::foreign_network_client'));
+    expect(clean, contains(' :: '));
+    expect(clean, contains('::1'));
+    expect(clean, contains('fe80::1'));
     expect(clean, isNot(contains('114.222.88.99')));
     expect(clean, contains('114.222.*.*'));
     expect(clean, contains('10.144.144.1'));
@@ -221,6 +228,7 @@ void main() {
     expect(clean, contains('tcp://[REDACTED_HOST]:11010'));
     expect(clean, contains('tcp://127.0.0.1:15888'));
     expect(clean, isNot(contains('240e:3b4:1234::88')));
+    expect(clean, isNot(contains('240e:3b4:1234::99')));
     expect(clean, isNot(contains('fd12:3456:789a::1')));
     expect(clean, contains('[IPv6]'));
     expect(clean, isNot(contains('Alice')));
@@ -241,7 +249,7 @@ void main() {
 
     final controller = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.9',
+        coreVersion: '0.8.10',
         session: const ActiveSessionInfo(
           status: 'error',
           roomName: 'MySecretRoom',

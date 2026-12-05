@@ -203,11 +203,10 @@ class AppController extends ChangeNotifier {
         upper.startsWith('PC-');
   }
 
-  /// Gently prompt the user to choose a friendly nickname if it's still an ugly machine hostname.
+  /// Gently prompt first-time users to customize their nickname (whether auto-assigned friendly
+  /// name or legacy machine hostname) via a non-blocking banner until saved or dismissed.
   bool get shouldPromptNickname =>
-      _coreConnected &&
-      !settings.nicknameCustomized &&
-      isDefaultMachineNickname(settings.nickname);
+      _coreConnected && !settings.nicknameCustomized;
 
   /// List of currently active generic game presets.
   List<GamePreset> get activeGenericPresets => _presets
@@ -990,7 +989,7 @@ class AppController extends ChangeNotifier {
   static final RegExp _ipv4Re =
       RegExp(r'\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b');
   static final RegExp _ipv6CandidateRe = RegExp(
-    r'(?<![0-9a-fA-F:])[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?![0-9a-fA-F:])',
+    r'(?<![0-9a-zA-Z_:])[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?![0-9a-zA-Z_:])',
   );
 
   static bool _isSafeNonPublicIpv4(int a, int b, int c, int d) {
@@ -1066,8 +1065,9 @@ class AppController extends ChangeNotifier {
     });
     out = out.replaceAllMapped(_ipv6CandidateRe, (m) {
       final token = m.group(0)!;
-      // Skip HH:mm:ss timestamps & short colon strings: valid IPv6 has `::` or 7 colons.
-      if (!token.contains('::') && ':'.allMatches(token).length != 7) {
+      // Skip bare `::`, HH:mm:ss timestamps & short colon strings: valid IPv6 has `::` or 7 colons.
+      if (token == '::' ||
+          (!token.contains('::') && ':'.allMatches(token).length != 7)) {
         return token;
       }
       final parsed = InternetAddress.tryParse(token);

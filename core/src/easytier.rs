@@ -254,6 +254,10 @@ pub fn build_easytier_toml(
     lines.push("enable_ipv6 = true".to_string());
     lines.push("enable_exit_node = false".to_string());
     lines.push("accept_dns = false".to_string());
+    // Disable bind_device so EasyTier v2.6.4 on Windows does not synchronously attempt to
+    // bind() every APIPA (169.254.x.x) / disconnected virtual NIC (upstream issue #2735,
+    // causing OS 10049 spam and handshake timeouts when FlClash/virtual NICs are present).
+    lines.push("bind_device = false".to_string());
     lines.push("multi_thread = true".to_string());
 
     lines.join("\n")
@@ -429,7 +433,7 @@ impl EasyTierRunner {
             let exited_gracefully = false;
             if !exited_gracefully {
                 let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
+                let _ = tokio::time::timeout(Duration::from_millis(1500), self.child.wait()).await;
             }
         }
         let _ = std::fs::remove_file(&self.config_file);
@@ -578,10 +582,63 @@ pub fn strip_ansi_codes(raw: &str) -> String {
     out
 }
 
-/// Clean an EasyTier stdout/stderr line, detect its real severity level, and drop low-value DEBUG/TRACE chatter.
+/// Strip EasyTier's redundant leading RFC3339/ISO timestamp + log level prefix
+/// (e.g. `2026-12-05T21:21:25.986432+08:00  WARN `) because LanLink already displays its own
+/// local timestamp and `[LEVEL][easytier]` tag on every log line.
+fn strip_easytier_timestamp_and_level_prefix(line: &str) -> String {
+    let mut rest = line.trim_start();
+    // Strip leading date/timestamp token like `2026-12-05T21:21:25.986432+08:00` or `2026-12-05`
+    if let Some((first, after_first)) = rest.split_once(char::is_whitespace) {
+        let bytes = first.as_bytes();
+        let looks_like_iso_date = bytes.len() >= 10
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[4] == b'-'
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[7] == b'-'
+            && bytes[8..10].iter().all(u8::is_ascii_digit);
+        if looks_like_iso_date {
+            rest = after_first.trim_start();
+        }
+    }
+    // Strip leading level token (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`, or `[WARN]` etc.)
+    if let Some((first, after_first)) = rest.split_once(char::is_whitespace) {
+        let tok = first.trim_matches(|c| c == '[' || c == ']');
+        if matches!(
+            tok.to_ascii_uppercase().as_str(),
+            "ERROR" | "WARN" | "WARNING" | "INFO" | "DEBUG" | "TRACE"
+        ) {
+            let trimmed = after_first.trim_start();
+            if !trimmed.is_empty() {
+                rest = trimmed;
+            }
+        }
+    }
+    rest.to_string()
+}
+
+/// Known benign EasyTier v2.6.x lifecycle noise lines on Windows that occur during normal
+/// startup/shutdown and only alarm users if shown as red ERROR/WARN rows in the UI.
+fn is_benign_easytier_noise(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    // 1. Wintun calls WintunOpenAdapter("LanLink") before WintunCreateAdapter("LanLink") on clean start
+    (lower.contains("wintun") && lower.contains("failed to find matching adapter name"))
+        || lower.contains("0x00000490")
+        // 2. Normal QUIC endpoint teardown message when easytier-core handles graceful CTRL_C_EVENT
+        || lower.contains("quinn::endpoint: i/o error: socket closed")
+        // 3. Routine startup notice logged at WARN by EasyTier manual connector
+        || lower.contains("conn_mgr_routine started")
+        // 4. Routine internal RPC bidirectional stream teardown during reconnect/shutdown
+        || lower.contains("peer rpc transport read aborted, exiting")
+}
+
+/// Clean an EasyTier stdout/stderr line, detect its real severity level, strip redundant
+/// timestamp/level prefixes, and drop low-value DEBUG/TRACE or benign lifecycle noise.
 pub fn classify_easytier_log_line(raw: &str, is_stderr: bool) -> Option<(String, String)> {
     let cleaned = strip_ansi_codes(raw).trim().to_string();
     if cleaned.is_empty() {
+        return None;
+    }
+    if is_benign_easytier_noise(&cleaned) {
         return None;
     }
 
@@ -619,7 +676,12 @@ pub fn classify_easytier_log_line(raw: &str, is_stderr: bool) -> Option<(String,
         "info"
     };
 
-    Some((level.to_string(), cleaned))
+    let display = strip_easytier_timestamp_and_level_prefix(&cleaned);
+    if display.is_empty() {
+        return None;
+    }
+
+    Some((level.to_string(), display))
 }
 
 /// Parse `easytier-cli -o json peer` JSON array into normalized `PeerInfo` entries.
@@ -840,6 +902,7 @@ mod tests {
         assert_eq!(parsed["ipv6_public_addr_provider"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["enable_exit_node"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["accept_dns"].as_bool(), Some(false));
+        assert_eq!(parsed["flags"]["bind_device"].as_bool(), Some(false));
     }
 
     #[test]
@@ -902,15 +965,15 @@ mod tests {
     #[test]
     fn test_strip_ansi_and_classify_easytier_log_line() {
         assert_eq!(
-            classify_easytier_log_line("\x1b[31m2026-12-05 ERROR easytier: tun failed\x1b[0m", false),
-            Some((
-                "error".to_string(),
-                "2026-12-05 ERROR easytier: tun failed".to_string()
-            ))
+            classify_easytier_log_line(
+                "\x1b[31m2026-12-05T21:21:26.028214+08:00 ERROR easytier: tun failed\x1b[0m",
+                false
+            ),
+            Some(("error".to_string(), "easytier: tun failed".to_string()))
         );
         assert_eq!(
-            classify_easytier_log_line("\x1b[33m2026-12-05 WARN peer retry\x1b[0m", false),
-            Some(("warn".to_string(), "2026-12-05 WARN peer retry".to_string()))
+            classify_easytier_log_line("\x1b[33m2026-12-05  WARN peer retry\x1b[0m", false),
+            Some(("warn".to_string(), "peer retry".to_string()))
         );
         assert_eq!(
             classify_easytier_log_line("2026-12-05 DEBUG noisy heartbeat", false),
@@ -920,8 +983,37 @@ mod tests {
             classify_easytier_log_line("2026-12-05 ERROR failed while reading DEBUG info", false),
             Some((
                 "error".to_string(),
-                "2026-12-05 ERROR failed while reading DEBUG info".to_string()
+                "failed while reading DEBUG info".to_string()
             ))
+        );
+        // Benign startup/shutdown lifecycle noise must be filtered cleanly
+        assert_eq!(
+            classify_easytier_log_line(
+                "2026-12-05T21:21:26.028214+08:00 ERROR wintun::log: WinTun: Failed to find matching adapter name: 找不到元素。 (Code 0x00000490)",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            classify_easytier_log_line(
+                "2026-12-05T21:21:28.9578937+08:00 ERROR quinn::endpoint: I/O error: socket closed",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            classify_easytier_log_line(
+                "2026-12-05T21:21:25.986432+08:00  WARN easytier::connector::manual: conn_mgr_routine started",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            classify_easytier_log_line(
+                "2026-12-05T21:21:26.2239273+08:00  WARN easytier::proto::rpc_impl::bidirect: peer rpc transport read aborted, exiting",
+                false
+            ),
+            None
         );
         assert_eq!(
             classify_easytier_log_line("   \x1b[0m  ", true),

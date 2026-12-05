@@ -504,10 +504,50 @@ impl Default for UserSettings {
     }
 }
 
+fn is_machine_default_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper == "PLAYER"
+        || upper.starts_with("DESKTOP-")
+        || upper.starts_with("LAPTOP-")
+        || upper.starts_with("WIN-")
+        || upper.starts_with("PC-")
+}
+
+/// Generate a friendly, high-entropy random Chinese multiplayer nickname (~518k combinations)
+/// so first-time users never expose raw `DESKTOP-XXXX` machine hostnames in friends' rooms.
+pub fn generate_random_friendly_nickname() -> String {
+    use rand::Rng;
+    const ADJS: &[&str] = &[
+        "星海", "极光", "暗夜", "疾风", "量子", "像素", "霜月", "赤焰",
+        "微光", "碧落", "云端", "苍穹", "幻影", "轻舟", "深空", "晨曦",
+        "银翼", "雷鸣", "霓虹", "落日", "晴空", "琥珀", "幽蓝", "跃迁",
+    ];
+    const NOUNS: &[&str] = &[
+        "旅人", "领航员", "开拓者", "游侠", "建筑师", "探险家", "指挥官", "追风客",
+        "骑士", "工匠", "舰长", "信使", "猎手", "智者", "守望者", "学者",
+        "玩家", "队友", "先锋", "行者", "极客", "车手", "画师", "猫头鹰",
+    ];
+    let mut rng = rand::thread_rng();
+    let adj = ADJS[rng.gen_range(0..ADJS.len())];
+    let noun = NOUNS[rng.gen_range(0..NOUNS.len())];
+    let num: u16 = rng.gen_range(100..=999);
+    format!("{adj}{noun}{num}")
+}
+
 fn default_hostname() -> String {
-    std::env::var("COMPUTERNAME")
+    let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Player".to_string())
+        .unwrap_or_default();
+    let trimmed = host.trim();
+    if is_machine_default_hostname(trimmed) {
+        generate_random_friendly_nickname()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Active session metadata visible in the UI snapshot.

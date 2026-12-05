@@ -133,11 +133,19 @@ Future<void> joinFriendOneClick(
   }
 }
 
-String _randomHex(int len) {
-  final rng = Random.secure();
-  const chars = '0123456789abcdef';
-  return List.generate(len, (_) => chars[rng.nextInt(chars.length)]).join();
+final Random _secureRandom = Random.secure();
+
+/// Unambiguous Base31 alphabet (omits `0/1/i/l/o`), matching Rust `SAFE_ROOM_ALPHABET`.
+String _randomRoomToken(int len) {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  return List.generate(len, (_) => chars[_secureRandom.nextInt(chars.length)])
+      .join();
 }
+
+String _randomRoomName() => 'lan-${_randomRoomToken(6)}';
+
+String _randomRoomSecret() =>
+    '${_randomRoomToken(4)}-${_randomRoomToken(4)}-${_randomRoomToken(4)}';
 
 String _presetDisplayName(AppController c, String id) {
   for (final p in c.presets) {
@@ -160,10 +168,10 @@ Future<void> showRoomEditorDialog(
         nextDefaultRoomLabel(controller.snapshot.rooms, isZh: s.isZh),
   );
   final roomNameCtrl = TextEditingController(
-    text: existing?.roomName ?? 'lan-${_randomHex(6)}',
+    text: existing?.roomName ?? _randomRoomName(),
   );
   final secretCtrl = TextEditingController(
-    text: existing?.roomSecret ?? '${_randomHex(4)}-${_randomHex(4)}',
+    text: existing?.roomSecret ?? _randomRoomSecret(),
   );
   final extraPeerCtrl = TextEditingController();
   final hostIpCtrl = TextEditingController(
@@ -354,11 +362,10 @@ Future<void> showRoomEditorDialog(
                               IconButton.filledTonal(
                                 tooltip: s.t('随机生成房间号与密码', 'Randomize'),
                                 onPressed: () {
-                                  roomNameCtrl.text = 'lan-${_randomHex(6)}';
-                                  secretCtrl.text =
-                                      '${_randomHex(4)}-${_randomHex(4)}';
+                                  roomNameCtrl.text = _randomRoomName();
+                                  secretCtrl.text = _randomRoomSecret();
                                 },
-                                icon: const Icon(Icons.casino_outlined),
+                                icon: const Icon(Icons.auto_awesome_outlined),
                               ),
                             ],
                           ),
@@ -517,35 +524,44 @@ Future<void> showRoomEditorDialog(
   }
 }
 
-const List<String> _funNicknamesZh = [
-  '夜猫探险家',
-  '方块建筑师',
-  '摸鱼指挥官',
-  '星海领航员',
-  '局域网老司机',
-  '像素开拓者',
-  '周末开黑王',
-  '光速打洞侠',
+const List<String> _nickAdjsZh = [
+  '星海', '极光', '暗夜', '疾风', '量子', '像素', '霜月', '赤焰',
+  '微光', '碧落', '云端', '苍穹', '幻影', '轻舟', '深空', '晨曦',
+  '银翼', '雷鸣', '霓虹', '落日', '晴空', '琥珀', '幽蓝', '跃迁',
 ];
 
-const List<String> _funNicknamesEn = [
-  'NightOwl',
-  'BlockBuilder',
-  'StarCommander',
-  'LanVoyager',
-  'PixelPioneer',
-  'TurboHost',
+const List<String> _nickNounsZh = [
+  '旅人', '领航员', '开拓者', '游侠', '建筑师', '探险家', '指挥官', '追风客',
+  '骑士', '工匠', '舰长', '信使', '猎手', '智者', '守望者', '学者',
+  '玩家', '队友', '先锋', '行者', '极客', '车手', '画师', '猫头鹰',
 ];
 
-String pickRandomFriendlyNickname(bool isZh) {
-  final pool = isZh ? _funNicknamesZh : _funNicknamesEn;
-  final rng = Random.secure();
-  final base = pool[rng.nextInt(pool.length)];
-  final suffix = 10 + rng.nextInt(90);
-  return '$base$suffix';
+const List<String> _nickAdjsEn = [
+  'Aurora', 'Swift', 'Quantum', 'Pixel', 'Frost', 'Crimson', 'Cosmic', 'Neon',
+  'Silver', 'Solar', 'Lunar', 'Velvet', 'Cloud', 'Cobalt', 'Amber', 'Sonic',
+  'Echo', 'Stellar', 'Hyper', 'Prism', 'Breeze', 'Turbo', 'Nova', 'Apex',
+];
+
+const List<String> _nickNounsEn = [
+  'Voyager', 'Builder', 'Ranger', 'Pilot', 'Pioneer', 'Scout', 'Captain', 'Rider',
+  'Knight', 'Crafter', 'Falcon', 'Drifter', 'Hunter', 'Keeper', 'Seeker', 'Runner',
+  'Player', 'Walker', 'Striker', 'Nomad', 'Fox', 'Owl', 'Spark', 'Lynx',
+];
+
+String pickRandomFriendlyNickname(bool isZh, {String? avoid}) {
+  final adjs = isZh ? _nickAdjsZh : _nickAdjsEn;
+  final nouns = isZh ? _nickNounsZh : _nickNounsEn;
+  for (var i = 0; i < 6; i++) {
+    final adj = adjs[_secureRandom.nextInt(adjs.length)];
+    final noun = nouns[_secureRandom.nextInt(nouns.length)];
+    final suffix = 100 + _secureRandom.nextInt(900);
+    final candidate = '$adj$noun$suffix';
+    if (candidate != avoid?.trim()) return candidate;
+  }
+  return '${adjs[_secureRandom.nextInt(adjs.length)]}${nouns[_secureRandom.nextInt(nouns.length)]}${100 + _secureRandom.nextInt(900)}';
 }
 
-/// Clean MD3 dialog for customizing the player's visible room nickname (replaces `DESKTOP-XXX`).
+/// Clean MD3 dialog for customizing the player's visible room nickname.
 Future<void> showNicknameDialog(
   BuildContext context,
   AppController controller,
@@ -557,7 +573,7 @@ Future<void> showNicknameDialog(
     final saved = await showMd3Dialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.account_circle_outlined),
+        icon: const Icon(Icons.badge_outlined),
         title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
         content: SizedBox(
           width: 420,
@@ -586,7 +602,7 @@ Future<void> showNicknameDialog(
                         labelText: s.t('联机昵称', 'Nickname'),
                         hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
                         prefixIcon: const Icon(
-                          Icons.person_outline_rounded,
+                          Icons.badge_outlined,
                           size: 20,
                         ),
                         counterText: '',
@@ -597,9 +613,12 @@ Future<void> showNicknameDialog(
                   IconButton.filledTonal(
                     tooltip: s.t('随机昵称', 'Random nickname'),
                     onPressed: () {
-                      ctrl.text = pickRandomFriendlyNickname(s.isZh);
+                      ctrl.text = pickRandomFriendlyNickname(
+                        s.isZh,
+                        avoid: ctrl.text,
+                      );
                     },
-                    icon: const Icon(Icons.casino_outlined, size: 20),
+                    icon: const Icon(Icons.auto_awesome_outlined, size: 20),
                   ),
                 ],
               ),

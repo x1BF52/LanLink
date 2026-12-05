@@ -121,7 +121,10 @@ class _SettingsPageState extends State<SettingsPage> {
                     const SizedBox(height: 14),
                     Text(
                       s.t('主题色', 'Theme Color'),
-                      style: tt.labelLarge,
+                      style: tt.titleSmall?.copyWith(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     const SizedBox(height: 10),
                     Wrap(
@@ -307,7 +310,7 @@ class _SettingsPageState extends State<SettingsPage> {
                               labelText: s.t('联机昵称', 'Display Nickname'),
                               hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
                               prefixIcon: const Icon(
-                                Icons.account_circle_outlined,
+                                Icons.badge_outlined,
                                 size: 20,
                               ),
                               counterText: '',
@@ -318,10 +321,12 @@ class _SettingsPageState extends State<SettingsPage> {
                         IconButton.filledTonal(
                           tooltip: s.t('随机昵称', 'Random'),
                           onPressed: () {
-                            _nicknameCtrl.text =
-                                pickRandomFriendlyNickname(s.isZh);
+                            _nicknameCtrl.text = pickRandomFriendlyNickname(
+                              s.isZh,
+                              avoid: _nicknameCtrl.text,
+                            );
                           },
-                          icon: const Icon(Icons.casino_outlined, size: 18),
+                          icon: const Icon(Icons.auto_awesome_outlined, size: 18),
                         ),
                         const SizedBox(width: 8),
                         FilledButton.tonal(
@@ -574,7 +579,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     const Divider(),
                     _diagRow(
                       context,
-                      s.t('STUN 公网地址 / NAT', 'STUN Public / NAT'),
+                      s.t('公网出口 / NAT', 'Public Endpoint / NAT'),
                       diag.stunPublicAddr != null
                           ? '${diag.stunPublicAddr}  ·  ${diag.natHint}'
                           : (diag.natHint.isEmpty ? '-' : diag.natHint),
@@ -838,39 +843,45 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ),
                                 )
                               : RepaintBoundary(
-                                  child: ListView.builder(
+                                  child: SingleChildScrollView(
                                     reverse: true,
-                                    itemCount: filteredLogs.length,
-                                    itemBuilder: (ctx, idx) {
-                                      final LogEntry log = filteredLogs[
-                                          filteredLogs.length - 1 - idx];
-                                      final ts = AppController.formatLogTime(
-                                        log.timestamp,
-                                      );
-                                      final repeatTag = log.repeatCount > 1
-                                          ? '  (×${log.repeatCount})'
-                                          : '';
-                                      final Color lineColor = switch (log.level) {
-                                        'error' => cs.error,
-                                        'warn' => cs.tertiary,
-                                        'ok' => cs.primary,
-                                        _ => cs.onSurface,
-                                      };
-                                      return Padding(
-                                        padding: const EdgeInsets.only(bottom: 4),
-                                        child: SelectableText(
-                                          '$ts [${log.level.toUpperCase()}][${log.source}] ${log.message}$repeatTag',
-                                          style: TextStyle(
-                                            fontFamily: kLanLinkMonoFontFamily,
-                                            fontFamilyFallback:
-                                                kLanLinkMonoFontFallback,
-                                            fontSize: 12,
-                                            height: 1.45,
-                                            color: lineColor,
-                                          ),
-                                        ),
-                                      );
-                                    },
+                                    child: SelectionArea(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: filteredLogs.map((log) {
+                                          final ts = AppController.formatLogTime(
+                                            log.timestamp,
+                                          );
+                                          final repeatTag = log.repeatCount > 1
+                                              ? '  (×${log.repeatCount})'
+                                              : '';
+                                          final Color lineColor =
+                                              switch (log.level) {
+                                            'error' => cs.error,
+                                            'warn' => cs.tertiary,
+                                            'ok' => cs.primary,
+                                            _ => cs.onSurface,
+                                          };
+                                          return Padding(
+                                            padding:
+                                                const EdgeInsets.only(bottom: 4),
+                                            child: Text(
+                                              '$ts [${log.level.toUpperCase()}][${log.source}] ${log.message}$repeatTag',
+                                              style: TextStyle(
+                                                fontFamily:
+                                                    kLanLinkMonoFontFamily,
+                                                fontFamilyFallback:
+                                                    kLanLinkMonoFontFallback,
+                                                fontSize: 12,
+                                                height: 1.45,
+                                                color: lineColor,
+                                              ),
+                                            ),
+                                          );
+                                        }).toList(),
+                                      ),
+                                    ),
                                   ),
                                 ),
                         ),
@@ -1092,6 +1103,10 @@ class _SettingsPageState extends State<SettingsPage> {
     required Widget control,
   }) {
     final tt = Theme.of(context).textTheme;
+    final labelStyle = tt.titleSmall?.copyWith(
+      fontSize: 15,
+      fontWeight: FontWeight.w600,
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
       child: LayoutBuilder(
@@ -1100,7 +1115,7 @@ class _SettingsPageState extends State<SettingsPage> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(label, style: tt.labelLarge),
+                Text(label, style: labelStyle),
                 const SizedBox(height: 8),
                 control,
               ],
@@ -1108,7 +1123,7 @@ class _SettingsPageState extends State<SettingsPage> {
           }
           return Row(
             children: [
-              Text(label, style: tt.labelLarge),
+              Text(label, style: labelStyle),
               const SizedBox(width: 16),
               Expanded(
                 child: Row(
