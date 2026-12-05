@@ -765,36 +765,49 @@ class _GamesPageState extends State<GamesPage> {
       selected: anyEnabled,
       child: Theme(
         data: Theme.of(context).copyWith(
-          dividerColor: cs.surface.withValues(alpha: 0),
+          dividerColor: Colors.transparent,
+          listTileTheme: const ListTileThemeData(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.all(Radius.circular(16)),
+            ),
+          ),
         ),
         child: ExpansionTile(
           initiallyExpanded: anyEnabled,
-          tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          shape: const Border(),
+          collapsedShape: const Border(),
+          tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
           leading: Icon(
             Icons.extension_outlined,
             color: anyEnabled ? cs.primary : cs.onSurfaceVariant,
           ),
-          title: Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          title: Row(
             children: [
-              Text(
-                s.t('特殊游戏协议插件（可选）', 'Special Game Plugins (Optional)'),
-                style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+              Flexible(
+                child: Text(
+                  s.t('特殊游戏协议插件（可选）', 'Special Game Plugins (Optional)'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                ),
               ),
-              if (activeCount > 0)
+              if (activeCount > 0) ...[
+                const SizedBox(width: 8),
                 TonalBadge(
                   backgroundColor: cs.primaryContainer,
                   foregroundColor: cs.onPrimaryContainer,
                   label: s.t('已启用 $activeCount 项', '$activeCount Active'),
                 ),
+              ],
             ],
           ),
-          subtitle: Text(
-            s.t('仅特殊局域网搜房协议游戏，默认关闭', 'Non-standard LAN discovery plugins'),
-            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          subtitle: Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              s.t('仅特殊局域网搜房协议游戏，默认关闭', 'Non-standard LAN discovery plugins'),
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
           ),
           children: [
             if (adapters.isEmpty)

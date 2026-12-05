@@ -87,12 +87,12 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     canvas.drawRRect(rrect, Paint()..color = bgColor);
 
-    final n1 = Offset(w * 0.31, h * 0.69);
-    final n2 = Offset(w * 0.69, h * 0.31);
-    final satTop = Offset(w * 0.31, h * 0.33);
-    final satRight = Offset(w * 0.67, h * 0.69);
+    final n1 = Offset(w * 0.69, h * 0.69);
+    final n2 = Offset(w * 0.31, h * 0.31);
+    final satTop = Offset(w * 0.69, h * 0.31);
+    final satLeft = Offset(w * 0.31, h * 0.69);
 
-    // 2. Secondary translucent L-mesh arms + satellite nodes (single saveLayer avoids overlap seam)
+    // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes (single saveLayer avoids overlap seam)
     canvas.saveLayer(
       rect,
       Paint()..color = const Color.fromRGBO(255, 255, 255, 0.38),
@@ -106,9 +106,9 @@ class _LanLinkLogoPainter extends CustomPainter {
       ..color = fgColor
       ..style = PaintingStyle.fill;
     canvas.drawLine(n1, satTop, secStroke);
-    canvas.drawLine(n1, satRight, secStroke);
+    canvas.drawLine(n1, satLeft, secStroke);
     canvas.drawCircle(satTop, w * 0.078, secFill);
-    canvas.drawCircle(satRight, w * 0.078, secFill);
+    canvas.drawCircle(satLeft, w * 0.078, secFill);
     canvas.restore();
 
     // 3. Primary diagonal link + two bold ring nodes

@@ -564,10 +564,20 @@ pub struct AppSnapshot {
     pub recent_logs: Vec<LogEntry>,
 }
 
+/// Real-time update download progress pushed over `/api/v1/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub mirror: String,
+    pub stage: String,
+}
+
 /// WebSocket envelope sent from Rust core to Flutter client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsEvent {
     Snapshot { data: Box<AppSnapshot> },
     Log { entry: LogEntry },
+    UpdateProgress { progress: UpdateProgress },
 }

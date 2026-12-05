@@ -216,6 +216,10 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   Future<void> _exitAppCompletely() async {
     if (_exiting) return;
     _exiting = true;
+    // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
+    if (DesktopWindowService.instance.isDesktopWindowActive) {
+      await DesktopWindowService.instance.hideToTray();
+    }
     await _controller.shutdownCleanly();
     releaseSingleInstanceWindows();
     await DesktopWindowService.instance.destroyAndExit();
@@ -386,6 +390,8 @@ class _LanLinkShellState extends State<LanLinkShell>
   bool _checkingClipboard = false;
   bool _clipboardDialogOpen = false;
   String? _lastPromptedClipboardCode;
+  bool _startupGraceElapsed = false;
+  Timer? _startupGraceTimer;
 
   @override
   void initState() {
@@ -394,6 +400,13 @@ class _LanLinkShellState extends State<LanLinkShell>
     if (_wasConnected) {
       _activeTab = NavTab.liveRoom;
     }
+    if (!widget.controller.coreConnected) {
+      _startupGraceTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (mounted && !widget.controller.coreConnected) {
+          setState(() => _startupGraceElapsed = true);
+        }
+      });
+    }
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerUpdated);
     widget.controller.onPeerNotification = _onPeerNotification;
@@ -401,6 +414,7 @@ class _LanLinkShellState extends State<LanLinkShell>
 
   @override
   void dispose() {
+    _startupGraceTimer?.cancel();
     if (widget.controller.onPeerNotification == _onPeerNotification) {
       widget.controller.onPeerNotification = null;
     }
@@ -634,20 +648,22 @@ class _LanLinkShellState extends State<LanLinkShell>
     final appBarActions = <Widget>[
       if (updateInfo != null && updateInfo.hasUpdate)
         Padding(
-          padding: const EdgeInsets.only(right: 4),
+          padding: const EdgeInsets.only(right: 6),
           child: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
               visualDensity: VisualDensity.compact,
+              minimumSize: const Size(0, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               backgroundColor: cs.tertiaryContainer,
               foregroundColor: cs.onTertiaryContainer,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
+              padding: const EdgeInsets.fromLTRB(10, 0, 12, 0),
             ),
             onPressed: () => showUpdateDialog(
               context,
               c,
               onExitForUpdate: widget.onExitForUpdate,
             ),
-            icon: const Icon(Icons.system_update_alt_rounded, size: 16),
+            icon: const Icon(Icons.system_update_alt_rounded, size: 15),
             label: Text(
               showActionLabels
                   ? s.t(
@@ -655,7 +671,11 @@ class _LanLinkShellState extends State<LanLinkShell>
                       'v${updateInfo.latestVersion}',
                     )
                   : 'v${updateInfo.latestVersion}',
-              style: const TextStyle(fontWeight: FontWeight.w700),
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.0,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ),
@@ -670,7 +690,7 @@ class _LanLinkShellState extends State<LanLinkShell>
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: const Icon(Icons.badge_outlined, size: 17),
+          icon: const Icon(Icons.account_circle_outlined, size: 18),
           label: Text(
             c.settings.nickname,
             overflow: TextOverflow.ellipsis,
@@ -683,7 +703,7 @@ class _LanLinkShellState extends State<LanLinkShell>
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: const Icon(Icons.badge_outlined, size: 19),
+          icon: const Icon(Icons.account_circle_outlined, size: 19),
         ),
     ];
 
@@ -799,12 +819,11 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     final bodyContent = Column(
       children: [
-        if (!c.coreConnected)
+        if (!c.coreConnected && c.connectionBannerError != null)
           MaterialBanner(
             backgroundColor: cs.errorContainer,
             content: Text(
-              c.connectionBannerError ??
-                  s.t('正在连接本地核心引擎...', 'Connecting to core...'),
+              c.connectionBannerError!,
               style: TextStyle(color: cs.onErrorContainer),
             ),
             leading: Icon(
@@ -830,6 +849,31 @@ class _LanLinkShellState extends State<LanLinkShell>
                 child: Text(s.t('重试', 'Retry')),
               ),
             ],
+          )
+        else if (!c.coreConnected && _startupGraceElapsed)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+            color: cs.surfaceContainerHigh,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: cs.primary,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  s.t('正在启动本地核心引擎...', 'Starting local core engine...'),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
           ),
         Expanded(
           child: AnimatedSwitcher(

@@ -169,92 +169,132 @@ class _RelaysPageState extends State<RelaysPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Global Action Toolbar (custom node add button lives right inside Custom Nodes card)
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  FilledButton.tonalIcon(
-                    onPressed: (_pingingAll || !c.coreConnected)
-                        ? null
-                        : () async {
-                            setState(() => _pingingAll = true);
-                            try {
-                              await c.pingAllRelays();
-                              if (context.mounted) {
-                                context.showToast(
-                                  s.t('全部节点测速完成', 'Finished probing all nodes'),
-                                );
-                              }
-                            } catch (e) {
-                              if (context.mounted) context.showToast(e.toString());
-                            } finally {
-                              if (mounted) setState(() => _pingingAll = false);
-                            }
-                          },
-                    icon: _pingingAll
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.speed_rounded, size: 18),
-                    label: Text(s.t('一键测速', 'Ping All')),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: (_syncingPublic || !c.coreConnected)
-                        ? null
-                        : () async {
-                            setState(() => _syncingPublic = true);
-                            try {
-                              await c.syncPublicRelays();
-                              if (context.mounted) {
-                                context.showToast(
-                                  s.t('已同步节点列表并完成测速', 'Synced nodes & probed'),
-                                );
-                              }
-                            } catch (e) {
-                              if (context.mounted) context.showToast(e.toString());
-                            } finally {
-                              if (mounted) setState(() => _syncingPublic = false);
-                            }
-                          },
-                    icon: _syncingPublic
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.cloud_sync_outlined, size: 18),
-                    label: Text(
-                      customFeed.isEmpty
-                          ? s.t('同步社区节点', 'Sync Public')
-                          : s.t('同步订阅源', 'Sync Feed'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-
-              // Multi-node simultaneous connection explainer strip
+              // Unified compact status & action bar (parallel node status + Ping All / Sync Public)
               CommonCard(
                 color: cs.surfaceContainerLow,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                child: Row(
-                  children: [
-                    Icon(Icons.hub_outlined, size: 20, color: cs.primary),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        s.t(
-                          '当前已启用 $enabledCount 个节点并联：自动尝试 P2P 直连并择优容灾。',
-                          '$enabledCount nodes enabled in parallel for auto-P2P and failover.',
-                        ),
-                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.hub_outlined, size: 19, color: cs.primary),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Text(
+                              s.t(
+                                '已启用 $enabledCount 个节点并联 · 自动 P2P 直连与择优容灾',
+                                '$enabledCount nodes enabled · Auto-P2P & failover',
+                              ),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: (_pingingAll || !c.coreConnected)
+                                ? null
+                                : () async {
+                                    setState(() => _pingingAll = true);
+                                    try {
+                                      await c.pingAllRelays();
+                                      if (context.mounted) {
+                                        context.showToast(
+                                          s.t(
+                                            '全部节点测速完成',
+                                            'Finished probing all nodes',
+                                          ),
+                                        );
+                                      }
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        context.showToast(e.toString());
+                                      }
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _pingingAll = false);
+                                      }
+                                    }
+                                  },
+                            icon: _pingingAll
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.speed_rounded, size: 17),
+                            label: Text(s.t('一键测速', 'Ping All')),
+                          ),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: (_syncingPublic || !c.coreConnected)
+                                ? null
+                                : () async {
+                                    setState(() => _syncingPublic = true);
+                                    try {
+                                      await c.syncPublicRelays();
+                                      if (context.mounted) {
+                                        context.showToast(
+                                          s.t(
+                                            '已同步节点列表并完成测速',
+                                            'Synced nodes & probed',
+                                          ),
+                                        );
+                                      }
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        context.showToast(e.toString());
+                                      }
+                                    } finally {
+                                      if (mounted) {
+                                        setState(() => _syncingPublic = false);
+                                      }
+                                    }
+                                  },
+                            icon: _syncingPublic
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.cloud_sync_outlined,
+                                    size: 17,
+                                  ),
+                            label: Text(
+                              customFeed.isEmpty
+                                  ? s.t('同步社区节点', 'Sync Public')
+                                  : s.t('同步订阅源', 'Sync Feed'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(height: 14),
@@ -347,12 +387,19 @@ class _RelaysPageState extends State<RelaysPage> {
                 color: cs.surfaceContainerLow,
                 child: Theme(
                   data: Theme.of(context).copyWith(
-                    dividerColor: cs.surface.withValues(alpha: 0),
+                    dividerColor: Colors.transparent,
+                    listTileTheme: const ListTileThemeData(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.all(Radius.circular(16)),
+                      ),
+                    ),
                   ),
                   child: ExpansionTile(
+                    shape: const Border(),
+                    collapsedShape: const Border(),
                     tilePadding: const EdgeInsets.symmetric(
                       horizontal: 16,
-                      vertical: 4,
+                      vertical: 8,
                     ),
                     childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                     leading: Icon(Icons.terminal_rounded, color: cs.primary),
@@ -360,9 +407,12 @@ class _RelaysPageState extends State<RelaysPage> {
                       s.t('进阶：在自己的服务器部署私有节点 (Docker)', 'Advanced: Self-Host a Node (Docker)'),
                       style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                     ),
-                    subtitle: Text(
-                      s.t('可选，有云服务器时 30 秒搭建独享低延迟中继', 'Optional 30s Docker command'),
-                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        s.t('可选，有云服务器时 30 秒搭建独享低延迟中继', 'Optional 30s Docker command'),
+                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
                     ),
                     children: [
                       Row(
@@ -441,7 +491,10 @@ class _RelaysPageState extends State<RelaysPage> {
       if (i > 0) items.add(const Divider());
       items.add(
         ListTile(
-          contentPadding: const EdgeInsets.symmetric(vertical: 2),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 8,
+            vertical: 4,
+          ),
           leading: CircleAvatar(
             radius: 18,
             backgroundColor: !node.enabled
@@ -497,14 +550,19 @@ class _RelaysPageState extends State<RelaysPage> {
                 ),
             ],
           ),
-          subtitle: Text(
-            node.notes.isNotEmpty ? '${node.uri}  ·  ${node.notes}' : node.uri,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: tt.bodySmall?.copyWith(
-              color: cs.onSurfaceVariant,
-              fontFamily: kLanLinkMonoFontFamily,
-              fontFamilyFallback: kLanLinkMonoFontFallback,
+          subtitle: Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Text(
+              node.notes.isNotEmpty
+                  ? '${node.uri}  ·  ${node.notes}'
+                  : node.uri,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                fontFamily: kLanLinkMonoFontFamily,
+                fontFamilyFallback: kLanLinkMonoFontFallback,
+              ),
             ),
           ),
           trailing: Row(

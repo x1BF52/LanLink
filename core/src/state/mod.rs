@@ -590,12 +590,18 @@ impl AppState {
             format!("开始通过国内加速镜像下载 LanLink v{}...", info.latest_version),
         )
         .await;
+        let ws_tx_progress = self.ws_tx.clone();
+        let progress_cb: crate::updater::UpdateProgressCallback =
+            Arc::new(move |progress| {
+                let _ = ws_tx_progress.send(WsEvent::UpdateProgress { progress });
+            });
         let res = download_and_apply_update(
             self.store.data_dir().to_path_buf(),
             info,
             None,
             self.launcher_exe.clone(),
             self.parent_pid,
+            Some(progress_cb),
         )
         .await?;
         self.append_log("ok", "update", &res.message).await;

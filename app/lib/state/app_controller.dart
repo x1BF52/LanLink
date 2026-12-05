@@ -63,6 +63,7 @@ class AppController extends ChangeNotifier {
   bool _busy = false;
   bool _checkingUpdate = false;
   bool _applyingUpdate = false;
+  UpdateProgress? _updateProgress;
   String? _connectionBannerError;
   Timer? _reconnectTimer;
   StreamSubscription<dynamic>? _wsSub;
@@ -162,6 +163,7 @@ class AppController extends ChangeNotifier {
   bool get busy => _busy;
   bool get checkingUpdate => _checkingUpdate;
   bool get applyingUpdate => _applyingUpdate;
+  UpdateProgress? get updateProgress => _updateProgress;
   String? get connectionBannerError => _connectionBannerError;
   UserSettings get settings => _snapshot.settings;
   RoomProfile? get activeRoom => _snapshot.activeRoom;
@@ -335,6 +337,12 @@ class AppController extends ChangeNotifier {
                 }
               }
               _invalidateMergedLogs();
+              notifyListeners();
+            } else if (type == 'update_progress' &&
+                msg['progress'] is Map<String, dynamic>) {
+              _updateProgress = UpdateProgress.fromJson(
+                msg['progress'] as Map<String, dynamic>,
+              );
               notifyListeners();
             }
           } catch (_) {}
@@ -876,11 +884,13 @@ class AppController extends ChangeNotifier {
 
   Future<ApplyUpdateResponse> applyUpdate() async {
     _applyingUpdate = true;
+    _updateProgress = const UpdateProgress(stage: 'connecting');
     notifyListeners();
     try {
       return await _client.applyUpdate();
     } finally {
       _applyingUpdate = false;
+      _updateProgress = null;
       notifyListeners();
     }
   }

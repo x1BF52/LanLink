@@ -1,12 +1,13 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::models::UpdateInfo;
+use crate::models::{UpdateInfo, UpdateProgress};
 
 const GITHUB_REPO: &str = "x1BF52/LanLink";
 const GITHUB_API_LATEST: &str = "https://api.github.com/repos/x1BF52/LanLink/releases/latest";
@@ -283,6 +284,8 @@ fn fetch_expected_sha256(
     None
 }
 
+pub type UpdateProgressCallback = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
+
 /// Download the latest single-file `LanLink.exe` via accelerated mirrors, verify Windows PE header,
 /// file size, and SHA-256 checksum, and (on Windows portable SFX launches) schedule automatic
 /// replacement + relaunch cleanly after the current GUI process exits.
@@ -292,6 +295,7 @@ pub async fn download_and_apply_update(
     custom_mirror: Option<String>,
     launcher_exe_override: Option<PathBuf>,
     parent_gui_pid: Option<u32>,
+    on_progress: Option<UpdateProgressCallback>,
 ) -> Result<ApplyUpdateResponse, String> {
     tokio::task::spawn_blocking(move || {
         download_and_apply_blocking(
@@ -300,6 +304,7 @@ pub async fn download_and_apply_update(
             custom_mirror.as_deref(),
             launcher_exe_override.as_deref(),
             parent_gui_pid,
+            on_progress.as_deref(),
         )
     })
     .await
@@ -312,7 +317,18 @@ fn download_and_apply_blocking(
     custom_mirror: Option<&str>,
     launcher_exe_override: Option<&Path>,
     parent_gui_pid: Option<u32>,
+    on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
+    let emit = |downloaded_bytes: u64, total_bytes: Option<u64>, mirror: &str, stage: &str| {
+        if let Some(cb) = on_progress {
+            cb(UpdateProgress {
+                downloaded_bytes,
+                total_bytes,
+                mirror: mirror.to_string(),
+                stage: stage.to_string(),
+            });
+        }
+    };
     if !is_pinned_release_url(info.download_url.trim()) {
         return Err("更新下载地址未通过安全校验（仅允许官方 GitHub Release 路径）".into());
     }
@@ -379,6 +395,7 @@ fn download_and_apply_blocking(
             continue;
         }
         let _ = fs::remove_file(&part_path);
+        emit(0, None, &label, "connecting");
         let resp = match agent.get(&url).set("User-Agent", &ua).call() {
             Ok(r) => r,
             Err(e) => {
@@ -391,6 +408,7 @@ fn download_and_apply_blocking(
             .header("Content-Length")
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&n| n >= 1024 * 1024);
+        emit(0, expected_len, &label, "downloading");
 
         let mut reader = resp.into_reader();
         let mut header = [0u8; 2];
@@ -405,6 +423,8 @@ fn download_and_apply_blocking(
             f.write_all(&header)?;
             hasher.update(header);
             let mut total: u64 = 2;
+            let mut last_emit = Instant::now();
+            let mut last_emit_bytes: u64 = 0;
             let mut buf = [0u8; 64 * 1024];
             loop {
                 let n = reader.read(&mut buf)?;
@@ -414,7 +434,15 @@ fn download_and_apply_blocking(
                 f.write_all(&buf[..n])?;
                 hasher.update(&buf[..n]);
                 total = total.saturating_add(n as u64);
+                if last_emit.elapsed() >= Duration::from_millis(120)
+                    || total.saturating_sub(last_emit_bytes) >= 256 * 1024
+                {
+                    emit(total, expected_len, &label, "downloading");
+                    last_emit = Instant::now();
+                    last_emit_bytes = total;
+                }
             }
+            emit(total, expected_len.or(Some(total)), &label, "verifying");
             f.sync_all()?;
             Ok((total, hex::encode(hasher.finalize())))
         })();

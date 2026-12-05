@@ -50,7 +50,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.8';
+  static const String expectedCoreVersion = '0.8.9';
 
   /// Optional client-side log hook so daemon launch failures / early exits are captured
   /// in diagnostic exports even if `lanlink-core.exe` never came online.
@@ -100,11 +100,13 @@ class CoreClient {
   }
 
   /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
-  Future<CoreHealthInfo?> fetchHealthInfo() async {
+  Future<CoreHealthInfo?> fetchHealthInfo({
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
     try {
       final req = await _http.getUrl(Uri.parse('$baseUrl/api/v1/health'));
-      final resp = await req.close().timeout(const Duration(seconds: 2));
-      final raw = await utf8.decodeStream(resp).timeout(const Duration(seconds: 2));
+      final resp = await req.close().timeout(timeout);
+      final raw = await utf8.decodeStream(resp).timeout(timeout);
       if (resp.statusCode != 200) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
@@ -318,8 +320,11 @@ class CoreClient {
 
   Future<bool> _waitUntilDown({int maxAttempts = 15}) async {
     for (var i = 0; i < maxAttempts; i++) {
-      if (!await checkHealth()) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 160));
+      final info = await fetchHealthInfo(
+        timeout: const Duration(milliseconds: 350),
+      );
+      if (info == null) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 120));
     }
     return false;
   }
@@ -392,22 +397,35 @@ class CoreClient {
   }
 
   /// Ask `lanlink-core` to stop EasyTier and exit cleanly before GUI closes.
+  /// Waits directly on child `exitCode` when available (0ms wake-up on exit, avoiding Windows
+  /// loopback TCP `Connection Refused` retry delays).
   Future<void> shutdownDaemonCleanly() async {
+    final proc = _daemonProcess;
     try {
       final req = await _http
           .postUrl(Uri.parse('$baseUrl/api/v1/shutdown'))
-          .timeout(const Duration(milliseconds: 600));
+          .timeout(const Duration(milliseconds: 500));
       req.headers.set('X-LanLink-Token', _authToken);
-      final resp = await req.close().timeout(const Duration(milliseconds: 800));
+      final resp = await req.close().timeout(const Duration(milliseconds: 600));
       await resp.drain<void>();
     } catch (_) {}
     await closeWebSocket();
-    // Give lanlink-core enough time (~4s max; exits immediately once down) to let easytier-core
-    // gracefully run WintunCloseAdapter() & clean up Windows Firewall rules before force-killing.
-    final exitedCleanly = await _waitUntilDown(maxAttempts: 25);
+
+    bool exitedCleanly = false;
+    if (proc != null) {
+      try {
+        await proc.exitCode.timeout(const Duration(milliseconds: 3800));
+        exitedCleanly = true;
+      } catch (_) {
+        exitedCleanly = false;
+      }
+    } else {
+      exitedCleanly = await _waitUntilDown(maxAttempts: 24);
+    }
+
     if (!exitedCleanly) {
       try {
-        _daemonProcess?.kill();
+        proc?.kill();
       } catch (_) {}
     }
     _daemonProcess = null;

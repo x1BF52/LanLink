@@ -95,144 +95,198 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
 
-    return AlertDialog(
-      icon: const Icon(Icons.system_update_alt_rounded),
-      title: Text(
-        t('发现新版本 v${info.latestVersion}', 'Update Available: v${info.latestVersion}'),
-      ),
-      content: SizedBox(
-        width: 460,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
+        final progress = widget.controller.updateProgress;
+        final fraction = progress?.fraction;
+        final String progressText;
+        if (progress == null || progress.stage == 'connecting') {
+          final mirrorHint = (progress != null && progress.mirror.isNotEmpty)
+              ? '（${progress.mirror}）'
+              : '';
+          progressText = t(
+            '正在连接国内高速镜像$mirrorHint...',
+            'Connecting to mirror$mirrorHint...',
+          );
+        } else if (progress.stage == 'verifying') {
+          progressText = t(
+            '下载完成（${formatBytes(progress.downloadedBytes)}），正在校验 SHA-256 完整性...',
+            'Downloaded (${formatBytes(progress.downloadedBytes)}), verifying SHA-256...',
+          );
+        } else {
+          final got = formatBytes(progress.downloadedBytes);
+          final totalStr = progress.totalBytes != null
+              ? ' / ${formatBytes(progress.totalBytes!)}'
+              : '';
+          final pct = fraction != null ? ' (${(fraction * 100).round()}%)' : '';
+          final via =
+              progress.mirror.isNotEmpty ? ' · ${progress.mirror}' : '';
+          progressText = t(
+            '已下载 $got$totalStr$pct$via',
+            'Downloaded $got$totalStr$pct$via',
+          );
+        }
+
+        return AlertDialog(
+          icon: const Icon(Icons.system_update_alt_rounded),
+          title: Text(
+            t(
+              '发现新版本 v${info.latestVersion}',
+              'Update Available: v${info.latestVersion}',
+            ),
+            textAlign: TextAlign.center,
+          ),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
+                  Center(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: cs.primaryContainer,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            'v${info.currentVersion}  →  v${info.latestVersion}',
+                            style: tt.labelMedium?.copyWith(
+                              color: cs.onPrimaryContainer,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: kTabularFigures,
+                            ),
+                          ),
+                        ),
+                        if (info.checkedVia.isNotEmpty)
+                          Text(
+                            t(
+                              '来源：${info.checkedVia}',
+                              'Via ${info.checkedVia}',
+                            ),
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
                     ),
-                    decoration: BoxDecoration(
-                      color: cs.primaryContainer,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      'v${info.currentVersion}  →  v${info.latestVersion}',
-                      style: tt.labelMedium?.copyWith(
-                        color: cs.onPrimaryContainer,
+                  ),
+                  const SizedBox(height: 12),
+                  if (info.releaseNotes.isNotEmpty) ...[
+                    Text(
+                      t('更新内容', 'Release Notes'),
+                      style: tt.labelLarge?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),
                     ),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      constraints: const BoxConstraints(maxHeight: 200),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          info.releaseNotes,
+                          style: tt.bodySmall?.copyWith(height: 1.5),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                  Text(
+                    t(
+                      '点击下方按钮将自动通过国内高速镜像下载新版 LanLink.exe，校验完整性后自动替换并重启。',
+                      'Downloads the latest LanLink.exe via accelerated mirrors, verifies integrity, and restarts automatically.',
+                    ),
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                   ),
-                  if (info.checkedVia.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    Flexible(
+                  if (_downloading) ...[
+                    const SizedBox(height: 14),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(999),
+                      child: LinearProgressIndicator(
+                        value: progress?.stage == 'verifying' ? null : fraction,
+                        minHeight: 6,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      progressText,
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.primary,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
+                  if (_errorText != null) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: cs.errorContainer,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                       child: Text(
-                        t('来源：${info.checkedVia}', 'Via ${info.checkedVia}'),
-                        overflow: TextOverflow.ellipsis,
+                        _errorText!,
                         style: tt.bodySmall?.copyWith(
-                          color: cs.onSurfaceVariant,
+                          color: cs.onErrorContainer,
                         ),
                       ),
                     ),
                   ],
                 ],
               ),
-              const SizedBox(height: 12),
-              if (info.releaseNotes.isNotEmpty) ...[
-                Text(
-                  t('更新内容', 'Release Notes'),
-                  style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 6),
-                Container(
-                  width: double.infinity,
-                  constraints: const BoxConstraints(maxHeight: 200),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: SingleChildScrollView(
-                    child: SelectableText(
-                      info.releaseNotes,
-                      style: tt.bodySmall?.copyWith(height: 1.5),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-              ],
-              Text(
-                t(
-                  '点击下方按钮将自动通过国内高速镜像下载新版 LanLink.exe，校验完整性后自动替换并重启。',
-                  'Downloads the latest LanLink.exe via accelerated mirrors, verifies integrity, and restarts automatically.',
-                ),
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _downloading ? null : () => Navigator.pop(context),
+              child: Text(t('稍后提醒', 'Later')),
+            ),
+            if (info.releaseUrl.isNotEmpty)
+              OutlinedButton.icon(
+                onPressed: _downloading
+                    ? null
+                    : () => widget.controller.openExternalUrl(info.releaseUrl),
+                icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                label: Text(t('手动下载', 'Open Release')),
               ),
-              if (_downloading) ...[
-                const SizedBox(height: 14),
-                const LinearProgressIndicator(),
-                const SizedBox(height: 6),
-                Text(
-                  t(
-                    '正在通过国内镜像下载并校验新版（约 30 MB，请稍候）...',
-                    'Downloading & verifying new release...',
-                  ),
-                  style: tt.bodySmall?.copyWith(color: cs.primary),
-                ),
-              ],
-              if (_errorText != null) ...[
-                const SizedBox(height: 10),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: cs.errorContainer,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    _errorText!,
-                    style: tt.bodySmall?.copyWith(color: cs.onErrorContainer),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _downloading ? null : () => Navigator.pop(context),
-          child: Text(t('稍后提醒', 'Later')),
-        ),
-        if (info.releaseUrl.isNotEmpty)
-          OutlinedButton.icon(
-            onPressed: _downloading
-                ? null
-                : () => widget.controller.openExternalUrl(info.releaseUrl),
-            icon: const Icon(Icons.open_in_new_rounded, size: 16),
-            label: Text(t('手动下载', 'Open Release')),
-          ),
-        FilledButton.icon(
-          onPressed: _downloading ? null : _onApply,
-          icon: _downloading
-              ? const SizedBox(
-                  width: 15,
-                  height: 15,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.download_rounded, size: 17),
-          label: Text(
-            _downloading
-                ? t('下载中...', 'Updating...')
-                : t('一键加速更新', 'Update Now'),
-          ),
-        ),
-      ],
+            FilledButton.icon(
+              onPressed: _downloading ? null : _onApply,
+              icon: _downloading
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.download_rounded, size: 17),
+              label: Text(
+                _downloading
+                    ? t('下载中...', 'Updating...')
+                    : t('一键加速更新', 'Update Now'),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

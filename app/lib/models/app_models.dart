@@ -467,10 +467,39 @@ class BroadcastRelayStatus {
   }
 }
 
+class UpdateProgress {
+  const UpdateProgress({
+    this.downloadedBytes = 0,
+    this.totalBytes,
+    this.mirror = '',
+    this.stage = 'connecting',
+  });
+
+  final int downloadedBytes;
+  final int? totalBytes;
+  final String mirror;
+  final String stage;
+
+  double? get fraction {
+    final total = totalBytes;
+    if (total == null || total <= 0) return null;
+    return (downloadedBytes / total).clamp(0.0, 1.0);
+  }
+
+  factory UpdateProgress.fromJson(Map<String, dynamic> json) {
+    return UpdateProgress(
+      downloadedBytes: (json['downloaded_bytes'] as num?)?.toInt() ?? 0,
+      totalBytes: (json['total_bytes'] as num?)?.toInt(),
+      mirror: (json['mirror'] as String?) ?? '',
+      stage: (json['stage'] as String?) ?? 'downloading',
+    );
+  }
+}
+
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.8.8',
-    this.latestVersion = '0.8.8',
+    this.currentVersion = '0.8.9',
+    this.latestVersion = '0.8.9',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -494,8 +523,8 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: (json['current_version'] as String?) ?? '0.8.8',
-      latestVersion: (json['latest_version'] as String?) ?? '0.8.8',
+      currentVersion: (json['current_version'] as String?) ?? '0.8.9',
+      latestVersion: (json['latest_version'] as String?) ?? '0.8.9',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes: (json['release_notes'] as String?) ?? '',
       downloadUrl: (json['download_url'] as String?) ?? '',
@@ -813,7 +842,7 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.8.8',
+    this.coreVersion = '0.8.9',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.relays = const [],
@@ -907,7 +936,7 @@ class AppSnapshot {
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
     return AppSnapshot(
-      coreVersion: (json['core_version'] as String?) ?? '0.8.8',
+      coreVersion: (json['core_version'] as String?) ?? '0.8.9',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

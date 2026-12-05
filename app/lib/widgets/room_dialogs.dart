@@ -557,7 +557,7 @@ Future<void> showNicknameDialog(
     final saved = await showMd3Dialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.badge_outlined),
+        icon: const Icon(Icons.account_circle_outlined),
         title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
         content: SizedBox(
           width: 420,

@@ -132,11 +132,27 @@ class _SettingsPageState extends State<SettingsPage> {
                             preset.hex.toUpperCase();
                         return ChoiceChip(
                           selected: selected,
+                          showCheckmark: false,
+                          selectedColor: cs.secondaryContainer,
+                          side: selected
+                              ? BorderSide(color: cs.primary, width: 1.2)
+                              : BorderSide(
+                                  color: cs.outlineVariant.withValues(alpha: 0.7),
+                                ),
                           avatar: CircleAvatar(
                             backgroundColor: preset.color,
                             radius: 8,
                           ),
-                          label: Text(s.isZh ? preset.nameZh : preset.nameEn),
+                          label: Text(
+                            s.isZh ? preset.nameZh : preset.nameEn,
+                            style: TextStyle(
+                              fontWeight:
+                                  selected ? FontWeight.w700 : FontWeight.w500,
+                              color: selected
+                                  ? cs.onSecondaryContainer
+                                  : cs.onSurface,
+                            ),
+                          ),
                           onSelected: (_) {
                             _applySettings(
                               settings.copyWith(seedColorHex: preset.hex),
@@ -291,7 +307,7 @@ class _SettingsPageState extends State<SettingsPage> {
                               labelText: s.t('联机昵称', 'Display Nickname'),
                               hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
                               prefixIcon: const Icon(
-                                Icons.badge_outlined,
+                                Icons.account_circle_outlined,
                                 size: 20,
                               ),
                               counterText: '',
@@ -718,60 +734,86 @@ class _SettingsPageState extends State<SettingsPage> {
                                       ),
                                 label: Text(s.t('导出报告', 'Export .txt')),
                               ),
-                              IconButton(
-                                tooltip: s.t('清空当前视图日志', 'Clear log view'),
-                                visualDensity: VisualDensity.compact,
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: [
+                                  ChoiceChip(
+                                    visualDensity: VisualDensity.compact,
+                                    showCheckmark: false,
+                                    label: Text(
+                                      s.t(
+                                        '全部 (${allLogs.length})',
+                                        'All (${allLogs.length})',
+                                      ),
+                                    ),
+                                    selected: _logFilter == _LogFilterMode.all,
+                                    onSelected: (_) => setState(
+                                      () => _logFilter = _LogFilterMode.all,
+                                    ),
+                                  ),
+                                  ChoiceChip(
+                                    visualDensity: VisualDensity.compact,
+                                    showCheckmark: false,
+                                    label: Text(
+                                      s.t(
+                                        '仅错误与警告 ($errorCount)',
+                                        'Errors & Warnings ($errorCount)',
+                                      ),
+                                    ),
+                                    selected:
+                                        _logFilter == _LogFilterMode.errors,
+                                    onSelected: (_) => setState(
+                                      () => _logFilter = _LogFilterMode.errors,
+                                    ),
+                                  ),
+                                  ChoiceChip(
+                                    visualDensity: VisualDensity.compact,
+                                    showCheckmark: false,
+                                    label: Text(
+                                      s.t('仅核心事件', 'Events Only'),
+                                    ),
+                                    selected:
+                                        _logFilter == _LogFilterMode.coreOnly,
+                                    onSelected: (_) => setState(
+                                      () =>
+                                          _logFilter = _LogFilterMode.coreOnly,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  foregroundColor: cs.onSurfaceVariant,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                ),
                                 onPressed: allLogs.isEmpty
                                     ? null
                                     : () => controller.clearLogs(),
                                 icon: const Icon(
-                                  Icons.delete_sweep_outlined,
-                                  size: 18,
+                                  Icons.delete_outline_rounded,
+                                  size: 16,
                                 ),
+                                label: Text(s.t('清空日志', 'Clear')),
                               ),
                             ],
                           ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            ChoiceChip(
-                              visualDensity: VisualDensity.compact,
-                              label: Text(
-                                s.t(
-                                  '全部 (${allLogs.length})',
-                                  'All (${allLogs.length})',
-                                ),
-                              ),
-                              selected: _logFilter == _LogFilterMode.all,
-                              onSelected: (_) => setState(
-                                () => _logFilter = _LogFilterMode.all,
-                              ),
-                            ),
-                            ChoiceChip(
-                              visualDensity: VisualDensity.compact,
-                              label: Text(
-                                s.t(
-                                  '仅错误与警告 ($errorCount)',
-                                  'Errors & Warnings ($errorCount)',
-                                ),
-                              ),
-                              selected: _logFilter == _LogFilterMode.errors,
-                              onSelected: (_) => setState(
-                                () => _logFilter = _LogFilterMode.errors,
-                              ),
-                            ),
-                            ChoiceChip(
-                              visualDensity: VisualDensity.compact,
-                              label: Text(s.t('仅核心事件', 'Events Only')),
-                              selected: _logFilter == _LogFilterMode.coreOnly,
-                              onSelected: (_) => setState(
-                                () => _logFilter = _LogFilterMode.coreOnly,
-                              ),
-                            ),
-                          ],
                         ),
                         const SizedBox(height: 10),
                         Container(

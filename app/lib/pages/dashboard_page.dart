@@ -112,7 +112,7 @@ class DashboardPage extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: [
-          Icon(Icons.badge_outlined, size: 20, color: cs.primary),
+          Icon(Icons.account_circle_outlined, size: 20, color: cs.primary),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
