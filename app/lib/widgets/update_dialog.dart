@@ -62,9 +62,10 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
 
   Future<void> _onApply() async {
     if (Platform.isAndroid) {
-      final url = widget.info.downloadUrl.isNotEmpty
-          ? widget.info.downloadUrl
-          : widget.info.releaseUrl;
+      final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
+      final url = info.downloadUrl.isNotEmpty
+          ? info.downloadUrl
+          : info.releaseUrl;
       await widget.controller.openExternalUrl(url);
       if (mounted) Navigator.pop(context);
       return;

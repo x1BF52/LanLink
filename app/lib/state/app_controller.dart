@@ -263,8 +263,8 @@ class AppController extends ChangeNotifier {
     if (!AndroidBridge.instance.isAndroid) return;
     final session = snap.session;
     if (session.isConnected) {
-      final vip = (session.virtualIp ?? '').trim();
-      final room = (session.roomName ?? '').trim();
+      final vip = session.virtualIp.trim();
+      final room = session.roomName.trim();
       final isTun = session.mode == 'tun';
       final key = '$vip|$room|$isTun';
       if (_activeAndroidVpnKey != key) {

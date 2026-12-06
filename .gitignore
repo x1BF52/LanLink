@@ -28,11 +28,13 @@ Cargo.lock
 *.secret.key
 vps_nodes.json
 
-# IDE / OS
+# IDE / OS / Python
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc
 
 # Single-file launcher
 /launcher/target/
