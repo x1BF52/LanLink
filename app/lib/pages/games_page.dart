@@ -774,7 +774,11 @@ class _GamesPageState extends State<GamesPage> {
               itemBuilder: (ctx, i) {
                 final r = rules[i];
                 return ListTile(
-                  contentPadding: EdgeInsets.zero,
+                  visualDensity: const VisualDensity(vertical: -2),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
                   leading: TonalBadge(
                     label: r.protocol.toUpperCase(),
                     backgroundColor: cs.secondaryContainer,

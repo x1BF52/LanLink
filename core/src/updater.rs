@@ -34,7 +34,7 @@ const DEFAULT_GH_DOWNLOAD_MIRRORS: &[(&str, &str)] = &[
     ("GitHub 直连", ""),
 ];
 
-const RACE_PROBE_BYTES: u64 = 256 * 1024;
+const RACE_PROBE_BYTES: u64 = 64 * 1024;
 const PARALLEL_WORKERS: usize = 4;
 const MIN_PARALLEL_SIZE: u64 = 2 * 1024 * 1024;
 const TARGET_CHUNK_SIZE: u64 = 3 * 1024 * 1024;
@@ -452,74 +452,97 @@ fn race_download_mirrors(
         ));
     }
 
-    let handles: Vec<_> = raw_candidates
-        .into_iter()
-        .map(|(label, url, is_official_direct)| {
-            let ua_owned = ua.to_string();
-            std::thread::spawn(move || {
-                let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(Duration::from_millis(3200))
-                    .timeout_read(Duration::from_millis(4000))
-                    .build();
-                let start = Instant::now();
-                let resp = match agent
-                    .get(&url)
-                    .set("User-Agent", &ua_owned)
-                    .set("Range", &format!("bytes=0-{}", RACE_PROBE_BYTES - 1))
-                    .call()
-                {
-                    Ok(r) => r,
-                    Err(_) => {
-                        return MirrorCandidate {
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, MirrorCandidate)>();
+    let total_candidates = raw_candidates.len();
+    let fallback_list: Vec<MirrorCandidate> = raw_candidates
+        .iter()
+        .map(|(label, url, is_official_direct)| MirrorCandidate {
+            label: label.clone(),
+            url: url.clone(),
+            is_official_direct: *is_official_direct,
+            probe_bps: 0,
+            supports_range: false,
+            total_bytes: None,
+        })
+        .collect();
+
+    for (idx, (label, url, is_official_direct)) in raw_candidates.into_iter().enumerate() {
+        let ua_owned = ua.to_string();
+        let tx_i = tx.clone();
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_millis(2200))
+                .timeout_read(Duration::from_millis(2500))
+                .build();
+            let start = Instant::now();
+            let resp = match agent
+                .get(&url)
+                .set("User-Agent", &ua_owned)
+                .set("Range", &format!("bytes=0-{}", RACE_PROBE_BYTES - 1))
+                .call()
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = tx_i.send((
+                        idx,
+                        MirrorCandidate {
                             label,
                             url,
                             is_official_direct,
                             probe_bps: 0,
                             supports_range: false,
                             total_bytes: None,
-                        };
-                    }
-                };
-                let status = resp.status();
-                let content_range = resp.header("Content-Range").map(str::to_string);
-                let content_len = resp
-                    .header("Content-Length")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .filter(|&n| n >= 1024 * 1024);
-                let total_bytes = content_range
-                    .as_deref()
-                    .and_then(parse_content_range_total)
-                    .or(if status == 200 { content_len } else { None });
-                let supports_range = status == 206 && total_bytes.is_some();
+                        },
+                    ));
+                    return;
+                }
+            };
+            let status = resp.status();
+            let content_range = resp.header("Content-Range").map(str::to_string);
+            let content_len = resp
+                .header("Content-Length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n >= 1024 * 1024);
+            let total_bytes = content_range
+                .as_deref()
+                .and_then(parse_content_range_total)
+                .or(if status == 200 { content_len } else { None });
+            let supports_range = status == 206 && total_bytes.is_some();
 
-                let mut reader = resp.into_reader();
-                let mut header = [0u8; 2];
-                if reader.read_exact(&mut header).is_err() || &header != b"MZ" {
-                    return MirrorCandidate {
+            let mut reader = resp.into_reader();
+            let mut header = [0u8; 2];
+            if reader.read_exact(&mut header).is_err() || &header != b"MZ" {
+                let _ = tx_i.send((
+                    idx,
+                    MirrorCandidate {
                         label,
                         url,
                         is_official_direct,
                         probe_bps: 0,
                         supports_range: false,
                         total_bytes: None,
-                    };
+                    },
+                ));
+                return;
+            }
+            let mut total_read: u64 = 2;
+            let mut buf = [0u8; 32 * 1024];
+            while total_read < RACE_PROBE_BYTES && start.elapsed() < Duration::from_millis(2200) {
+                let want = ((RACE_PROBE_BYTES - total_read) as usize).min(buf.len());
+                match reader.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => total_read += n as u64,
+                    Err(_) => break,
                 }
-                let mut total_read: u64 = 2;
-                let mut buf = [0u8; 32 * 1024];
-                while total_read < RACE_PROBE_BYTES && start.elapsed() < Duration::from_millis(3800) {
-                    let want = ((RACE_PROBE_BYTES - total_read) as usize).min(buf.len());
-                    match reader.read(&mut buf[..want]) {
-                        Ok(0) => break,
-                        Ok(n) => total_read += n as u64,
-                        Err(_) => break,
-                    }
-                }
-                let elapsed_secs = start.elapsed().as_secs_f64().max(0.02);
-                let probe_bps = if total_read >= 32 * 1024 {
-                    (total_read as f64 / elapsed_secs) as u64
-                } else {
-                    0
-                };
+            }
+            let elapsed_secs = start.elapsed().as_secs_f64().max(0.02);
+            let probe_bps = if total_read >= 16 * 1024 {
+                (total_read as f64 / elapsed_secs) as u64
+            } else {
+                0
+            };
+            let _ = tx_i.send((
+                idx,
                 MirrorCandidate {
                     label,
                     url,
@@ -527,14 +550,56 @@ fn race_download_mirrors(
                     probe_bps,
                     supports_range,
                     total_bytes,
-                }
-            })
-        })
-        .collect();
+                },
+            ));
+        });
+    }
+    drop(tx);
 
-    let mut ranked: Vec<MirrorCandidate> = handles
+    // Early-cutoff collector: start downloading as soon as 2 live Range mirrors respond
+    // (or 450ms after the first live Range mirror arrives, capped at 2.4s max) instead of
+    // blocking 7+ seconds on a single dead/blocked mirror like direct GitHub.
+    let race_start = Instant::now();
+    let max_budget = Duration::from_millis(2400);
+    let mut results: Vec<Option<MirrorCandidate>> = vec![None; total_candidates];
+    let mut received = 0usize;
+    let mut live_range_count = 0usize;
+    let mut first_live_at: Option<Instant> = None;
+
+    while received < total_candidates {
+        let hard_rem = max_budget.saturating_sub(race_start.elapsed());
+        if hard_rem.is_zero() {
+            break;
+        }
+        let wait = if let Some(t_first) = first_live_at {
+            let grace = Duration::from_millis(450).saturating_sub(t_first.elapsed());
+            if grace.is_zero() {
+                break;
+            }
+            hard_rem.min(grace)
+        } else {
+            hard_rem
+        };
+        match rx.recv_timeout(wait) {
+            Ok((idx, cand)) => {
+                received += 1;
+                if cand.supports_range && cand.probe_bps > 0 {
+                    live_range_count += 1;
+                    first_live_at.get_or_insert_with(Instant::now);
+                }
+                results[idx] = Some(cand);
+                if live_range_count >= 2 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut ranked: Vec<MirrorCandidate> = results
         .into_iter()
-        .filter_map(|h| h.join().ok())
+        .zip(fallback_list)
+        .map(|(probed, fb)| probed.unwrap_or(fb))
         .collect();
     // Sort fastest verified mirrors first; unprobed mirrors stay at the end as fallback
     ranked.sort_by_key(|m| std::cmp::Reverse(m.probe_bps));
@@ -975,27 +1040,42 @@ fn download_and_apply_blocking(
 
     let ua = format!("LanLink/{}", env!("CARGO_PKG_VERSION"));
 
-    // 1. Fetch cryptographic Ed25519 signature (safe over any mirror because verified against embedded pubkey)
-    emit(0, None, "正在获取签名与测速...", "racing", None);
-    let release_sig: Option<String> = info
-        .sig_url
-        .as_deref()
-        .and_then(|u| fetch_release_signature_text(u, custom_mirror, &ua));
+    // 1. Run Ed25519 signature fetch and mirror racing IN PARALLEL so startup latency is < 1s.
+    emit(0, None, "正在优选最快镜像...", "racing", None);
+    let dl_url_trimmed = info.download_url.trim().to_string();
+    let sig_url_opt = info.sig_url.clone();
+    let custom_mirror_owned = custom_mirror.map(str::to_string);
+    let (release_sig, ranked) = std::thread::scope(|s| {
+        let ua_ref = &ua;
+        let cm_ref = custom_mirror_owned.as_deref();
+        let sig_handle = s.spawn(move || {
+            sig_url_opt
+                .as_deref()
+                .and_then(|u| fetch_release_signature_text(u, cm_ref, ua_ref))
+        });
+        let race_handle = s.spawn(move || race_download_mirrors(&dl_url_trimmed, cm_ref, ua_ref));
+        let sig = sig_handle.join().ok().flatten();
+        let mirrors = race_handle.join().unwrap_or_default();
+        (sig, mirrors)
+    });
 
-    // Secondary authoritative official SHA-256 (only from direct official GitHub!)
+    // Secondary authoritative official SHA-256: use metadata digest when already checked via official
+    // GitHub API, and ONLY perform a network fetch to direct GitHub if Ed25519 signature is absent
+    // (avoiding a 4s blocked-GitHub stall for domestic users when Ed25519 sig already succeeded!).
     let official_sha256: Option<String> = if info.checked_via == "GitHub 官方" {
         info.sha256.as_deref().and_then(parse_sha256_hex)
     } else {
         None
     }
     .or_else(|| {
-        info.sha256_url
-            .as_deref()
-            .and_then(|u| fetch_official_sha256(u, &ua))
+        if release_sig.is_some() {
+            None
+        } else {
+            info.sha256_url
+                .as_deref()
+                .and_then(|u| fetch_official_sha256(u, &ua))
+        }
     });
-
-    // 2. Concurrent mirror racing (~1.5-3.5s) to pick the fastest live source for this ISP
-    let ranked = race_download_mirrors(info.download_url.trim(), custom_mirror, &ua);
 
     let verify_and_commit = |actual_sha: &str,
                              is_official_direct: bool,

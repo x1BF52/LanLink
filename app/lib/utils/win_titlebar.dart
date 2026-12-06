@@ -173,6 +173,31 @@ late final DynamicLibrary _dwmapiDll = DynamicLibrary.open('dwmapi.dll');
 late final DynamicLibrary _shell32Dll = DynamicLibrary.open('shell32.dll');
 late final DynamicLibrary _kernel32Dll = DynamicLibrary.open('kernel32.dll');
 
+/// Cloaks or uncloaks this Flutter HWND via `DWMWA_CLOAK` (attr 13, Win8/10/11).
+/// Cloaking lets `ShowWindow` make the window logically visible so Flutter's GPU compositor
+/// renders and presents its first real frames while keeping the window 100% invisible on screen
+/// — completely eliminating the startup black box & white DWM top-bar flash.
+bool setWindowsCloaked(bool cloaked, {String windowTitle = 'LanLink'}) {
+  if (!Platform.isWindows) return false;
+  try {
+    final hwnd = _findOwnFlutterHwndWindows(_user32Dll, windowTitle);
+    if (hwnd == 0) return false;
+    final dwmSetWindowAttribute = _dwmapiDll.lookupFunction<
+        _DwmSetWindowAttributeNative, _DwmSetWindowAttributeDart>(
+      'DwmSetWindowAttribute',
+    );
+    final flag = calloc<Uint32>()..value = cloaked ? 1 : 0;
+    try {
+      // DWMWA_CLOAK = 13
+      return dwmSetWindowAttribute(hwnd, 13, flag, sizeOf<Uint32>()) == 0;
+    } finally {
+      calloc.free(flag);
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Returns `true` if our own Flutter HWND was located and styled (false if window isn't ready yet).
 bool applyWindowsTitleBarTheme({
   required bool isDark,

@@ -511,8 +511,10 @@ class AppController extends ChangeNotifier {
   Future<void> toggleConnection() async {
     if (_snapshot.session.isActive) {
       await stopSession();
-    } else {
+    } else if (_snapshot.activeRoom != null) {
       await startActiveRoom();
+    } else {
+      await startQuickEphemeralHost();
     }
   }
 

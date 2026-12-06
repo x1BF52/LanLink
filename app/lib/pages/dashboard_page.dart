@@ -426,7 +426,7 @@ class DashboardPage extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          active?.label ?? s.t('默认开黑房间', 'Default Room'),
+                          active?.label ?? s.t('临时快速开房', 'Quick Temporary Room'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: tt.titleMedium?.copyWith(
@@ -440,7 +440,10 @@ class DashboardPage extends StatelessWidget {
                                   '房间号：${active.roomName}',
                                   'Room ID: ${active.roomName}',
                                 )
-                              : s.t('点击右下角按钮即可启动联机', 'Use bottom-right button to start'),
+                              : s.t(
+                                  '暂无已存房间，点右下角「启动联机」直接秒开临时房',
+                                  'No saved rooms — Start LAN launches a quick room',
+                                ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -976,13 +979,9 @@ class DashboardPage extends StatelessWidget {
               IconButton(
                 tooltip: isRunning
                     ? s.t('停止联机后可删除', 'Stop to delete')
-                    : c.snapshot.rooms.length <= 1
-                        ? s.t('至少保留一个房间', 'Keep at least 1 room')
-                        : s.t('删除', 'Delete'),
+                    : s.t('删除', 'Delete'),
                 visualDensity: VisualDensity.compact,
-                onPressed: (!c.coreConnected ||
-                        isRunning ||
-                        c.snapshot.rooms.length <= 1)
+                onPressed: (!c.coreConnected || isRunning)
                     ? null
                     : () async {
                         final confirmed = await showMd3ConfirmDeleteDialog(

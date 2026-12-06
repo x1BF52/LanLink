@@ -1045,7 +1045,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 74),
+                          constraints: const BoxConstraints(minHeight: 62),
                           child: _buildMemberTile(
                             context,
                             visiblePlayers.first,
@@ -1064,12 +1064,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   );
                 }
 
-                final cols = box.maxWidth >= 660 ? 2 : 1;
+                final cols = box.maxWidth >= 680 ? 2 : 1;
                 final tileWidth = (box.maxWidth - (cols - 1) * 10) / cols;
-                // Narrow cards wrap badges onto a second line and need ~98px height.
-                final tileExtent = tileWidth < 380 ? 98.0 : 74.0;
+                // Only add extra row height when tile is narrow enough that badges wrap to a 2nd line.
+                final tileExtent = tileWidth < 330 ? 84.0 : 64.0;
                 final rows = (visiblePlayers.length / cols).ceil();
-                final contentHeight = rows * tileExtent + (rows - 1) * 10;
+                final contentHeight = rows * tileExtent + (rows - 1) * 8;
                 final needsFabPad = contentHeight > box.maxHeight - 84;
 
                 return GridView.builder(
@@ -1077,7 +1077,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: cols,
                     crossAxisSpacing: 10,
-                    mainAxisSpacing: 10,
+                    mainAxisSpacing: 8,
                     mainAxisExtent: tileExtent,
                   ),
                   itemCount: visiblePlayers.length,
@@ -1344,24 +1344,24 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           ? cs.errorContainer.withValues(alpha: 0.28)
           : cs.surfaceContainerLow,
       borderColor: isPoor ? cs.error.withValues(alpha: 0.45) : null,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       radius: 14,
       child: Row(
         children: [
           CircleAvatar(
-            radius: 18,
+            radius: 17,
             backgroundColor: badgeBg,
             foregroundColor: badgeFg,
             child: Icon(
               p.isSelf ? Icons.computer_rounded : Icons.person_rounded,
-              size: 18,
+              size: 17,
             ),
           ),
           const SizedBox(width: 10),
           Expanded(
             child: LayoutBuilder(
               builder: (ctx, box) {
-                final narrowTile = box.maxWidth < 210;
+                final narrowTile = box.maxWidth < 190;
                 return Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.start,

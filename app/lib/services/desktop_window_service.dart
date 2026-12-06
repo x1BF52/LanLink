@@ -4,8 +4,11 @@ import 'dart:io';
 import 'dart:ui' show PlatformDispatcher, Size;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding;
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
+
+import '../utils/win_titlebar.dart';
 
 /// Encapsulates Windows frameless window management & system tray residency.
 /// Safely no-ops on unsupported platforms and during Flutter widget tests.
@@ -145,8 +148,9 @@ class DesktopWindowService with TrayListener, WindowListener {
         // Use true frameless mode + native DWM shadow instead of `TitleBarStyle.hidden`:
         // `window_manager` 0.5.x hardcodes an 8px left/right/bottom WM_NCCALCSIZE gutter for
         // `TitleBarStyle.hidden`, which Windows renders as a U-shaped black outer border.
-        // Keep the window hidden until Flutter finishes painting its first real MD3 frame
-        // (`revealWindowAfterFirstFrame`) so no white native frame or top bar ever flashes.
+        // Cloak the HWND via DWMWA_CLOAK before showing so Flutter's GPU compositor renders
+        // its first real frames invisibly — zero black box & zero white DWM top-bar flash.
+        setWindowsCloaked(true);
         await windowManager.setAsFrameless();
         await windowManager.setHasShadow(true);
         await windowManager.setPreventClose(true);
@@ -155,23 +159,37 @@ class DesktopWindowService with TrayListener, WindowListener {
       maximizedNotifier.value = _isMaximized;
       windowManager.addListener(this);
       _initialized = true;
-      // Safety net: guarantee window becomes visible even if post-frame hook is delayed.
-      Timer(const Duration(milliseconds: 700), () {
+      // Safety net: guarantee window becomes visible & uncloaked even if post-frame hook is delayed.
+      Timer(const Duration(milliseconds: 900), () {
         if (!_windowRevealed) {
           unawaited(revealWindowAfterFirstFrame());
+        } else {
+          setWindowsCloaked(false);
         }
       });
     } catch (_) {
+      setWindowsCloaked(false);
       _initialized = false;
     }
   }
 
-  /// Reveals the configured frameless window cleanly once Flutter's first frame is rendered.
+  /// Reveals the configured frameless window cleanly once Flutter's GPU surface has painted.
   Future<void> revealWindowAfterFirstFrame() async {
     if (!isDesktopWindowActive || _windowRevealed) return;
     _windowRevealed = true;
     try {
+      setWindowsCloaked(true);
       await windowManager.show();
+      // Let Flutter's rasterizer commit real painted frames into the visible DWM swapchain
+      // while cloaked so the first visible frame is 100% the finished MD3 UI.
+      await WidgetsBinding.instance.endOfFrame;
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      await WidgetsBinding.instance.endOfFrame;
+    } catch (_) {
+    } finally {
+      setWindowsCloaked(false);
+    }
+    try {
       await windowManager.focus();
     } catch (_) {}
   }
@@ -264,6 +282,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   Future<void> showFromTray() async {
     if (!isDesktopWindowActive) return;
     try {
+      setWindowsCloaked(false);
       if (await windowManager.isMinimized()) {
         await windowManager.restore();
       }

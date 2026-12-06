@@ -264,7 +264,9 @@ impl ConfigStore {
     /// wiping user data, and returns an optional warning message for the UI/log.
     pub fn load_with_warning(&self) -> Result<(PersistedConfig, Option<String>), ConfigError> {
         let mut warning: Option<String> = None;
+        let mut is_fresh_config = false;
         let mut cfg = if !self.config_path.exists() {
+            is_fresh_config = true;
             PersistedConfig::default()
         } else {
             let parsed_res = fs::read_to_string(&self.config_path)
@@ -273,6 +275,7 @@ impl ConfigStore {
             match parsed_res {
                 Ok(parsed) => parsed,
                 Err(err) => {
+                    is_fresh_config = true;
                     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
                     let backup = self.data_dir.join(format!(
                         "config.json.corrupt.{}-{suffix}",
@@ -305,8 +308,9 @@ impl ConfigStore {
             dirty = true;
         }
 
-        // Pre-seed a ready-to-use default room profile on first launch.
-        if cfg.rooms.is_empty() {
+        // Pre-seed a ready-to-use default room ONLY on first launch / corrupted-config reset.
+        // Once the user intentionally deletes all rooms, keep `rooms: []` across restarts.
+        if is_fresh_config && cfg.rooms.is_empty() {
             let (room_name, secret) = generate_random_room_credentials();
             let enc = self.encrypt_secret(&secret)?;
             let id = "default-room".to_string();
@@ -693,6 +697,25 @@ mod tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt."));
         assert!(has_backup);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_deleting_all_rooms_persists_empty_across_reload() {
+        let dir = std::env::temp_dir().join(format!("lanlink_empty_rooms_{}", uuid::Uuid::new_v4()));
+        let store = ConfigStore::new(dir.clone()).unwrap();
+        let mut cfg = store.load().unwrap();
+        assert_eq!(cfg.rooms.len(), 1);
+        cfg.rooms.clear();
+        cfg.active_room_id = None;
+        store.save(&cfg).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert!(
+            reloaded.rooms.is_empty(),
+            "deleting all rooms must not resurrect a default room on restart"
+        );
+        assert!(reloaded.active_room_id.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 }

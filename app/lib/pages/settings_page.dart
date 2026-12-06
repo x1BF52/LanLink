@@ -119,14 +119,19 @@ class _SettingsPageState extends State<SettingsPage> {
                       title: s.t('外观与语言', 'Appearance & Language'),
                     ),
                     const SizedBox(height: 14),
-                    Text(
-                      s.t('主题色', 'Theme Color'),
-                      style: tt.titleSmall?.copyWith(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 10, right: 2),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            s.t('主题色', 'Theme Color'),
+                            style: tt.bodyMedium?.copyWith(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
@@ -284,6 +289,9 @@ class _SettingsPageState extends State<SettingsPage> {
                         ],
                       ),
                     ),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -299,7 +307,12 @@ class _SettingsPageState extends State<SettingsPage> {
                       title: s.t('联机昵称与引擎偏好', 'Nickname & Engine'),
                     ),
                     const SizedBox(height: 12),
-                    Row(
+                    Padding(
+                      padding: const EdgeInsets.only(left: 10, right: 2),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
                       children: [
                         Expanded(
                           child: TextField(
@@ -379,7 +392,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         borderRadius: BorderRadius.circular(12),
                       ),
                       contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 4,
+                        horizontal: 2,
                         vertical: 2,
                       ),
                       value: settings.enableKcp,
@@ -388,11 +401,18 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                       title: Text(
                         s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
+                        style: tt.bodyMedium?.copyWith(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                       subtitle: Text(
                         s.t(
                           '跨运营商丢包时自动加速 TCP，减少掉线卡顿',
                           'Accelerates TCP over lossy links',
+                        ),
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
                         ),
                       ),
                     ),
@@ -405,7 +425,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           borderRadius: BorderRadius.circular(12),
                         ),
                         contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 4,
+                          horizontal: 2,
                           vertical: 2,
                         ),
                         value: settings.closeToTray,
@@ -417,11 +437,18 @@ class _SettingsPageState extends State<SettingsPage> {
                             '联机中关闭窗口最小化到托盘',
                             'Minimize to tray while connected',
                           ),
+                          style: tt.bodyMedium?.copyWith(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                         subtitle: Text(
                           s.t(
                             '联机时点 × 后台不断线，未联机直接彻底退出',
                             'Stays connected in tray; idle close exits cleanly',
+                          ),
+                          style: tt.bodySmall?.copyWith(
+                            color: cs.onSurfaceVariant,
                           ),
                         ),
                       ),
@@ -473,6 +500,9 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: Text(s.t('保存', 'Save')),
                         ),
                       ],
+                    ),
+                        ],
+                      ),
                     ),
                   ],
                 ),
@@ -1105,11 +1135,14 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           const SizedBox(height: 8),
-          Text(
-            statusDesc,
-            style: tt.bodySmall?.copyWith(
-              color: hasUpdate ? cs.primary : cs.onSurfaceVariant,
-              fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.w400,
+          Padding(
+            padding: const EdgeInsets.only(left: 10, right: 2),
+            child: Text(
+              statusDesc,
+              style: tt.bodySmall?.copyWith(
+                color: hasUpdate ? cs.primary : cs.onSurfaceVariant,
+                fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.w400,
+              ),
             ),
           ),
         ],
@@ -1125,12 +1158,12 @@ class _SettingsPageState extends State<SettingsPage> {
     required Widget control,
   }) {
     final tt = Theme.of(context).textTheme;
-    final labelStyle = tt.titleSmall?.copyWith(
-      fontSize: 15,
+    final labelStyle = tt.bodyMedium?.copyWith(
+      fontSize: 14,
       fontWeight: FontWeight.w600,
     );
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11),
+      padding: const EdgeInsets.symmetric(vertical: 11),
       child: LayoutBuilder(
         builder: (ctx, box) {
           if (box.maxWidth < 460) {
@@ -1172,7 +1205,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 7),
+      padding: const EdgeInsets.fromLTRB(10, 7, 2, 7),
       child: LayoutBuilder(
         builder: (ctx, box) {
           final isNarrow = box.maxWidth < 440;
