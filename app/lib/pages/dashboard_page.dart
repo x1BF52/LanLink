@@ -762,6 +762,7 @@ class DashboardPage extends StatelessWidget {
         visualDensity: VisualDensity.compact,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 36),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       ),
       onPressed: c.coreConnected ? () => showRoomEditorDialog(context, c) : null,
       icon: const Icon(Icons.add_rounded, size: 17),
@@ -778,6 +779,7 @@ class DashboardPage extends StatelessWidget {
         visualDensity: VisualDensity.compact,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 36),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       ),
       onPressed: (c.coreConnected && !c.busy)
           ? () async {
@@ -1045,7 +1047,11 @@ class DashboardPage extends StatelessWidget {
             children: [
               IconButton(
                 tooltip: s.t('复制邀请口令', 'Copy Invite'),
-                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                style: const ButtonStyle(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: c.coreConnected
                     ? () => copyFriendlyInviteMessage(
                           context,
@@ -1055,21 +1061,31 @@ class DashboardPage extends StatelessWidget {
                     : null,
                 icon: const Icon(Icons.copy_rounded, size: 17),
               ),
+              const SizedBox(width: 2),
               IconButton(
                 tooltip: isRunning
                     ? s.t('停止联机后可编辑', 'Stop to edit')
                     : s.t('编辑', 'Edit'),
-                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                style: const ButtonStyle(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: (!c.coreConnected || isRunning)
                     ? null
                     : () => showRoomEditorDialog(context, c, existing: r),
                 icon: const Icon(Icons.edit_outlined, size: 18),
               ),
+              const SizedBox(width: 2),
               IconButton(
                 tooltip: isRunning
                     ? s.t('停止联机后可删除', 'Stop to delete')
                     : s.t('删除', 'Delete'),
-                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                style: const ButtonStyle(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: (!c.coreConnected || isRunning)
                     ? null
                     : () async {
@@ -1094,6 +1110,12 @@ class DashboardPage extends StatelessWidget {
               ),
               const Spacer(),
               FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(0, 34),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                ),
                 onPressed: (!c.coreConnected || c.busy)
                     ? null
                     : () async {
