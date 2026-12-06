@@ -608,9 +608,9 @@ void main() {
     expect(find.text('导出报告'), findsOneWidget);
     expect(find.textContaining('(×8)'), findsOneWidget);
 
-    await tester.ensureVisible(find.textContaining('仅错误与警告'));
+    await tester.ensureVisible(find.textContaining('异常 ('));
     await tester.pumpAndSettle();
-    await tester.tap(find.textContaining('仅错误与警告'));
+    await tester.tap(find.textContaining('异常 ('));
     await tester.pumpAndSettle();
     expect(find.textContaining('easytier-core 意外退出'), findsOneWidget);
     expect(tester.takeException(), isNull);
