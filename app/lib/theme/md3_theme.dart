@@ -79,15 +79,15 @@ ThemeMode parseThemeMode(String mode) {
   }
 }
 
-/// Unified Windows CJK + Latin + digits typography stack:
-/// `Microsoft YaHei UI` on Windows 10/11 shares a single optical baseline, cap-height, and stroke
-/// weight across Chinese, English, and digits (preventing Segoe UI / YaHei baseline bounce),
-/// while `Cascadia Mono` / `Consolas` + `Microsoft YaHei UI` keeps monospace logs crisp (no SimSun).
+/// Unified CJK + Latin + digits typography stack:
+/// - Windows 10/11: `Microsoft YaHei UI` shares a single optical baseline across CJK/Latin/digits.
+/// - Android/Linux: gracefully falls back to native Roboto + Noto Sans CJK SC + sans-serif.
 const String kLanLinkFontFamily = 'Microsoft YaHei UI';
 const List<String> kLanLinkFontFallback = [
   'Segoe UI',
   'Microsoft YaHei',
   'PingFang SC',
+  'Roboto',
   'Noto Sans CJK SC',
   'sans-serif',
 ];

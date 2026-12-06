@@ -1,20 +1,189 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(not(target_os = "android"))]
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 use crate::models::{
     NetworkMode, PeerInfo, PortForwardRule, PortProtocol, RoomRole, StartSessionRequest,
 };
+#[cfg(not(target_os = "android"))]
 use crate::process_guard::ChildJobGuard;
 
 pub const HOST_DEFAULT_VIP: &str = "10.144.144.1";
 pub const CIV6_TUNNEL_PORT: u16 = 38669;
+pub const EASYTIER_INSTANCE_NAME: &str = "lanlink";
+
+#[cfg(target_os = "android")]
+pub mod android_ffi {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeyValuePair {
+        key: *const c_char,
+        value: *const c_char,
+    }
+
+    type FnRunNetworkInstance = unsafe extern "C" fn(*const c_char) -> c_int;
+    type FnSetTunFd = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+    type FnRetainNetworkInstance = unsafe extern "C" fn(*const *const c_char, usize) -> c_int;
+    type FnCollectNetworkInfos = unsafe extern "C" fn(*mut KeyValuePair, usize) -> c_int;
+    type FnGetErrorMsg = unsafe extern "C" fn(*mut *const c_char);
+    type FnFreeString = unsafe extern "C" fn(*const c_char);
+
+    struct EasyTierFfiApi {
+        run_network_instance: FnRunNetworkInstance,
+        set_tun_fd: FnSetTunFd,
+        retain_network_instance: FnRetainNetworkInstance,
+        collect_network_infos: FnCollectNetworkInfos,
+        get_error_msg: FnGetErrorMsg,
+        free_string: FnFreeString,
+    }
+
+    static API: OnceLock<Result<EasyTierFfiApi, String>> = OnceLock::new();
+
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+        let sym = libc::dlsym(handle, name.as_ptr().cast::<c_char>());
+        if sym.is_null() {
+            let label = String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]);
+            return Err(format!("Missing symbol `{label}` in libeasytier_ffi.so"));
+        }
+        Ok(std::mem::transmute_copy(&sym))
+    }
+
+    fn api() -> Result<&'static EasyTierFfiApi, String> {
+        API.get_or_init(|| unsafe {
+            let lib_name = CString::new("libeasytier_ffi.so").unwrap();
+            let handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            if handle.is_null() {
+                let err_ptr = libc::dlerror();
+                let err_msg = if err_ptr.is_null() {
+                    "unknown dlopen error".to_string()
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                };
+                return Err(format!("无法加载 libeasytier_ffi.so: {err_msg}"));
+            }
+            Ok(EasyTierFfiApi {
+                run_network_instance: load_sym(handle, b"run_network_instance\0")?,
+                set_tun_fd: load_sym(handle, b"set_tun_fd\0")?,
+                retain_network_instance: load_sym(handle, b"retain_network_instance\0")?,
+                collect_network_infos: load_sym(handle, b"collect_network_infos\0")?,
+                get_error_msg: load_sym(handle, b"get_error_msg\0")?,
+                free_string: load_sym(handle, b"free_string\0")?,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    fn take_last_error(api: &EasyTierFfiApi) -> String {
+        unsafe {
+            let mut ptr: *const c_char = std::ptr::null();
+            (api.get_error_msg)(&mut ptr);
+            if ptr.is_null() {
+                return "EasyTier FFI 调用返回失败".to_string();
+            }
+            let msg = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            (api.free_string)(ptr);
+            msg
+        }
+    }
+
+    pub fn is_available() -> bool {
+        api().is_ok()
+    }
+
+    pub fn run_instance(toml_cfg: &str) -> Result<(), String> {
+        let api = api()?;
+        // Ensure no stale instance with the same name exists before starting a fresh one.
+        let _ = stop_all();
+        let c_cfg =
+            CString::new(toml_cfg).map_err(|_| "EasyTier TOML 配置包含非法空字符".to_string())?;
+        let rc = unsafe { (api.run_network_instance)(c_cfg.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_last_error(api))
+        }
+    }
+
+    pub fn stop_all() -> Result<(), String> {
+        let api = api()?;
+        let rc = unsafe { (api.retain_network_instance)(std::ptr::null(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_last_error(api))
+        }
+    }
+
+    pub fn set_tun_fd(inst_name: &str, fd: i32) -> Result<(), String> {
+        let api = api()?;
+        let c_name =
+            CString::new(inst_name).map_err(|_| "Invalid instance name".to_string())?;
+        let rc = unsafe { (api.set_tun_fd)(c_name.as_ptr(), fd as c_int) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_last_error(api))
+        }
+    }
+
+    pub fn collect_running_info(inst_name: &str) -> Option<String> {
+        let api = api().ok()?;
+        let mut buf = [KeyValuePair {
+            key: std::ptr::null(),
+            value: std::ptr::null(),
+        }; 8];
+        let count = unsafe { (api.collect_network_infos)(buf.as_mut_ptr(), buf.len()) };
+        if count <= 0 {
+            return None;
+        }
+        let mut matched: Option<String> = None;
+        let mut fallback: Option<String> = None;
+        let n = (count as usize).min(buf.len());
+        for pair in &buf[..n] {
+            let key_str = if pair.key.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(pair.key).to_string_lossy().into_owned() }
+            };
+            let val_str = if pair.value.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(pair.value).to_string_lossy().into_owned() }
+            };
+            unsafe {
+                if !pair.key.is_null() {
+                    (api.free_string)(pair.key);
+                }
+                if !pair.value.is_null() {
+                    (api.free_string)(pair.value);
+                }
+            }
+            if !val_str.is_empty() {
+                if key_str == inst_name {
+                    matched = Some(val_str);
+                } else if fallback.is_none() {
+                    fallback = Some(val_str);
+                }
+            }
+        }
+        matched.or(fallback)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EasyTierBinaries {
@@ -39,8 +208,19 @@ pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Locate `easytier-core` and `easytier-cli` binaries.
+/// Locate `easytier-core` and `easytier-cli` binaries (or in-process `libeasytier_ffi.so` on Android).
 pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries {
+    #[cfg(target_os = "android")]
+    {
+        let _ = custom_dir;
+        return EasyTierBinaries {
+            core_path: android_ffi::is_available().then(|| PathBuf::from("libeasytier_ffi.so")),
+            cli_path: None,
+        };
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
     let core_name = if cfg!(windows) {
         "easytier-core.exe"
     } else {
@@ -98,6 +278,7 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
     EasyTierBinaries {
         core_path: find_bin(core_name),
         cli_path: find_bin(cli_name),
+    }
     }
 }
 
@@ -209,6 +390,7 @@ pub fn build_easytier_toml(
     let mut lines = Vec::new();
     let esc = sanitize_toml_string;
 
+    lines.push(format!("instance_name = \"{EASYTIER_INSTANCE_NAME}\""));
     lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
     lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
     lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
@@ -298,7 +480,8 @@ pub struct EasyTierRpcTarget {
     pub rpc_port: u16,
 }
 
-/// Active running EasyTier child process handle.
+/// Active running EasyTier engine handle (desktop child process or Android in-process FFI).
+#[cfg(not(target_os = "android"))]
 pub struct EasyTierRunner {
     child: Child,
     config_file: PathBuf,
@@ -310,12 +493,31 @@ pub struct EasyTierRunner {
     _job_guard: Option<ChildJobGuard>,
 }
 
+#[cfg(target_os = "android")]
+pub struct EasyTierRunner {
+    pub rpc_port: u16,
+    pub cli_path: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub virtual_ip: String,
+    stopped: bool,
+}
+
+#[cfg(not(target_os = "android"))]
 impl EasyTierRunner {
     pub fn rpc_target(&self) -> EasyTierRpcTarget {
         EasyTierRpcTarget {
             cli_path: self.cli_path.clone(),
             rpc_port: self.rpc_port,
         }
+    }
+
+    pub async fn probe_ready(&self) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            tokio::net::TcpStream::connect(("127.0.0.1", self.rpc_port)),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
@@ -479,8 +681,105 @@ impl EasyTierRunner {
     }
 }
 
-/// Lock-free peer query helper so callers never hold a Mutex across child process I/O.
+#[cfg(target_os = "android")]
+impl EasyTierRunner {
+    pub fn rpc_target(&self) -> EasyTierRpcTarget {
+        EasyTierRpcTarget {
+            cli_path: None,
+            rpc_port: self.rpc_port,
+        }
+    }
+
+    pub async fn probe_ready(&self) -> bool {
+        tokio::task::spawn_blocking(|| {
+            let Some(raw) = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME) else {
+                return false;
+            };
+            parse_easytier_ffi_running_info(&raw)
+                .map(|info| info.running && info.error_msg.is_none())
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn(
+        _bins: &EasyTierBinaries,
+        _data_dir: &Path,
+        req: &StartSessionRequest,
+        virtual_ip: String,
+        host_virtual_ip: &str,
+        port_forwards: &[PortForwardRule],
+        civ6_notun_local_tunnel_port: Option<u16>,
+        log_tx: mpsc::UnboundedSender<(String, String)>,
+    ) -> Result<Self, String> {
+        let rpc_port = pick_free_local_tcp_port();
+        let toml_content = build_easytier_toml(
+            req,
+            &virtual_ip,
+            host_virtual_ip,
+            rpc_port,
+            port_forwards,
+            civ6_notun_local_tunnel_port,
+        );
+        let toml_for_ffi = toml_content.clone();
+        tokio::task::spawn_blocking(move || android_ffi::run_instance(&toml_for_ffi))
+            .await
+            .map_err(|e| format!("Android EasyTier 启动线程异常: {e}"))??;
+        let _ = log_tx.send((
+            "info".to_string(),
+            format!("Android EasyTier FFI 实例已启动 (VIP={virtual_ip})"),
+        ));
+        Ok(Self {
+            rpc_port,
+            cli_path: None,
+            virtual_ip,
+            stopped: false,
+        })
+    }
+
+    pub fn try_check_exited(&mut self) -> Option<String> {
+        if self.stopped {
+            return Some("EasyTier 实例已停止".to_string());
+        }
+        let raw = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME)?;
+        if let Some(info) = parse_easytier_ffi_running_info(&raw) {
+            if !info.running {
+                return Some(info.error_msg.unwrap_or_else(|| "EasyTier 实例已停止运行".to_string()));
+            }
+        }
+        None
+    }
+
+    pub async fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            let _ = tokio::task::spawn_blocking(android_ffi::stop_all).await;
+        }
+    }
+
+    pub async fn query_peers_json(&self) -> Option<Vec<PeerInfo>> {
+        query_peers_json_from(&self.rpc_target()).await
+    }
+}
+
+/// Lock-free peer query helper so callers never hold a Mutex across child process / FFI I/O.
 pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<PeerInfo>> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = target;
+        return tokio::task::spawn_blocking(|| {
+            let raw = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME)?;
+            Some(parse_easytier_ffi_running_info(&raw)?.peers)
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
     let cli_path = target.cli_path.as_ref()?;
     let mut cmd = Command::new(cli_path);
     cmd.arg("-p")
@@ -508,11 +807,23 @@ pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<Pee
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_easytier_cli_peers(&stdout)
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for EasyTierRunner {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.config_file);
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for EasyTierRunner {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            let _ = android_ffi::stop_all();
+        }
     }
 }
 
@@ -825,6 +1136,264 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
     Some(dedupe_player_peers(peers))
 }
 
+fn json_get_any<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a serde_json::Value> {
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            if !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_proto_ipv4_inet(v: Option<&serde_json::Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if let Some(s) = v.as_str() {
+        return s.split('/').next().unwrap_or("").trim().to_string();
+    }
+    let addr_num = v
+        .get("address")
+        .and_then(|a| a.get("addr"))
+        .and_then(|n| n.as_u64())
+        .or_else(|| v.get("addr").and_then(|n| n.as_u64()));
+    if let Some(n) = addr_num {
+        let ip = std::net::Ipv4Addr::from(n as u32);
+        if !ip.is_unspecified() {
+            return ip.to_string();
+        }
+    }
+    String::new()
+}
+
+fn parse_proto_nat_type(v: Option<&serde_json::Value>) -> String {
+    let Some(v) = v else {
+        return "Unknown".to_string();
+    };
+    if let Some(s) = v.as_str() {
+        return if s.is_empty() {
+            "Unknown".to_string()
+        } else {
+            s.to_string()
+        };
+    }
+    match v.as_i64().unwrap_or(0) {
+        1 => "OpenInternet",
+        2 => "NoPAT",
+        3 => "FullCone",
+        4 => "Restricted",
+        5 => "PortRestricted",
+        6 => "Symmetric",
+        7 => "SymUdpFirewall",
+        8 => "SymmetricEasyInc",
+        9 => "SymmetricEasyDec",
+        _ => "Unknown",
+    }
+    .to_string()
+}
+
+/// Normalized snapshot parsed from `easytier-ffi::collect_network_infos` JSON.
+#[derive(Debug, Clone)]
+pub struct EasyTierFfiRunningInfo {
+    pub peers: Vec<PeerInfo>,
+    pub running: bool,
+    pub error_msg: Option<String>,
+    pub events: Vec<String>,
+}
+
+/// Parse `easytier-ffi::collect_network_infos` JSON (`NetworkInstanceRunningInfo`) into
+/// normalized `EasyTierFfiRunningInfo`.
+/// Accepts both `snake_case` and `camelCase` prost/serde field names.
+pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunningInfo> {
+    let root: serde_json::Value = serde_json::from_str(raw_json.trim()).ok()?;
+    let running = root
+        .get("running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let error_msg = json_get_any(&root, &["error_msg", "errorMsg"])
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let events: Vec<String> = root
+        .get("events")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut peers: Vec<PeerInfo> = Vec::new();
+
+    if let Some(my) = json_get_any(&root, &["my_node_info", "myNodeInfo"]) {
+        let ipv4 = parse_proto_ipv4_inet(json_get_any(my, &["virtual_ipv4", "virtualIpv4"]));
+        let hostname = my
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("local")
+            .to_string();
+        let peer_id = json_get_any(my, &["peer_id", "peerId"])
+            .and_then(|v| v.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| format!("self@{ipv4}"));
+        let stun = json_get_any(my, &["stun_info", "stunInfo"]);
+        let nat_type = parse_proto_nat_type(
+            stun.and_then(|s| json_get_any(s, &["udp_nat_type", "udpNatType"])),
+        );
+        if !ipv4.is_empty() || !hostname.is_empty() {
+            peers.push(PeerInfo {
+                id: peer_id,
+                hostname,
+                virtual_ip: ipv4,
+                route_type: "local".to_string(),
+                tunnel_proto: "-".to_string(),
+                latency_ms: None,
+                loss_rate: None,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                nat_type,
+                is_self: true,
+                is_public_server: false,
+            });
+        }
+    }
+
+    if let Some(pairs) = json_get_any(&root, &["peer_route_pairs", "peerRoutePairs"])
+        .and_then(|v| v.as_array())
+    {
+        for pair in pairs {
+            let route = pair.get("route");
+            let peer = pair.get("peer");
+
+            let ipv4 = parse_proto_ipv4_inet(
+                route.and_then(|r| json_get_any(r, &["ipv4_addr", "ipv4Addr"])),
+            );
+            let hostname = route
+                .and_then(|r| r.get("hostname"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let peer_id = route
+                .and_then(|r| json_get_any(r, &["peer_id", "peerId"]))
+                .or_else(|| peer.and_then(|p| json_get_any(p, &["peer_id", "peerId"])))
+                .and_then(|v| v.as_u64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| format!("{hostname}@{ipv4}"));
+            let cost = route
+                .and_then(|r| r.get("cost"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
+            let route_type = if cost <= 1 { "p2p" } else { "relay" }.to_string();
+
+            let mut best_lat_ms: Option<f64> = None;
+            let mut loss_rate: Option<f64> = None;
+            let mut rx_bytes: u64 = 0;
+            let mut tx_bytes: u64 = 0;
+            let mut tunnel_proto = "-".to_string();
+
+            if let Some(conns) = peer.and_then(|p| p.get("conns")).and_then(|v| v.as_array()) {
+                for conn in conns {
+                    if conn
+                        .get("is_closed")
+                        .or_else(|| conn.get("isClosed"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if let Some(stats) = conn.get("stats") {
+                        rx_bytes = rx_bytes.saturating_add(
+                            json_get_any(stats, &["rx_bytes", "rxBytes"])
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
+                        tx_bytes = tx_bytes.saturating_add(
+                            json_get_any(stats, &["tx_bytes", "txBytes"])
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
+                        if let Some(lat_us) = json_get_any(stats, &["latency_us", "latencyUs"])
+                            .and_then(|v| v.as_u64())
+                        {
+                            if lat_us > 0 {
+                                let ms = (lat_us as f64) / 1000.0;
+                                best_lat_ms = Some(match best_lat_ms {
+                                    Some(prev) => prev.min(ms),
+                                    None => ms,
+                                });
+                            }
+                        }
+                    }
+                    if loss_rate.is_none() {
+                        loss_rate = json_get_any(conn, &["loss_rate", "lossRate"])
+                            .and_then(|v| v.as_f64())
+                            .map(|r| (r * 100.0).clamp(0.0, 100.0));
+                    }
+                    if tunnel_proto == "-" {
+                        if let Some(tp) = conn
+                            .get("tunnel")
+                            .and_then(|t| json_get_any(t, &["tunnel_type", "tunnelType"]))
+                            .and_then(|v| v.as_str())
+                        {
+                            if !tp.is_empty() {
+                                tunnel_proto = tp.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best_lat_ms.is_none() {
+                if let Some(pl) = route
+                    .and_then(|r| json_get_any(r, &["path_latency", "pathLatency"]))
+                    .and_then(|v| v.as_i64())
+                {
+                    if pl > 0 {
+                        best_lat_ms = Some(pl as f64);
+                    }
+                }
+            }
+
+            let stun = route.and_then(|r| json_get_any(r, &["stun_info", "stunInfo"]));
+            let nat_type = parse_proto_nat_type(
+                stun.and_then(|s| json_get_any(s, &["udp_nat_type", "udpNatType"])),
+            );
+            let is_public_server = route
+                .and_then(|r| json_get_any(r, &["feature_flag", "featureFlag"]))
+                .and_then(|f| json_get_any(f, &["is_public_server", "isPublicServer"]))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || hostname.starts_with("PublicServer_")
+                || ipv4.is_empty();
+
+            peers.push(PeerInfo {
+                id: peer_id,
+                hostname,
+                virtual_ip: ipv4,
+                route_type,
+                tunnel_proto,
+                latency_ms: best_lat_ms,
+                loss_rate,
+                rx_bytes,
+                tx_bytes,
+                nat_type,
+                is_self: false,
+                is_public_server,
+            });
+        }
+    }
+
+    Some(EasyTierFfiRunningInfo {
+        peers: dedupe_player_peers(peers),
+        running,
+        error_msg,
+        events,
+    })
+}
+
 /// Deduplicate stale/zombie player entries that share the same `(virtual_ip, hostname)` when a user
 /// rapidly disconnects/reconnects or switches TUN <-> No-TUN before EasyTier expires the old peer_id.
 /// Entries with DIFFERENT hostnames on the same virtual_ip are intentionally preserved so dual-host
@@ -948,6 +1517,10 @@ mod tests {
         assert!(toml_str.contains("dst_addr = \"10.144.144.1:38669\""));
         // Verify valid TOML syntax & host-network safety locks
         let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            parsed["instance_name"].as_str(),
+            Some(EASYTIER_INSTANCE_NAME)
+        );
         assert_eq!(
             parsed["network_identity"]["network_name"].as_str(),
             Some("lan-party")
@@ -1092,5 +1665,73 @@ mod tests {
             strip_windows_verbatim_prefix(PathBuf::from("/usr/local/bin/easytier-core")),
             PathBuf::from("/usr/local/bin/easytier-core")
         );
+    }
+
+    #[test]
+    fn test_parse_easytier_ffi_running_info() {
+        // 10.144.144.1 = 0x0A909001 = 177246209; 10.144.144.23 = 177246231
+        let sample = r#"{
+          "dev_name": "tunfd_42",
+          "running": true,
+          "events": ["PeerAdded", "DhcpOk"],
+          "my_node_info": {
+            "peer_id": 1001,
+            "hostname": "AndroidPhone",
+            "virtual_ipv4": { "address": { "addr": 177246231 }, "network_length": 24 },
+            "stun_info": { "udp_nat_type": 3 }
+          },
+          "peer_route_pairs": [
+            {
+              "route": {
+                "peer_id": 2002,
+                "hostname": "HostPC",
+                "ipv4_addr": { "address": { "addr": 177246209 }, "network_length": 24 },
+                "cost": 1,
+                "path_latency": 22,
+                "stun_info": { "udp_nat_type": 5 }
+              },
+              "peer": {
+                "peer_id": 2002,
+                "conns": [
+                  {
+                    "tunnel": { "tunnel_type": "udp" },
+                    "stats": { "rx_bytes": 123456, "tx_bytes": 65432, "latency_us": 18500 },
+                    "loss_rate": 0.01,
+                    "is_closed": false
+                  }
+                ]
+              }
+            },
+            {
+              "route": {
+                "peer_id": 3003,
+                "hostname": "PublicServer_CN",
+                "cost": 1,
+                "feature_flag": { "is_public_server": true }
+              }
+            }
+          ]
+        }"#;
+        let info = parse_easytier_ffi_running_info(sample).unwrap();
+        let peers = info.peers;
+        assert!(info.running);
+        assert!(info.error_msg.is_none());
+        assert_eq!(info.events.len(), 2);
+        assert_eq!(peers.len(), 3);
+        let me = peers.iter().find(|p| p.is_self).unwrap();
+        assert_eq!(me.virtual_ip, "10.144.144.23");
+        assert_eq!(me.nat_type, "FullCone");
+        let host = peers.iter().find(|p| p.hostname == "HostPC").unwrap();
+        assert_eq!(host.virtual_ip, "10.144.144.1");
+        assert_eq!(host.route_type, "p2p");
+        assert_eq!(host.tunnel_proto, "udp");
+        assert_eq!(host.latency_ms, Some(18.5));
+        assert_eq!(host.rx_bytes, 123456);
+        assert_eq!(host.nat_type, "PortRestricted");
+        let relay = peers
+            .iter()
+            .find(|p| p.hostname == "PublicServer_CN")
+            .unwrap();
+        assert!(relay.is_public_server);
     }
 }

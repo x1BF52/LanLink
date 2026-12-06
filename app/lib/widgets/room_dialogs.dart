@@ -209,7 +209,7 @@ Future<void> showRoomEditorDialog(
                   : s.t('新建房间', 'New Room'),
             ),
             content: SizedBox(
-              width: 472,
+              width: responsiveDialogWidth(ctx, 472),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(0, 8, 14, 4),
                 child: Column(
@@ -615,7 +615,7 @@ Future<void> showNicknameDialog(
           icon: const Icon(Icons.badge_outlined),
           title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
           content: SizedBox(
-            width: 420,
+            width: responsiveDialogWidth(ctx, 420),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -932,7 +932,7 @@ Future<void> showClipboardInvitePromptDialog(
           icon: const Icon(Icons.content_paste_go_rounded),
           title: Text(s.t('检测到剪贴板联机链接', 'Invite Link Detected in Clipboard')),
           content: SizedBox(
-            width: 460,
+            width: responsiveDialogWidth(ctx, 460),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1095,7 +1095,7 @@ Future<void> showImportInviteDialog(
             icon: const Icon(Icons.content_paste_go_rounded),
             title: Text(s.t('粘贴链接一键加入', 'Join via Invite Link')),
             content: SizedBox(
-              width: 460,
+              width: responsiveDialogWidth(ctx, 460),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(top: 8),
                 child: Column(
@@ -1283,7 +1283,7 @@ Future<void> showShareInviteDialog(
           icon: const Icon(Icons.share_rounded),
           title: Text(s.t('分享一键联机链接', 'Share Invite Link')),
           content: SizedBox(
-            width: 480,
+            width: responsiveDialogWidth(ctx, 480),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../l10n/strings.dart';
 import '../models/app_models.dart';
+import '../services/android_bridge.dart';
 import '../services/core_client.dart';
 import '../utils/win_titlebar.dart';
 
@@ -63,6 +64,8 @@ class AppController extends ChangeNotifier {
   bool _busy = false;
   bool _checkingUpdate = false;
   bool _applyingUpdate = false;
+  StreamSubscription<String>? _androidEventSub;
+  String? _activeAndroidVpnKey;
   UpdateProgress? _updateProgress;
   String? _connectionBannerError;
   Timer? _reconnectTimer;
@@ -217,6 +220,9 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     _reconnectTimer?.cancel();
+    if (AndroidBridge.instance.isAndroid && _androidEventSub == null) {
+      _androidEventSub = AndroidBridge.instance.events.listen(_onAndroidEvent);
+    }
     _busy = true;
     notifyListeners();
 
@@ -226,13 +232,60 @@ class AppController extends ChangeNotifier {
       unawaited(_connectWsLoop());
     } else {
       _coreConnected = false;
-      _connectionBannerError =
-          '未连接到本地引擎 (127.0.0.1:17890)。请确认 lanlink-core.exe 在程序目录中，或点击重试。';
+      _connectionBannerError = Platform.isAndroid
+          ? '未连接到本地核心引擎 (127.0.0.1:17890)，请点击重试。'
+          : '未连接到本地引擎 (127.0.0.1:17890)。请确认 lanlink-core.exe 在程序目录中，或点击重试。';
       _scheduleReconnect();
     }
 
     _busy = false;
     notifyListeners();
+  }
+
+  void _onAndroidEvent(String event) {
+    if (_disposed) return;
+    if (event == 'vpn_revoked' ||
+        event == 'vpn_stopped' ||
+        event == 'vpn_failed') {
+      _activeAndroidVpnKey = null;
+      if (event == 'vpn_failed') {
+        addLocalClientLog('error', 'Android VpnService 建立虚拟网卡失败，已停止联机');
+      } else if (event == 'vpn_revoked') {
+        addLocalClientLog('warn', '系统已撤销 VPN 权限（可能被其他 VPN 应用接管），已断开联机');
+      }
+      if (_snapshot.session.isActive) {
+        unawaited(stopSession());
+      }
+    }
+  }
+
+  void _syncAndroidVpnState(AppSnapshot snap) {
+    if (!AndroidBridge.instance.isAndroid) return;
+    final session = snap.session;
+    if (session.isConnected) {
+      final vip = (session.virtualIp ?? '').trim();
+      final room = (session.roomName ?? '').trim();
+      final isTun = session.mode == 'tun';
+      final key = '$vip|$room|$isTun';
+      if (_activeAndroidVpnKey != key) {
+        _activeAndroidVpnKey = key;
+        unawaited(() async {
+          final ok = await AndroidBridge.instance.startVpn(
+            virtualIp: vip,
+            roomName: room,
+            isTun: isTun,
+          );
+          if (!ok && isTun && !_disposed) {
+            _activeAndroidVpnKey = null;
+            addLocalClientLog('error', 'Android VPN 服务启动失败（可能缺少 VPN 授权）');
+            await stopSession();
+          }
+        }());
+      }
+    } else if (!session.isActive && _activeAndroidVpnKey != null) {
+      _activeAndroidVpnKey = null;
+      unawaited(AndroidBridge.instance.stopVpn());
+    }
   }
 
   Future<void> retryConnect() async {
@@ -421,6 +474,8 @@ class AppController extends ChangeNotifier {
       }
       _invalidateMergedLogs();
     }
+
+    _syncAndroidVpnState(snap);
 
     if (!snap.session.isConnected) {
       _peerBaselineReady = false;
@@ -970,7 +1025,9 @@ class AppController extends ChangeNotifier {
       return;
     }
     try {
-      if (Platform.isWindows) {
+      if (Platform.isAndroid) {
+        await AndroidBridge.instance.openUrl(trimmed);
+      } else if (Platform.isWindows) {
         await Process.start(
           'rundll32',
           ['url.dll,FileProtocolHandler', trimmed],
@@ -1294,7 +1351,14 @@ class AppController extends ChangeNotifier {
     final sep = Platform.pathSeparator;
     final outPath = '$targetDir${sep}LanLink-diag-$stamp.txt';
     await File(outPath).writeAsString(report, encoding: utf8, flush: true);
-    await revealFileInOsManager(outPath);
+    if (Platform.isAndroid) {
+      await AndroidBridge.instance.shareText(
+        report,
+        subject: 'LanLink-diag-$stamp.txt',
+      );
+    } else {
+      await revealFileInOsManager(outPath);
+    }
     return outPath;
   }
 
@@ -1310,6 +1374,7 @@ class AppController extends ChangeNotifier {
     _wsGeneration++;
     _reconnectTimer?.cancel();
     _wsSub?.cancel();
+    _androidEventSub?.cancel();
     _client.onClientLog = null;
     _client.dispose();
     super.dispose();

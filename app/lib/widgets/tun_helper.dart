@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
+import '../services/android_bridge.dart';
 import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
@@ -37,6 +38,19 @@ Future<void> handleTunToggle(
     final prevRole = controller.snapshot.session.role;
     InvitePayload? tempRecoveryPayload;
     var elevatedNow = false;
+
+    // On Android, request system VpnService permission before switching an active session to TUN.
+    if (wasActive && Platform.isAndroid) {
+      final granted = await AndroidBridge.instance.prepareVpn();
+      if (!granted) {
+        if (context.mounted) {
+          context.showToast(
+            s.t('未授予 VPN 权限，保持免 VPN 模式', 'VPN permission denied; staying in No-TUN'),
+          );
+        }
+        return;
+      }
+    }
 
     // If currently connected on Windows without admin rights, elevate directly via native UAC
     if (wasActive &&
@@ -106,13 +120,56 @@ Future<String?> resolveElevatedModeForTemporarySession(
   AppController controller, {
   required String desiredMode,
 }) async {
-  if (desiredMode != 'tun' ||
-      !Platform.isWindows ||
+  if (desiredMode != 'tun') {
+    return desiredMode;
+  }
+  final s = controller.strings;
+  if (Platform.isAndroid) {
+    final granted = await AndroidBridge.instance.prepareVpn();
+    if (granted) return 'tun';
+    if (!context.mounted) return null;
+    final fallbackNoTun = await showMd3Dialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.vpn_lock_outlined),
+        title: Text(s.t('未授予 VPN 权限', 'VPN Permission Needed')),
+        content: SizedBox(
+          width: responsiveDialogWidth(ctx, 400),
+          child: Text(
+            s.t(
+              '虚拟局域网 (TUN) 需要 Android 系统 VPN 授权（仅路由虚拟局域网段，不影响正常上网）。也可改用免 VPN 模式连接。',
+              'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also join in No-TUN mode.',
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+            label: Text(s.t('免 VPN 模式加入', 'Join in No-TUN Mode')),
+          ),
+        ],
+      ),
+    );
+    if (fallbackNoTun == true) {
+      try {
+        await controller.updateSettings(
+          controller.settings.copyWith(preferredMode: 'no_tun'),
+        );
+      } catch (_) {}
+      return 'no_tun';
+    }
+    return null;
+  }
+  if (!Platform.isWindows ||
       controller.snapshot.diagnostics.isElevatedAdmin) {
     return desiredMode;
   }
 
-  final s = controller.strings;
   var elevated = false;
   try {
     elevated = await controller.elevateCoreInPlaceWindows();
@@ -130,7 +187,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
       icon: const Icon(Icons.admin_panel_settings_outlined),
       title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
       content: SizedBox(
-        width: 400,
+        width: responsiveDialogWidth(ctx, 400),
         child: Text(
           s.t(
             '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分游戏需在「游戏」页开端口）。',
@@ -176,9 +233,6 @@ Future<bool> ensureCoreElevatedForRoom(
   String? roomId,
   String? expectedMode,
 }) async {
-  if (!Platform.isWindows || controller.snapshot.diagnostics.isElevatedAdmin) {
-    return true;
-  }
   String? effectiveMode = expectedMode;
   if (effectiveMode == null) {
     RoomProfile? room = controller.activeRoom;
@@ -190,13 +244,64 @@ Future<bool> ensureCoreElevatedForRoom(
         }
       }
     }
-    effectiveMode = room?.mode;
+    effectiveMode = room?.mode ?? controller.settings.preferredMode;
   }
   if (effectiveMode != 'tun') {
     return true;
   }
 
   final s = controller.strings;
+  if (Platform.isAndroid) {
+    final granted = await AndroidBridge.instance.prepareVpn();
+    if (granted) return true;
+    if (!context.mounted) return false;
+    final fallbackNoTun = await showMd3Dialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.vpn_lock_outlined),
+        title: Text(s.t('未授予 VPN 权限', 'VPN Permission Needed')),
+        content: SizedBox(
+          width: responsiveDialogWidth(ctx, 400),
+          child: Text(
+            s.t(
+              '虚拟局域网 (TUN) 需要 Android 系统 VPN 授权（仅路由虚拟局域网段，不影响正常上网）。也可改用免 VPN 模式连接。',
+              'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also connect in No-TUN mode.',
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(s.t('取消', 'Cancel')),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+            label: Text(s.t('免 VPN 模式继续', 'Continue in No-TUN')),
+          ),
+        ],
+      ),
+    );
+    if (fallbackNoTun == true) {
+      try {
+        await controller.downgradeRoomToNoTun(roomId: roomId);
+        if (context.mounted) {
+          context.showToast(
+            s.t('已切换为免 VPN 模式并继续连接', 'Switched to No-TUN mode'),
+          );
+        }
+        return true;
+      } catch (e) {
+        if (context.mounted) context.showToast(e.toString());
+      }
+    }
+    return false;
+  }
+
+  if (!Platform.isWindows || controller.snapshot.diagnostics.isElevatedAdmin) {
+    return true;
+  }
+
   var elevated = false;
   try {
     elevated = await controller.elevateCoreInPlaceWindows();
@@ -215,7 +320,7 @@ Future<bool> ensureCoreElevatedForRoom(
       icon: const Icon(Icons.admin_panel_settings_outlined),
       title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
       content: SizedBox(
-        width: 400,
+        width: responsiveDialogWidth(ctx, 400),
         child: Text(
           s.t(
             '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分游戏需在「游戏」页开端口）。',

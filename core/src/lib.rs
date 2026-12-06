@@ -1,0 +1,209 @@
+pub mod adapters;
+#[cfg(target_os = "android")]
+mod android_jni;
+pub mod api;
+pub mod config;
+pub mod easytier;
+pub mod lan_broadcast;
+pub mod models;
+pub mod network;
+pub mod process_guard;
+pub mod state;
+pub mod updater;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::Parser;
+use tokio::sync::Notify;
+use tracing_subscriber::EnvFilter;
+
+use crate::api::build_router;
+use crate::process_guard::spawn_parent_watchdog;
+use crate::state::AppState;
+
+#[derive(Debug, Parser)]
+#[command(name = "lanlink-core", version, about = "LanLink local core daemon")]
+pub struct Cli {
+    /// Local HTTP/WebSocket API port (always bound to 127.0.0.1 for security)
+    #[arg(long, default_value_t = 17890)]
+    pub port: u16,
+
+    /// Directory to store encrypted config and temporary runtime files
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Optional directory containing easytier-core & easytier-cli binaries
+    #[arg(long)]
+    pub easytier_dir: Option<PathBuf>,
+
+    /// Parent GUI process ID; daemon automatically cleans up and exits when parent closes
+    #[arg(long)]
+    pub parent_pid: Option<u32>,
+
+    /// Optional per-session authentication token required on all API/WS requests (except /health)
+    #[arg(long)]
+    pub auth_token: Option<String>,
+
+    /// Optional path to the single-file LanLink.exe launcher (survives UAC elevation for self-update)
+    #[arg(long)]
+    pub launcher_exe: Option<PathBuf>,
+}
+
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(appdata).join("LanLink");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".lanlink");
+    }
+    PathBuf::from(".lanlink-data")
+}
+
+async fn wait_for_external_ctrl_c() {
+    // On Windows headless daemon launches (`windows_subsystem = "windows"`, `GetConsoleCP() == 0`),
+    // `lanlink-core.exe` has no user console of its own — the only `CTRL_C_EVENT` it can ever receive
+    // is an asynchronous echo from our own `AttachConsole`/`GenerateConsoleCtrlEvent` sent to
+    // `easytier-core.exe`. Keep awaiting `tokio::signal::ctrl_c()` in an infinite loop so Tokio's
+    // handler stays registered (preventing Windows' default terminate handler) without ever
+    // shutting down `lanlink-core.exe` on a late echo.
+    #[cfg(windows)]
+    let started_with_console = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() != 0 };
+    #[cfg(not(windows))]
+    let started_with_console = true;
+
+    loop {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if started_with_console && !crate::easytier::is_sending_child_ctrl_c() {
+            break;
+        }
+    }
+}
+
+/// Start the embedded local HTTP/WebSocket API server (shared between desktop CLI and Android JNI).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_core_server(
+    port: u16,
+    data_dir: PathBuf,
+    easytier_dir: Option<PathBuf>,
+    parent_pid: Option<u32>,
+    auth_token: Option<String>,
+    launcher_exe: Option<PathBuf>,
+    shutdown_notify: Arc<Notify>,
+    ready_tx: Option<std::sync::mpsc::Sender<Result<Arc<AppState>, String>>>,
+    enable_ctrl_c: bool,
+) -> Result<(), String> {
+    if let Some(ppid) = parent_pid {
+        spawn_parent_watchdog(ppid, shutdown_notify.clone());
+    }
+
+    let state = match AppState::new_with_options(
+        data_dir.clone(),
+        easytier_dir,
+        shutdown_notify.clone(),
+        auth_token,
+        parent_pid,
+        launcher_exe,
+        port,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err(e.clone()));
+            }
+            return Err(e);
+        }
+    };
+
+    // Run initial non-blocking environment check, public relay latency probe & silent update check in background
+    let init_state = state.clone();
+    tokio::spawn(async move {
+        init_state.refresh_diagnostics().await;
+        init_state.ping_all_relays().await;
+        let _ = init_state.check_update().await;
+    });
+
+    let router = build_router(state.clone());
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    tracing::info!(
+        "LanLink Core v{} listening on http://{addr} (data_dir={})",
+        env!("CARGO_PKG_VERSION"),
+        data_dir.display()
+    );
+
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("Failed to bind {addr}: {e}");
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            return Err(msg);
+        }
+    };
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(Ok(state.clone()));
+    }
+
+    let shutdown_state = state.clone();
+    let res = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            if enable_ctrl_c {
+                tokio::select! {
+                    _ = wait_for_external_ctrl_c() => {}
+                    _ = shutdown_notify.notified() => {}
+                }
+            } else {
+                shutdown_notify.notified().await;
+            }
+            tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");
+            shutdown_state.mark_shutting_down();
+            #[cfg(not(target_os = "android"))]
+            let watchdog = tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                std::process::exit(0);
+            });
+            shutdown_state.stop_session().await;
+            #[cfg(not(target_os = "android"))]
+            watchdog.abort();
+        })
+        .await;
+
+    res.map_err(|e| format!("Axum server exited with error: {e}"))
+}
+
+pub async fn run_cli_main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let shutdown_notify = Arc::new(Notify::new());
+
+    if let Err(e) = run_core_server(
+        cli.port,
+        data_dir,
+        cli.easytier_dir,
+        cli.parent_pid,
+        cli.auth_token,
+        cli.launcher_exe,
+        shutdown_notify,
+        None,
+        true,
+    )
+    .await
+    {
+        eprintln!("Fatal: {e}");
+        std::process::exit(1);
+    }
+}

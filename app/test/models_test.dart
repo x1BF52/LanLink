@@ -249,7 +249,7 @@ void main() {
 
     final controller = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.16',
+        coreVersion: '0.9.0',
         session: const ActiveSessionInfo(
           status: 'error',
           roomName: 'MySecretRoom',

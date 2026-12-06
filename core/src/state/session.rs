@@ -368,13 +368,8 @@ impl AppState {
                 self.broadcast_snapshot().await;
                 return Err(friendly);
             }
-            // Fast TCP readiness probe (~5ms) before spawning `easytier-cli.exe`
-            let rpc_ready = tokio::time::timeout(
-                Duration::from_millis(150),
-                tokio::net::TcpStream::connect(("127.0.0.1", runner.rpc_port)),
-            )
-            .await
-            .is_ok_and(|res| res.is_ok());
+            // Fast readiness probe: TCP RPC connect on desktop, in-memory FFI state on Android.
+            let rpc_ready = runner.probe_ready().await;
             if !rpc_ready {
                 continue;
             }
@@ -387,9 +382,12 @@ impl AppState {
 
         if !rpc_ever_ready {
             runner.stop().await;
-            let err_msg =
+            let err_msg = if cfg!(target_os = "android") {
+                "EasyTier 引擎在 3.5 秒内未就绪，请检查网络或重试。".to_string()
+            } else {
                 "EasyTier 内核 RPC 接口在 3.5 秒内未就绪（可能被安全软件拦截或端口异常），请重试。"
-                    .to_string();
+                    .to_string()
+            };
             {
                 let mut s = self.session.write().await;
                 s.status = SessionStatus::Error;
@@ -442,6 +440,7 @@ impl AppState {
             }
         }
 
+        #[cfg(not(target_os = "android"))]
         if normalized_req.mode == NetworkMode::Tun {
             let (broadcast_pref_enabled, preset_broadcast_ports) = {
                 let cfg = self.persisted.read().await;

@@ -924,7 +924,12 @@ pub fn is_elevated_admin() -> bool {
             ok != 0 && elev.TokenIsElevated != 0
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    {
+        // Android TUN mode uses standard user-consented VpnService (no root/UAC needed).
+        true
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         std::env::var("USER").is_ok_and(|u| u == "root")
             || std::fs::read_to_string("/proc/self/status")
@@ -1039,7 +1044,48 @@ pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
         out.into_iter().collect()
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        let mut out = BTreeSet::new();
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    let is_up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+                    if is_up
+                        && !ifa.ifa_addr.is_null()
+                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                    {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                        let mask = if !ifa.ifa_netmask.is_null()
+                            && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                        {
+                            let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                            let m = Ipv4Addr::from(u32::from_be(nm.sin_addr.s_addr));
+                            if u32::from(m) == 0 {
+                                Ipv4Addr::new(255, 255, 255, 0)
+                            } else {
+                                m
+                            }
+                        } else {
+                            Ipv4Addr::new(255, 255, 255, 0)
+                        };
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                            out.insert(Ipv4Network { ip, mask });
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         let mut out = BTreeSet::new();
         if let Ok(content) = std::fs::read_to_string("/proc/net/fib_trie") {

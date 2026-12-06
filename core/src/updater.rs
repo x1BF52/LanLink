@@ -301,16 +301,21 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
         let latest = tag.trim_start_matches(['v', 'V']).to_string();
         let has_update = is_newer_version(&current, &latest);
 
-        let canonical_exe_url =
-            format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/LanLink.exe");
+        let target_asset = if cfg!(target_os = "android") {
+            "LanLink-android-arm64.apk"
+        } else {
+            "LanLink.exe"
+        };
+        let canonical_asset_url =
+            format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{target_asset}");
         let exe_asset = rel
             .assets
             .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe"));
+            .find(|a| a.name.eq_ignore_ascii_case(target_asset));
         let download_url = exe_asset
             .map(|a| a.browser_download_url.clone())
             .filter(|u| is_pinned_release_url(u))
-            .unwrap_or(canonical_exe_url);
+            .unwrap_or(canonical_asset_url);
 
         // Only trust API-inline digest when it came directly from official GitHub API!
         // Never allow a third-party mirror's JSON response to self-attest a SHA-256 hash.
@@ -321,28 +326,32 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
         } else {
             None
         };
+        let sha_name = format!("{target_asset}.sha256");
         let sha256_url = rel
             .assets
             .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe.sha256"))
+            .find(|a| a.name.eq_ignore_ascii_case(&sha_name))
             .map(|a| a.browser_download_url.clone())
             .filter(|u| is_pinned_release_url(u))
             .or_else(|| {
                 Some(format!(
-                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/LanLink.exe.sha256"
+                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/{sha_name}"
                 ))
             });
-        let sig_url = rel
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe.sig"))
-            .map(|a| a.browser_download_url.clone())
-            .filter(|u| is_pinned_release_url(u))
-            .or_else(|| {
-                Some(format!(
-                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/LanLink.exe.sig"
-                ))
-            });
+        let sig_url = if cfg!(target_os = "android") {
+            None
+        } else {
+            rel.assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe.sig"))
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| is_pinned_release_url(u))
+                .or_else(|| {
+                    Some(format!(
+                        "https://github.com/{GITHUB_REPO}/releases/download/{tag}/LanLink.exe.sig"
+                    ))
+                })
+        };
 
         let release_url = rel
             .html_url
@@ -356,7 +365,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
             release_notes: rel.body.trim().chars().take(1500).collect(),
             download_url,
             release_url,
-            asset_name: "LanLink.exe".to_string(),
+            asset_name: target_asset.to_string(),
             sha256,
             sha256_url,
             sig_url,
@@ -993,6 +1002,23 @@ pub async fn download_and_apply_update(
     .map_err(|e| format!("下载更新任务异常: {e}"))?
 }
 
+#[cfg(target_os = "android")]
+fn download_and_apply_blocking(
+    _data_dir: &Path,
+    _info: &UpdateInfo,
+    _custom_mirror: Option<&str>,
+    _launcher_exe_override: Option<&Path>,
+    _parent_gui_pid: Option<u32>,
+    _on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
+) -> Result<ApplyUpdateResponse, String> {
+    Ok(ApplyUpdateResponse {
+        saved_path: String::new(),
+        will_restart: false,
+        message: "Android 版请在浏览器中下载新版 APK 安装".to_string(),
+    })
+}
+
+#[cfg(not(target_os = "android"))]
 fn download_and_apply_blocking(
     data_dir: &Path,
     info: &UpdateInfo,

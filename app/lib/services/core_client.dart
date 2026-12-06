@@ -6,6 +6,7 @@ import 'dart:math';
 
 import '../models/app_models.dart';
 import '../utils/win_titlebar.dart';
+import 'android_bridge.dart';
 
 class CoreApiException implements Exception {
   CoreApiException(this.message);
@@ -51,7 +52,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.16';
+  static const String expectedCoreVersion = '0.9.0';
 
   /// Optional client-side log hook so daemon launch failures / early exits are captured
   /// in diagnostic exports even if `lanlink-core.exe` never came online.
@@ -223,12 +224,31 @@ class CoreClient {
           await _verifyAuthenticatedAccess()) {
         return true;
       }
-      await shutdownDaemonCleanly();
-      final wentDown = await _waitUntilDown();
-      if (!wentDown) {
-        await _forceStopStaleWindowsCore(running, allowOwnChild: true);
-        await _waitUntilDown(maxAttempts: 10);
+      if (!Platform.isAndroid) {
+        await shutdownDaemonCleanly();
+        final wentDown = await _waitUntilDown();
+        if (!wentDown) {
+          await _forceStopStaleWindowsCore(running, allowOwnChild: true);
+          await _waitUntilDown(maxAttempts: 10);
+        }
       }
+    }
+    if (Platform.isAndroid) {
+      final res = await AndroidBridge.instance.startCore(
+        authToken: _authToken,
+        port: port,
+      );
+      if (res == null || res['ok'] != true) {
+        final err = res?['error'] ?? 'code=${res?['code']}';
+        _logClient('error', '启动 Android 内嵌引擎失败: $err');
+        return false;
+      }
+      _logClient('info', '已启动 Android 内嵌核心引擎 (127.0.0.1:$port)');
+      final healthy = await _waitUntilHealthy(verifyAuth: true);
+      if (!healthy) {
+        _logClient('error', 'Android 核心引擎健康检查未通过 (127.0.0.1:$port)');
+      }
+      return healthy;
     }
     final exePath = _findCoreExecutable();
     if (exePath == null) {

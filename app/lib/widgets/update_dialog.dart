@@ -61,6 +61,14 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   String t(String zh, String en) => widget.isZh ? zh : en;
 
   Future<void> _onApply() async {
+    if (Platform.isAndroid) {
+      final url = widget.info.downloadUrl.isNotEmpty
+          ? widget.info.downloadUrl
+          : widget.info.releaseUrl;
+      await widget.controller.openExternalUrl(url);
+      if (mounted) Navigator.pop(context);
+      return;
+    }
     setState(() {
       _downloading = true;
       _errorText = null;
@@ -310,7 +318,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
             textAlign: TextAlign.center,
           ),
           content: SizedBox(
-            width: 470,
+            width: responsiveDialogWidth(context, 470),
             child: SingleChildScrollView(
               padding: const EdgeInsets.only(right: 8),
               child: Column(
@@ -578,9 +586,11 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                     )
                   : const Icon(Icons.arrow_circle_up_rounded, size: 18),
               label: Text(
-                _downloading
-                    ? t('升级中...', 'Updating...')
-                    : t('立即升级', 'Update Now'),
+                Platform.isAndroid
+                    ? t('下载新版 APK', 'Download APK')
+                    : (_downloading
+                        ? t('升级中...', 'Updating...')
+                        : t('立即升级', 'Update Now')),
               ),
             ),
           ],
@@ -607,7 +617,7 @@ Future<void> showProxyTunGuideDialog(
         s.t('梯子 (FlClash / Clash) 联机共存指南', 'Proxy TUN Coexistence Tips'),
       ),
       content: SizedBox(
-        width: 480,
+        width: responsiveDialogWidth(ctx, 480),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,

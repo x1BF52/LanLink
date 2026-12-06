@@ -16,9 +16,12 @@ Cargo.lock
 # Bundled binaries & build artifacts
 /dist/
 /bin/
+/.cache/
+/app/android/
 *.exe
 *.dll
 *.zip
+*.apk
 
 # Local runtime config / secrets
 .lanlink-data/

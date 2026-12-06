@@ -1,0 +1,222 @@
+//! Android JNI bridge (`liblanlink_core.so`) for running LanLink Core in-process inside
+//! the Android Flutter app and connecting Android `VpnService` TUN file descriptors to
+//! EasyTier (`libeasytier_ffi.so`).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use jni::objects::{JClass, JString};
+use jni::sys::jint;
+use jni::JNIEnv;
+use tokio::sync::Notify;
+use tracing_subscriber::EnvFilter;
+
+use crate::state::AppState;
+
+struct EmbeddedCoreHandle {
+    port: u16,
+    shutdown: Arc<Notify>,
+    state: Arc<AppState>,
+    runtime_handle: tokio::runtime::Handle,
+}
+
+static CORE_HANDLE: OnceLock<Mutex<Option<EmbeddedCoreHandle>>> = OnceLock::new();
+
+fn core_handle_mutex() -> &'static Mutex<Option<EmbeddedCoreHandle>> {
+    CORE_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    env.get_string(s)
+        .ok()
+        .map(|js| js.to_string_lossy().into_owned())
+}
+
+/// Start the embedded LanLink Core HTTP/WS server on `127.0.0.1:<port>` inside a dedicated
+/// background OS thread. Idempotent: if already running on the requested port, returns `0`.
+///
+/// Returns `0` on success, negative error code on failure.
+#[no_mangle]
+pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_startCore(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    auth_token: JString,
+    port: jint,
+) -> jint {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let port_u16 = if port > 0 && port <= 65535 {
+        port as u16
+    } else {
+        17890
+    };
+
+    let Some(data_dir_str) = jstring_to_string(&mut env, &data_dir) else {
+        return -1;
+    };
+    let auth_token_opt = jstring_to_string(&mut env, &auth_token).filter(|t| !t.trim().is_empty());
+
+    let mut guard = match core_handle_mutex().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+
+    if let Some(existing) = guard.as_ref() {
+        if existing.port == port_u16 {
+            return 0;
+        }
+        existing.shutdown.notify_waiters();
+    }
+    *guard = None;
+
+    let shutdown_notify = Arc::new(Notify::new());
+    let shutdown_for_thread = shutdown_notify.clone();
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::channel::<Result<(Arc<AppState>, tokio::runtime::Handle), String>>();
+    let data_path = PathBuf::from(data_dir_str);
+
+    let spawn_res = std::thread::Builder::new()
+        .name("lanlink-core".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("Failed to build Tokio runtime: {e}")));
+                    return;
+                }
+            };
+            let rt_handle = rt.handle().clone();
+            let (inner_tx, inner_rx) = std::sync::mpsc::channel::<Result<Arc<AppState>, String>>();
+            let forward_handle = rt_handle.clone();
+            std::thread::spawn(move || {
+                if let Ok(res) = inner_rx.recv() {
+                    let _ = ready_tx.send(res.map(|st| (st, forward_handle)));
+                }
+            });
+
+            rt.block_on(async move {
+                if let Err(e) = crate::run_core_server(
+                    port_u16,
+                    data_path,
+                    None,
+                    None,
+                    auth_token_opt,
+                    None,
+                    shutdown_for_thread,
+                    Some(inner_tx),
+                    false,
+                )
+                .await
+                {
+                    tracing::error!("Embedded LanLink Core exited with error: {e}");
+                }
+            });
+
+            if let Ok(mut g) = core_handle_mutex().lock() {
+                if g.as_ref().is_some_and(|h| h.port == port_u16) {
+                    *g = None;
+                }
+            }
+        });
+
+    if spawn_res.is_err() {
+        return -2;
+    }
+
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok((state, runtime_handle))) => {
+            *guard = Some(EmbeddedCoreHandle {
+                port: port_u16,
+                shutdown: shutdown_notify,
+                state,
+                runtime_handle,
+            });
+            0
+        }
+        Ok(Err(e)) => {
+            tracing::error!("LanLink Core failed to start: {e}");
+            -3
+        }
+        Err(_) => {
+            tracing::error!("Timed out waiting for embedded LanLink Core startup");
+            -4
+        }
+    }
+}
+
+/// Attach Android `VpnService` TUN file descriptor to the active EasyTier network instance.
+/// Returns `0` on success, negative on failure.
+#[no_mangle]
+pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_setTunFd(
+    _env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+) -> jint {
+    if fd < 0 {
+        return -1;
+    }
+    let res = crate::easytier::android_ffi::set_tun_fd(crate::easytier::EASYTIER_INSTANCE_NAME, fd);
+    if let Ok(guard) = core_handle_mutex().lock() {
+        if let Some(handle) = guard.as_ref() {
+            let st = handle.state.clone();
+            let msg = match &res {
+                Ok(()) => format!("Android VpnService TUN 网卡已绑定 (fd={fd})"),
+                Err(e) => format!("Android VpnService TUN 绑定失败 (fd={fd}): {e}"),
+            };
+            let lvl = if res.is_ok() { "info" } else { "error" };
+            handle.runtime_handle.spawn(async move {
+                st.append_log(lvl, "android-vpn", msg).await;
+            });
+        }
+    }
+    if res.is_ok() { 0 } else { -2 }
+}
+
+/// Trigger a clean EasyTier session stop (called when user taps Disconnect in notification
+/// or Android revokes VpnService permission).
+#[no_mangle]
+pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSession(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let maybe = core_handle_mutex()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone())));
+    if let Some((st, rt)) = maybe {
+        rt.spawn(async move {
+            st.stop_session().await;
+        });
+        0
+    } else {
+        -1
+    }
+}
+
+/// Request graceful shutdown of the embedded LanLink Core server.
+#[no_mangle]
+pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    if let Ok(mut guard) = core_handle_mutex().lock() {
+        if let Some(handle) = guard.take() {
+            handle.shutdown.notify_waiters();
+            return 0;
+        }
+    }
+    0
+}

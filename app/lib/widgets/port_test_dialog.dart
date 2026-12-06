@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
 /// Focused MD3 dialog for testing virtual-LAN game port reachability (TCP/UDP/Both).
@@ -76,7 +77,7 @@ Future<void> showPortTestDialog(
             icon: const Icon(Icons.troubleshoot_rounded),
             title: Text(s.t('游戏端口连通性测试', 'Game Port Connectivity Test')),
             content: SizedBox(
-              width: 440,
+              width: responsiveDialogWidth(ctx, 440),
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,

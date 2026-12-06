@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
@@ -83,7 +85,7 @@ class _GamesPageState extends State<GamesPage> {
             icon: const Icon(Icons.add_road_rounded),
             title: Text(s.t('添加自定义游戏端口映射', 'Add Custom Port Forward')),
             content: SizedBox(
-              width: 420,
+              width: responsiveDialogWidth(ctx, 420),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -361,24 +363,27 @@ class _GamesPageState extends State<GamesPage> {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                TextButton.icon(
-                  onPressed: c.coreConnected
-                      ? () async {
-                          try {
-                            final path = await c.openPluginsDirectory();
-                            if (context.mounted && path.isNotEmpty) {
-                              context.showToast(
-                                s.t('已打开插件目录（放入 .json 后点刷新）', 'Opened plugins folder'),
-                              );
+                if (!Platform.isAndroid)
+                  TextButton.icon(
+                    onPressed: c.coreConnected
+                        ? () async {
+                            try {
+                              final path = await c.openPluginsDirectory();
+                              if (context.mounted && path.isNotEmpty) {
+                                context.showToast(
+                                  s.t('已打开插件目录（放入 .json 后点刷新）', 'Opened plugins folder'),
+                                );
+                              }
+                            } catch (e) {
+                              if (context.mounted) {
+                                context.showToast(e.toString());
+                              }
                             }
-                          } catch (e) {
-                            if (context.mounted) context.showToast(e.toString());
                           }
-                        }
-                      : null,
-                  icon: const Icon(Icons.folder_open_rounded, size: 16),
-                  label: Text(s.t('插件目录', 'Plugins')),
-                ),
+                        : null,
+                    icon: const Icon(Icons.folder_open_rounded, size: 16),
+                    label: Text(s.t('插件目录', 'Plugins')),
+                  ),
                 IconButton(
                   tooltip: s.t('重新加载外部 JSON 插件', 'Reload JSON Plugins'),
                   visualDensity: VisualDensity.compact,
@@ -547,7 +552,7 @@ class _GamesPageState extends State<GamesPage> {
             icon: const Icon(Icons.campaign_outlined),
             title: Text(s.t('添加局域网广播端口 (UDP)', 'Add LAN Broadcast Port')),
             content: SizedBox(
-              width: 360,
+              width: responsiveDialogWidth(ctx, 360),
               child: TextField(
                 controller: portCtrl,
                 autofocus: true,

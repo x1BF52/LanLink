@@ -943,35 +943,56 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     if (isCompactWidth) {
       return wrapDesktopFrame(
-        Scaffold(
-          body: Column(
-            children: [
-              buildSeamlessTopBar(showInlineBrand: true),
-              Expanded(child: bodyContent),
-            ],
-          ),
-          floatingActionButton: primaryFab,
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: selectedIndex,
-            onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
-            destinations: visibleTabs
-                .map(
-                  (tab) => NavigationDestination(
-                    icon: iconFor(tab, selected: false),
-                    selectedIcon: iconFor(tab, selected: true),
-                    label: labelFor(tab),
-                  ),
-                )
-                .toList(),
+        PopScope(
+          canPop: effectiveTab == NavTab.connect,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && effectiveTab != NavTab.connect) {
+              _selectTab(NavTab.connect);
+            }
+          },
+          child: Scaffold(
+            body: SafeArea(
+              bottom: false,
+              child: Column(
+                children: [
+                  buildSeamlessTopBar(showInlineBrand: true),
+                  Expanded(child: bodyContent),
+                ],
+              ),
+            ),
+            floatingActionButton: primaryFab,
+            bottomNavigationBar: NavigationBar(
+              selectedIndex: selectedIndex,
+              onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
+              destinations: visibleTabs
+                  .map(
+                    (tab) => NavigationDestination(
+                      icon: iconFor(tab, selected: false),
+                      selectedIcon: iconFor(tab, selected: true),
+                      label: labelFor(tab),
+                    ),
+                  )
+                  .toList(),
+            ),
           ),
         ),
       );
     }
 
     return wrapDesktopFrame(
-      Scaffold(
-        floatingActionButton: primaryFab,
-        body: Row(
+      PopScope(
+        canPop: effectiveTab == NavTab.connect,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && effectiveTab != NavTab.connect) {
+            _selectTab(NavTab.connect);
+          }
+        },
+        child: Scaffold(
+          floatingActionButton: primaryFab,
+          body: SafeArea(
+            top: Platform.isAndroid,
+            bottom: false,
+            child: Row(
         children: [
           // Full-height unified left sidebar: Logo + brand at top, compact destinations that never
           // overflow or scroll even with 5 tabs (Live Room active) at 125% UI scale.
@@ -1056,6 +1077,8 @@ class _LanLinkShellState extends State<LanLinkShell>
             ),
           ),
         ],
+      ),
+        ),
       ),
       ),
     );

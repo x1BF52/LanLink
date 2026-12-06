@@ -1,4 +1,4 @@
-name: Build Windows Release
+name: Build Release (Windows & Android)
 
 on:
   push:
@@ -159,9 +159,141 @@ jobs:
           name: LanLink-windows-x64-zip
           path: dist/LanLink-windows-x64.zip
 
+  build-android:
+    name: Build LanLink (Android arm64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12.0
+          packages: 'build-tools;35.0.0 ndk;26.3.11579264 platform-tools platforms;android-35'
+
+      - name: Configure Android NDK environment
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+
+      - name: Setup Rust toolchain (Android arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk (prebuilt)
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Cache Cargo dependencies (LanLink Core Android)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+          key: android-arm64
+
+      - name: Cache prebuilt libeasytier_ffi.so (EasyTier v2.6.4)
+        id: cache-easytier-android
+        uses: actions/cache@v4
+        with:
+          path: .cache/easytier-android
+          key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-v1
+
+      - name: Setup protoc (for EasyTier FFI build)
+        if: steps.cache-easytier-android.outputs.cache-hit != 'true'
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build libeasytier_ffi.so from EasyTier v2.6.4 (arm64-v8a)
+        if: steps.cache-easytier-android.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git /tmp/easytier-src
+          cd /tmp/easytier-src/easytier-contrib/easytier-ffi
+          cargo ndk -t arm64-v8a -p 24 build --release
+          mkdir -p "${{ github.workspace }}/.cache/easytier-android/arm64-v8a"
+          cp /tmp/easytier-src/target/aarch64-linux-android/release/libeasytier_ffi.so \
+             "${{ github.workspace }}/.cache/easytier-android/arm64-v8a/libeasytier_ffi.so"
+          rm -rf /tmp/easytier-src
+
+      - name: Build liblanlink_core.so (arm64-v8a)
+        working-directory: core
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a -p 24 build --release --lib
+          ls -lh target/aarch64-linux-android/release/liblanlink_core.so
+
+      - name: Setup Flutter (Stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Prepare Android Project, Icons & Native Libraries
+        run: |
+          set -euo pipefail
+          pushd app >/dev/null
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --org com.lanlink --project-name lanlink_app .
+          fi
+          popd >/dev/null
+
+          SO_ARGS=(
+            --so "core/target/aarch64-linux-android/release/liblanlink_core.so"
+            --so ".cache/easytier-android/arm64-v8a/libeasytier_ffi.so"
+          )
+
+          # Bundle libc++_shared.so automatically if either Rust .so dynamically requires it
+          if readelf -d core/target/aarch64-linux-android/release/liblanlink_core.so .cache/easytier-android/arm64-v8a/libeasytier_ffi.so 2>/dev/null | grep -q 'libc++_shared.so'; then
+            CPP_SHARED="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+            if [ -f "$CPP_SHARED" ]; then
+              SO_ARGS+=(--so "$CPP_SHARED")
+            fi
+          fi
+
+          python3 scripts/prepare-android.py \
+            --app-dir app \
+            --icon assets/app_icon.png \
+            --ndk-version 26.3.11579264 \
+            "${SO_ARGS[@]}"
+
+      - name: Analyze, Test & Build Flutter Android Release APK (arm64-v8a)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build apk --release --target-platform android-arm64
+
+      - name: Package Android Release APK & SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-release.apk dist/LanLink-android-arm64.apk
+          (cd dist && sha256sum LanLink-android-arm64.apk > LanLink-android-arm64.apk.sha256)
+          ls -lh dist/LanLink-android-arm64.apk dist/LanLink-android-arm64.apk.sha256
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanLink-android-arm64-apk
+          path: |
+            dist/LanLink-android-arm64.apk
+            dist/LanLink-android-arm64.apk.sha256
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-windows
+    needs: [ build-windows, build-android ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -181,4 +313,6 @@ jobs:
             dist/LanLink.exe.sha256
             dist/LanLink.exe.sig
             dist/LanLink-windows-x64.zip
+            dist/LanLink-android-arm64.apk
+            dist/LanLink-android-arm64.apk.sha256
           generate_release_notes: true

@@ -608,20 +608,28 @@ class _SettingsPageState extends State<SettingsPage> {
                     const SizedBox(height: 10),
                     _diagRow(
                       context,
-                      s.t('EasyTier 核心文件', 'EasyTier Binary'),
-                      diag.easytierFound
-                          ? (diag.easytierPath ?? 'OK')
-                          : s.t('未找到 easytier-core.exe', 'Missing easytier-core'),
-                      ok: diag.easytierFound,
+                      Platform.isAndroid
+                          ? s.t('EasyTier 引擎 (Android JNI)', 'EasyTier Engine (Android JNI)')
+                          : s.t('EasyTier 核心文件', 'EasyTier Binary'),
+                      Platform.isAndroid
+                          ? s.t('已内置', 'Bundled')
+                          : diag.easytierFound
+                              ? (diag.easytierPath ?? 'OK')
+                              : s.t('未找到 easytier-core.exe', 'Missing easytier-core'),
+                      ok: Platform.isAndroid || diag.easytierFound,
                     ),
                     const Divider(),
                     _diagRow(
                       context,
-                      s.t('TUN 授权状态', 'TUN Authorization'),
-                      diag.isElevatedAdmin
-                          ? s.t('已授权（TUN 与免权限双模式可用）', 'Authorized (TUN + No-TUN ready)')
-                          : s.t('标准权限（开启 TUN 时可一键授权）', 'Standard (toggle TUN to authorize)'),
-                      ok: diag.isElevatedAdmin,
+                      Platform.isAndroid
+                          ? s.t('VPN 虚拟网卡已就绪', 'VPN Interface Ready')
+                          : s.t('TUN 授权状态', 'TUN Authorization'),
+                      Platform.isAndroid
+                          ? s.t('无需管理员权限', 'No admin rights required')
+                          : diag.isElevatedAdmin
+                              ? s.t('已授权（TUN 与免权限双模式可用）', 'Authorized (TUN + No-TUN ready)')
+                              : s.t('标准权限（开启 TUN 时可一键授权）', 'Standard (toggle TUN to authorize)'),
+                      ok: Platform.isAndroid || diag.isElevatedAdmin,
                     ),
                     const Divider(),
                     _diagRow(
@@ -714,7 +722,8 @@ class _SettingsPageState extends State<SettingsPage> {
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               TonalBadge(label: 'Core v${snap.coreVersion}'),
-                              if (diag.logFilePath != null)
+                              if (!Platform.isAndroid &&
+                                  diag.logFilePath != null)
                                 OutlinedButton.icon(
                                   onPressed: () => controller.openLogsDirectory(),
                                   icon: const Icon(

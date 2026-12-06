@@ -46,7 +46,7 @@ class _RelaysPageState extends State<RelaysPage> {
             icon: const Icon(Icons.dns_rounded),
             title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
             content: SizedBox(
-              width: 440,
+              width: responsiveDialogWidth(ctx, 440),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(top: 8),
                 child: Column(

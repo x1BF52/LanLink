@@ -1,0 +1,207 @@
+package com.lanlink.app
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import kotlin.concurrent.thread
+
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val METHOD_CHANNEL = "com.lanlink.app/android"
+        private const val EVENT_CHANNEL = "com.lanlink.app/android_events"
+        private const val REQ_VPN_PREPARE = 17891
+        private const val REQ_POST_NOTIFICATIONS = 17892
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        private var eventSink: EventChannel.EventSink? = null
+
+        fun emitAndroidEvent(event: String) {
+            mainHandler.post {
+                eventSink?.success(event)
+            }
+        }
+    }
+
+    private var pendingVpnResult: MethodChannel.Result? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+            .setMethodCallHandler { call, result -> handleMethodCall(call, result) }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
+                }
+            })
+    }
+
+    private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "startCore" -> {
+                val authToken = call.argument<String>("authToken") ?: ""
+                val port = call.argument<Int>("port") ?: 17890
+                val dataDir = filesDir.absolutePath
+                thread(name = "lanlink-jni-start") {
+                    val loaded = LanLinkCoreJni.ensureLoaded()
+                    if (!loaded) {
+                        mainHandler.post {
+                            result.success(
+                                mapOf(
+                                    "ok" to false,
+                                    "error" to "无法加载 liblanlink_core.so 原生库"
+                                )
+                            )
+                        }
+                        return@thread
+                    }
+                    val rc = LanLinkCoreJni.startCore(dataDir, authToken, port)
+                    mainHandler.post {
+                        result.success(
+                            mapOf(
+                                "ok" to (rc == 0),
+                                "code" to rc,
+                                "dataDir" to dataDir
+                            )
+                        )
+                    }
+                }
+            }
+
+            "prepareVpn" -> {
+                requestNotificationPermissionIfNeeded()
+                val prepareIntent = VpnService.prepare(this)
+                if (prepareIntent == null) {
+                    result.success(true)
+                } else {
+                    pendingVpnResult?.success(false)
+                    pendingVpnResult = result
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(prepareIntent, REQ_VPN_PREPARE)
+                }
+            }
+
+            "startVpn" -> {
+                val virtualIp = call.argument<String>("virtualIp") ?: ""
+                val roomName = call.argument<String>("roomName") ?: ""
+                val isTun = call.argument<Boolean>("isTun") ?: true
+                if (isTun && VpnService.prepare(this) != null) {
+                    result.success(false)
+                    return
+                }
+                val intent = Intent(this, LanLinkVpnService::class.java).apply {
+                    action = LanLinkVpnService.ACTION_START
+                    putExtra(LanLinkVpnService.EXTRA_VIRTUAL_IP, virtualIp)
+                    putExtra(LanLinkVpnService.EXTRA_ROOM_NAME, roomName)
+                    putExtra(LanLinkVpnService.EXTRA_IS_TUN, isTun)
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(intent)
+                    } else {
+                        startService(intent)
+                    }
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.success(false)
+                }
+            }
+
+            "stopVpn" -> {
+                val intent = Intent(this, LanLinkVpnService::class.java).apply {
+                    action = LanLinkVpnService.ACTION_STOP
+                }
+                try {
+                    startService(intent)
+                } catch (_: Exception) {
+                }
+                result.success(true)
+            }
+
+            "openUrl" -> {
+                val url = call.argument<String>("url")?.trim().orEmpty()
+                if (!url.startsWith("https://") && !url.startsWith("http://")) {
+                    result.success(false)
+                    return
+                }
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                    result.success(true)
+                } catch (_: Exception) {
+                    result.success(false)
+                }
+            }
+
+            "shareText" -> {
+                val text = call.argument<String>("text").orEmpty()
+                val subject = call.argument<String>("subject") ?: "LanLink 诊断报告"
+                try {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, subject)
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    startActivity(Intent.createChooser(shareIntent, subject))
+                    result.success(true)
+                } catch (_: Exception) {
+                    result.success(false)
+                }
+            }
+
+            "getDeviceModel" -> {
+                val brand = Build.MANUFACTURER?.trim().orEmpty()
+                val model = Build.MODEL?.trim().orEmpty()
+                val combined = when {
+                    model.isEmpty() -> "Android"
+                    brand.isNotEmpty() && !model.startsWith(brand, ignoreCase = true) -> "$brand $model"
+                    else -> model
+                }
+                result.success(combined.take(28))
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_VPN_PREPARE) {
+            val pending = pendingVpnResult
+            pendingVpnResult = null
+            pending?.success(resultCode == Activity.RESULT_OK)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+}
