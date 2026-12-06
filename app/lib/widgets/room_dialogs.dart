@@ -778,7 +778,7 @@ Widget _buildInvitePreviewCard(
           children: [
             TonalBadge(
               icon: payload.recommendedMode == 'tun'
-                  ? Icons.lan_outlined
+                  ? Icons.router_outlined
                   : Icons.swap_horiz_rounded,
               backgroundColor: cs.primaryContainer,
               foregroundColor: cs.onPrimaryContainer,
@@ -1302,7 +1302,7 @@ Future<void> showShareInviteDialog(
                   children: [
                     TonalBadge(
                       icon: isTun
-                          ? Icons.lan_outlined
+                          ? Icons.router_outlined
                           : Icons.swap_horiz_rounded,
                       backgroundColor: cs.primaryContainer,
                       foregroundColor: cs.onPrimaryContainer,

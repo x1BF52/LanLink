@@ -74,7 +74,7 @@ class _GamesPageState extends State<GamesPage> {
     var submitting = false;
     String? errorMsg;
 
-    final ok = await showDialog<bool>(
+    final ok = await showMd3Dialog<bool>(
       context: context,
       builder: (ctx) => DialogControllerScope(
         notifiers: [nameCtrl, localPortCtrl, remotePortCtrl],
@@ -288,7 +288,7 @@ class _GamesPageState extends State<GamesPage> {
                 foregroundColor:
                     tunOn ? cs.onPrimaryContainer : cs.onSecondaryContainer,
                 child: Icon(
-                  tunOn ? Icons.lan_outlined : Icons.swap_horiz_rounded,
+                  tunOn ? Icons.router_outlined : Icons.swap_horiz_rounded,
                   size: 20,
                 ),
               ),
@@ -538,7 +538,7 @@ class _GamesPageState extends State<GamesPage> {
     var submitting = false;
     String? errorMsg;
 
-    final addedPort = await showDialog<int>(
+    final addedPort = await showMd3Dialog<int>(
       context: context,
       builder: (ctx) => DialogControllerScope(
         notifiers: [portCtrl],
@@ -904,7 +904,7 @@ class _GamesPageState extends State<GamesPage> {
           subtitle: Padding(
             padding: const EdgeInsets.only(top: 2),
             child: Text(
-              s.t('仅特殊局域网搜房协议游戏，默认关闭', 'Non-standard LAN discovery plugins'),
+              s.t('仅用于特殊局域网搜房协议，默认关闭', 'Non-standard LAN discovery plugins'),
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ),
@@ -947,9 +947,9 @@ class _GamesPageState extends State<GamesPage> {
                     ),
                     Switch(
                       value: adapter.enabled,
-                      onChanged: (c.coreConnected &&
-                              !_togglingAdapters.contains(adapter.id))
+                      onChanged: c.coreConnected
                           ? (v) async {
+                              if (_togglingAdapters.contains(adapter.id)) return;
                               setState(() => _togglingAdapters.add(adapter.id));
                               try {
                                 await c.toggleAdapter(

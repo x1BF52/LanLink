@@ -37,7 +37,7 @@ class _RelaysPageState extends State<RelaysPage> {
 
     String? uriError;
     var submitting = false;
-    final ok = await showDialog<bool>(
+    final ok = await showMd3Dialog<bool>(
       context: context,
       builder: (ctx) => DialogControllerScope(
         notifiers: [nameCtrl, uriCtrl, notesCtrl],

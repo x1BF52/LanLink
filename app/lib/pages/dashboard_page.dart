@@ -311,7 +311,7 @@ class DashboardPage extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
-                  tunOn ? Icons.lan_rounded : Icons.swap_horiz_rounded,
+                  tunOn ? Icons.router_rounded : Icons.swap_horiz_rounded,
                   size: 16,
                   color: tunOn ? cs.primary : cs.onSurfaceVariant,
                 ),
@@ -441,7 +441,7 @@ class DashboardPage extends StatelessWidget {
                                   'Room ID: ${active.roomName}',
                                 )
                               : s.t(
-                                  '暂无已存房间，点右下角「启动联机」直接秒开临时房',
+                                  '暂无常用房间，点右下角按钮可快速开临时房',
                                   'No saved rooms — Start LAN launches a quick room',
                                 ),
                           maxLines: 1,
@@ -516,7 +516,7 @@ class DashboardPage extends StatelessWidget {
                 Expanded(
                   child: Text(
                     s.t(
-                      '点右下角「启动联机」开启当前房间',
+                      '点右下角「启动联机」即可开房',
                       'Click Start LAN at the bottom-right to connect',
                     ),
                     style: tt.bodySmall?.copyWith(
@@ -691,7 +691,7 @@ class DashboardPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          s.t('默认临时加入，不占常用房间', 'Temporary join by default'),
+                          s.t('临时加入，不占常用房间', 'Temporary join by default'),
                           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                         ),
                       ],
@@ -702,8 +702,8 @@ class DashboardPage extends StatelessWidget {
               const SizedBox(height: 12),
               Text(
                 s.t(
-                  '复制好友发来的邀请消息，点下方按钮直接进房，需要长期复用再手动收藏。',
-                  'Copy a friend\'s invite and join right away; bookmark only if you want to reuse it.',
+                  '复制好友的邀请口令即可一键进房，常玩房间可随时收藏。',
+                  'Copy a friend\'s invite to join in one click; bookmark only if you want to reuse it.',
                 ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -758,11 +758,14 @@ class DashboardPage extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.meeting_room_outlined, size: 19, color: cs.primary),
+                  Icon(Icons.meeting_room_outlined, size: 21, color: cs.primary),
                   const SizedBox(width: 8),
                   Text(
                     s.t('常用房间 (${rooms.length})', 'Saved Rooms (${rooms.length})'),
-                    style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    style: tt.titleMedium?.copyWith(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ],
               ),

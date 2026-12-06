@@ -619,8 +619,8 @@ class _SettingsPageState extends State<SettingsPage> {
                       context,
                       s.t('TUN 授权状态', 'TUN Authorization'),
                       diag.isElevatedAdmin
-                          ? s.t('已授权（支持 TUN 虚拟网卡与免权限双模式）', 'Authorized (TUN + No-TUN ready)')
-                          : s.t('标准权限（在联机页点 TUN 开关可一键授权）', 'Standard (toggle TUN to authorize)'),
+                          ? s.t('已授权（TUN 与免权限双模式可用）', 'Authorized (TUN + No-TUN ready)')
+                          : s.t('标准权限（开启 TUN 时可一键授权）', 'Standard (toggle TUN to authorize)'),
                       ok: diag.isElevatedAdmin,
                     ),
                     const Divider(),
@@ -629,7 +629,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       s.t('公网 IPv6 状态', 'Public IPv6'),
                       diag.hasPublicIpv6
                           ? '${s.t('可用', 'Available')} (${diag.localIpv6s.take(2).join(', ')})'
-                          : s.t('未检测到公网 IPv6（将走 IPv4 打洞或节点中继）', 'Not detected'),
+                          : s.t('未检测到公网 IPv6（自动走 IPv4 联机）', 'Not detected'),
                       ok: diag.hasPublicIpv6,
                     ),
                     const Divider(),
@@ -994,7 +994,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     const SizedBox(height: 2),
                     Text(
                       s.t(
-                        '开源免费的通用局域网游戏联机工具 · 基于 EasyTier 引擎',
+                        '开源免费的通用局域网联机工具 · 基于 EasyTier',
                         'Open-source universal LAN multiplayer tool powered by EasyTier',
                       ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),

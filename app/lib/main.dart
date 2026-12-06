@@ -357,21 +357,11 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             }
             return ValueListenableBuilder<bool>(
               valueListenable: DesktopWindowService.instance.maximizedNotifier,
-              builder: (ctx, isMaximized, body) {
+              builder: (_, isMaximized, body) {
                 if (isMaximized) return body!;
-                final borderColor = Theme.of(ctx)
-                    .colorScheme
-                    .outlineVariant
-                    .withValues(alpha: 0.45);
                 return DragToResizeArea(
                   resizeEdgeSize: 5,
-                  child: DecoratedBox(
-                    position: DecorationPosition.foreground,
-                    decoration: BoxDecoration(
-                      border: Border.all(color: borderColor, width: 1),
-                    ),
-                    child: body!,
-                  ),
+                  child: body!,
                 );
               },
               child: content,
@@ -641,7 +631,7 @@ class _LanLinkShellState extends State<LanLinkShell>
       return Icon(iconData);
     }
 
-    Widget currentPage() => switch (effectiveTab) {
+    Widget buildPageFor(NavTab tab) => switch (tab) {
           NavTab.connect => DashboardPage(
               key: const ValueKey(NavTab.connect),
               controller: c,
@@ -917,74 +907,71 @@ class _LanLinkShellState extends State<LanLinkShell>
             ),
           ),
         Expanded(
-          child: AnimatedSwitcher(
-            duration: kMd3MediumDuration,
-            reverseDuration: kMd3ShortDuration,
-            switchInCurve: kMd3EmphasizedDecelerate,
-            switchOutCurve: Curves.easeInCubic,
-            // CRITICAL: Use StackFit.expand + topCenter instead of Flutter's default
-            // `Stack(alignment: Alignment.center, fit: StackFit.loose)` so short pages
-            // stay pinned cleanly to the top instead of floating down and jumping when
-            // more cards/rooms are added!
-            layoutBuilder: (currentChild, previousChildren) => Stack(
-              fit: StackFit.expand,
-              alignment: Alignment.topCenter,
-              children: [
-                ...previousChildren,
-                if (currentChild != null) currentChild,
-              ],
-            ),
-            transitionBuilder: (child, animation) {
-              final slide = Tween<Offset>(
-                begin: const Offset(0, 0.018),
-                end: Offset.zero,
-              ).animate(animation);
-              final scale = Tween<double>(
-                begin: 0.988,
-                end: 1.0,
-              ).animate(animation);
-              return FadeTransition(
-                opacity: animation,
-                child: SlideTransition(
-                  position: slide,
-                  child: ScaleTransition(scale: scale, child: child),
-                ),
-              );
-            },
-            child: currentPage(),
+          child: _KeepAliveTabDeck(
+            activeTab: effectiveTab,
+            visibleTabs: visibleTabs,
+            pageBuilder: buildPageFor,
           ),
         ),
       ],
     );
 
+    // Subtle 1px desktop frame hairline lives inside the home route (below Navigator's modal
+    // scrim) so dialogs dim the entire window cleanly edge-to-edge with zero bright rim.
+    Widget wrapDesktopFrame(Widget scaffold) {
+      if (!DesktopWindowService.instance.isDesktopWindowActive) {
+        return scaffold;
+      }
+      return ValueListenableBuilder<bool>(
+        valueListenable: DesktopWindowService.instance.maximizedNotifier,
+        builder: (_, isMaximized, child) {
+          if (isMaximized) return child!;
+          return DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              border: Border.all(
+                color: cs.outlineVariant.withValues(alpha: 0.35),
+                width: 1,
+              ),
+            ),
+            child: child!,
+          );
+        },
+        child: scaffold,
+      );
+    }
+
     if (isCompactWidth) {
-      return Scaffold(
-        body: Column(
-          children: [
-            buildSeamlessTopBar(showInlineBrand: true),
-            Expanded(child: bodyContent),
-          ],
-        ),
-        floatingActionButton: primaryFab,
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: selectedIndex,
-          onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
-          destinations: visibleTabs
-              .map(
-                (tab) => NavigationDestination(
-                  icon: iconFor(tab, selected: false),
-                  selectedIcon: iconFor(tab, selected: true),
-                  label: labelFor(tab),
-                ),
-              )
-              .toList(),
+      return wrapDesktopFrame(
+        Scaffold(
+          body: Column(
+            children: [
+              buildSeamlessTopBar(showInlineBrand: true),
+              Expanded(child: bodyContent),
+            ],
+          ),
+          floatingActionButton: primaryFab,
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: selectedIndex,
+            onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
+            destinations: visibleTabs
+                .map(
+                  (tab) => NavigationDestination(
+                    icon: iconFor(tab, selected: false),
+                    selectedIcon: iconFor(tab, selected: true),
+                    label: labelFor(tab),
+                  ),
+                )
+                .toList(),
+          ),
         ),
       );
     }
 
-    return Scaffold(
-      floatingActionButton: primaryFab,
-      body: Row(
+    return wrapDesktopFrame(
+      Scaffold(
+        floatingActionButton: primaryFab,
+        body: Row(
         children: [
           // Full-height unified left sidebar: Logo + brand at top, compact destinations that never
           // overflow or scroll even with 5 tabs (Live Room active) at 125% UI scale.
@@ -1069,6 +1056,98 @@ class _LanLinkShellState extends State<LanLinkShell>
             ),
           ),
         ],
+      ),
+      ),
+    );
+  }
+}
+
+/// Lazily-mounted keep-alive tab deck that eliminates frame drops when switching tabs:
+/// - Visited pages stay mounted inside `Offstage` + `RepaintBoundary` (no full widget rebuild
+///   or CJK text re-shaping on every tab click, and scroll/filter states are preserved).
+/// - Uses a crisp pure fade + 6px vertical settle (no `ScaleTransition` text blur).
+class _KeepAliveTabDeck extends StatefulWidget {
+  const _KeepAliveTabDeck({
+    required this.activeTab,
+    required this.visibleTabs,
+    required this.pageBuilder,
+  });
+
+  final NavTab activeTab;
+  final List<NavTab> visibleTabs;
+  final Widget Function(NavTab tab) pageBuilder;
+
+  @override
+  State<_KeepAliveTabDeck> createState() => _KeepAliveTabDeckState();
+}
+
+class _KeepAliveTabDeckState extends State<_KeepAliveTabDeck>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final Animation<double> _opacity;
+  late final Animation<Offset> _slide;
+  final Set<NavTab> _mountedTabs = <NavTab>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _mountedTabs.add(widget.activeTab);
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 150),
+      value: 1.0,
+    );
+    final curved = CurvedAnimation(
+      parent: _ctrl,
+      curve: Curves.easeOutCubic,
+    );
+    _opacity = Tween<double>(begin: 0.35, end: 1.0).animate(curved);
+    _slide = Tween<Offset>(
+      begin: const Offset(0, 0.01),
+      end: Offset.zero,
+    ).animate(curved);
+  }
+
+  @override
+  void didUpdateWidget(covariant _KeepAliveTabDeck oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _mountedTabs.removeWhere((t) => !widget.visibleTabs.contains(t));
+    _mountedTabs.add(widget.activeTab);
+    if (oldWidget.activeTab != widget.activeTab) {
+      _ctrl.forward(from: 0.0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacity,
+      child: SlideTransition(
+        position: _slide,
+        child: Stack(
+          fit: StackFit.expand,
+          alignment: Alignment.topCenter,
+          children: [
+            for (final tab in widget.visibleTabs)
+              if (_mountedTabs.contains(tab))
+                Offstage(
+                  key: ValueKey('tab-slot-${tab.name}'),
+                  offstage: tab != widget.activeTab,
+                  child: TickerMode(
+                    enabled: tab == widget.activeTab,
+                    child: RepaintBoundary(
+                      child: widget.pageBuilder(tab),
+                    ),
+                  ),
+                ),
+          ],
+        ),
       ),
     );
   }
