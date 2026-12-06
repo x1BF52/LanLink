@@ -84,7 +84,7 @@ class _GamesPageState extends State<GamesPage> {
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
             icon: const Icon(Icons.add_road_rounded),
-            title: Text(s.t('添加自定义游戏端口映射', 'Add Custom Port Forward')),
+            title: Text(s.t('添加自定义端口转发', 'Add Custom Port Forward')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 420),
               child: Column(
@@ -94,8 +94,8 @@ class _GamesPageState extends State<GamesPage> {
                   TextField(
                     controller: nameCtrl,
                     decoration: InputDecoration(
-                      labelText: s.t('游戏 / 规则名称', 'Game / Rule Name'),
-                      hintText: s.t('输入游戏或规则名称', 'Enter game or rule name'),
+                      labelText: s.t('应用 / 规则名称', 'App / Rule Name'),
+                      hintText: s.t('输入应用或规则名称', 'Enter app or rule name'),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -319,12 +319,12 @@ class _GamesPageState extends State<GamesPage> {
                     Text(
                       tunOn
                           ? s.t(
-                              '游戏内直接连接房主 IP（$hostIp）即可联机；自动搜房请开启下方广播转发。',
+                              '在游戏或远程工具中直接连接房主 IP（$hostIp）即可互通；自动发现请开启下方广播转发。',
                               'Connect directly via host virtual IP ($hostIp); enable broadcast relay for LAN auto-discovery.',
                             )
                           : s.t(
-                              '打开下方游戏开关会自动配置端口转发；建议一键切到 TUN 省去端口配置。',
-                              'Toggle any game below to auto-forward its ports, or switch to TUN with one click.',
+                              '打开下方应用开关会自动配置端口转发；建议一键切到 TUN 省去端口配置。',
+                              'Toggle any app below to auto-forward its ports, or switch to TUN with one click.',
                             ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
@@ -474,109 +474,161 @@ class _GamesPageState extends State<GamesPage> {
                     : box.maxWidth >= 480
                         ? 2
                         : 1;
-                final spacing = 12.0;
-                final cardWidth = (box.maxWidth - spacing * (cols - 1)) / cols;
-                return Wrap(
-                  spacing: spacing,
-                  runSpacing: spacing,
-                  children: visiblePresets.map((p) {
-                    final active = c.isPresetEnabled(p);
-                    final busyThis = _togglingPresets.contains(p.id);
-                    final portsSummary = p.ports
-                        .map((pp) => '${pp.protocol.toUpperCase()} ${pp.port}')
-                        .join(' / ');
+                const spacing = 12.0;
 
-                    return SizedBox(
-                      width: cardWidth,
-                      child: CommonCard(
-                        selected: active,
-                        padding: const EdgeInsets.all(14),
-                        onTap: !c.coreConnected
-                            ? null
-                            : () {
-                                if (!busyThis) {
-                                  _onTogglePreset(p, !active);
-                                }
-                              },
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    s.isZh ? p.nameZh : p.nameEn,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: tt.titleSmall?.copyWith(
-                                      fontWeight: FontWeight.w700,
+                Widget buildPresetCard(GamePreset p) {
+                  final active = c.isPresetEnabled(p);
+                  final busyThis = _togglingPresets.contains(p.id);
+                  final fullPortsSummary = p.ports
+                      .map((pp) => '${pp.protocol.toUpperCase()} ${pp.port}')
+                      .join(' / ');
+                  final compactPortsSummary = p.ports.length <= 2
+                      ? fullPortsSummary
+                      : '${p.ports.take(2).map((pp) => '${pp.protocol.toUpperCase()} ${pp.port}').join(' / ')} +${p.ports.length - 2}';
+
+                  return CommonCard(
+                    selected: active,
+                    padding: const EdgeInsets.all(14),
+                    onTap: !c.coreConnected
+                        ? null
+                        : () {
+                            if (!busyThis) {
+                              _onTogglePreset(p, !active);
+                            }
+                          },
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minHeight: cols > 1 ? 116 : 0,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      s.isZh ? p.nameZh : p.nameEn,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: tt.titleSmall?.copyWith(
+                                        fontWeight: FontWeight.w700,
+                                      ),
                                     ),
                                   ),
-                                ),
-                                const SizedBox(width: 6),
-                                SizedBox(
-                                  height: 30,
-                                  child: FittedBox(
-                                    fit: BoxFit.contain,
-                                    child: Switch(
-                                      value: active,
-                                      onChanged: !c.coreConnected
-                                          ? null
-                                          : (v) {
-                                              if (!busyThis) {
-                                                _onTogglePreset(p, v);
-                                              }
-                                            },
+                                  const SizedBox(width: 6),
+                                  SizedBox(
+                                    height: 30,
+                                    child: FittedBox(
+                                      fit: BoxFit.contain,
+                                      child: Switch(
+                                        value: active,
+                                        onChanged: !c.coreConnected
+                                            ? null
+                                            : (v) {
+                                                if (!busyThis) {
+                                                  _onTogglePreset(p, v);
+                                                }
+                                              },
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              s.isZh ? p.descriptionZh : p.descriptionEn,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: tt.bodySmall
-                                  ?.copyWith(color: cs.onSurfaceVariant),
-                            ),
-                            const SizedBox(height: 10),
-                            Wrap(
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                s.isZh ? p.descriptionZh : p.descriptionEn,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: tt.bodySmall
+                                    ?.copyWith(color: cs.onSurfaceVariant),
+                              ),
+                            ],
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Wrap(
                               spacing: 6,
                               runSpacing: 6,
                               children: [
-                                TonalBadge(
-                                  backgroundColor: active
-                                      ? cs.primaryContainer
-                                      : cs.surfaceContainerHighest,
-                                  foregroundColor: active
-                                      ? cs.onPrimaryContainer
-                                      : cs.onSurfaceVariant,
-                                  label: portsSummary,
+                                Tooltip(
+                                  message: fullPortsSummary,
+                                  child: TonalBadge(
+                                    backgroundColor: active
+                                        ? cs.primaryContainer
+                                        : cs.surfaceContainerHighest,
+                                    foregroundColor: active
+                                        ? cs.onPrimaryContainer
+                                        : cs.onSurfaceVariant,
+                                    label: compactPortsSummary,
+                                  ),
                                 ),
                                 if (p.category == 'remote')
                                   TonalBadge(
                                     icon: Icons.desktop_windows_outlined,
-                                    label: s.t('远程 / 工具', 'Remote'),
+                                    label: s.t('远程', 'Remote'),
                                   ),
                                 if (p.broadcastPort != null)
                                   TonalBadge(
                                     icon: Icons.campaign_outlined,
-                                    label: s.t('广播联动', 'Broadcast'),
+                                    label: s.t('广播', 'Broadcast'),
                                   ),
                                 if (p.isExternalPlugin)
                                   TonalBadge(
                                     icon: Icons.extension_outlined,
-                                    label: s.t('JSON 插件', 'Plugin'),
+                                    label: s.t('插件', 'Plugin'),
                                   ),
                               ],
                             ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+
+                if (cols == 1) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < visiblePresets.length; i++) ...[
+                        if (i > 0) const SizedBox(height: spacing),
+                        buildPresetCard(visiblePresets[i]),
+                      ],
+                    ],
+                  );
+                }
+
+                final rowCount = (visiblePresets.length + cols - 1) ~/ cols;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var row = 0; row < rowCount; row++) ...[
+                      if (row > 0) const SizedBox(height: spacing),
+                      IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var col = 0; col < cols; col++) ...[
+                              if (col > 0) const SizedBox(width: spacing),
+                              Expanded(
+                                child: (row * cols + col <
+                                        visiblePresets.length)
+                                    ? buildPresetCard(
+                                        visiblePresets[row * cols + col],
+                                      )
+                                    : const SizedBox.shrink(),
+                              ),
+                            ],
                           ],
                         ),
                       ),
-                    );
-                  }).toList(),
+                    ],
+                  ],
                 );
               },
             ),
@@ -743,8 +795,8 @@ class _GamesPageState extends State<GamesPage> {
                           : isSessionActive
                               ? (effectiveEnabled
                                   ? s.t(
-                                      '当前房间运行中 · 监听 UDP 4445（支持 MC 等自动搜房）',
-                                      'Active for this room · listens on UDP 4445',
+                                      '当前房间运行中 · 监听局域网 UDP 广播端口（自动发现房间与服务）',
+                                      'Active for this room · relaying LAN discovery broadcasts',
                                     )
                                   : s.t(
                                       '默认关闭 · 仅对当前房间按需开启（多连互不抢端口）',
@@ -756,8 +808,8 @@ class _GamesPageState extends State<GamesPage> {
                                       'Enabled for selected room · auto-starts with TUN.',
                                     )
                                   : s.t(
-                                      '默认关闭 · 仅在需要自动搜房的房间单独开启。',
-                                      'Off by default · enable only for rooms needing discovery.',
+                                      '默认关闭 · 仅在需要局域网自动发现的房间单独开启。',
+                                      'Off by default · enable only for rooms needing LAN discovery.',
                                     )),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
@@ -810,7 +862,7 @@ class _GamesPageState extends State<GamesPage> {
                   foregroundColor: effectiveEnabled
                       ? cs.onPrimaryContainer
                       : cs.onSurfaceVariant,
-                  label: p == 4445 ? 'UDP 4445 (MC)' : 'UDP $p',
+                  label: 'UDP $p',
                 ),
               if (isSessionActive && relay.enabled && relay.forwardedPackets > 0)
                 TonalBadge(
@@ -856,7 +908,7 @@ class _GamesPageState extends State<GamesPage> {
                 trailing: FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 38),
+                    minimumSize: const Size(0, 40),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 0,
@@ -887,7 +939,7 @@ class _GamesPageState extends State<GamesPage> {
               const SizedBox(height: 10),
               if (rules.isEmpty)
                 Text(
-                  s.t('暂无规则。打开上方游戏开关或点「自定义端口」添加。', 'No port rules yet.'),
+                  s.t('暂无规则。打开上方应用开关或点「自定义端口」添加。', 'No port rules yet.'),
                   style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 )
               else

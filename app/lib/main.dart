@@ -511,8 +511,8 @@ class _LanLinkShellState extends State<LanLinkShell>
       }
     }
 
-    final isNowConnected =
-        c.snapshot.activeSessionCount > 0 || c.snapshot.session.isConnected;
+    final isNowConnected = c.snapshot.sessions.any((e) => e.session.isConnected) ||
+        c.snapshot.session.isConnected;
     final isTransitioning = c.snapshot.session.isStarting || c.busy;
     if (isNowConnected != _wasConnected) {
       _wasConnected = isNowConnected;
@@ -625,7 +625,12 @@ class _LanLinkShellState extends State<LanLinkShell>
     final cs = theme.colorScheme;
     final session = c.snapshot.session;
     final activeCount = c.snapshot.activeSessionCount;
-    final isConnected = activeCount > 0 || session.isConnected;
+    final isConnected = c.snapshot.sessions.any((e) => e.session.isConnected) ||
+        session.isConnected;
+    final isStartingNow =
+        c.busyAction == BusyAction.starting || session.isStarting;
+    final isStoppingNow = c.busyAction == BusyAction.stopping;
+    final isSwitchingNow = c.busyAction == BusyAction.switching;
     final playerCount = c.snapshot.playerPeers.length;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isCompactWidth = screenWidth < 620;
@@ -859,18 +864,33 @@ class _LanLinkShellState extends State<LanLinkShell>
     // Dark mode uses calm tonal containers with a subtle rim (no glaring neon red/pastel bricks).
     final showFab =
         effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
-    final fabBg = isConnected
+    final showStopStyle = (isConnected && !isStartingNow) || isStoppingNow;
+    final fabBg = showStopStyle
         ? cs.errorContainer
         : (isDark ? cs.primaryContainer : cs.primary);
-    final fabFg = isConnected
+    final fabFg = showStopStyle
         ? cs.onErrorContainer
         : (isDark ? cs.onPrimaryContainer : cs.onPrimary);
     final fabSide = isDark
         ? BorderSide(
-            color: (isConnected ? cs.error : cs.primary).withValues(alpha: 0.30),
+            color: (showStopStyle ? cs.error : cs.primary)
+                .withValues(alpha: 0.30),
             width: 1,
           )
         : BorderSide.none;
+    final fabLabel = isStoppingNow
+        ? s.t('正在断开', 'Disconnecting')
+        : isStartingNow
+            ? s.t('正在连接', 'Connecting')
+            : isSwitchingNow
+                ? s.t('正在切换', 'Switching')
+                : isConnected
+                    ? (activeCount > 1
+                        ? s.t('断开当前', 'Disconnect Current')
+                        : s.t('断开连接', 'Disconnect'))
+                    : (c.busy
+                        ? s.t('正在连接', 'Connecting')
+                        : s.t('启动联机', 'Start LAN'));
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
             elevation: isDark ? 2 : 4,
@@ -908,8 +928,8 @@ class _LanLinkShellState extends State<LanLinkShell>
                           ),
                         )
                       : Icon(
-                          key: ValueKey(isConnected ? 'fab-stop' : 'fab-play'),
-                          isConnected
+                          key: ValueKey(showStopStyle ? 'fab-stop' : 'fab-play'),
+                          showStopStyle
                               ? Icons.stop_rounded
                               : Icons.play_arrow_rounded,
                         ),
@@ -920,15 +940,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               constraints: const BoxConstraints(minWidth: 68),
               child: Center(
                 child: Text(
-                  isConnected
-                      ? (c.busy
-                          ? s.t('正在断开', 'Stopping')
-                          : (activeCount > 1
-                              ? s.t('断开当前', 'Stop Current')
-                              : s.t('停止联机', 'Stop LAN')))
-                      : (session.isStarting || c.busy)
-                          ? s.t('正在连接', 'Starting')
-                          : s.t('启动联机', 'Start LAN'),
+                  fabLabel,
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               ),
@@ -1177,8 +1189,9 @@ class _LanLinkShellState extends State<LanLinkShell>
 }
 
 /// Pixel-accurate desktop sidebar item: symmetric clickable box (`62px` wide, `vertical: 4`)
-/// with a real dead gap between siblings so hovering slightly above item B never hits item A.
-class _SidebarNavItem extends StatelessWidget {
+/// with a real dead gap between siblings and clean pill-only MD3 hover/press feedback (zero outer
+/// rectangular box shadow).
+class _SidebarNavItem extends StatefulWidget {
   const _SidebarNavItem({
     required this.selected,
     required this.icon,
@@ -1194,22 +1207,45 @@ class _SidebarNavItem extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_SidebarNavItem> createState() => _SidebarNavItemState();
+}
+
+class _SidebarNavItemState extends State<_SidebarNavItem> {
+  bool _hovered = false;
+  bool _pressed = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final labelStyle = selected
+    final labelStyle = widget.selected
         ? theme.navigationRailTheme.selectedLabelTextStyle
         : theme.navigationRailTheme.unselectedLabelTextStyle;
+    final pillColor = widget.selected
+        ? cs.secondaryContainer
+        : (_pressed
+            ? cs.onSurface.withValues(alpha: 0.10)
+            : (_hovered
+                ? cs.onSurface.withValues(alpha: 0.06)
+                : Colors.transparent));
 
     return Semantics(
       button: true,
-      selected: selected,
-      label: label,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(14),
+      selected: widget.selected,
+      label: widget.label,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() {
+          _hovered = false;
+          _pressed = false;
+        }),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapUp: (_) => setState(() => _pressed = false),
+          onTapCancel: () => setState(() => _pressed = false),
           child: SizedBox(
             width: 62,
             child: Padding(
@@ -1223,25 +1259,23 @@ class _SidebarNavItem extends StatelessWidget {
                     width: 56,
                     height: 32,
                     decoration: BoxDecoration(
-                      color: selected
-                          ? cs.secondaryContainer
-                          : Colors.transparent,
+                      color: pillColor,
                       borderRadius: BorderRadius.circular(16),
                     ),
                     alignment: Alignment.center,
                     child: IconTheme(
                       data: IconThemeData(
                         size: 22,
-                        color: selected
+                        color: widget.selected
                             ? cs.onSecondaryContainer
                             : cs.onSurfaceVariant,
                       ),
-                      child: selected ? selectedIcon : icon,
+                      child: widget.selected ? widget.selectedIcon : widget.icon,
                     ),
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    label,
+                    widget.label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: labelStyle,

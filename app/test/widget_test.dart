@@ -26,10 +26,10 @@ void main() {
   });
 
   test('nextDefaultRoomLabel auto-numbers duplicate default names', () {
-    expect(nextDefaultRoomLabel(const [], isZh: true), '新的开黑房间');
+    expect(nextDefaultRoomLabel(const [], isZh: true), '新建房间');
     const r1 = RoomProfile(
       id: '1',
-      label: '新的开黑房间',
+      label: '新建房间',
       role: 'host',
       mode: 'tun',
       roomName: 'lan-1',
@@ -37,14 +37,14 @@ void main() {
     );
     const r2 = RoomProfile(
       id: '2',
-      label: '新的开黑房间 2',
+      label: '新建房间 2',
       role: 'host',
       mode: 'tun',
       roomName: 'lan-2',
       roomSecret: 's',
     );
-    expect(nextDefaultRoomLabel(const [r1], isZh: true), '新的开黑房间 2');
-    expect(nextDefaultRoomLabel(const [r1, r2], isZh: true), '新的开黑房间 3');
+    expect(nextDefaultRoomLabel(const [r1], isZh: true), '新建房间 2');
+    expect(nextDefaultRoomLabel(const [r1, r2], isZh: true), '新建房间 3');
   });
 
   testWidgets(
@@ -756,6 +756,117 @@ void main() {
     await tester.pump();
     expect(find.text('Connect'), findsWidgets);
     expect(find.text('Apps'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('FAB shows Connecting while starting and Dashboard shows all multi-connect rooms',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(980, 680);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final theme = buildLanLinkTheme(
+      seedColor: parseSeedColor('#1A73E8'),
+      brightness: Brightness.dark,
+    );
+
+    // 1. Starting session must show "正在连接" (never "正在断开"!)
+    final startingCtrl = AppController(
+      initialSnapshot: const AppSnapshot(
+        session: ActiveSessionInfo(
+          sessionId: 's1',
+          status: 'starting',
+          role: 'host',
+          mode: 'tun',
+          roomName: 'lan-start1',
+          label: '房间 A',
+        ),
+        sessions: [
+          ActiveSessionEntry(
+            sessionId: 's1',
+            label: '房间 A',
+            session: ActiveSessionInfo(
+              sessionId: 's1',
+              status: 'starting',
+              role: 'host',
+              mode: 'tun',
+              roomName: 'lan-start1',
+              label: '房间 A',
+            ),
+          ),
+        ],
+        focusedSessionId: 's1',
+        supportsMultiSession: true,
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(startingCtrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: startingCtrl),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('正在连接'), findsOneWidget);
+    expect(find.text('正在断开'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    // 2. Multi-connect (2 active rooms) shows "断开当前" FAB and lists both rooms on Connect tab
+    const s1 = ActiveSessionInfo(
+      sessionId: 's1',
+      status: 'connected',
+      role: 'host',
+      mode: 'tun',
+      roomName: 'lan-aaa',
+      label: '办公室远程',
+      virtualIp: '10.144.144.1',
+      hostVirtualIp: '10.144.144.1',
+    );
+    const s2 = ActiveSessionInfo(
+      sessionId: 's2',
+      status: 'connected',
+      role: 'host',
+      mode: 'tun',
+      roomName: 'lan-bbb',
+      label: '家庭局域网',
+      virtualIp: '10.144.145.1',
+      hostVirtualIp: '10.144.145.1',
+    );
+    final multiCtrl = AppController(
+      initialSnapshot: const AppSnapshot(
+        session: s1,
+        sessions: [
+          ActiveSessionEntry(sessionId: 's1', label: '办公室远程', session: s1),
+          ActiveSessionEntry(sessionId: 's2', label: '家庭局域网', session: s2),
+        ],
+        focusedSessionId: 's1',
+        supportsMultiSession: true,
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(multiCtrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: multiCtrl),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('断开当前'), findsOneWidget);
+
+    // Switch to Connect tab and verify both rooms appear in the Live Overview card
+    await tester.tap(find.text('联机').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(find.text('正在联机 · 2 个房间同时运行'), findsOneWidget);
+    expect(find.text('办公室远程'), findsWidgets);
+    expect(find.text('家庭局域网'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 }

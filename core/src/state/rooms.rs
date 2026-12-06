@@ -23,7 +23,7 @@ impl AppState {
         let label = label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("开黑房 · {}", &room_name[4..]));
+            .unwrap_or_else(|| format!("联机房 · {}", &room_name[4..]));
         let occupied = detect_occupied_ipv4_networks();
         let suggested_vip = suggest_room_host_vip(&room_name, &occupied);
         self.upsert_room(

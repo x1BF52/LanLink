@@ -67,15 +67,17 @@ Future<void> showPortTestDialog(
           }
 
           final quickPresets = [
+            ('RDP', '3389', 'tcp'),
+            ('SSH', '22', 'tcp'),
+            ('SMB', '445', 'tcp'),
             ('MC Java', '25565', 'tcp'),
             (s.t('泰拉瑞亚', 'Terraria'), '7777', 'tcp'),
             (s.t('星露谷', 'Stardew'), '24642', 'udp'),
-            (s.t('帕鲁', 'Palworld'), '8211', 'udp'),
           ];
 
           return AlertDialog(
             icon: const Icon(Icons.troubleshoot_rounded),
-            title: Text(s.t('游戏端口连通性测试', 'Game Port Connectivity Test')),
+            title: Text(s.t('端口连通性测试', 'Port Connectivity Test')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 440),
               child: SingleChildScrollView(
@@ -85,8 +87,8 @@ Future<void> showPortTestDialog(
                   children: [
                     Text(
                       s.t(
-                        '快速排查“联机已通但游戏里连不上”：直接测试房主游戏端口是否可达。',
-                        'Test if the host game port is reachable across the virtual LAN.',
+                        '快速排查“已连上但无法访问”：直接测试目标端口是否可达。',
+                        'Test if the target service or game port is reachable across the virtual LAN.',
                       ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
@@ -126,7 +128,7 @@ Future<void> showPortTestDialog(
                             controller: portCtrl,
                             keyboardType: TextInputType.number,
                             decoration: InputDecoration(
-                              labelText: s.t('游戏端口', 'Port'),
+                              labelText: s.t('目标端口', 'Port'),
                             ),
                           ),
                         ),

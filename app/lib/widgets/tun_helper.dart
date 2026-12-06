@@ -191,7 +191,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
         width: responsiveDialogWidth(ctx, 400),
         child: Text(
           s.t(
-            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分游戏需在「游戏」页开端口）。',
+            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分应用需在「应用」页开端口）。',
             'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
           ),
         ),
@@ -324,7 +324,7 @@ Future<bool> ensureCoreElevatedForRoom(
         width: responsiveDialogWidth(ctx, 400),
         child: Text(
           s.t(
-            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分游戏需在「游戏」页开端口）。',
+            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分应用需在「应用」页开端口）。',
             'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
           ),
         ),

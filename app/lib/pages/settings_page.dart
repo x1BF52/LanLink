@@ -175,7 +175,7 @@ class _SettingsPageState extends State<SettingsPage> {
                               }).toList(),
                             ),
                           ),
-                    const Divider(),
+                    const Divider(height: 1),
                     _buildSettingControlRow(
                       context,
                       label: s.t('明暗主题', 'Theme Mode'),
@@ -223,7 +223,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ),
-                    const Divider(),
+                    const Divider(height: 1),
                     _buildSettingControlRow(
                       context,
                       label: s.t('界面语言', 'Language'),
@@ -250,16 +250,18 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                     ),
                     if (Platform.isWindows) ...[
-                      const Divider(),
+                      const Divider(height: 1),
                       _buildSettingControlRow(
                         context,
                         label: s.t('窗口大小', 'Window Size'),
                         minInlineWidth: 260,
                         control: OutlinedButton.icon(
                           style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 38),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(0, 40),
                             padding: const EdgeInsets.symmetric(
                               horizontal: 14,
+                              vertical: 0,
                             ),
                           ),
                           onPressed: () async {
@@ -278,7 +280,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           },
                           icon: const Icon(
                             Icons.aspect_ratio_rounded,
-                            size: 16,
+                            size: 17,
                           ),
                           label: Text(
                             s.t('重置窗口大小', 'Reset Window'),
@@ -286,7 +288,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ],
-                    const Divider(),
+                    const Divider(height: 1),
                     _buildSettingControlRow(
                       context,
                       label: s.t('界面缩放', 'UI Scale'),
@@ -417,74 +419,35 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    const Divider(),
-                    const SizedBox(height: 4),
-                    SwitchListTile(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: subIndent > 0 ? 2 : 0,
-                        vertical: 2,
+                    const SizedBox(height: 14),
+                    const Divider(height: 1),
+                    _buildSettingSwitchRow(
+                      context,
+                      title: s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
+                      subtitle: s.t(
+                        '弱网或跨运营商丢包时自动加速，减少卡顿掉线',
+                        'Accelerates TCP over lossy links',
                       ),
                       value: settings.enableKcp,
                       onChanged: (v) => _applySettings(
                         settings.copyWith(enableKcp: v),
                       ),
-                      title: Text(
-                        s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
-                        style: tt.bodyMedium?.copyWith(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      subtitle: Text(
-                        s.t(
-                          '弱网或跨运营商丢包时自动加速，减少卡顿掉线',
-                          'Accelerates TCP over lossy links',
-                        ),
-                        style: tt.bodySmall?.copyWith(
-                          fontSize: 13,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
                     ),
                     if (Platform.isWindows) ...[
-                      const SizedBox(height: 4),
-                      const Divider(),
-                      const SizedBox(height: 4),
-                      SwitchListTile(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                      const Divider(height: 1),
+                      _buildSettingSwitchRow(
+                        context,
+                        title: s.t(
+                          '联机时关闭窗口缩至托盘',
+                          'Minimize to tray while connected',
                         ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 2,
-                          vertical: 2,
+                        subtitle: s.t(
+                          '联机中点 × 保持后台运行，未联机则直接退出',
+                          'Stays connected in tray; idle close exits cleanly',
                         ),
                         value: settings.closeToTray,
                         onChanged: (v) => _applySettings(
                           settings.copyWith(closeToTray: v),
-                        ),
-                        title: Text(
-                          s.t(
-                            '联机时关闭窗口缩至托盘',
-                            'Minimize to tray while connected',
-                          ),
-                          style: tt.bodyMedium?.copyWith(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        subtitle: Text(
-                          s.t(
-                            '联机中点 × 保持后台运行，未联机则直接退出',
-                            'Stays connected in tray; idle close exits cleanly',
-                          ),
-                          style: tt.bodySmall?.copyWith(
-                            fontSize: 13,
-                            color: cs.onSurfaceVariant,
-                          ),
                         ),
                       ),
                     ],
@@ -511,6 +474,14 @@ class _SettingsPageState extends State<SettingsPage> {
                         children: [
                           if (Platform.isWindows && !diag.isElevatedAdmin)
                             OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                minimumSize: const Size(0, 40),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 0,
+                                ),
+                              ),
                               onPressed: controller.busy
                                   ? null
                                   : () async {
@@ -541,6 +512,14 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                           if (Platform.isWindows && diag.isElevatedAdmin)
                             OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                minimumSize: const Size(0, 40),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 0,
+                                ),
+                              ),
                               onPressed: (_fixingFirewall || controller.busy)
                                   ? null
                                   : () async {
@@ -580,7 +559,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           FilledButton.tonalIcon(
                             style: FilledButton.styleFrom(
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              minimumSize: const Size(0, 38),
+                              minimumSize: const Size(0, 40),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 14,
                                 vertical: 0,
@@ -1340,8 +1319,8 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  /// Balanced setting row: keeps label + control on ONE horizontal row whenever they fit;
-  /// if too narrow, drops control cleanly to the right side of row 2 (zero awkward left gaps).
+  /// Balanced setting row: keeps label + control optically centered on ONE horizontal row
+  /// with uniform 40px minimum height; if too narrow, drops control cleanly to row 2 right-aligned.
   Widget _buildSettingControlRow(
     BuildContext context, {
     required String label,
@@ -1351,10 +1330,11 @@ class _SettingsPageState extends State<SettingsPage> {
     final tt = Theme.of(context).textTheme;
     final labelStyle = tt.bodyMedium?.copyWith(
       fontSize: 15.5,
+      height: 1.2,
       fontWeight: FontWeight.w600,
     );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 10),
+      padding: const EdgeInsets.symmetric(vertical: 12),
       child: LayoutBuilder(
         builder: (ctx, box) {
           if (box.maxWidth < minInlineWidth) {
@@ -1370,21 +1350,85 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             );
           }
-          return Row(
+          return ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Text(label, style: labelStyle),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Flexible(child: control),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// Symmetrically centered two-line switch setting row (replaces SwitchListTile whose
+  /// built-in ListTile baseline padding shifts title+subtitle visually downward).
+  Widget _buildSettingSwitchRow(
+    BuildContext context, {
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => onChanged(!value),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Text(label, style: labelStyle),
-              const SizedBox(width: 12),
               Expanded(
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Flexible(child: control),
+                    Text(
+                      title,
+                      style: tt.bodyMedium?.copyWith(
+                        fontSize: 15.5,
+                        height: 1.25,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: tt.bodySmall?.copyWith(
+                        fontSize: 13,
+                        height: 1.35,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
                   ],
                 ),
               ),
+              const SizedBox(width: 12),
+              Switch(
+                value: value,
+                onChanged: onChanged,
+              ),
             ],
-          );
-        },
+          ),
+        ),
       ),
     );
   }

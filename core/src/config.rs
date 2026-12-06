@@ -332,7 +332,7 @@ impl ConfigStore {
             let id = "default-room".to_string();
             cfg.rooms.push(StoredRoomProfile {
                 id: id.clone(),
-                label: "默认开黑房间".into(),
+                label: "默认联机房间".into(),
                 role: RoomRole::Host,
                 mode: NetworkMode::Tun,
                 room_name,

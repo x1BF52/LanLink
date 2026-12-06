@@ -300,6 +300,189 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   }
 
   /// Pinned compact top bar: Room name, Role-aware Game IP copy, inline TUN toggle, Share link.
+  /// Quick multi-connect picker directly from the Live Room tab (Desktop only) so users
+  /// can add a 2nd..4th room without leaving the Room tab.
+  Future<void> _showAddConcurrentRoomDialog(BuildContext context) async {
+    final c = widget.controller;
+    final s = c.strings;
+    final snap = c.snapshot;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final availableRooms =
+        snap.rooms.where((r) => !snap.isRoomRunning(r)).toList();
+
+    await showMd3Dialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.hub_outlined),
+        title: Text(s.t('同时连接更多房间', 'Connect Another Room')),
+        content: SizedBox(
+          width: responsiveDialogWidth(ctx, 420),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  s.t(
+                    '保留当前房间不断开，直接多连另一个房间（最多同时连接 4 个）：',
+                    'Keep current room(s) live and add another concurrently (up to 4):',
+                  ),
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: 12),
+                if (availableRooms.isNotEmpty) ...[
+                  for (var i = 0; i < availableRooms.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 8),
+                    Builder(
+                      builder: (_) {
+                        final r = availableRooms[i];
+                        return Material(
+                          color: cs.surfaceContainerLow,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            side: BorderSide(
+                              color: cs.outlineVariant.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () async {
+                              Navigator.pop(ctx);
+                              try {
+                                final ready = await ensureCoreElevatedForRoom(
+                                  context,
+                                  c,
+                                  roomId: r.id,
+                                  expectedMode: r.mode,
+                                );
+                                if (!ready) return;
+                                await c.startActiveRoom(
+                                  roomId: r.id,
+                                  concurrent: true,
+                                );
+                              } catch (e) {
+                                if (context.mounted) {
+                                  context.showToast(e.toString());
+                                }
+                              }
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    r.role == 'client'
+                                        ? Icons.login_rounded
+                                        : Icons.lan_rounded,
+                                    size: 18,
+                                    color: cs.primary,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          r.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: tt.titleSmall?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        Text(
+                                          '${r.roomName} · ${r.mode == 'tun' ? 'TUN' : s.t('免权限', 'No-TUN')}',
+                                          style: tt.bodySmall?.copyWith(
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Icon(
+                                    Icons.add_rounded,
+                                    size: 18,
+                                    color: cs.primary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 40),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          joinFriendOneClick(context, c);
+                        },
+                        icon: const Icon(
+                          Icons.content_paste_go_rounded,
+                          size: 17,
+                        ),
+                        label: Text(s.t('粘贴口令', 'Paste Invite')),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(0, 40),
+                        ),
+                        onPressed: () async {
+                          Navigator.pop(ctx);
+                          try {
+                            final resolved =
+                                await resolveElevatedModeForTemporarySession(
+                              context,
+                              c,
+                              desiredMode: c.isTunEnabled ? 'tun' : 'no_tun',
+                            );
+                            if (resolved == null) return;
+                            await c.startQuickTemporaryHost(
+                              mode: resolved,
+                              concurrent: true,
+                            );
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                          }
+                        },
+                        icon: const Icon(Icons.bolt_rounded, size: 17),
+                        label: Text(s.t('临时房间', 'Quick Room')),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(s.t('关闭', 'Close')),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Compact multi-room switcher strip — naturally appears ONLY when >= 2 rooms are connected
   /// concurrently on Desktop (zero clutter in single-room mode or on Android).
   Widget _buildMultiSessionBar(BuildContext context, AppSnapshot snap) {
@@ -420,6 +603,48 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       },
                     ),
                   ],
+                  if (snap.supportsMultiSession && snap.sessions.length < 4) ...[
+                    const SizedBox(width: 8),
+                    Material(
+                      color: cs.surfaceContainerHigh,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20),
+                        side: BorderSide(
+                          color: cs.outlineVariant.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: c.busy
+                            ? null
+                            : () => _showAddConcurrentRoomDialog(context),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.add_rounded,
+                                size: 15,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                s.t('多连', 'Add'),
+                                style: tt.labelMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -427,9 +652,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           const SizedBox(width: 8),
           TextButton(
             style: TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              minimumSize: const Size(0, 34),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
               foregroundColor: cs.error,
             ),
             onPressed: c.busy
@@ -441,7 +666,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       if (context.mounted) context.showToast(e.toString());
                     }
                   },
-            child: Text(s.t('全部断开', 'Stop All')),
+            child: Text(s.t('全部断开', 'Disconnect All')),
           ),
         ],
       ),
@@ -473,61 +698,42 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             : '127.0.0.1')
         : (session.virtualIp.isNotEmpty ? session.virtualIp : '-');
 
-    final hostIpChip = InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: () async {
-        await Clipboard.setData(ClipboardData(text: gameIpValue));
+    final hostIpChip = _CopyIpChip(
+      label: gameIpLabel,
+      value: gameIpValue,
+      tooltip: s.t('点击复制 $gameIpValue', 'Copy $gameIpValue'),
+      onCopied: () {
         if (context.mounted) {
           context.showToast(
             s.t('已复制 $gameIpValue', 'Copied $gameIpValue'),
           );
         }
       },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: cs.surfaceContainerLowest,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: cs.primary.withValues(alpha: 0.45),
-          ),
-        ),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '$gameIpLabel ',
-                style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-              ),
-              Text(
-                gameIpValue,
-                maxLines: 1,
-                softWrap: false,
-                style: tt.titleSmall?.copyWith(
-                  color: cs.primary,
-                  fontWeight: FontWeight.w700,
-                  fontFeatures: kTabularFigures,
-                ),
-              ),
-              const SizedBox(width: 5),
-              Icon(Icons.copy_rounded, size: 14, color: cs.primary),
-            ],
-          ),
-        ),
-      ),
     );
 
     final copyInviteBtn = FilledButton.icon(
       style: FilledButton.styleFrom(
-        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(0, 38),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
       ),
       onPressed: () => copyFriendlyInviteMessage(context, c),
       icon: const Icon(Icons.copy_rounded, size: 16),
       label: Text(s.t('复制邀请口令', 'Copy Invite')),
     );
+
+    final addConcurrentBtn = (snap.supportsMultiSession &&
+            snap.sessions.length < 4 &&
+            snap.sessions.length < 2)
+        ? IconButton(
+            tooltip: s.t('同时连接更多房间', 'Connect Another Room'),
+            visualDensity: VisualDensity.compact,
+            onPressed: c.busy
+                ? null
+                : () => _showAddConcurrentRoomDialog(context),
+            icon: const Icon(Icons.add_circle_outline_rounded, size: 19),
+          )
+        : null;
 
     final shareOptionsBtn = IconButton(
       tooltip: s.t('分享链接与选项', 'Share Link & Options'),
@@ -539,7 +745,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final portTestBtn = IconButton.filledTonal(
       tooltip: (!tunOn && isClient)
           ? s.t('测试本机转发端口', 'Test Local Forwarded Port')
-          : s.t('测试游戏端口', 'Test Game Port'),
+          : s.t('测试端口连通性', 'Test Port Connectivity'),
       visualDensity: VisualDensity.compact,
       onPressed: () => showPortTestDialog(context, c, gameIpValue),
       icon: const Icon(Icons.troubleshoot_rounded, size: 18),
@@ -717,6 +923,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     const SizedBox(width: 10),
                     hostIpChip,
                     const SizedBox(width: 4),
+                    if (addConcurrentBtn != null) addConcurrentBtn,
                     shareOptionsBtn,
                     const SizedBox(width: 4),
                     copyInviteBtn,
@@ -786,6 +993,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   Expanded(child: copyInviteBtn),
                   const SizedBox(width: 8),
                   portTestBtn,
+                  if (addConcurrentBtn != null) ...[
+                    const SizedBox(width: 2),
+                    addConcurrentBtn,
+                  ],
                   const SizedBox(width: 2),
                   shareOptionsBtn,
                 ],
@@ -816,7 +1027,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           Expanded(
             child: Text(
               s.t(
-                '代理 TUN 导致部分队友走中继，可查看共存建议。',
+                '代理 TUN 导致部分成员走中继，可查看共存建议。',
                 'Proxy TUN may be relaying peers — view coexistence guide.',
               ),
               style: tt.bodySmall?.copyWith(
@@ -951,7 +1162,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               children: relay.detectedGames.map((g) {
                 final directAddr = '${g.hostIp}:${g.remotePort}';
                 final statusHint = g.isLocal
-                    ? s.t('本机开放 · 已广播给队友', 'Local Host · Broadcasted')
+                    ? s.t('本机开放 · 已广播给成员', 'Local Host · Broadcasted')
                     : (g.localProxyPort != null
                         ? s.t(
                             '已自动刷入游戏多人列表',
@@ -1336,13 +1547,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 isHost
                     ? s.t(
                         '1. 复制口令发群，好友打开 LanLink 自动进房；\n'
-                        '2. 进游戏开房即可（MC 自动刷房，其他游戏填 $gameIp）。',
+                        '2. 在游戏或远程工具中使用房主 IP（$gameIp）连接，如需自动发现请在「应用」页开启广播转发。',
                         '1. Copy invite to chat — friends join automatically;\n'
-                        '2. Host in-game (MC auto-discovers, or share $gameIp).',
+                        '2. Connect via host IP ($gameIp) in games or remote tools, or enable broadcast relay in Apps.',
                       )
                     : s.t(
-                        '房主上线后自动显示。MC 直接刷房，其他游戏填 $gameIp。',
-                        'Host appears above once online. Join via $gameIp.',
+                        '房主上线后自动显示。请在游戏或远程工具中连接 $gameIp。',
+                        'Host appears above once online. Connect via $gameIp.',
                       ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -1353,7 +1564,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 const SizedBox(height: 10),
                 FilledButton.icon(
                   style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
                   ),
                   onPressed: () => copyFriendlyInviteMessage(context, c),
                   icon: const Icon(Icons.copy_rounded, size: 16),
@@ -1656,6 +1869,116 @@ class _LiveUptimeBadgeState extends State<_LiveUptimeBadge> {
     return TonalBadge(
       icon: Icons.timer_outlined,
       label: _formatUptime(),
+    );
+  }
+}
+
+/// Interactive button-feel IP copy pill with true Material hover/ripple animation
+/// and a brief animated checkmark confirmation on tap.
+class _CopyIpChip extends StatefulWidget {
+  const _CopyIpChip({
+    required this.label,
+    required this.value,
+    required this.tooltip,
+    required this.onCopied,
+  });
+
+  final String label;
+  final String value;
+  final String tooltip;
+  final VoidCallback onCopied;
+
+  @override
+  State<_CopyIpChip> createState() => _CopyIpChipState();
+}
+
+class _CopyIpChipState extends State<_CopyIpChip> {
+  bool _copied = false;
+  Timer? _resetTimer;
+
+  @override
+  void dispose() {
+    _resetTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _handleTap() async {
+    await Clipboard.setData(ClipboardData(text: widget.value));
+    widget.onCopied();
+    _resetTimer?.cancel();
+    if (mounted) {
+      setState(() => _copied = true);
+    }
+    _resetTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) {
+        setState(() => _copied = false);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Tooltip(
+      message: widget.tooltip,
+      child: Material(
+        color: _copied
+            ? cs.primaryContainer.withValues(alpha: 0.7)
+            : cs.surfaceContainerLowest,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: _copied
+                ? cs.primary.withValues(alpha: 0.75)
+                : cs.primary.withValues(alpha: 0.45),
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: _handleTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '${widget.label} ',
+                    style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                  Text(
+                    widget.value,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: tt.titleSmall?.copyWith(
+                      color: cs.primary,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  AnimatedSwitcher(
+                    duration: kMd3ShortDuration,
+                    transitionBuilder: (child, anim) => ScaleTransition(
+                      scale: anim,
+                      child: FadeTransition(opacity: anim, child: child),
+                    ),
+                    child: Icon(
+                      _copied ? Icons.check_rounded : Icons.copy_rounded,
+                      key: ValueKey(_copied),
+                      size: 15,
+                      color: cs.primary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

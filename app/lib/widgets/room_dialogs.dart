@@ -61,12 +61,12 @@ String? resolveInviteRoomLabel(
   return snap.runningSavedRoom?.label ?? controller.activeRoom?.label;
 }
 
-/// Auto-numbers newly created rooms like desktop folders (`新的开黑房间`, `新的开黑房间 2`, ...).
+/// Auto-numbers newly created rooms like desktop folders (`新建房间`, `新建房间 2`, ...).
 String nextDefaultRoomLabel(
   List<RoomProfile> existingRooms, {
   required bool isZh,
 }) {
-  final base = isZh ? '新的开黑房间' : 'New LAN Room';
+  final base = isZh ? '新建房间' : 'New LAN Room';
   final labels = existingRooms.map((r) => r.label.trim()).toSet();
   if (!labels.contains(base)) return base;
   var n = 2;
@@ -362,28 +362,24 @@ Future<void> showRoomEditorDialog(
                             },
                           ),
                           const SizedBox(height: 12),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: roomNameCtrl,
-                                  decoration: InputDecoration(
-                                    labelText: s.t('房间号 (双方一致)', 'Room Name'),
-                                    prefixIcon:
-                                        const Icon(Icons.tag_rounded, size: 20),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              IconButton.filledTonal(
+                          TextField(
+                            controller: roomNameCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t('房间号 (双方一致)', 'Room Name'),
+                              prefixIcon:
+                                  const Icon(Icons.tag_rounded, size: 20),
+                              suffixIcon: IconButton(
                                 tooltip: s.t('随机生成房间号与密码', 'Randomize'),
                                 onPressed: () {
                                   roomNameCtrl.text = _randomRoomName();
                                   secretCtrl.text = _randomRoomSecret();
                                 },
-                                icon: const Icon(Icons.auto_awesome_outlined),
+                                icon: const Icon(
+                                  Icons.auto_awesome_outlined,
+                                  size: 19,
+                                ),
                               ),
-                            ],
+                            ),
                           ),
                           const SizedBox(height: 10),
                           TextField(
@@ -499,8 +495,8 @@ Future<void> showRoomEditorDialog(
                               ),
                               subtitle: Text(
                                 s.t(
-                                  '默认关闭；仅 MC 等需要自动刷房的 TUN 房间开启',
-                                  'Off by default; enable only for LAN auto-discovery games',
+                                  '默认关闭；仅需局域网自动发现房间或服务时开启',
+                                  'Off by default; enable only for LAN auto-discovery',
                                 ),
                                 style: Theme.of(ctx).textTheme.bodySmall,
                               ),
@@ -661,33 +657,23 @@ Future<void> showNicknameDialog(
                       ),
                 ),
                 const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: ctrl,
-                        autofocus: true,
-                        maxLength: 24,
-                        onChanged: (_) {
-                          if (errorMsg != null) {
-                            setState(() => errorMsg = null);
-                          }
-                        },
-                        decoration: InputDecoration(
-                          labelText: s.t('联机昵称', 'Nickname'),
-                          hintText:
-                              s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
-                          prefixIcon: const Icon(
-                            Icons.badge_outlined,
-                            size: 20,
-                          ),
-                          counterText: '',
-                          errorText: errorMsg,
-                        ),
-                      ),
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  maxLength: 24,
+                  onChanged: (_) {
+                    if (errorMsg != null) {
+                      setState(() => errorMsg = null);
+                    }
+                  },
+                  decoration: InputDecoration(
+                    labelText: s.t('联机昵称', 'Nickname'),
+                    hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
+                    prefixIcon: const Icon(
+                      Icons.badge_outlined,
+                      size: 20,
                     ),
-                    const SizedBox(width: 8),
-                    IconButton.filledTonal(
+                    suffixIcon: IconButton(
                       tooltip: s.t('随机昵称', 'Random nickname'),
                       onPressed: submitting
                           ? null
@@ -700,15 +686,17 @@ Future<void> showNicknameDialog(
                                 setState(() => errorMsg = null);
                               }
                             },
-                      icon: const Icon(Icons.auto_awesome_outlined, size: 20),
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 19),
                     ),
-                  ],
+                    counterText: '',
+                    errorText: errorMsg,
+                  ),
                 ),
                 if (controller.snapshot.session.isActive) ...[
                   const SizedBox(height: 8),
                   Text(
                     s.t(
-                      '提示：当前已联机，新昵称将在下次重连时同步给房间内队友。',
+                      '提示：当前已联机，新昵称将在下次重连时同步给房间内成员。',
                       'Note: takes effect on next reconnect.',
                     ),
                     style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
@@ -860,34 +848,62 @@ Future<void> _executeImportAction(
 }) async {
   final s = controller.strings;
   try {
+    var concurrent = false;
+    final anyActive = controller.snapshot.activeSessionCount > 0 ||
+        controller.snapshot.session.isActive;
+    final canMulti = controller.snapshot.supportsMultiSession;
     if (action == 'connect' &&
-        controller.snapshot.session.isActive &&
+        anyActive &&
         controller.snapshot.session.roomName != payload.roomName &&
         context.mounted) {
-      final confirmSwitch = await showMd3Dialog<bool>(
+      final choice = await showMd3Dialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.swap_horiz_rounded),
-          title: Text(s.t('切换联机房间？', 'Switch Active Room?')),
+          icon: Icon(
+            canMulti ? Icons.hub_outlined : Icons.swap_horiz_rounded,
+          ),
+          title: Text(
+            canMulti
+                ? s.t('加入「${payload.roomName}」', 'Join "${payload.roomName}"')
+                : s.t('切换联机房间？', 'Switch Active Room?'),
+          ),
           content: Text(
-            s.t(
-              '当前正在房间「${controller.snapshot.session.roomName}」联机中，立即连接将断开当前房间并加入「${payload.roomName}」。',
-              'You are currently connected to "${controller.snapshot.session.roomName}". Connecting will disconnect it and join "${payload.roomName}".',
-            ),
+            canMulti
+                ? s.t(
+                    '你可以保留当前房间并同时多连「${payload.roomName}」，或断开当前房间再切换。',
+                    'Keep current room(s) and join "${payload.roomName}" concurrently, or disconnect and switch.',
+                  )
+                : s.t(
+                    '当前正在房间「${controller.snapshot.session.roomName}」联机中，立即连接将断开当前房间并加入「${payload.roomName}」。',
+                    'You are currently connected to "${controller.snapshot.session.roomName}". Connecting will disconnect it and join "${payload.roomName}".',
+                  ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
               child: Text(s.t('取消', 'Cancel')),
             ),
+            if (canMulti)
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx, 'replace'),
+                child: Text(s.t('断开并切换', 'Switch')),
+              ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(s.t('断开并切换', 'Disconnect & Join')),
+              onPressed: () => Navigator.pop(
+                ctx,
+                canMulti ? 'concurrent' : 'replace',
+              ),
+              child: Text(
+                canMulti
+                    ? s.t('同时连接', 'Multi-Connect')
+                    : s.t('断开并切换', 'Disconnect & Join'),
+              ),
             ),
           ],
         ),
       );
-      if (confirmSwitch != true) return;
+      if (choice == null || choice == 'cancel') return;
+      concurrent = choice == 'concurrent';
     }
 
     if (action == 'save' || saveToRooms) {
@@ -907,7 +923,10 @@ Future<void> _executeImportAction(
         );
         if (!ready) return;
         await controller.syncInviteAddons(payload);
-        await controller.startActiveRoom(roomId: room.id);
+        await controller.startActiveRoom(
+          roomId: room.id,
+          concurrent: concurrent,
+        );
         started = true;
       }
       if (context.mounted) {
@@ -932,6 +951,7 @@ Future<void> _executeImportAction(
       payload,
       secretOverride: secretOverride,
       modeOverride: resolvedMode,
+      concurrent: concurrent,
     );
     if (context.mounted) {
       context.showToast(

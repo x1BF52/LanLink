@@ -176,9 +176,9 @@ class _RelaysPageState extends State<RelaysPage> {
 
     final pingAllBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
-        visualDensity: VisualDensity.compact,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        minimumSize: const Size(0, 36),
+        minimumSize: const Size(0, 40),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
       ),
       onPressed: (_pingingAll || !c.coreConnected)
           ? null
@@ -223,9 +223,9 @@ class _RelaysPageState extends State<RelaysPage> {
 
     final syncPublicBtn = OutlinedButton.icon(
       style: OutlinedButton.styleFrom(
-        visualDensity: VisualDensity.compact,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        minimumSize: const Size(0, 36),
+        minimumSize: const Size(0, 40),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
       ),
       onPressed: (_syncingPublic || !c.coreConnected)
           ? null
@@ -377,8 +377,8 @@ class _RelaysPageState extends State<RelaysPage> {
                     Text(
                       customFeed.isEmpty
                           ? s.t(
-                              '内置 4 个社区节点，可在「设置」自定义订阅源。',
-                              '4 community nodes; custom feed available in Settings.',
+                              '内置社区公共节点，点上方「同步社区节点」可自动拉取最新可用节点。',
+                              'Built-in community nodes; tap Sync Public above to fetch the latest list.',
                             )
                           : s.t('订阅源：$customFeed', 'Feed: $customFeed'),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -410,7 +410,7 @@ class _RelaysPageState extends State<RelaysPage> {
                       trailing: FilledButton.tonalIcon(
                         style: FilledButton.styleFrom(
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          minimumSize: const Size(0, 38),
+                          minimumSize: const Size(0, 40),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 14,
                             vertical: 0,

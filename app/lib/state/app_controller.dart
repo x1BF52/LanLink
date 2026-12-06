@@ -10,6 +10,10 @@ import '../services/android_bridge.dart';
 import '../services/core_client.dart';
 import '../utils/win_titlebar.dart';
 
+/// Tracks which long-running session action is currently in flight so the FAB
+/// never mislabels a starting room as "Stopping".
+enum BusyAction { none, starting, stopping, switching }
+
 /// Central reactive state controller syncing with `lanlink-core` over WebSocket.
 class AppController extends ChangeNotifier {
   AppController({
@@ -80,6 +84,7 @@ class AppController extends ChangeNotifier {
 
   bool _coreConnected;
   bool _busy = false;
+  BusyAction _busyAction = BusyAction.none;
   bool _checkingUpdate = false;
   bool _applyingUpdate = false;
   StreamSubscription<String>? _androidEventSub;
@@ -184,6 +189,7 @@ class AppController extends ChangeNotifier {
   }
   bool get coreConnected => _coreConnected;
   bool get busy => _busy;
+  BusyAction get busyAction => _busyAction;
   bool get checkingUpdate => _checkingUpdate;
   bool get applyingUpdate => _applyingUpdate;
   UpdateProgress? get updateProgress => _updateProgress;
@@ -793,22 +799,26 @@ class AppController extends ChangeNotifier {
 
   Future<void> startActiveRoom({String? roomId, bool concurrent = false}) async {
     _busy = true;
+    _busyAction = BusyAction.starting;
     notifyListeners();
     try {
       await _client.startActiveRoom(roomId: roomId, concurrent: concurrent);
     } finally {
       _busy = false;
+      _busyAction = BusyAction.none;
       notifyListeners();
     }
   }
 
   Future<void> stopSession({String? sessionId, bool stopAll = false}) async {
     _busy = true;
+    _busyAction = BusyAction.stopping;
     notifyListeners();
     try {
       await _client.stopSession(sessionId: sessionId, stopAll: stopAll);
     } finally {
       _busy = false;
+      _busyAction = BusyAction.none;
       notifyListeners();
     }
   }
@@ -837,11 +847,13 @@ class AppController extends ChangeNotifier {
   /// Switch between `tun` and `no_tun`, automatically restarting EasyTier if running.
   Future<bool> switchNetworkMode(String mode, {String? sessionId}) async {
     _busy = true;
+    _busyAction = BusyAction.switching;
     notifyListeners();
     try {
       return await _client.switchNetworkMode(mode, sessionId: sessionId);
     } finally {
       _busy = false;
+      _busyAction = BusyAction.none;
       notifyListeners();
     }
   }
@@ -856,11 +868,13 @@ class AppController extends ChangeNotifier {
 
   Future<void> switchActiveRoleToClient() async {
     _busy = true;
+    _busyAction = BusyAction.switching;
     notifyListeners();
     try {
       await _client.switchActiveRoleToClient();
     } finally {
       _busy = false;
+      _busyAction = BusyAction.none;
       notifyListeners();
     }
   }
@@ -1173,17 +1187,26 @@ class AppController extends ChangeNotifier {
 
     await syncInviteAddons(payload);
 
-    await startTemporarySession(
-      role: 'client',
-      roomName: payload.roomName,
-      roomSecret: secret,
-      mode: effectiveMode,
-      peerUris: payload.peerUris,
-      hostVirtualIp: payload.hostVirtualIp,
-      broadcastRelay: payload.broadcastRelay,
-      concurrent: concurrent,
-      gamePresets: payload.gamePresets,
-    );
+    _busy = true;
+    _busyAction = BusyAction.starting;
+    notifyListeners();
+    try {
+      await startTemporarySession(
+        role: 'client',
+        roomName: payload.roomName,
+        roomSecret: secret,
+        mode: effectiveMode,
+        peerUris: payload.peerUris,
+        hostVirtualIp: payload.hostVirtualIp,
+        broadcastRelay: payload.broadcastRelay,
+        concurrent: concurrent,
+        gamePresets: payload.gamePresets,
+      );
+    } finally {
+      _busy = false;
+      _busyAction = BusyAction.none;
+      notifyListeners();
+    }
   }
 
   /// Starts a throwaway random Host room without saving it to Saved Rooms.
@@ -1192,11 +1215,13 @@ class AppController extends ChangeNotifier {
     bool concurrent = false,
   }) async {
     _busy = true;
+    _busyAction = BusyAction.starting;
     notifyListeners();
     try {
       await _client.startQuickTemporaryHost(mode: mode, concurrent: concurrent);
     } finally {
       _busy = false;
+      _busyAction = BusyAction.none;
       notifyListeners();
     }
   }

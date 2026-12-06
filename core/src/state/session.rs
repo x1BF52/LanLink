@@ -1099,7 +1099,7 @@ impl AppState {
             })
             .map(|other| {
                 format!(
-                    "检测到虚拟 IP 冲突 ({my_vip})：你与队友「{}」分配了相同 IP（通常是因为双方均以「房主」身份启动了同名房）。请其中一方切换为「加入者」重连！",
+                    "检测到虚拟 IP 冲突 ({my_vip})：你与成员「{}」分配了相同 IP（通常是因为双方均以「房主」身份启动了同名房）。请其中一方切换为「加入者」重连！",
                     other.hostname
                 )
             });
@@ -1111,7 +1111,7 @@ impl AppState {
             }) {
                 if let Some(&first_name) = seen_remote.get(p.virtual_ip.as_str()) {
                     conflict_warning = Some(format!(
-                        "检测到房间内虚拟 IP 冲突 ({})：队友「{}」与「{}」使用了相同 IP（可能同时以房主启动），请其中一方切换为「加入者」！",
+                        "检测到房间内虚拟 IP 冲突 ({})：成员「{}」与「{}」使用了相同 IP（可能同时以房主启动），请其中一方切换为「加入者」！",
                         p.virtual_ip, first_name, p.hostname
                     ));
                     break;
@@ -1385,7 +1385,7 @@ impl AppState {
                     .room_name
                     .strip_prefix("lan-")
                     .unwrap_or(&session.room_name);
-                format!("开黑房 · {suffix}")
+                format!("联机房 · {suffix}")
             });
         let (saved_presets, saved_peers) = {
             let lr = slot.last_req.read().await;
