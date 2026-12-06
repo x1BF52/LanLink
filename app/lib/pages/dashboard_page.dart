@@ -563,96 +563,107 @@ class DashboardPage extends StatelessWidget {
                 : '10.144.144.1')
             : '127.0.0.1');
 
+    final hostIpBadge = InkWell(
+      borderRadius: BorderRadius.circular(999),
+      onTap: () async {
+        await Clipboard.setData(ClipboardData(text: hostIp));
+        if (context.mounted) {
+          context.showToast(s.t('已复制 $hostIp', 'Copied $hostIp'));
+        }
+      },
+      child: TonalBadge(
+        icon: Icons.copy_rounded,
+        backgroundColor: cs.surfaceContainerLowest,
+        foregroundColor: cs.primary,
+        label: hostIp,
+      ),
+    );
+
     return CommonCard(
       selected: true,
       color: cs.primaryContainer.withValues(alpha: 0.38),
       padding: const EdgeInsets.all(18),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Column(
-            mainAxisSize: MainAxisSize.min,
+      child: LayoutBuilder(
+        builder: (ctx, cardBox) {
+          final stackIpBadge = cardBox.maxWidth < 340;
+          return Column(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Md3PulseDot(active: true, color: cs.primary, size: 10),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      s.t('正在联机 · $roomLabel', 'Live · $roomLabel'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tt.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
-                        color: cs.primary,
+                  Row(
+                    children: [
+                      Md3PulseDot(active: true, color: cs.primary, size: 10),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          s.t('正在联机 · $roomLabel', 'Live · $roomLabel'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: tt.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: cs.primary,
+                          ),
+                        ),
                       ),
-                    ),
+                      if (!stackIpBadge) ...[
+                        const SizedBox(width: 8),
+                        hostIpBadge,
+                      ],
+                    ],
                   ),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: () async {
-                      await Clipboard.setData(ClipboardData(text: hostIp));
-                      if (context.mounted) {
-                        context.showToast(s.t('已复制 $hostIp', 'Copied $hostIp'));
-                      }
-                    },
-                    child: TonalBadge(
-                      icon: Icons.copy_rounded,
-                      backgroundColor: cs.surfaceContainerLowest,
-                      foregroundColor: cs.primary,
-                      label: hostIp,
-                    ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      if (stackIpBadge) hostIpBadge,
+                      TonalBadge(
+                        icon: Icons.groups_rounded,
+                        backgroundColor: cs.primaryContainer,
+                        foregroundColor: cs.onPrimaryContainer,
+                        label: s.t('$playerCount 人在线', '$playerCount online'),
+                      ),
+                      TonalBadge(
+                        icon: Icons.swap_vert_rounded,
+                        label:
+                            '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
+                      ),
+                      if (session.connectedRelayRttMs != null)
+                        TonalBadge(
+                          icon: Icons.cloud_done_rounded,
+                          label:
+                              '${session.connectedRelayRttMs!.toStringAsFixed(0)} ms',
+                        ),
+                    ],
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  TonalBadge(
-                    icon: Icons.groups_rounded,
-                    backgroundColor: cs.primaryContainer,
-                    foregroundColor: cs.onPrimaryContainer,
-                    label: s.t('$playerCount 人在线', '$playerCount online'),
-                  ),
-                  TonalBadge(
-                    icon: Icons.swap_vert_rounded,
-                    label:
-                        '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
-                  ),
-                  if (session.connectedRelayRttMs != null)
-                    TonalBadge(
-                      icon: Icons.cloud_done_rounded,
-                      label:
-                          '${session.connectedRelayRttMs!.toStringAsFixed(0)} ms',
+              Padding(
+                padding: const EdgeInsets.only(top: 14),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: onOpenLiveRoom,
+                      icon: const Icon(Icons.groups_rounded, size: 17),
+                      label: Text(s.t('进入房间', 'Open Room')),
                     ),
-                ],
+                    FilledButton.tonalIcon(
+                      onPressed: () => copyFriendlyInviteMessage(context, c),
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: Text(s.t('复制邀请口令', 'Copy Invite')),
+                    ),
+                  ],
+                ),
               ),
             ],
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 14),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilledButton.icon(
-                  onPressed: onOpenLiveRoom,
-                  icon: const Icon(Icons.groups_rounded, size: 17),
-                  label: Text(s.t('进入房间', 'Open Room')),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: () => copyFriendlyInviteMessage(context, c),
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  label: Text(s.t('复制邀请口令', 'Copy Invite')),
-                ),
-              ],
-            ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
