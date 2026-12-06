@@ -514,7 +514,7 @@ class AppController extends ChangeNotifier {
     } else if (_snapshot.activeRoom != null) {
       await startActiveRoom();
     } else {
-      await startQuickEphemeralHost();
+      await startQuickTemporaryHost();
     }
   }
 
@@ -840,7 +840,14 @@ class AppController extends ChangeNotifier {
 
   /// Starts a throwaway random Host room without saving it to Saved Rooms.
   Future<void> startQuickTemporaryHost({String? mode}) async {
-    await _client.startQuickTemporaryHost(mode: mode);
+    _busy = true;
+    notifyListeners();
+    try {
+      await _client.startQuickTemporaryHost(mode: mode);
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
   }
 
   /// Bookmarks the currently running temporary session into Saved Rooms.
