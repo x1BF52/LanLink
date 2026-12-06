@@ -225,6 +225,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -qqy mold
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git /tmp/easytier-src
           cd /tmp/easytier-src/easytier-contrib/easytier-ffi
+          rustup target add aarch64-linux-android
           cargo ndk -t arm64-v8a -p 24 build --release
           mkdir -p "${{ github.workspace }}/.cache/easytier-android/arm64-v8a"
           cp /tmp/easytier-src/target/aarch64-linux-android/release/libeasytier_ffi.so \
