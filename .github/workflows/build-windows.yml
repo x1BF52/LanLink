@@ -173,14 +173,12 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: 12.0
-          packages: 'build-tools;35.0.0 ndk;26.3.11579264 platform-tools platforms;android-35'
-
-      - name: Configure Android NDK environment
+      - name: Setup Android SDK & NDK (preinstalled sdkmanager)
         run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
           echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
           echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
@@ -224,6 +222,7 @@ jobs:
         if: steps.cache-easytier-android.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -qqy mold
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git /tmp/easytier-src
           cd /tmp/easytier-src/easytier-contrib/easytier-ffi
           cargo ndk -t arm64-v8a -p 24 build --release
