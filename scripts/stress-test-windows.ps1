@@ -98,7 +98,7 @@ function Invoke-CoreApiRaw {
     param(
         [string]$Method,
         [string]$Path,
-        [string]$RawBody = $null,
+        [object]$RawBody = $null,
         [int]$TimeoutSec = 15,
         [hashtable]$ExtraHeaders = $null,
         [switch]$NoAuth,
@@ -124,8 +124,8 @@ function Invoke-CoreApiRaw {
             }
         }
     }
-    if ($null -ne $RawBody) {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($RawBody)
+    if ($null -ne $RawBody -and $Method -ne "GET" -and $Method -ne "HEAD" -and $Method -ne "DELETE") {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$RawBody)
         $req.ContentType = "application/json; charset=utf-8"
         $req.ContentLength = $bytes.Length
         $reqStream = $req.GetRequestStream()
@@ -791,7 +791,7 @@ try {
             function Read-WsTextMessage($socket, $token) {
                 $ms = New-Object System.IO.MemoryStream
                 $buf = New-Object byte[] 16384
-                $seg = New-Object System.ArraySegment[byte](,$buf)
+                $seg = [System.ArraySegment[byte]]::new($buf)
                 do {
                     $res = $socket.ReceiveAsync($seg, $token).GetAwaiter().GetResult()
                     if ($res.Count -gt 0) { $ms.Write($buf, 0, $res.Count) }
