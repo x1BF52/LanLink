@@ -1137,98 +1137,104 @@ class _SettingsPageState extends State<SettingsPage> {
     final tt = Theme.of(context).textTheme;
 
     return CommonCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+      child: LayoutBuilder(
+        builder: (ctx, aboutBox) {
+          final isNarrow = aboutBox.maxWidth < 460;
+          final compactStyle = OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: isNarrow
+                ? const EdgeInsets.symmetric(horizontal: 8, vertical: 8)
+                : null,
+          );
+          final githubBtn = OutlinedButton.icon(
+            style: compactStyle,
+            onPressed: () =>
+                c.openExternalUrl('https://github.com/x1BF52/LanLink'),
+            icon: const Icon(Icons.code_rounded, size: 15),
+            label: Text(
+              isNarrow ? 'GitHub' : s.t('GitHub 项目主页', 'GitHub Repo'),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+          final releaseBtn = OutlinedButton.icon(
+            style: compactStyle,
+            onPressed: () => c.openExternalUrl(
+              'https://github.com/x1BF52/LanLink/releases',
+            ),
+            icon: const Icon(Icons.new_releases_outlined, size: 15),
+            label: Text(
+              isNarrow ? s.t('版本页', 'Releases') : s.t('版本发布页', 'Releases'),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+          final easytierBtn = OutlinedButton.icon(
+            style: compactStyle,
+            onPressed: () =>
+                c.openExternalUrl('https://github.com/EasyTier/EasyTier'),
+            icon: const Icon(Icons.hub_outlined, size: 15),
+            label: Text(
+              isNarrow ? s.t('核心', 'Core') : s.t('EasyTier 引擎', 'EasyTier'),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const LanLinkLogo(size: 40),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const LanLinkLogo(size: 40),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              'LanLink',
+                              style: tt.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            TonalBadge(label: 'v${snap.coreVersion}'),
+                            const TonalBadge(label: 'MIT'),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
                         Text(
-                          'LanLink',
-                          style: tt.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
+                          isNarrow
+                              ? s.t(
+                                  '开源免费的通用局域网联机工具\n基于 EasyTier',
+                                  'Open-source universal LAN tool\nPowered by EasyTier',
+                                )
+                              : s.t(
+                                  '开源免费的通用局域网联机工具 · 基于 EasyTier',
+                                  'Open-source universal LAN multiplayer tool powered by EasyTier',
+                                ),
+                          style: tt.bodySmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                            height: 1.4,
                           ),
                         ),
-                        TonalBadge(label: 'v${snap.coreVersion}'),
-                        const TonalBadge(label: 'MIT'),
                       ],
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      s.t(
-                        '开源免费的通用局域网联机工具 · 基于 EasyTier',
-                        'Open-source universal LAN multiplayer tool powered by EasyTier',
-                      ),
-                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          LayoutBuilder(
-            builder: (ctx, aboutBox) {
-              final isNarrow = aboutBox.maxWidth < 460;
-              final compactStyle = OutlinedButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: isNarrow
-                    ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
-                    : null,
-              );
-              final githubBtn = OutlinedButton.icon(
-                style: compactStyle,
-                onPressed: () =>
-                    c.openExternalUrl('https://github.com/x1BF52/LanLink'),
-                icon: const Icon(Icons.code_rounded, size: 15),
-                label: Text(
-                  isNarrow
-                      ? 'GitHub'
-                      : s.t('GitHub 项目主页', 'GitHub Repo'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              );
-              final releaseBtn = OutlinedButton.icon(
-                style: compactStyle,
-                onPressed: () => c.openExternalUrl(
-                  'https://github.com/x1BF52/LanLink/releases',
-                ),
-                icon: const Icon(Icons.new_releases_outlined, size: 15),
-                label: Text(
-                  isNarrow
-                      ? s.t('版本页', 'Releases')
-                      : s.t('版本发布页', 'Releases'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              );
-              final easytierBtn = OutlinedButton.icon(
-                style: compactStyle,
-                onPressed: () =>
-                    c.openExternalUrl('https://github.com/EasyTier/EasyTier'),
-                icon: const Icon(Icons.hub_outlined, size: 15),
-                label: Text(
-                  isNarrow
-                      ? 'EasyTier'
-                      : s.t('EasyTier 引擎', 'EasyTier'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              );
-
-              if (isNarrow) {
-                return Row(
+              const SizedBox(height: 12),
+              if (isNarrow)
+                Row(
                   children: [
                     Expanded(child: githubBtn),
                     const SizedBox(width: 6),
@@ -1236,16 +1242,16 @@ class _SettingsPageState extends State<SettingsPage> {
                     const SizedBox(width: 6),
                     Expanded(child: easytierBtn),
                   ],
-                );
-              }
-              return Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [githubBtn, releaseBtn, easytierBtn],
-              );
-            },
-          ),
-        ],
+                )
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [githubBtn, releaseBtn, easytierBtn],
+                ),
+            ],
+          );
+        },
       ),
     );
   }

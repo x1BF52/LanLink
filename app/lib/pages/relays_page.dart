@@ -566,21 +566,6 @@ class _RelaysPageState extends State<RelaysPage> {
       final ok = node.reachable == true;
       final failed = node.reachable == false;
 
-      final badgeBg = !node.enabled
-          ? cs.surfaceContainerHighest
-          : ok
-              ? cs.primaryContainer
-              : failed
-                  ? cs.errorContainer
-                  : cs.surfaceContainerHighest;
-      final badgeFg = !node.enabled
-          ? cs.onSurfaceVariant
-          : ok
-              ? cs.onPrimaryContainer
-              : failed
-                  ? cs.onErrorContainer
-                  : cs.onSurfaceVariant;
-
       final Widget? latencyBadge = node.lastRttMs != null
           ? TonalBadge(
               backgroundColor: cs.primaryContainer,
@@ -778,24 +763,29 @@ class _RelaysPageState extends State<RelaysPage> {
               );
             }
 
-            // Desktop 1-line ListTile (>= 460px)
+            // Desktop 1-line ListTile (>= 460px): clean 10px subordinate indent with
+            // subtle status dot instead of redundant repeating globe avatars.
+            final dotColor = !node.enabled
+                ? cs.outlineVariant
+                : ok
+                    ? cs.primary
+                    : failed
+                        ? cs.error
+                        : cs.onSurfaceVariant.withValues(alpha: 0.45);
             return ListTile(
               visualDensity: const VisualDensity(vertical: -2),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 8,
-                vertical: 0,
-              ),
-              leading: CircleAvatar(
-                radius: 18,
-                backgroundColor: badgeBg,
-                foregroundColor: badgeFg,
-                child: Icon(
-                  node.isPublic ? Icons.public_rounded : Icons.dns_rounded,
-                  size: 18,
-                ),
-              ),
+              contentPadding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
               title: Row(
                 children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: dotColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
                   Flexible(
                     child: Text(
                       node.name,
@@ -816,7 +806,7 @@ class _RelaysPageState extends State<RelaysPage> {
                 ],
               ),
               subtitle: Padding(
-                padding: const EdgeInsets.only(top: 3),
+                padding: const EdgeInsets.only(left: 18, top: 3),
                 child: Text(
                   subtitleText,
                   maxLines: 1,

@@ -301,10 +301,12 @@ jobs:
         working-directory: app
         run: |
           set -euo pipefail
+          BUILD_NUM="${{ github.run_number }}"
+          echo "Using strictly increasing Android versionCode (--build-number): $BUILD_NUM"
           flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
-          flutter build apk --release --target-platform android-arm64
+          flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUM"
           rm -f /tmp/lanlink-release.p12
 
       - name: Package Android Release APK & SHA-256
@@ -342,6 +344,7 @@ jobs:
       - name: Publish GitHub Release (on tag push)
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref, '-') }}
           files: |
             dist/LanLink.exe
             dist/LanLink.exe.sha256

@@ -664,11 +664,6 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     final updateInfo = c.snapshot.updateInfo;
     final hasUpdate = updateInfo != null && updateInfo.hasUpdate;
-    final showNicknameText =
-        screenWidth >= 340 && (!hasUpdate || screenWidth >= 420);
-    final nicknameMaxWidth = screenWidth >= 820
-        ? 180.0
-        : (hasUpdate ? 96.0 : 128.0);
     final isDark = theme.brightness == Brightness.dark;
     final systemOverlayStyle = SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
@@ -719,71 +714,37 @@ class _LanLinkShellState extends State<LanLinkShell>
             ),
           ),
         ),
-      Tooltip(
-        message: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
-        child: showNicknameText
-            ? OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 36),
-                  maximumSize: Size(nicknameMaxWidth, 36),
-                  padding: const EdgeInsets.fromLTRB(10, 0, 12, 0),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  backgroundColor: cs.surfaceContainerLow,
-                  foregroundColor: cs.onSurface,
-                  side: BorderSide(
-                    color: cs.outlineVariant.withValues(alpha: 0.8),
-                    width: 1,
-                  ),
-                ),
-                onPressed: c.coreConnected
-                    ? () => showNicknameDialog(context, c)
-                    : null,
-                icon: Transform.translate(
-                  offset: const Offset(0, -1.0),
-                  child: Icon(
-                    Icons.badge_outlined,
-                    size: 17,
-                    color: cs.primary,
-                  ),
-                ),
-                label: Text(
-                  c.settings.nickname,
-                  maxLines: 1,
-                  softWrap: false,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    height: 1.0,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              )
-            : OutlinedButton(
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(36, 36),
-                  maximumSize: const Size(36, 36),
-                  padding: EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  backgroundColor: cs.surfaceContainerLow,
-                  foregroundColor: cs.onSurface,
-                  side: BorderSide(
-                    color: cs.outlineVariant.withValues(alpha: 0.8),
-                    width: 1,
-                  ),
-                ),
-                onPressed: c.coreConnected
-                    ? () => showNicknameDialog(context, c)
-                    : null,
-                child: Transform.translate(
-                  offset: const Offset(0, -1.0),
-                  child: Icon(
-                    Icons.badge_outlined,
-                    size: 18,
-                    color: cs.primary,
-                  ),
-                ),
-              ),
-      ),
+      if (showActionLabels)
+        TextButton.icon(
+          style: TextButton.styleFrom(
+            minimumSize: const Size(0, 36),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          onPressed: c.coreConnected
+              ? () => showNicknameDialog(context, c)
+              : null,
+          icon: Transform.translate(
+            offset: const Offset(0, -1.5),
+            child: const Icon(Icons.badge_outlined, size: 18),
+          ),
+          label: Text(
+            c.settings.nickname,
+            overflow: TextOverflow.ellipsis,
+          ),
+        )
+      else
+        IconButton(
+          tooltip: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
+          visualDensity: VisualDensity.compact,
+          onPressed: c.coreConnected
+              ? () => showNicknameDialog(context, c)
+              : null,
+          icon: Transform.translate(
+            offset: const Offset(0, -1.5),
+            child: const Icon(Icons.badge_outlined, size: 19),
+          ),
+        ),
     ];
 
     /// Single-row seamless desktop header bar (56px):
@@ -966,6 +927,7 @@ class _LanLinkShellState extends State<LanLinkShell>
           child: _KeepAliveTabDeck(
             activeTab: effectiveTab,
             visibleTabs: visibleTabs,
+            horizontalAxis: isCompactWidth,
             pageBuilder: buildPageFor,
           ),
         ),
@@ -1145,19 +1107,20 @@ class _LanLinkShellState extends State<LanLinkShell>
   }
 }
 
-/// Lazily-mounted keep-alive tab deck that eliminates frame drops when switching tabs:
-/// - Visited pages stay mounted inside `Offstage` + `RepaintBoundary` (no full widget rebuild
-///   or CJK text re-shaping on every tab click, and scroll/filter states are preserved).
-/// - Uses a crisp pure fade + 6px vertical settle (no `ScaleTransition` text blur).
+/// Lazily-mounted keep-alive tab deck with true dual-layer GPU texture crossfade +
+/// directional shared-axis glide (horizontal on bottom nav, vertical on desktop rail)
+/// and staggered post-frame pre-warming so even the very first tap runs silky-smooth.
 class _KeepAliveTabDeck extends StatefulWidget {
   const _KeepAliveTabDeck({
     required this.activeTab,
     required this.visibleTabs,
+    required this.horizontalAxis,
     required this.pageBuilder,
   });
 
   final NavTab activeTab;
   final List<NavTab> visibleTabs;
+  final bool horizontalAxis;
   final Widget Function(NavTab tab) pageBuilder;
 
   @override
@@ -1167,9 +1130,10 @@ class _KeepAliveTabDeck extends StatefulWidget {
 class _KeepAliveTabDeckState extends State<_KeepAliveTabDeck>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
-  late final Animation<double> _opacity;
-  late final Animation<Offset> _slide;
   final Set<NavTab> _mountedTabs = <NavTab>{};
+  NavTab? _previousTab;
+  int _direction = 1; // +1 forward (right/down), -1 backward (left/up)
+  Timer? _prewarmTimer;
 
   @override
   void initState() {
@@ -1177,59 +1141,133 @@ class _KeepAliveTabDeckState extends State<_KeepAliveTabDeck>
     _mountedTabs.add(widget.activeTab);
     _ctrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 150),
+      duration: const Duration(milliseconds: 210),
       value: 1.0,
-    );
-    final curved = CurvedAnimation(
-      parent: _ctrl,
-      curve: Curves.easeOutCubic,
-    );
-    _opacity = Tween<double>(begin: 0.35, end: 1.0).animate(curved);
-    _slide = Tween<Offset>(
-      begin: const Offset(0, 0.01),
-      end: Offset.zero,
-    ).animate(curved);
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && _previousTab != null) {
+          if (mounted) setState(() => _previousTab = null);
+        }
+      });
+
+    // Stagger pre-warming of sibling tabs shortly after first frame so first-tap
+    // tab transitions never stall on initial widget/text layout.
+    _scheduleNextPrewarm();
+  }
+
+  void _scheduleNextPrewarm() {
+    _prewarmTimer?.cancel();
+    _prewarmTimer = Timer(const Duration(milliseconds: 140), () {
+      if (!mounted) return;
+      for (final tab in widget.visibleTabs) {
+        if (!_mountedTabs.contains(tab)) {
+          setState(() => _mountedTabs.add(tab));
+          _scheduleNextPrewarm();
+          return;
+        }
+      }
+    });
   }
 
   @override
   void didUpdateWidget(covariant _KeepAliveTabDeck oldWidget) {
     super.didUpdateWidget(oldWidget);
     _mountedTabs.removeWhere((t) => !widget.visibleTabs.contains(t));
+    if (_previousTab != null && !widget.visibleTabs.contains(_previousTab)) {
+      _previousTab = null;
+    }
     _mountedTabs.add(widget.activeTab);
     if (oldWidget.activeTab != widget.activeTab) {
+      final oldIdx = widget.visibleTabs.indexOf(oldWidget.activeTab);
+      final newIdx = widget.visibleTabs.indexOf(widget.activeTab);
+      _direction = (oldIdx >= 0 && newIdx >= 0 && newIdx < oldIdx) ? -1 : 1;
+      _previousTab =
+          widget.visibleTabs.contains(oldWidget.activeTab) ? oldWidget.activeTab : null;
       _ctrl.forward(from: 0.0);
     }
   }
 
   @override
   void dispose() {
+    _prewarmTimer?.cancel();
     _ctrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: _opacity,
-      child: SlideTransition(
-        position: _slide,
-        child: Stack(
+    final disableAnims = MediaQuery.disableAnimationsOf(context);
+    final glidePx = widget.horizontalAxis ? 14.0 : 8.0;
+
+    // Build page subtrees ONCE per parent rebuild (outside AnimatedBuilder) so
+    // every frame of the 210ms crossfade only updates GPU opacity/transform layers.
+    final builtPages = <NavTab, Widget>{
+      for (final tab in widget.visibleTabs)
+        if (_mountedTabs.contains(tab))
+          tab: RepaintBoundary(
+            child: widget.pageBuilder(tab),
+          ),
+    };
+
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, _) {
+        final t = disableAnims ? 1.0 : Curves.easeOutCubic.transform(_ctrl.value);
+        final isTransitioning = _previousTab != null && t < 1.0;
+
+        return Stack(
           fit: StackFit.expand,
           alignment: Alignment.topCenter,
           children: [
             for (final tab in widget.visibleTabs)
-              if (_mountedTabs.contains(tab))
-                Offstage(
-                  key: ValueKey('tab-slot-${tab.name}'),
-                  offstage: tab != widget.activeTab,
-                  child: TickerMode(
-                    enabled: tab == widget.activeTab,
-                    child: RepaintBoundary(
-                      child: widget.pageBuilder(tab),
-                    ),
-                  ),
+              if (builtPages.containsKey(tab))
+                _buildTabLayer(
+                  tab: tab,
+                  page: builtPages[tab]!,
+                  isActive: tab == widget.activeTab,
+                  isOutgoing: isTransitioning && tab == _previousTab,
+                  t: t,
+                  glidePx: glidePx,
                 ),
           ],
+        );
+      },
+    );
+  }
+
+  Widget _buildTabLayer({
+    required NavTab tab,
+    required Widget page,
+    required bool isActive,
+    required bool isOutgoing,
+    required double t,
+    required double glidePx,
+  }) {
+    final visible = isActive || isOutgoing;
+    final double opacity = isActive ? t : (isOutgoing ? (1.0 - t) : 0.0);
+    final double shift = isActive
+        ? (1.0 - t) * glidePx * _direction
+        : (isOutgoing ? -t * (glidePx * 0.5) * _direction : 0.0);
+    final Offset offset =
+        widget.horizontalAxis ? Offset(shift, 0) : Offset(0, shift);
+
+    Widget child = page;
+    if (isActive || isOutgoing) {
+      if (opacity < 0.999) {
+        child = Opacity(opacity: opacity.clamp(0.0, 1.0), child: child);
+      }
+      if (shift.abs() > 0.05) {
+        child = Transform.translate(offset: offset, child: child);
+      }
+    }
+
+    return Offstage(
+      key: ValueKey('tab-slot-${tab.name}'),
+      offstage: !visible,
+      child: IgnorePointer(
+        ignoring: !isActive,
+        child: TickerMode(
+          enabled: isActive,
+          child: child,
         ),
       ),
     );

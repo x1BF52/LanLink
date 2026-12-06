@@ -132,13 +132,11 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     canvas.drawRRect(rrect, Paint()..color = bgColor);
 
-    // Unified v2 coordinates (normalized from 256px canonical mark: 78..176)
-    // Clean breathing room between diagonal link & translucent arms so both enter
-    // the exact 12:00 and 9:00 centerlines of the bottom-right node.
-    final tl = Offset(w * 0.305, h * 0.305);
-    final br = Offset(w * 0.688, h * 0.688);
-    final tr = Offset(w * 0.688, h * 0.305);
-    final bl = Offset(w * 0.305, h * 0.688);
+    // Plump balanced v3 coordinates (normalized from 256px canonical mark: 84..172)
+    final tl = Offset(w * 0.32, h * 0.32);
+    final br = Offset(w * 0.68, h * 0.68);
+    final tr = Offset(w * 0.68, h * 0.32);
+    final bl = Offset(w * 0.32, h * 0.68);
 
     // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes
     canvas.saveLayer(
@@ -147,7 +145,7 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     final secStroke = Paint()
       ..color = fgColor
-      ..strokeWidth = w * 0.068
+      ..strokeWidth = w * 0.078
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     final secFill = Paint()
@@ -155,24 +153,24 @@ class _LanLinkLogoPainter extends CustomPainter {
       ..style = PaintingStyle.fill;
     canvas.drawLine(br, tr, secStroke);
     canvas.drawLine(br, bl, secStroke);
-    canvas.drawCircle(tr, w * 0.070, secFill);
-    canvas.drawCircle(bl, w * 0.070, secFill);
+    canvas.drawCircle(tr, w * 0.076, secFill);
+    canvas.drawCircle(bl, w * 0.076, secFill);
     canvas.restore();
 
     // 3. Primary diagonal link
     final linkPaint = Paint()
       ..color = fgColor
-      ..strokeWidth = w * 0.098
+      ..strokeWidth = w * 0.110
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     canvas.drawLine(tl, br, linkPaint);
 
     // 4. Top-left hollow anchor ring node
-    canvas.drawCircle(tl, w * 0.124, Paint()..color = fgColor);
-    canvas.drawCircle(tl, w * 0.052, Paint()..color = bgColor);
+    canvas.drawCircle(tl, w * 0.132, Paint()..color = fgColor);
+    canvas.drawCircle(tl, w * 0.054, Paint()..color = bgColor);
 
     // 5. Smooth organic radar ripple wave (72% silky ease-out expansion + 28% calm breath)
-    //    Reaches max radius 0.285w (0.688 + 0.285 = 0.973 < 1.0) so it dissolves naturally
+    //    Reaches max radius 0.295w (0.68 + 0.295 = 0.975 < 1.0) so it dissolves naturally
     //    inside the squircle without slamming into a harsh clip border.
     if (connectedT > 0.05 && ripplePhase < 0.72) {
       final rawU = (ripplePhase / 0.72).clamp(0.0, 1.0);
@@ -185,7 +183,7 @@ class _LanLinkLogoPainter extends CustomPainter {
       if (coreAlpha > 0.008) {
         canvas.save();
         canvas.clipRRect(rrect);
-        final rippleRadius = w * (0.124 + 0.168 * u);
+        final rippleRadius = w * (0.132 + 0.163 * u);
         // Soft feathered glow halo behind the wave
         canvas.drawCircle(
           br,
@@ -215,7 +213,7 @@ class _LanLinkLogoPainter extends CustomPainter {
     final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
     canvas.drawCircle(
       br,
-      w * 0.124,
+      w * 0.132,
       Paint()..color = nodeColor,
     );
   }

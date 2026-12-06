@@ -7,14 +7,14 @@
   </defs>
   <rect x="10" y="10" width="236" height="236" rx="64" fill="url(#bg)"/>
   <g opacity="0.44">
-    <path d="M176 176 V78 M176 176 H78" fill="none" stroke="#FFFFFF" stroke-width="17" stroke-linecap="round"/>
-    <circle cx="176" cy="78" r="17.5" fill="#FFFFFF"/>
-    <circle cx="78" cy="176" r="17.5" fill="#FFFFFF"/>
+    <path d="M172 172 V84 M172 172 H84" fill="none" stroke="#FFFFFF" stroke-width="18.4" stroke-linecap="round"/>
+    <circle cx="172" cy="84" r="18.2" fill="#FFFFFF"/>
+    <circle cx="84" cy="172" r="18.2" fill="#FFFFFF"/>
   </g>
-  <line x1="78" y1="78" x2="176" y2="176" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round"/>
+  <line x1="84" y1="84" x2="172" y2="172" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round"/>
   <!-- Top-left hollow anchor ring -->
-  <circle cx="78" cy="78" r="31" fill="#FFFFFF"/>
-  <circle cx="78" cy="78" r="13" fill="#1D75EB"/>
+  <circle cx="84" cy="84" r="32" fill="#FFFFFF"/>
+  <circle cx="84" cy="84" r="13.2" fill="#1D75EB"/>
   <!-- Bottom-right solid anchor node -->
-  <circle cx="176" cy="176" r="31" fill="#FFFFFF"/>
+  <circle cx="172" cy="172" r="32" fill="#FFFFFF"/>
 </svg>

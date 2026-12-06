@@ -8,9 +8,122 @@ import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
+
+
+def _pure_python_resize_rgba_png(src_png: Path, dst_png: Path, target_px: int) -> bool:
+    """Bilinear RGBA PNG resizer using only Python stdlib (zero Pillow/ImageMagick dependency)."""
+    data = src_png.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    idat = bytearray()
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        tag = data[pos + 4 : pos + 8]
+        chunk_data = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR":
+            w, h, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", chunk_data)
+        elif tag == b"IDAT":
+            idat.extend(chunk_data)
+    if bit_depth != 8 or color_type != 6 or w <= 0 or h <= 0:
+        return False
+
+    raw = zlib.decompress(bytes(idat))
+    bpp = 4
+    stride = w * bpp
+    rgba = bytearray(h * stride)
+    prev_row = bytearray(stride)
+    for y in range(h):
+        ftype = raw[y * (stride + 1)]
+        row_in = raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)]
+        row_out = bytearray(stride)
+        for i in range(stride):
+            x = row_in[i]
+            a = row_out[i - bpp] if i >= bpp else 0
+            b = prev_row[i]
+            c = prev_row[i - bpp] if i >= bpp else 0
+            if ftype == 0:
+                val = x
+            elif ftype == 1:
+                val = (x + a) & 0xFF
+            elif ftype == 2:
+                val = (x + b) & 0xFF
+            elif ftype == 3:
+                val = (x + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                val = (x + pr) & 0xFF
+            else:
+                return False
+            row_out[i] = val
+        rgba[y * stride : (y + 1) * stride] = row_out
+        prev_row = row_out
+
+    # Area/bilinear downsample with premultiplied alpha so edges stay crisp
+    out = bytearray(target_px * target_px * 4)
+    scale_x = w / target_px
+    scale_y = h / target_px
+    for ty in range(target_px):
+        y0 = ty * scale_y
+        y1 = (ty + 1) * scale_y
+        iy0 = max(0, int(y0))
+        iy1 = min(h, int(y1) + 1)
+        for tx in range(target_px):
+            x0 = tx * scale_x
+            x1 = (tx + 1) * scale_x
+            ix0 = max(0, int(x0))
+            ix1 = min(w, int(x1) + 1)
+            ar = ag = ab = aa = tw = 0.0
+            for sy in range(iy0, iy1):
+                wy = min(y1, sy + 1.0) - max(y0, float(sy))
+                if wy <= 0.0:
+                    continue
+                row_off = sy * stride
+                for sx in range(ix0, ix1):
+                    wx = min(x1, sx + 1.0) - max(x0, float(sx))
+                    if wx <= 0.0:
+                        continue
+                    wt = wx * wy
+                    idx = row_off + sx * 4
+                    a = rgba[idx + 3] / 255.0
+                    ar += rgba[idx] * a * wt
+                    ag += rgba[idx + 1] * a * wt
+                    ab += rgba[idx + 2] * a * wt
+                    aa += a * wt
+                    tw += wt
+            oi = (ty * target_px + tx) * 4
+            if tw > 0.0 and aa > 1e-6:
+                out[oi] = min(255, int(round(ar / aa)))
+                out[oi + 1] = min(255, int(round(ag / aa)))
+                out[oi + 2] = min(255, int(round(ab / aa)))
+                out[oi + 3] = min(255, int(round((aa / tw) * 255.0)))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    enc_raw = bytearray()
+    out_stride = target_px * 4
+    for y in range(target_px):
+        enc_raw.append(0)
+        enc_raw.extend(out[y * out_stride : (y + 1) * out_stride])
+    ihdr = struct.pack(">IIBBBBB", target_px, target_px, 8, 6, 0, 0, 0)
+    dst_png.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(enc_raw), 9))
+        + _chunk(b"IEND", b"")
+    )
+    return True
 
 
 def copy_tree(src: Path, dst: Path) -> None:
@@ -63,13 +176,22 @@ def generate_launcher_icons(source_png: Path, res_dir: Path) -> None:
         print(f"Generated multi-DPI Android launcher icons via {convert_bin}.")
         return
 
-    # Fallback: copy the PNG directly into each mipmap directory
-    for folder in sizes:
+    # Pure-Python stdlib area downsampler so every mipmap DPI gets exact dimensions even without Pillow
+    all_resized = True
+    for folder, px in sizes.items():
         out_dir = res_dir / folder
         out_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_png, out_dir / "ic_launcher.png")
-        shutil.copy2(source_png, out_dir / "ic_launcher_round.png")
-    print("Copied canonical icon PNG to Android mipmap folders.")
+        out_png = out_dir / "ic_launcher.png"
+        if _pure_python_resize_rgba_png(source_png, out_png, px):
+            shutil.copy2(out_png, out_dir / "ic_launcher_round.png")
+        else:
+            all_resized = False
+            shutil.copy2(source_png, out_png)
+            shutil.copy2(source_png, out_dir / "ic_launcher_round.png")
+    if all_resized:
+        print("Generated multi-DPI Android launcher icons via stdlib area downsampler.")
+    else:
+        print("Copied canonical icon PNG to Android mipmap folders.")
 
 
 def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
