@@ -194,6 +194,7 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-ndk
           key: cargo-ndk-linux-x64-v3.5.4
+          save-always: true
 
       - name: Install cargo-ndk
         if: steps.cache-cargo-ndk.outputs.cache-hit != 'true'
@@ -211,6 +212,7 @@ jobs:
         with:
           path: .cache/easytier-android
           key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-v1
+          save-always: true
 
       - name: Setup protoc (for EasyTier FFI build)
         if: steps.cache-easytier-android.outputs.cache-hit != 'true'

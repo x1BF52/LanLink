@@ -1012,8 +1012,10 @@ fn download_and_apply_blocking(
     _on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
     Ok(ApplyUpdateResponse {
-        saved_path: String::new(),
+        ok: true,
         will_restart: false,
+        downloaded_path: String::new(),
+        mirror_used: String::new(),
         message: "Android 版请在浏览器中下载新版 APK 安装".to_string(),
     })
 }

@@ -14,6 +14,7 @@ use crate::easytier::{
     assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_udp_port,
     query_peers_json_from, EasyTierRunner, HOST_DEFAULT_VIP,
 };
+#[cfg(not(target_os = "android"))]
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
     ActiveSessionInfo, NetworkMode, PeerInfo, RelayNode, RoomProfile, RoomProfileInput, RoomRole,
@@ -154,6 +155,7 @@ impl AppState {
 
         // Preserve active add-ons across restarts / mode switches / hot-reloads
         let was_civ6_enabled = self.civ6.lock().await.is_enabled() || force_civ6_addon;
+        #[allow(unused_variables)]
         let was_broadcast_ports: Option<Vec<u16>> = {
             let guard = self.broadcast_relay.lock().await;
             guard.as_ref().map(|r| r.ports.clone())
