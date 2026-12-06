@@ -315,8 +315,15 @@ jobs:
           mkdir -p dist
           cp app/build/app/outputs/flutter-apk/app-release.apk dist/LanLink-android-arm64.apk
           (cd dist && sha256sum LanLink-android-arm64.apk > LanLink-android-arm64.apk.sha256)
-          CERT_INFO="$(keytool -printcert -jarfile dist/LanLink-android-arm64.apk)"
-          echo "$CERT_INFO" | grep -E "Owner:|SHA256:"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            CERT_INFO="$("$APKSIGNER" verify --print-certs dist/LanLink-android-arm64.apk)"
+            echo "$CERT_INFO"
+          else
+            CERT_INFO="$(keytool -printcert -jarfile dist/LanLink-android-arm64.apk 2>&1 || true)"
+            echo "$CERT_INFO" | grep -E "Owner:|SHA256:" || echo "$CERT_INFO"
+          fi
           if [ -n "${LANLINK_ANDROID_KEYSTORE:-}" ]; then
             if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
               echo "::error::APK was unexpectedly signed with Android Debug keystore instead of release key!"
