@@ -1,16 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    LanLink v0.8.11 Windows 实机全链路压测 & 新增特性验证脚本 (兼容 PowerShell 5.1 / 7+)
+    LanLink v0.8.12 Windows 实机全链路压测 & 新增特性验证脚本 (兼容 PowerShell 5.1 / 7+)
 .DESCRIPTION
     在完全隔离的临时目录与独立端口 (默认 17990) 启动 lanlink-core.exe，绝不改动你的真实配置与房间。
-    自动覆盖 13 大项（含所有之前未测过的模块与 v0.8.11 安全/稳定性加固项）：
+    自动覆盖 13 大项（含所有之前未测过的模块与 v0.8.12 安全/稳定性加固项）：
       T1.  API 鉴权 + 跨源隔离 + REST 禁 Query Token + 畸形 JSON 拒收(400) + 256KB 包体上限(413) + 端口测试 SSRF 防护
       T2.  网络体检 & 公网出口/NAT 探测耗时与版本核验
       T3.  连续多轮开关机压测：路由零默认注入 + Metric=200 + 零 10049 + 零 os error 6 + 防火墙零残留 + 外网不断流
       T4.  连接中 TUN <-> No-TUN 热切换压测 (需管理员权限)
       T5.  并发疯狂连点 / 竞态抗死锁压测 (6 路冲突请求 + 零残留)
       T6.  房间 CRUD + 邀请码编解码 + 恶意邀请码过滤(127.0.0.1/169.254/公网VIP/隐形BiDi字符) + 端口转发防占内核端口 + 非激活房编辑不劫持
-      T7.  GitHub 加速镜像全量测速 (v0.8.11 实测 206 Range 支持度 + 速率排行) + 在线更新检查 & Ed25519 签名产物核验
+      T7.  GitHub 加速镜像全量测速 (v0.8.12 实测 206 Range 支持度 + 速率排行) + 在线更新检查 & Ed25519 签名产物核验
       T8.  [新增] WebSocket (/api/v1/ws) 实时首包快照 + 事件推送 + 无令牌拒绝
       T9.  [新增] 通用局域网广播转发 (Broadcast Relay)：No-TUN 拒绝 + TUN 实绑端口 + 16 端口上限截断 + 关闭释放
       T10. [新增] 文明 6 可选插件 (Civ VI Add-on)：默认零开销关闭 + 热开启/端口绑定 + 探针动作 + 关闭释放
@@ -218,7 +218,7 @@ $isAdmin = Test-IsAdmin
 $testMode = if ($isAdmin -and -not $NoTunOnly) { "tun" } else { "no_tun" }
 
 Write-Host "================================================================" -ForegroundColor Magenta
-Write-Host "  LanLink v0.8.11 Windows 实机全链路压测套件 (T1 ~ T13)" -ForegroundColor Magenta
+Write-Host "  LanLink v0.8.12 Windows 实机全链路压测套件 (T1 ~ T13)" -ForegroundColor Magenta
 Write-Host "  管理员权限: $isAdmin | 主测模式: $testMode | 开关机循环: $Cycles 轮" -ForegroundColor Magenta
 Write-Host "================================================================" -ForegroundColor Magenta
 
@@ -247,7 +247,7 @@ New-Item -ItemType Directory -Path $updatesDir -Force | Out-Null
 $staleExe = Join-Path $updatesDir "LanLink-v0.0.1.exe"
 $stalePart = Join-Path $updatesDir "LanLink-v0.0.1.exe.part"
 $stalePs1 = Join-Path $updatesDir "apply-update-stale.ps1"
-$keepCurExe = Join-Path $updatesDir "LanLink-v0.8.11.exe"
+$keepCurExe = Join-Path $updatesDir "LanLink-v0.8.12.exe"
 foreach ($f in @($staleExe, $stalePart, $stalePs1, $keepCurExe)) {
     [System.IO.File]::WriteAllText($f, "dummy")
     (Get-Item $f).LastWriteTime = (Get-Date).AddMinutes(-15)
@@ -316,12 +316,12 @@ try {
     }
     $coreVer = "$($healthInfo.version)"
     Add-Result "PASS" "内核冷启动" "v$coreVer 耗时 $($bootSw.ElapsedMilliseconds)ms (PID=$($coreProc.Id), admin=$($healthInfo.is_elevated_admin))"
-    if ($coreVer -ne "0.8.11") {
-        Add-Result "WARN" "版本提醒" "当前测到的内核是 v$coreVer（非 v0.8.11）。请先双击运行一次新版 LanLink.exe 让其解压新版内核后再测，或用 -CoreExe 指定路径！"
+    if ($coreVer -ne "0.8.12") {
+        Add-Result "WARN" "版本提醒" "当前测到的内核是 v$coreVer（非 v0.8.12）。请先双击运行一次新版 LanLink.exe 让其解压新版内核后再测，或用 -CoreExe 指定路径！"
     }
 
     # ==================== T1: Security, Auth & Input Hardening ====================
-    Write-Section "T1. API 鉴权、跨源隔离与 v0.8.11 安全加固"
+    Write-Section "T1. API 鉴权、跨源隔离与 v0.8.12 安全加固"
     $rNoAuth = Invoke-CoreApiRaw -Method "GET" -Path "/api/v1/snapshot" -NoAuth
     if ($rNoAuth.StatusCode -eq 401) {
         Add-Result "PASS" "无令牌拦截" "GET /api/v1/snapshot 正确返回 HTTP 401"
@@ -699,7 +699,7 @@ try {
 
     # ==================== T7: Mirror Bench + Update Check + Ed25519 Sig ====================
     if (-not $SkipMirrorBench) {
-        Write-Section "T7. 在线更新检查 + Ed25519 官方签名核验 + v0.8.11 全镜像 206 测速"
+        Write-Section "T7. 在线更新检查 + Ed25519 官方签名核验 + v0.8.12 全镜像 206 测速"
         try {
             $updSw = [System.Diagnostics.Stopwatch]::StartNew()
             $updInfo = Invoke-CoreApi -Method "GET" -Path "/api/v1/update/check" -TimeoutSec 25
@@ -709,8 +709,8 @@ try {
             Add-Result "WARN" "内核检查更新接口" "检查更新超时/失败（国内网络波动可能出现）: $_"
         }
 
-        $targetExe = "https://github.com/x1BF52/LanLink/releases/download/v0.8.11/LanLink.exe"
-        $targetSig = "https://github.com/x1BF52/LanLink/releases/download/v0.8.11/LanLink.exe.sig"
+        $targetExe = "https://github.com/x1BF52/LanLink/releases/download/v0.8.12/LanLink.exe"
+        $targetSig = "https://github.com/x1BF52/LanLink/releases/download/v0.8.12/LanLink.exe.sig"
         $mirrors = @(
             @{ Name = "edgeone.gh-proxy.com"; Prefix = "https://edgeone.gh-proxy.com/" },
             @{ Name = "ghfast.top"; Prefix = "https://ghfast.top/" },
@@ -726,7 +726,7 @@ try {
         foreach ($m in $mirrors) {
             try {
                 $reqSig = [System.Net.HttpWebRequest]::Create("$($m.Prefix)$targetSig")
-                $reqSig.UserAgent = "LanLink-Bench/0.8.11"
+                $reqSig.UserAgent = "LanLink-Bench/0.8.12"
                 $reqSig.Timeout = 5000
                 $respSig = $reqSig.GetResponse()
                 $srSig = New-Object System.IO.StreamReader($respSig.GetResponseStream(), [System.Text.Encoding]::UTF8)
@@ -741,7 +741,7 @@ try {
             } catch {}
         }
         if ($sigOk) {
-            Add-Result "PASS" "Ed25519 官方签名文件可用" "经由 $sigVia 成功拉取 v0.8.11 LanLink.exe.sig (格式合法)"
+            Add-Result "PASS" "Ed25519 官方签名文件可用" "经由 $sigVia 成功拉取 v0.8.12 LanLink.exe.sig (格式合法)"
         } else {
             Add-Result "WARN" "Ed25519 签名文件拉取" "所有镜像均超时未能拉取 LanLink.exe.sig"
         }
@@ -752,7 +752,7 @@ try {
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             try {
                 $req = [System.Net.HttpWebRequest]::Create($url)
-                $req.UserAgent = "LanLink-Bench/0.8.11"
+                $req.UserAgent = "LanLink-Bench/0.8.12"
                 $req.Timeout = 6000
                 $req.ReadWriteTimeout = 8000
                 $req.AddRange(0, 262143)
@@ -815,7 +815,7 @@ try {
         $cts = New-Object System.Threading.CancellationTokenSource(8000)
         try {
             $wsUri = [Uri]("ws://127.0.0.1:$Port/api/v1/ws?token=$($script:AuthToken)")
-            $ws.ConnectAsync($wsUri, $cts.Token).GetAwaiter().GetResult()
+            $null = $ws.ConnectAsync($wsUri, $cts.Token).GetAwaiter().GetResult()
 
             function Read-WsTextMessage($socket, $token) {
                 $ms = New-Object System.IO.MemoryStream
@@ -843,7 +843,7 @@ try {
                 Add-Result "FAIL" "WebSocket 实时推送" "首包=$($firstObj.type) 次包=$($secondObj.type)"
             }
             try {
-                $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "done", $cts.Token).GetAwaiter().GetResult()
+                $null = $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, "done", $cts.Token).GetAwaiter().GetResult()
             } catch {}
         } finally {
             $cts.Dispose()
@@ -901,14 +901,16 @@ try {
         }
         $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/toggle" -Body @{ enable = $true; target_host_ip = "10.144.144.1" } -TimeoutSec 10
         $snapC1 = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
-        $probeRes = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/probe" -Body @{ target_host_ip = "10.144.144.1" } -TimeoutSec 10
+        $probeRaw = Invoke-CoreApiRaw -Method "POST" -Path "/api/v1/adapters/civ6/probe" -RawBody '{"target_host_ip":"10.144.144.1"}' -TimeoutSec 10
         $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/toggle" -Body @{ enable = $false } -TimeoutSec 10
         $snapC2 = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
 
-        if ($snapC1.civ6.enabled -eq $true -and $probeRes.ok -eq $true -and $snapC2.civ6.enabled -eq $false) {
-            Add-Result "PASS" "文明 6 插件启停与探针" "开启成功 (62900=$($snapC1.civ6.room_port_62900_ready), 62056=$($snapC1.civ6.session_port_62056_ready)) | 探针: $($probeRes.message) | 关闭释放正常"
+        $probeOk = ($probeRaw.StatusCode -eq 200) -or ($probeRaw.StatusCode -eq 400 -and $probeRaw.Text -match "62900")
+        if ($snapC1.civ6.enabled -eq $true -and $probeOk -and $snapC2.civ6.enabled -eq $false) {
+            $probeTag = if ($probeRaw.StatusCode -eq 200) { "收到 Civ6 响应" } else { "未开游戏时正常超时提示 62900" }
+            Add-Result "PASS" "文明 6 插件启停与探针" "开启成功 (62900=$($snapC1.civ6.room_port_62900_ready), 62056=$($snapC1.civ6.session_port_62056_ready)) | 探针: $probeTag | 关闭释放正常"
         } else {
-            Add-Result "FAIL" "文明 6 插件启停与探针" "c1=$($snapC1.civ6.enabled), probe=$($probeRes.ok), c2=$($snapC2.civ6.enabled)"
+            Add-Result "FAIL" "文明 6 插件启停与探针" "c1=$($snapC1.civ6.enabled), probeCode=$($probeRaw.StatusCode), c2=$($snapC2.civ6.enabled)"
         }
     } catch {
         Add-Result "FAIL" "T10 文明 6 可选插件" "$_"
@@ -1013,7 +1015,7 @@ try {
 }
 
 Write-Host ""
-Write-Host "==================== LanLink v0.8.11 全链路压测总报告 ====================" -ForegroundColor Magenta
+Write-Host "==================== LanLink v0.8.12 全链路压测总报告 ====================" -ForegroundColor Magenta
 Write-Host ("  PASS: {0}   |   WARN: {1}   |   FAIL: {2}" -f $script:PassCount, $script:WarnCount, $script:FailCount) -ForegroundColor $(if ($script:FailCount -gt 0) { "Red" } elseif ($script:WarnCount -gt 0) { "Yellow" } else { "Green" })
 if ($script:FailCount -gt 0) {
     exit 1

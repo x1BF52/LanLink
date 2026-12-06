@@ -1033,7 +1033,11 @@ impl AppState {
         )
         .await;
         let _op_guard = self.session_op_lock.lock().await;
-        if let Some(mut req) = self.last_session_req.read().await.clone() {
+        // Clone & drop the RwLockReadGuard BEFORE entering `if let`, because in Rust 2021
+        // a guard temporary in an `if let` scrutinee stays alive until the end of the block,
+        // which would self-deadlock on `self.last_session_req.write().await` inside `stop_session_locked`.
+        let existing_req = self.last_session_req.read().await.clone();
+        if let Some(mut req) = existing_req {
             let was_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
             req.role = RoomRole::Client;
             self.start_session_locked(req, was_ephemeral, false).await
@@ -1160,7 +1164,8 @@ impl AppState {
                 format!("已切换为 {mode_label}，正在自动重启联机引擎使其生效..."),
             )
             .await;
-            if let Some(mut req) = self.last_session_req.read().await.clone() {
+            let existing_req = self.last_session_req.read().await.clone();
+            if let Some(mut req) = existing_req {
                 let was_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
                 let (nick, kcp) = {
                     let cfg = self.persisted.read().await;
@@ -1211,7 +1216,8 @@ impl AppState {
             if !should_reload {
                 return;
             }
-            let Some(mut req) = self.last_session_req.read().await.clone() else {
+            let existing_req = self.last_session_req.read().await.clone();
+            let Some(mut req) = existing_req else {
                 return;
             };
             // Refresh latest nickname & KCP preference so mid-session settings edits are never rolled back

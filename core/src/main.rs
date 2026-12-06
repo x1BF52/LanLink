@@ -65,11 +65,22 @@ fn default_data_dir() -> PathBuf {
 }
 
 async fn wait_for_external_ctrl_c() {
+    // On Windows headless daemon launches (`windows_subsystem = "windows"`, `GetConsoleCP() == 0`),
+    // `lanlink-core.exe` has no user console of its own — the only `CTRL_C_EVENT` it can ever receive
+    // is an asynchronous echo from our own `AttachConsole`/`GenerateConsoleCtrlEvent` sent to
+    // `easytier-core.exe`. Keep awaiting `tokio::signal::ctrl_c()` in an infinite loop so Tokio's
+    // handler stays registered (preventing Windows' default terminate handler) without ever
+    // shutting down `lanlink-core.exe` on a late echo.
+    #[cfg(windows)]
+    let started_with_console = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() != 0 };
+    #[cfg(not(windows))]
+    let started_with_console = true;
+
     loop {
         if tokio::signal::ctrl_c().await.is_err() {
             std::future::pending::<()>().await;
         }
-        if !crate::easytier::is_sending_child_ctrl_c() {
+        if started_with_console && !crate::easytier::is_sending_child_ctrl_c() {
             break;
         }
     }

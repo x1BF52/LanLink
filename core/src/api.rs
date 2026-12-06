@@ -280,9 +280,12 @@ struct QuickRoomRequest {
 
 async fn create_quick_room(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<QuickRoomRequest>>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let req = body.map(|b| b.0).unwrap_or_default();
+    let req = match parse_optional_json::<QuickRoomRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
     match state.create_random_room(req.label, req.mode).await {
         Ok(room) => (StatusCode::OK, Json(room)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
@@ -927,6 +930,65 @@ mod tests {
             br#"{"mode":"banana"}"#
         ))
         .is_err());
+        assert!(parse_optional_json::<QuickRoomRequest>(&Bytes::from_static(b"{broken")).is_err());
         assert_eq!(extract_query_token(Some("token=")), None);
+    }
+
+    #[tokio::test]
+    async fn test_mode_and_role_switch_never_deadlock_on_last_session_req() {
+        let dir = std::env::temp_dir().join(format!("lanlink-deadlock-{}", uuid::Uuid::new_v4()));
+        let notify = Arc::new(Notify::new());
+        let state = AppState::new(dir.clone(), None, notify).expect("init AppState");
+
+        // Simulate an active running session with `last_session_req = Some(...)` so both
+        // `switch_network_mode` and `switch_active_role_to_client` enter `start_session_locked`
+        // -> `stop_session_locked` -> `self.last_session_req.write().await = None`.
+        // Previously, Rust 2021 `if let` temporary guard lifetimes caused an immediate self-deadlock!
+        let fake_req = StartSessionRequest {
+            role: crate::models::RoomRole::Host,
+            nickname: "Tester".into(),
+            room_name: "deadlock-room".into(),
+            room_secret: "secret123".into(),
+            mode: NetworkMode::Tun,
+            peer_uris: Vec::new(),
+            enable_kcp: true,
+            virtual_ip_override: None,
+            host_virtual_ip_override: None,
+        };
+        *state.last_session_req.write().await = Some(fake_req.clone());
+        {
+            let mut s = state.session.write().await;
+            s.status = crate::models::SessionStatus::Connected;
+            s.mode = NetworkMode::Tun;
+            s.room_name = "deadlock-room".into();
+        }
+        let res_mode = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.switch_network_mode(NetworkMode::NoTun),
+        )
+        .await;
+        assert!(
+            res_mode.is_ok(),
+            "switch_network_mode must never deadlock on last_session_req"
+        );
+
+        *state.last_session_req.write().await = Some(fake_req);
+        {
+            let mut s = state.session.write().await;
+            s.status = crate::models::SessionStatus::Connected;
+            s.mode = NetworkMode::NoTun;
+            s.room_name = "deadlock-room".into();
+        }
+        let res_role = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.switch_active_role_to_client(),
+        )
+        .await;
+        assert!(
+            res_role.is_ok(),
+            "switch_active_role_to_client must never deadlock on last_session_req"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
