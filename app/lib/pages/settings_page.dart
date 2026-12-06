@@ -102,10 +102,10 @@ class _SettingsPageState extends State<SettingsPage> {
     }
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1020),
+          constraints: const BoxConstraints(maxWidth: 900),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -379,7 +379,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         borderRadius: BorderRadius.circular(12),
                       ),
                       contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 10,
+                        horizontal: 4,
                         vertical: 2,
                       ),
                       value: settings.enableKcp,
@@ -405,7 +405,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           borderRadius: BorderRadius.circular(12),
                         ),
                         contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 10,
+                          horizontal: 4,
                           vertical: 2,
                         ),
                         value: settings.closeToTray,
@@ -845,7 +845,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         Container(
                           height: 210,
                           width: double.infinity,
-                          padding: const EdgeInsets.all(12),
+                          padding: const EdgeInsets.fromLTRB(12, 12, 6, 12),
                           decoration: BoxDecoration(
                             color: cs.surfaceContainerLow,
                             borderRadius: BorderRadius.circular(12),
@@ -865,6 +865,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                 )
                               : RepaintBoundary(
                                   child: SingleChildScrollView(
+                                    padding: const EdgeInsets.only(right: 10),
                                     reverse: true,
                                     child: SelectionArea(
                                       child: Column(
@@ -1038,7 +1039,7 @@ class _SettingsPageState extends State<SettingsPage> {
         children: [
           CardHeader(
             icon: hasUpdate
-                ? Icons.system_update_alt_rounded
+                ? Icons.arrow_circle_up_rounded
                 : Icons.verified_outlined,
             title: s.t('软件更新与版本', 'App Updates'),
             trailing: Wrap(
@@ -1092,10 +1093,10 @@ class _SettingsPageState extends State<SettingsPage> {
                       c,
                       onExitForUpdate: widget.onExitForUpdate,
                     ),
-                    icon: const Icon(Icons.download_rounded, size: 17),
+                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 18),
                     label: Text(
                       s.t(
-                        '一键加速更新 v${info.latestVersion}',
+                        '立即升级 v${info.latestVersion}',
                         'Update to v${info.latestVersion}',
                       ),
                     ),
@@ -1129,7 +1130,7 @@ class _SettingsPageState extends State<SettingsPage> {
       fontWeight: FontWeight.w600,
     );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11),
       child: LayoutBuilder(
         builder: (ctx, box) {
           if (box.maxWidth < 460) {

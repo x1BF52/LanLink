@@ -23,9 +23,10 @@ class _RelaysPageState extends State<RelaysPage> {
   bool _pingingAll = false;
   bool _syncingPublic = false;
 
-  static const String _dockerOpenCmd =
+  static const String _dockerWhitelistCmd =
       'docker run -d --name easytier --restart always --network host '
-      'easytier/easytier:latest --no-tun -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010';
+      'easytier/easytier:latest --no-tun -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010 '
+      '--relay-network-whitelist "myteam-*"';
 
   Future<void> _showAddRelayDialog() async {
     final c = widget.controller;
@@ -174,10 +175,10 @@ class _RelaysPageState extends State<RelaysPage> {
     final customFeed = c.settings.relayFeedUrl.trim();
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1020),
+          constraints: const BoxConstraints(maxWidth: 920),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -432,8 +433,8 @@ class _RelaysPageState extends State<RelaysPage> {
                           Expanded(
                             child: Text(
                               s.t(
-                                '在放行 TCP/UDP 11010 端口的 Linux 服务器运行：',
-                                'Run on a Linux server with TCP/UDP 11010 open:',
+                                '在放行 TCP/UDP 11010 端口的 Linux 服务器运行（已默认附带房间前缀白名单防蹭流量，请将 myteam-* 改为你的专属前缀）：',
+                                'Run on a Linux server with TCP/UDP 11010 open (includes room-prefix whitelist; replace myteam-* with your prefix):',
                               ),
                               style: tt.bodySmall?.copyWith(
                                 color: cs.onSurfaceVariant,
@@ -443,7 +444,7 @@ class _RelaysPageState extends State<RelaysPage> {
                           FilledButton.tonalIcon(
                             onPressed: () async {
                               await Clipboard.setData(
-                                const ClipboardData(text: _dockerOpenCmd),
+                                const ClipboardData(text: _dockerWhitelistCmd),
                               );
                               if (context.mounted) {
                                 context.showToast(
@@ -468,12 +469,23 @@ class _RelaysPageState extends State<RelaysPage> {
                           ),
                         ),
                         child: const SelectableText(
-                          _dockerOpenCmd,
+                          _dockerWhitelistCmd,
                           style: TextStyle(
                             fontFamily: kLanLinkMonoFontFamily,
                             fontFamilyFallback: kLanLinkMonoFontFallback,
                             fontSize: 12,
                           ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        s.t(
+                          '提示：如需仅限单一固定房间使用，可将 --relay-network-whitelist 替换为 --private-mode true --network-name 房名 --network-secret 密码；也建议修改 11010 为随机高位端口。',
+                          'Tip: For a single locked room, replace --relay-network-whitelist with --private-mode true --network-name <name> --network-secret <pass>.',
+                        ),
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          height: 1.45,
                         ),
                       ),
                     ],
@@ -619,6 +631,17 @@ class _RelaysPageState extends State<RelaysPage> {
                   onPressed: _busyRelayIds.contains(node.id)
                       ? null
                       : () async {
+                          final confirmed = await showMd3ConfirmDeleteDialog(
+                            context: context,
+                            title: s.t('删除节点？', 'Delete Node?'),
+                            message: s.t(
+                              '确定删除节点「${node.name}」（${node.uri}）吗？',
+                              'Remove relay node "${node.name}" (${node.uri})?',
+                            ),
+                            confirmLabel: s.t('删除', 'Delete'),
+                            cancelLabel: s.t('取消', 'Cancel'),
+                          );
+                          if (!confirmed || !mounted) return;
                           setState(() => _busyRelayIds.add(node.id));
                           try {
                             await c.removeRelay(node.id);

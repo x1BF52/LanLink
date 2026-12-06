@@ -85,13 +85,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final visiblePlayers =
         _filteredAndSortedPeers(allPlayers, session.hostVirtualIp);
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 6, 18, 12),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1080),
-          child: LayoutBuilder(
-            builder: (ctx, box) {
+    return LayoutBuilder(
+      builder: (outerCtx, outerBox) {
+        final hPad = outerBox.maxWidth >= 600 ? 24.0 : 16.0;
+        return Padding(
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 12),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 980),
+              child: LayoutBuilder(
+                builder: (ctx, box) {
               // On very short viewports (e.g. 560x420 min window), allow whole-page vertical scroll
               // instead of squeezing the members panel below 0px and triggering overflow stripes.
               final compactHeight = box.maxHeight < 420;
@@ -175,6 +178,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           ),
         ),
       ),
+        );
+      },
     );
   }
 

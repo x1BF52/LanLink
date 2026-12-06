@@ -118,6 +118,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             force: true,
           );
         }
+        unawaited(DesktopWindowService.instance.revealWindowAfterFirstFrame());
       });
       unawaited(
         DesktopWindowService.instance.initTray(
@@ -356,11 +357,21 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             }
             return ValueListenableBuilder<bool>(
               valueListenable: DesktopWindowService.instance.maximizedNotifier,
-              builder: (_, isMaximized, body) {
+              builder: (ctx, isMaximized, body) {
                 if (isMaximized) return body!;
+                final borderColor = Theme.of(ctx)
+                    .colorScheme
+                    .outlineVariant
+                    .withValues(alpha: 0.45);
                 return DragToResizeArea(
                   resizeEdgeSize: 5,
-                  child: body!,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      border: Border.all(color: borderColor, width: 1),
+                    ),
+                    child: body!,
+                  ),
                 );
               },
               child: content,
@@ -677,7 +688,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               c,
               onExitForUpdate: widget.onExitForUpdate,
             ),
-            icon: const Icon(Icons.system_update_alt_rounded, size: 15),
+            icon: const Icon(Icons.arrow_circle_up_rounded, size: 16),
             label: Text(
               showActionLabels
                   ? s.t(
@@ -793,32 +804,38 @@ class _LanLinkShellState extends State<LanLinkShell>
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
             backgroundColor: fabBg,
             foregroundColor: fabFg,
-            icon: AnimatedSwitcher(
-              duration: kMd3ShortDuration,
-              switchInCurve: kMd3EmphasizedDecelerate,
-              transitionBuilder: (child, anim) => FadeTransition(
-                opacity: anim,
-                child: ScaleTransition(
-                  scale: Tween<double>(begin: 0.78, end: 1.0).animate(anim),
-                  child: child,
+            icon: SizedBox(
+              width: 24,
+              height: 24,
+              child: Center(
+                child: AnimatedSwitcher(
+                  duration: kMd3ShortDuration,
+                  switchInCurve: kMd3EmphasizedDecelerate,
+                  transitionBuilder: (child, anim) => FadeTransition(
+                    opacity: anim,
+                    child: ScaleTransition(
+                      scale: Tween<double>(begin: 0.78, end: 1.0).animate(anim),
+                      child: child,
+                    ),
+                  ),
+                  child: (c.busy || session.isStarting)
+                      ? SizedBox(
+                          key: const ValueKey('fab-loading'),
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: fabFg,
+                          ),
+                        )
+                      : Icon(
+                          key: ValueKey(isConnected ? 'fab-stop' : 'fab-play'),
+                          isConnected
+                              ? Icons.stop_rounded
+                              : Icons.play_arrow_rounded,
+                        ),
                 ),
               ),
-              child: (c.busy || session.isStarting)
-                  ? SizedBox(
-                      key: const ValueKey('fab-loading'),
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.2,
-                        color: fabFg,
-                      ),
-                    )
-                  : Icon(
-                      key: ValueKey(isConnected ? 'fab-stop' : 'fab-play'),
-                      isConnected
-                          ? Icons.stop_rounded
-                          : Icons.play_arrow_rounded,
-                    ),
             ),
             label: ConstrainedBox(
               constraints: const BoxConstraints(minWidth: 68),

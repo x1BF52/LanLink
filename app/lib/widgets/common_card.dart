@@ -8,7 +8,7 @@ class CommonCard extends StatefulWidget {
     super.key,
     required this.child,
     this.onTap,
-    this.padding = const EdgeInsets.all(16),
+    this.padding = const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
     this.selected = false,
     this.color,
     this.borderColor,

@@ -35,6 +35,49 @@ Future<T?> showMd3Dialog<T>({
   );
 }
 
+/// Reusable MD3 destructive-action confirmation dialog with error-toned confirm CTA.
+Future<bool> showMd3ConfirmDeleteDialog({
+  required BuildContext context,
+  required String title,
+  required String message,
+  required String confirmLabel,
+  required String cancelLabel,
+}) async {
+  final cs = Theme.of(context).colorScheme;
+  final confirmed = await showMd3Dialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: Icon(Icons.delete_outline_rounded, color: cs.error),
+      title: Text(title),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Text(
+          message,
+          style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                color: cs.onSurfaceVariant,
+                height: 1.5,
+              ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text(cancelLabel),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: cs.error,
+            foregroundColor: cs.onError,
+          ),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: Text(confirmLabel),
+        ),
+      ],
+    ),
+  );
+  return confirmed == true;
+}
+
 /// Owns dialog-scoped [ChangeNotifier]s (e.g. [TextEditingController]s) and disposes them
 /// inside [State.dispose] — strictly AFTER the dialog's reverse close animation finishes and
 /// the route is completely unmounted. Zero timers, zero `used after being disposed` crashes.

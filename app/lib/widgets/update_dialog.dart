@@ -56,6 +56,7 @@ class _UpdateDialogContent extends StatefulWidget {
 class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   bool _downloading = false;
   String? _errorText;
+  double _maxSeenFraction = 0.0;
 
   String t(String zh, String en) => widget.isZh ? zh : en;
 
@@ -63,6 +64,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
     setState(() {
       _downloading = true;
       _errorText = null;
+      _maxSeenFraction = 0.0;
     });
     try {
       final res = await widget.controller.applyUpdate();
@@ -93,9 +95,143 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   String _formatSpeed(int? bps) {
     if (bps == null || bps <= 0) return '';
     if (bps >= 1024 * 1024) {
-      return ' · ${(bps / (1024 * 1024)).toStringAsFixed(2)} MB/s';
+      return '${(bps / (1024 * 1024)).toStringAsFixed(2)} MB/s';
     }
-    return ' · ${(bps / 1024).toStringAsFixed(0)} KB/s';
+    return '${(bps / 1024).toStringAsFixed(0)} KB/s';
+  }
+
+  /// Lightweight Markdown inline parser (`**bold**` and `` `code` ``) so GitHub release
+  /// notes render cleanly instead of showing raw Markdown punctuation.
+  List<InlineSpan> _parseInlineMarkdown(
+    String text,
+    TextStyle baseStyle,
+    ColorScheme cs,
+  ) {
+    final spans = <InlineSpan>[];
+    final tokenRe = RegExp(r'\*\*(.+?)\*\*|`([^`]+)`');
+    var cursor = 0;
+    for (final m in tokenRe.allMatches(text)) {
+      if (m.start > cursor) {
+        spans.add(
+          TextSpan(text: text.substring(cursor, m.start), style: baseStyle),
+        );
+      }
+      final boldText = m.group(1);
+      final codeText = m.group(2);
+      if (boldText != null) {
+        spans.add(
+          TextSpan(
+            text: boldText,
+            style: baseStyle.copyWith(
+              fontWeight: FontWeight.w700,
+              color: cs.onSurface,
+            ),
+          ),
+        );
+      } else if (codeText != null) {
+        spans.add(
+          TextSpan(
+            text: ' $codeText ',
+            style: baseStyle.copyWith(
+              fontFamily: kLanLinkMonoFontFamily,
+              fontFamilyFallback: kLanLinkMonoFontFallback,
+              fontSize: (baseStyle.fontSize ?? 12.5) - 0.5,
+              color: cs.primary,
+              backgroundColor: cs.primaryContainer.withValues(alpha: 0.4),
+            ),
+          ),
+        );
+      }
+      cursor = m.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor), style: baseStyle));
+    }
+    return spans;
+  }
+
+  Widget _buildReleaseNotesBody(
+    BuildContext context,
+    String rawNotes,
+    ColorScheme cs,
+    TextTheme tt,
+  ) {
+    final baseStyle = (tt.bodySmall ?? const TextStyle(fontSize: 12.5))
+        .copyWith(height: 1.55, color: cs.onSurfaceVariant);
+    final lines = rawNotes.replaceAll('\r\n', '\n').split('\n');
+    final widgets = <Widget>[];
+
+    for (final raw in lines) {
+      final line = raw.trim();
+      if (line.isEmpty) {
+        if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 6));
+        continue;
+      }
+      if (line.startsWith('### ') || line.startsWith('## ') || line.startsWith('# ')) {
+        final title = line.replaceFirst(RegExp(r'^#{1,3}\s+'), '').trim();
+        if (widgets.isNotEmpty) widgets.add(const SizedBox(height: 8));
+        widgets.add(
+          Text(
+            title,
+            style: tt.labelLarge?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: cs.onSurface,
+            ),
+          ),
+        );
+        widgets.add(const SizedBox(height: 3));
+        continue;
+      }
+      if (line.startsWith('- ') || line.startsWith('* ') || line.startsWith('• ')) {
+        final itemText = line.substring(2).trim();
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 7, right: 8),
+                  child: Container(
+                    width: 4.5,
+                    height: 4.5,
+                    decoration: BoxDecoration(
+                      color: cs.primary.withValues(alpha: 0.8),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: RichText(
+                    text: TextSpan(
+                      children: _parseInlineMarkdown(itemText, baseStyle, cs),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+      widgets.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: RichText(
+            text: TextSpan(
+              children: _parseInlineMarkdown(line, baseStyle, cs),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SelectionArea(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: widgets,
+      ),
+    );
   }
 
   @override
@@ -108,43 +244,64 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
       builder: (context, _) {
         final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
         final progress = widget.controller.updateProgress;
-        final fraction = progress?.fraction;
-        final String progressText;
-        if (progress == null || progress.stage == 'racing') {
-          progressText = t(
-            '正在并发测速选择最快镜像并获取官方签名...',
-            'Racing mirrors for fastest download & fetching signature...',
-          );
-        } else if (progress.stage == 'connecting') {
-          final mirrorHint = progress.mirror.isNotEmpty
-              ? '（${progress.mirror}）'
-              : '';
-          progressText = t(
-            '正在连接高速镜像$mirrorHint...',
-            'Connecting to mirror$mirrorHint...',
-          );
-        } else if (progress.stage == 'verifying') {
-          progressText = t(
-            '下载完成（${formatBytes(progress.downloadedBytes)}），正在校验 Ed25519 官方数字签名...',
-            'Downloaded (${formatBytes(progress.downloadedBytes)}), verifying Ed25519 signature...',
-          );
+        final stage = progress?.stage ?? 'racing';
+        final rawFraction = progress?.fraction;
+        if (stage == 'downloading' && rawFraction != null) {
+          if (rawFraction > _maxSeenFraction) {
+            _maxSeenFraction = rawFraction.clamp(0.0, 1.0);
+          }
+        } else if (stage == 'verifying') {
+          _maxSeenFraction = 1.0;
+        }
+        final isIndeterminate = !_downloading ||
+            progress == null ||
+            stage == 'racing' ||
+            stage == 'connecting' ||
+            (stage == 'downloading' && rawFraction == null);
+
+        final String stageLabel;
+        if (progress == null || stage == 'racing') {
+          stageLabel = t('正在并发测速选源...', 'Racing fastest mirrors...');
+        } else if (stage == 'connecting') {
+          stageLabel = t('正在连接加速镜像...', 'Connecting to mirror...');
+        } else if (stage == 'verifying') {
+          stageLabel = t('校验 Ed25519 官方签名...', 'Verifying Ed25519 signature...');
         } else {
-          final got = formatBytes(progress.downloadedBytes);
-          final totalStr = progress.totalBytes != null
-              ? ' / ${formatBytes(progress.totalBytes!)}'
-              : '';
-          final pct = fraction != null ? ' (${(fraction * 100).round()}%)' : '';
-          final spd = _formatSpeed(progress.speedBps);
-          final via =
-              progress.mirror.isNotEmpty ? ' · ${progress.mirror}' : '';
-          progressText = t(
-            '已下载 $got$totalStr$pct$spd$via',
-            'Downloaded $got$totalStr$pct$spd$via',
-          );
+          stageLabel = t('多线程加速下载中', 'Downloading update');
         }
 
+        final String sizeText;
+        if (progress != null && progress.downloadedBytes > 0) {
+          final got = formatBytes(progress.downloadedBytes);
+          sizeText = progress.totalBytes != null
+              ? '$got / ${formatBytes(progress.totalBytes!)}'
+              : got;
+        } else {
+          sizeText = t('准备下载...', 'Preparing...');
+        }
+
+        final speedPart = _formatSpeed(progress?.speedBps);
+        final mirrorPart = progress?.mirror ?? '';
+        final rightMeta = [
+          if (speedPart.isNotEmpty) speedPart,
+          if (mirrorPart.isNotEmpty) mirrorPart,
+        ].join(' · ');
+
         return AlertDialog(
-          icon: const Icon(Icons.system_update_alt_rounded),
+          contentPadding: const EdgeInsets.fromLTRB(24, 16, 16, 12),
+          icon: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: cs.primaryContainer,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.arrow_circle_up_rounded,
+              size: 28,
+              color: cs.onPrimaryContainer,
+            ),
+          ),
           title: Text(
             t(
               '发现新版本 v${info.latestVersion}',
@@ -153,8 +310,9 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
             textAlign: TextAlign.center,
           ),
           content: SizedBox(
-            width: 460,
+            width: 470,
             child: SingleChildScrollView(
+              padding: const EdgeInsets.only(right: 8),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -168,7 +326,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                       children: [
                         Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
+                            horizontal: 11,
                             vertical: 4,
                           ),
                           decoration: BoxDecoration(
@@ -185,22 +343,58 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                           ),
                         ),
                         if (info.checkedVia.isNotEmpty)
-                          Text(
-                            t(
-                              '来源：${info.checkedVia}',
-                              'Via ${info.checkedVia}',
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
                             ),
-                            style: tt.bodySmall?.copyWith(
-                              color: cs.onSurfaceVariant,
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerHighest
+                                  .withValues(alpha: 0.7),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              info.checkedVia,
+                              style: tt.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
                             ),
                           ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: cs.secondaryContainer.withValues(alpha: 0.7),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.verified_user_outlined,
+                                size: 13,
+                                color: cs.onSecondaryContainer,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                t('签名校验', 'Signed'),
+                                style: tt.labelSmall?.copyWith(
+                                  color: cs.onSecondaryContainer,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 14),
                   if (info.releaseNotes.isNotEmpty) ...[
                     Text(
-                      t('更新内容', 'Release Notes'),
+                      t('更新内容', 'What’s New'),
                       style: tt.labelLarge?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),
@@ -209,48 +403,137 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                     Container(
                       width: double.infinity,
                       constraints: const BoxConstraints(maxHeight: 200),
-                      padding: const EdgeInsets.all(12),
+                      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
                       decoration: BoxDecoration(
                         color: cs.surfaceContainerLow,
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: cs.outlineVariant.withValues(alpha: 0.5),
+                        ),
                       ),
                       child: SingleChildScrollView(
-                        child: SelectableText(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: _buildReleaseNotesBody(
+                          context,
                           info.releaseNotes,
-                          style: tt.bodySmall?.copyWith(height: 1.5),
+                          cs,
+                          tt,
                         ),
                       ),
                     ),
-                    const SizedBox(height: 12),
-                  ],
-                  Text(
-                    t(
-                      '点击下方按钮将自动通过国内高速镜像下载新版 LanLink.exe，校验完整性后自动替换并重启。',
-                      'Downloads the latest LanLink.exe via accelerated mirrors, verifies integrity, and restarts automatically.',
-                    ),
-                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                  if (_downloading) ...[
                     const SizedBox(height: 14),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(999),
-                      child: LinearProgressIndicator(
-                        value: (progress?.stage == 'verifying' ||
-                                progress?.stage == 'racing')
-                            ? null
-                            : fraction,
-                        minHeight: 6,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      progressText,
-                      style: tt.bodySmall?.copyWith(
-                        color: cs.primary,
-                        fontFeatures: kTabularFigures,
-                      ),
-                    ),
                   ],
+                  AnimatedSize(
+                    duration: kMd3MediumDuration,
+                    curve: Curves.easeOutCubic,
+                    child: _downloading
+                        ? Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: cs.primary.withValues(alpha: 0.35),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        stageLabel,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: tt.labelLarge?.copyWith(
+                                          color: cs.onSurface,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    if (!isIndeterminate)
+                                      TweenAnimationBuilder<double>(
+                                        tween: Tween<double>(
+                                          end: _maxSeenFraction * 100.0,
+                                        ),
+                                        duration:
+                                            const Duration(milliseconds: 280),
+                                        curve: Curves.easeOutCubic,
+                                        builder: (_, pct, __) => Text(
+                                          '${pct.round()}%',
+                                          style: tt.labelLarge?.copyWith(
+                                            color: cs.primary,
+                                            fontWeight: FontWeight.w800,
+                                            fontFeatures: kTabularFigures,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: isIndeterminate || stage == 'verifying'
+                                      ? const LinearProgressIndicator(
+                                          minHeight: 8,
+                                        )
+                                      : TweenAnimationBuilder<double>(
+                                          tween: Tween<double>(
+                                            end: _maxSeenFraction,
+                                          ),
+                                          duration: const Duration(
+                                            milliseconds: 280,
+                                          ),
+                                          curve: Curves.easeOutCubic,
+                                          builder: (_, animatedVal, __) =>
+                                              LinearProgressIndicator(
+                                            value: animatedVal,
+                                            minHeight: 8,
+                                          ),
+                                        ),
+                                ),
+                                const SizedBox(height: 9),
+                                Row(
+                                  children: [
+                                    Text(
+                                      sizeText,
+                                      style: tt.bodySmall?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                        fontFeatures: kTabularFigures,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        rightMeta,
+                                        textAlign: TextAlign.right,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: tt.bodySmall?.copyWith(
+                                          color: cs.primary,
+                                          fontWeight: FontWeight.w600,
+                                          fontFeatures: kTabularFigures,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          )
+                        : Text(
+                            t(
+                              '将自动并发测速优选国内高速镜像，通过 Ed25519 官方数字签名校验后自动替换并重启。',
+                              'Races mirrors automatically, verifies the official Ed25519 signature, and restarts cleanly.',
+                            ),
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              height: 1.45,
+                            ),
+                          ),
+                  ),
                   if (_errorText != null) ...[
                     const SizedBox(height: 10),
                     Container(
@@ -293,11 +576,11 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                       height: 15,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.download_rounded, size: 17),
+                  : const Icon(Icons.arrow_circle_up_rounded, size: 18),
               label: Text(
                 _downloading
-                    ? t('下载中...', 'Updating...')
-                    : t('一键加速更新', 'Update Now'),
+                    ? t('升级中...', 'Updating...')
+                    : t('立即升级', 'Update Now'),
               ),
             ),
           ],

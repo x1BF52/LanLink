@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
 
-/// Original geometric vector brand logo for LanLink:
-/// A Material You rounded squircle carrying a diagonal dual-node mesh emblem (subtle "L" + link),
-/// automatically adapting to all 6 seed color themes at any resolution with zero SVG package overhead.
+import 'md3_motion.dart';
+
+/// Original geometric vector brand logo for LanLink (Option A — Integrated Live Node):
+/// A Material You rounded squircle carrying a symmetrical 4-node mirrored ⅃-mesh emblem.
+/// - Disconnected / standby: bottom-right node renders as a balanced hollow standby socket
+///   matching the top-left ring's outer diameter (100% symmetrical, zero missing corner).
+/// - Connected: the bottom-right node smoothly powers on in-place into a glowing emerald node
+///   with a subtle energy gradient along the diagonal link — zero overlapping corner sticker.
 class LanLinkLogo extends StatelessWidget {
   const LanLinkLogo({
     super.key,
@@ -13,6 +18,8 @@ class LanLinkLogo extends StatelessWidget {
 
   final double size;
   final bool isConnected;
+
+  /// Kept for backward compatibility; the status node is now integrated inside the emblem.
   final Color? ringColor;
 
   @override
@@ -20,47 +27,28 @@ class LanLinkLogo extends StatelessWidget {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
-    final dotSize = size >= 32 ? 8.0 : 6.5;
-    final dotColor =
+    final activeColor =
         isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A);
 
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        SizedBox(
+    return TweenAnimationBuilder<double>(
+      tween: Tween<double>(end: isConnected ? 1.0 : 0.0),
+      duration: kMd3MediumDuration,
+      curve: Curves.easeOutCubic,
+      builder: (context, t, _) {
+        return SizedBox(
           width: size,
           height: size,
           child: CustomPaint(
             painter: _LanLinkLogoPainter(
               bgColor: cs.primaryContainer,
               fgColor: cs.onPrimaryContainer,
+              activeColor: activeColor,
+              connectedT: t,
+              isDark: isDark,
             ),
           ),
-        ),
-        if (isConnected)
-          Positioned(
-            right: -1,
-            bottom: -1,
-            child: Container(
-              width: dotSize + 3,
-              height: dotSize + 3,
-              decoration: BoxDecoration(
-                color: ringColor ?? cs.surfaceContainerLow,
-                shape: BoxShape.circle,
-              ),
-              child: Center(
-                child: Container(
-                  width: dotSize,
-                  height: dotSize,
-                  decoration: BoxDecoration(
-                    color: dotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
+        );
+      },
     );
   }
 }
@@ -69,10 +57,16 @@ class _LanLinkLogoPainter extends CustomPainter {
   const _LanLinkLogoPainter({
     required this.bgColor,
     required this.fgColor,
+    required this.activeColor,
+    required this.connectedT,
+    required this.isDark,
   });
 
   final Color bgColor;
   final Color fgColor;
+  final Color activeColor;
+  final double connectedT;
+  final bool isDark;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -87,15 +81,17 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     canvas.drawRRect(rrect, Paint()..color = bgColor);
 
-    final n1 = Offset(w * 0.69, h * 0.69);
-    final n2 = Offset(w * 0.31, h * 0.31);
-    final satTop = Offset(w * 0.69, h * 0.31);
-    final satLeft = Offset(w * 0.31, h * 0.69);
+    final tl = Offset(w * 0.31, h * 0.31);
+    final br = Offset(w * 0.69, h * 0.69);
+    final tr = Offset(w * 0.69, h * 0.31);
+    final bl = Offset(w * 0.31, h * 0.69);
 
-    // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes (single saveLayer avoids overlap seam)
+    // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes
+    //    (single saveLayer prevents overlapping alpha seams at junctions)
+    final secAlpha = 0.36 + 0.08 * connectedT;
     canvas.saveLayer(
       rect,
-      Paint()..color = const Color.fromRGBO(255, 255, 255, 0.38),
+      Paint()..color = Color.fromRGBO(255, 255, 255, secAlpha),
     );
     final secStroke = Paint()
       ..color = fgColor
@@ -105,35 +101,89 @@ class _LanLinkLogoPainter extends CustomPainter {
     final secFill = Paint()
       ..color = fgColor
       ..style = PaintingStyle.fill;
-    canvas.drawLine(n1, satTop, secStroke);
-    canvas.drawLine(n1, satLeft, secStroke);
-    canvas.drawCircle(satTop, w * 0.078, secFill);
-    canvas.drawCircle(satLeft, w * 0.078, secFill);
+    canvas.drawLine(br, tr, secStroke);
+    canvas.drawLine(br, bl, secStroke);
+    canvas.drawCircle(tr, w * 0.078, secFill);
+    canvas.drawCircle(bl, w * 0.078, secFill);
     canvas.restore();
 
-    // 3. Primary diagonal link + two bold ring nodes
+    // 3. Primary diagonal link (subtly energizes toward the bottom-right node when connected)
     final linkPaint = Paint()
-      ..color = fgColor
-      ..strokeWidth = w * 0.125
+      ..strokeWidth = w * 0.122
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
-    final nodeFill = Paint()
-      ..color = fgColor
-      ..style = PaintingStyle.fill;
-    canvas.drawLine(n1, n2, linkPaint);
-    canvas.drawCircle(n1, w * 0.138, nodeFill);
-    canvas.drawCircle(n2, w * 0.138, nodeFill);
+    if (connectedT > 0.01) {
+      final tailColor = Color.lerp(fgColor, activeColor, 0.72 * connectedT)!;
+      linkPaint.shader = LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [fgColor, fgColor, tailColor],
+        stops: const [0.0, 0.45, 1.0],
+      ).createShader(Rect.fromPoints(tl, br));
+    } else {
+      linkPaint.color = fgColor;
+    }
+    canvas.drawLine(tl, br, linkPaint);
 
-    // 4. Clean inner ring cutouts tinted with container background
-    final holePaint = Paint()
-      ..color = bgColor
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(n1, w * 0.058, holePaint);
-    canvas.drawCircle(n2, w * 0.058, holePaint);
+    // 4. Top-left primary anchor ring node
+    canvas.drawCircle(tl, w * 0.136, Paint()..color = fgColor);
+    canvas.drawCircle(tl, w * 0.056, Paint()..color = bgColor);
+
+    // 5. Bottom-right integrated status node:
+    //    - Standby (t=0): clean hollow socket ring matching top-left outer diameter (0.136w)
+    //    - Active (t=1): smoothly powers on in-place with soft emerald halo + glowing core
+    if (connectedT > 0.01) {
+      final glowRadius = w * (0.145 + 0.075 * connectedT);
+      canvas.drawCircle(
+        br,
+        glowRadius,
+        Paint()..color = activeColor.withValues(alpha: 0.28 * connectedT),
+      );
+    }
+
+    // Mask line terminations cleanly behind the bottom-right node
+    final maskRadius = w * (0.134 + 0.014 * connectedT);
+    canvas.drawCircle(br, maskRadius, Paint()..color = bgColor);
+
+    if (connectedT < 0.99) {
+      // Hollow standby socket ring (outer radius = 0.104 + 0.032 = 0.136w)
+      final ringAlpha = (1.0 - connectedT) * 0.80;
+      canvas.drawCircle(
+        br,
+        w * 0.104,
+        Paint()
+          ..color = fgColor.withValues(alpha: ringAlpha)
+          ..strokeWidth = w * 0.064
+          ..style = PaintingStyle.stroke,
+      );
+    }
+
+    if (connectedT > 0.01) {
+      // Powered-on emerald node
+      final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
+      canvas.drawCircle(
+        br,
+        w * (0.118 + 0.016 * connectedT),
+        Paint()..color = nodeColor.withValues(alpha: connectedT),
+      );
+      // Subtle luminous inner specular dot
+      final innerTint = isDark
+          ? const Color(0xFFDCFCE7)
+          : Colors.white;
+      canvas.drawCircle(
+        br,
+        w * (0.042 * connectedT),
+        Paint()..color = innerTint.withValues(alpha: 0.85 * connectedT),
+      );
+    }
   }
 
   @override
   bool shouldRepaint(covariant _LanLinkLogoPainter oldDelegate) {
-    return oldDelegate.bgColor != bgColor || oldDelegate.fgColor != fgColor;
+    return oldDelegate.bgColor != bgColor ||
+        oldDelegate.fgColor != fgColor ||
+        oldDelegate.activeColor != activeColor ||
+        oldDelegate.connectedT != connectedT ||
+        oldDelegate.isDark != isDark;
   }
 }

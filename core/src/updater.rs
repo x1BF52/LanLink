@@ -551,6 +551,65 @@ struct ChunkJob {
     mirror_attempt: usize,
 }
 
+/// Smoothed download throughput estimator that avoids fake 10+ MB/s spikes caused by
+/// initial OS/proxy TCP receive-buffer bursts across parallel workers.
+struct DownloadSpeedMeter {
+    started_at: Instant,
+    first_byte_at: Option<Instant>,
+    window: VecDeque<(Instant, u64)>,
+    smoothed_bps: Option<f64>,
+}
+
+impl DownloadSpeedMeter {
+    fn new(now: Instant) -> Self {
+        let mut window = VecDeque::with_capacity(32);
+        window.push_back((now, 0));
+        Self {
+            started_at: now,
+            first_byte_at: None,
+            window,
+            smoothed_bps: None,
+        }
+    }
+
+    fn sample(&mut self, now: Instant, bytes: u64) -> Option<u64> {
+        if bytes == 0 {
+            return None;
+        }
+        let first_at = *self.first_byte_at.get_or_insert(now);
+        self.window.push_back((now, bytes));
+        while self.window.len() > 2
+            && now.duration_since(self.window[0].0) > Duration::from_secs(3)
+        {
+            self.window.pop_front();
+        }
+        let since_first = now.duration_since(first_at).as_secs_f64();
+        if since_first < 0.55 {
+            return None;
+        }
+        let (t0, b0) = self.window[0];
+        let win_dt = now.duration_since(t0).as_secs_f64().max(0.55);
+        let win_bps = bytes.saturating_sub(b0) as f64 / win_dt;
+        let total_dt = now.duration_since(self.started_at).as_secs_f64().max(0.55);
+        let overall_bps = bytes as f64 / total_dt;
+
+        // During the initial 2.5s warmup, clamp transient buffer-drain bursts to at most 1.35x
+        // overall average throughput so proxy/CDN prefetch buffers cannot fabricate 10+ MB/s spikes.
+        let raw_bps = if since_first < 2.5 {
+            win_bps.min(overall_bps * 1.35)
+        } else {
+            win_bps
+        };
+
+        let smoothed = match self.smoothed_bps {
+            None => raw_bps,
+            Some(prev) => prev * 0.72 + raw_bps * 0.28,
+        };
+        self.smoothed_bps = Some(smoothed);
+        Some(smoothed.round().max(0.0) as u64)
+    }
+}
+
 /// Download file in parallel using 4 workers over Range-capable mirrors with per-chunk slow-speed
 /// circuit breaker and automatic mirror failover.
 fn download_parallel_range(
@@ -603,33 +662,23 @@ fn download_parallel_range(
         let done_for_emit = Arc::clone(&speed_done);
         let label_for_emit = Arc::clone(&active_label);
         let emitter = s.spawn(move || {
-            let mut window: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
-            window.push_back((Instant::now(), 0));
+            let mut meter = DownloadSpeedMeter::new(Instant::now());
+            let mut max_emitted: u64 = 0;
             while !done_for_emit.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(180));
+                std::thread::sleep(Duration::from_millis(120));
                 if done_for_emit.load(Ordering::Relaxed) {
                     break;
                 }
                 let now = Instant::now();
-                let cur = dl_for_emit.load(Ordering::Relaxed).min(total_bytes);
-                window.push_back((now, cur));
-                while window.len() > 2
-                    && now.duration_since(window[0].0) > Duration::from_secs(2)
-                {
-                    window.pop_front();
-                }
-                let (t0, b0) = window[0];
-                let dt = now.duration_since(t0).as_secs_f64();
-                let speed = if dt >= 0.15 {
-                    Some((cur.saturating_sub(b0) as f64 / dt) as u64)
-                } else {
-                    None
-                };
+                let raw_cur = dl_for_emit.load(Ordering::Relaxed).min(total_bytes);
+                let speed = meter.sample(now, raw_cur);
+                // Keep UI progress bar monotonic even if a single chunk rolls back on mirror retry
+                max_emitted = max_emitted.max(raw_cur);
                 let lbl = label_for_emit
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| primary_label.clone());
-                emit(cur, Some(total_bytes), &lbl, "downloading", speed);
+                emit(max_emitted, Some(total_bytes), &lbl, "downloading", speed);
             }
         });
 
@@ -1092,12 +1141,10 @@ fn download_and_apply_blocking(
                 hasher.update(header);
                 let mut total: u64 = 2;
                 let started = Instant::now();
+                let mut meter = DownloadSpeedMeter::new(started);
                 let mut last_emit = Instant::now();
-                let mut speed_win_t = Instant::now();
-                let mut speed_win_b: u64 = 0;
                 let mut slow_win_t = Instant::now();
                 let mut slow_win_b: u64 = 0;
-                let mut cur_speed: Option<u64> = None;
                 let mut buf = [0u8; 64 * 1024];
                 loop {
                     let n = reader
@@ -1111,16 +1158,10 @@ fn download_and_apply_blocking(
                     hasher.update(&buf[..n]);
                     let n64 = n as u64;
                     total = total.saturating_add(n64);
-                    speed_win_b = speed_win_b.saturating_add(n64);
                     slow_win_b = slow_win_b.saturating_add(n64);
 
-                    if speed_win_t.elapsed() >= Duration::from_millis(500) {
-                        let dt = speed_win_t.elapsed().as_secs_f64();
-                        cur_speed = Some((speed_win_b as f64 / dt) as u64);
-                        speed_win_t = Instant::now();
-                        speed_win_b = 0;
-                    }
-                    if last_emit.elapsed() >= Duration::from_millis(160) {
+                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                        let cur_speed = meter.sample(Instant::now(), total);
                         emit(total, expected_len, &cand.label, "downloading", cur_speed);
                         last_emit = Instant::now();
                     }
@@ -1378,5 +1419,29 @@ mod tests {
         assert!(verify_release_signature(sha_hex, &sig_text).is_err());
         // Garbage signature MUST fail
         assert!(verify_release_signature_with_key(sha_hex, "v1:not-valid", &pub_b64).is_err());
+    }
+
+    #[test]
+    fn test_download_speed_meter_smooths_initial_burst() {
+        let t0 = Instant::now();
+        let mut meter = DownloadSpeedMeter::new(t0);
+        assert_eq!(meter.sample(t0 + Duration::from_millis(200), 0), None);
+        // Burst 2MB right after a 1.0s TLS/connect delay -> still warming up (<0.55s since first byte)
+        assert_eq!(
+            meter.sample(t0 + Duration::from_millis(1000), 2 * 1024 * 1024),
+            None
+        );
+        // 0.6s later, another 600KB arrives -> total 2.6MB over 1.6s (~1.625 MB/s), must NOT report 10 MB/s!
+        let s1 = meter
+            .sample(
+                t0 + Duration::from_millis(1600),
+                (2.6 * 1024.0 * 1024.0) as u64,
+            )
+            .expect("speed should be ready after 0.6s");
+        assert!(
+            s1 < 3 * 1024 * 1024,
+            "initial burst must be clamped near true average, got {s1} B/s"
+        );
+        assert!(s1 > 1024 * 1024, "speed should reflect real ~1.6 MB/s transfer");
     }
 }

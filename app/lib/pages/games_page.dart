@@ -222,10 +222,10 @@ class _GamesPageState extends State<GamesPage> {
         c.presets.where((p) => !p.requiresSpecialAdapter).toList();
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1020),
+          constraints: const BoxConstraints(maxWidth: 920),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -806,7 +806,24 @@ class _GamesPageState extends State<GamesPage> {
                   ),
                   trailing: IconButton(
                     tooltip: s.t('删除规则', 'Delete'),
-                    onPressed: () => c.removePortForward(r.id),
+                    onPressed: () async {
+                      final confirmed = await showMd3ConfirmDeleteDialog(
+                        context: context,
+                        title: s.t('删除端口转发规则？', 'Delete Port Forward?'),
+                        message: s.t(
+                          '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                          'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                        ),
+                        confirmLabel: s.t('删除', 'Delete'),
+                        cancelLabel: s.t('取消', 'Cancel'),
+                      );
+                      if (!confirmed || !context.mounted) return;
+                      try {
+                        await c.removePortForward(r.id);
+                      } catch (e) {
+                        if (context.mounted) context.showToast(e.toString());
+                      }
+                    },
                     icon: const Icon(Icons.delete_outline_rounded, size: 19),
                   ),
                 );

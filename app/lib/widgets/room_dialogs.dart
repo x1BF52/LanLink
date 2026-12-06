@@ -198,9 +198,10 @@ Future<void> showRoomEditorDialog(
               controller.snapshot.relays.where((r) => !r.isPublic).toList();
           return AlertDialog(
             insetPadding: const EdgeInsets.symmetric(
-              horizontal: 16,
-              vertical: 20,
+              horizontal: 20,
+              vertical: 24,
             ),
+            contentPadding: const EdgeInsets.fromLTRB(24, 16, 12, 12),
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
             title: Text(
               isEdit
@@ -208,9 +209,9 @@ Future<void> showRoomEditorDialog(
                   : s.t('新建房间', 'New Room'),
             ),
             content: SizedBox(
-              width: 460,
+              width: 472,
               child: SingleChildScrollView(
-                padding: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.fromLTRB(0, 8, 14, 4),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -287,8 +288,14 @@ Future<void> showRoomEditorDialog(
                         dividerColor: Colors.transparent,
                       ),
                       child: ExpansionTile(
-                        tilePadding: EdgeInsets.zero,
-                        childrenPadding: const EdgeInsets.only(top: 6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        collapsedShape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        tilePadding: const EdgeInsets.symmetric(horizontal: 6),
+                        childrenPadding: const EdgeInsets.fromLTRB(6, 8, 6, 4),
                         initiallyExpanded: false,
                         leading: const Icon(Icons.tune_rounded, size: 19),
                         title: Text(
@@ -395,7 +402,12 @@ Future<void> showRoomEditorDialog(
                           ),
                           const SizedBox(height: 8),
                           SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
                             value: usePublicRelays,
                             onChanged: (v) =>
                                 setState(() => usePublicRelays = v),

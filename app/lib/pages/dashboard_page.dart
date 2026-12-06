@@ -51,11 +51,12 @@ class DashboardPage extends StatelessWidget {
             (snap.rooms.length >= 2 && box.maxHeight < 560) ||
             box.maxWidth < 620 ||
             box.maxHeight < 480;
+        final hPad = box.maxWidth >= 600 ? 24.0 : 16.0;
         return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(18, 6, 18, needsFabClearance ? 84 : 16),
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, needsFabClearance ? 84 : 18),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1020),
+              constraints: const BoxConstraints(maxWidth: 960),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -984,6 +985,17 @@ class DashboardPage extends StatelessWidget {
                         c.snapshot.rooms.length <= 1)
                     ? null
                     : () async {
+                        final confirmed = await showMd3ConfirmDeleteDialog(
+                          context: context,
+                          title: s.t('删除房间？', 'Delete Room?'),
+                          message: s.t(
+                            '确定删除「${r.label}」吗？房间号、加密口令与绑定的游戏预设将被移除，无法撤销。',
+                            'Delete "${r.label}"? Its room ID, secret, and game preset bindings will be removed.',
+                          ),
+                          confirmLabel: s.t('删除', 'Delete'),
+                          cancelLabel: s.t('取消', 'Cancel'),
+                        );
+                        if (!confirmed || !context.mounted) return;
                         try {
                           await c.deleteRoom(r.id);
                         } catch (e) {

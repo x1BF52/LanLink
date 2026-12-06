@@ -76,6 +76,13 @@ jobs:
             $cpp = $cpp -replace 'Win32Window::Size size\(1280, 720\)', 'Win32Window::Size size(960, 680)'
             Set-Content "windows/runner/main.cpp" $cpp
           }
+          # Prevent Flutter's default early `this->Show()` in flutter_window.cpp from flashing
+          # a native white Win32 window frame & top bar before `window_manager` applies frameless mode.
+          if (Test-Path "windows/runner/flutter_window.cpp") {
+            $fw = Get-Content "windows/runner/flutter_window.cpp" -Raw
+            $fw = $fw -replace 'this->Show\(\);', '// Deferred to DesktopWindowService.revealWindowAfterFirstFrame()'
+            Set-Content "windows/runner/flutter_window.cpp" $fw
+          }
           flutter pub get
           flutter analyze --no-fatal-infos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

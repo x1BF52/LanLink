@@ -14,6 +14,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   static final DesktopWindowService instance = DesktopWindowService._();
 
   bool _initialized = false;
+  bool _windowRevealed = false;
   bool _trayReady = false;
   bool _isMaximized = false;
   String _lastMenuSignature = '';
@@ -144,19 +145,35 @@ class DesktopWindowService with TrayListener, WindowListener {
         // Use true frameless mode + native DWM shadow instead of `TitleBarStyle.hidden`:
         // `window_manager` 0.5.x hardcodes an 8px left/right/bottom WM_NCCALCSIZE gutter for
         // `TitleBarStyle.hidden`, which Windows renders as a U-shaped black outer border.
+        // Keep the window hidden until Flutter finishes painting its first real MD3 frame
+        // (`revealWindowAfterFirstFrame`) so no white native frame or top bar ever flashes.
         await windowManager.setAsFrameless();
         await windowManager.setHasShadow(true);
         await windowManager.setPreventClose(true);
-        await windowManager.show();
-        await windowManager.focus();
       });
       _isMaximized = await windowManager.isMaximized();
       maximizedNotifier.value = _isMaximized;
       windowManager.addListener(this);
       _initialized = true;
+      // Safety net: guarantee window becomes visible even if post-frame hook is delayed.
+      Timer(const Duration(milliseconds: 700), () {
+        if (!_windowRevealed) {
+          unawaited(revealWindowAfterFirstFrame());
+        }
+      });
     } catch (_) {
       _initialized = false;
     }
+  }
+
+  /// Reveals the configured frameless window cleanly once Flutter's first frame is rendered.
+  Future<void> revealWindowAfterFirstFrame() async {
+    if (!isDesktopWindowActive || _windowRevealed) return;
+    _windowRevealed = true;
+    try {
+      await windowManager.show();
+      await windowManager.focus();
+    } catch (_) {}
   }
 
   /// Registers the Windows system tray icon and interactive menu.

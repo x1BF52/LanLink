@@ -266,6 +266,30 @@ ThemeData buildLanLinkTheme({
       thickness: 1,
       space: 1,
     ),
+    scrollbarTheme: ScrollbarThemeData(
+      thumbVisibility: const WidgetStatePropertyAll(false),
+      trackVisibility: const WidgetStatePropertyAll(false),
+      interactive: true,
+      radius: const Radius.circular(999),
+      crossAxisMargin: 3,
+      mainAxisMargin: 6,
+      thickness: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.hovered) ||
+            states.contains(WidgetState.dragged)) {
+          return 6.0;
+        }
+        return 4.0;
+      }),
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.dragged)) {
+          return colorScheme.onSurfaceVariant.withValues(alpha: 0.56);
+        }
+        if (states.contains(WidgetState.hovered)) {
+          return colorScheme.onSurfaceVariant.withValues(alpha: 0.42);
+        }
+        return colorScheme.onSurfaceVariant.withValues(alpha: 0.24);
+      }),
+    ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -273,6 +297,7 @@ ThemeData buildLanLinkTheme({
     dialogTheme: DialogThemeData(
       backgroundColor: colorScheme.surfaceContainerHigh,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      actionsPadding: const EdgeInsets.fromLTRB(24, 8, 24, 20),
     ),
   );
 }

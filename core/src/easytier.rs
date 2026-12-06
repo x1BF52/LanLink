@@ -22,6 +22,23 @@ pub struct EasyTierBinaries {
     pub cli_path: Option<PathBuf>,
 }
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) returned by `std::fs::canonicalize()`
+/// so paths display cleanly in UI diagnostics and work reliably with `netsh`.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 /// Locate `easytier-core` and `easytier-cli` binaries.
 pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries {
     let core_name = if cfg!(windows) {
@@ -57,7 +74,8 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
         for dir in &search_dirs {
             let candidate = dir.join(name);
             if candidate.is_file() {
-                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+                let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                return Some(strip_windows_verbatim_prefix(resolved));
             }
         }
         // Fallback: check PATH (skip empty PATH entries to avoid bare relative names)
@@ -69,7 +87,8 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
                 }
                 let candidate = PathBuf::from(p).join(name);
                 if candidate.is_file() {
-                    return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+                    let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    return Some(strip_windows_verbatim_prefix(resolved));
                 }
             }
         }
@@ -1054,6 +1073,24 @@ mod tests {
         assert_eq!(
             classify_easytier_log_line("   \x1b[0m  ", true),
             None
+        );
+    }
+
+    #[test]
+    fn test_strip_windows_verbatim_prefix() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\C:\Users\Alice\AppData\Local\LanLink\bin\easytier-core.exe"
+            )),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\LanLink\bin\easytier-core.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\nas\share\easytier-core.exe")),
+            PathBuf::from(r"\\nas\share\easytier-core.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/usr/local/bin/easytier-core")),
+            PathBuf::from("/usr/local/bin/easytier-core")
         );
     }
 }
