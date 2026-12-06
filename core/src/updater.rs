@@ -745,9 +745,15 @@ fn download_parallel_range(
 
                     if let Err(e) = attempt_res {
                         // Roll back bytes from failed chunk attempt so progress stays accurate
-                        let _ = dl_counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                            Some(v.saturating_sub(chunk_written))
-                        });
+                        let mut cur = dl_counter.load(Ordering::Relaxed);
+                        while let Err(next) = dl_counter.compare_exchange_weak(
+                            cur,
+                            cur.saturating_sub(chunk_written),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            cur = next;
+                        }
                         let _ = fs::remove_file(chunk_path);
                         let max_retries = (mirrors.len() * 2).max(3);
                         if job.mirror_attempt + 1 < max_retries && !abort.load(Ordering::Relaxed) {
