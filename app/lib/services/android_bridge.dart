@@ -73,6 +73,7 @@ class AndroidBridge {
   Future<bool> startVpn({
     required String virtualIp,
     required String roomName,
+    String subtitle = '',
     required bool isTun,
   }) async {
     if (!isAndroid) return true;
@@ -80,12 +81,31 @@ class AndroidBridge {
       final ok = await _method.invokeMethod<bool>('startVpn', {
         'virtualIp': virtualIp,
         'roomName': roomName,
+        'subtitle': subtitle,
         'isTun': isTun,
       });
       return ok ?? false;
     } catch (_) {
       return false;
     }
+  }
+
+  /// Update the foreground notification title/subtitle without touching the active TUN fd.
+  Future<void> updateVpnNotification({
+    required String virtualIp,
+    required String roomName,
+    required String subtitle,
+    required bool isTun,
+  }) async {
+    if (!isAndroid) return;
+    try {
+      await _method.invokeMethod<bool>('updateVpnNotification', {
+        'virtualIp': virtualIp,
+        'roomName': roomName,
+        'subtitle': subtitle,
+        'isTun': isTun,
+      });
+    } catch (_) {}
   }
 
   /// Stop `LanLinkVpnService` foreground service and close any active TUN fd.

@@ -1,0 +1,39 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Centered inside 66x66dp adaptive icon safe zone (scaled from 256px canonical emblem) -->
+    <!-- Secondary translucent mirrored L arms + satellite nodes -->
+    <group android:alpha="0.42">
+        <path
+            android:pathData="M66.2,66.2 L66.2,41.8 M66.2,66.2 L41.8,66.2"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="5.8"
+            android:strokeLineCap="round" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M66.2,36.7 A5.1,5.1 0 1,0 66.2,46.9 A5.1,5.1 0 1,0 66.2,36.7 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M41.8,61.1 A5.1,5.1 0 1,0 41.8,71.3 A5.1,5.1 0 1,0 41.8,61.1 Z" />
+    </group>
+
+    <!-- Primary diagonal link -->
+    <path
+        android:pathData="M41.8,41.8 L66.2,66.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="7.9"
+        android:strokeLineCap="round" />
+
+    <!-- Top-left hollow anchor ring (evenOdd cutout so background gradient shines through cleanly) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M41.8,32.9 A8.9,8.9 0 1,0 41.8,50.7 A8.9,8.9 0 1,0 41.8,32.9 Z M41.8,38.1 A3.7,3.7 0 1,1 41.8,45.5 A3.7,3.7 0 1,1 41.8,38.1 Z" />
+
+    <!-- Bottom-right solid anchor node -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M66.2,57.3 A8.9,8.9 0 1,0 66.2,75.1 A8.9,8.9 0 1,0 66.2,57.3 Z" />
+</vector>

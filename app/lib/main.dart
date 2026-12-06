@@ -58,6 +58,10 @@ Future<void> main() async {
     );
     return prevPlatformOnError?.call(error, stack) ?? false;
   };
+  if (Platform.isAndroid) {
+    // Enable seamless edge-to-edge so status & navigation bars match Flutter's MD3 surface.
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
   if (Platform.isWindows) {
     // Prevent warm double-clicks from spawning a second GUI instance racing for port 17890.
     if (!acquireSingleInstanceWindows()) {
@@ -659,9 +663,27 @@ class _LanLinkShellState extends State<LanLinkShell>
         };
 
     final updateInfo = c.snapshot.updateInfo;
+    final hasUpdate = updateInfo != null && updateInfo.hasUpdate;
+    final showNicknameText =
+        screenWidth >= 340 && (!hasUpdate || screenWidth >= 420);
+    final nicknameMaxWidth = screenWidth >= 820
+        ? 180.0
+        : (hasUpdate ? 96.0 : 128.0);
+    final isDark = theme.brightness == Brightness.dark;
+    final systemOverlayStyle = SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+      statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+      systemStatusBarContrastEnforced: false,
+      systemNavigationBarColor: Colors.transparent,
+      systemNavigationBarIconBrightness:
+          isDark ? Brightness.light : Brightness.dark,
+      systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarContrastEnforced: false,
+    );
 
     final appBarActions = <Widget>[
-      if (updateInfo != null && updateInfo.hasUpdate)
+      if (hasUpdate)
         Padding(
           padding: const EdgeInsets.only(right: 6),
           child: FilledButton.tonalIcon(
@@ -697,37 +719,71 @@ class _LanLinkShellState extends State<LanLinkShell>
             ),
           ),
         ),
-      if (showActionLabels)
-        TextButton.icon(
-          style: TextButton.styleFrom(
-            minimumSize: const Size(0, 36),
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
-          onPressed: c.coreConnected
-              ? () => showNicknameDialog(context, c)
-              : null,
-          icon: Transform.translate(
-            offset: const Offset(0, -1.5),
-            child: const Icon(Icons.badge_outlined, size: 18),
-          ),
-          label: Text(
-            c.settings.nickname,
-            overflow: TextOverflow.ellipsis,
-          ),
-        )
-      else
-        IconButton(
-          tooltip: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
-          visualDensity: VisualDensity.compact,
-          onPressed: c.coreConnected
-              ? () => showNicknameDialog(context, c)
-              : null,
-          icon: Transform.translate(
-            offset: const Offset(0, -1.5),
-            child: const Icon(Icons.badge_outlined, size: 19),
-          ),
-        ),
+      Tooltip(
+        message: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
+        child: showNicknameText
+            ? OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 36),
+                  maximumSize: Size(nicknameMaxWidth, 36),
+                  padding: const EdgeInsets.fromLTRB(10, 0, 12, 0),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  backgroundColor: cs.surfaceContainerLow,
+                  foregroundColor: cs.onSurface,
+                  side: BorderSide(
+                    color: cs.outlineVariant.withValues(alpha: 0.8),
+                    width: 1,
+                  ),
+                ),
+                onPressed: c.coreConnected
+                    ? () => showNicknameDialog(context, c)
+                    : null,
+                icon: Transform.translate(
+                  offset: const Offset(0, -1.0),
+                  child: Icon(
+                    Icons.badge_outlined,
+                    size: 17,
+                    color: cs.primary,
+                  ),
+                ),
+                label: Text(
+                  c.settings.nickname,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.0,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              )
+            : OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(36, 36),
+                  maximumSize: const Size(36, 36),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  backgroundColor: cs.surfaceContainerLow,
+                  foregroundColor: cs.onSurface,
+                  side: BorderSide(
+                    color: cs.outlineVariant.withValues(alpha: 0.8),
+                    width: 1,
+                  ),
+                ),
+                onPressed: c.coreConnected
+                    ? () => showNicknameDialog(context, c)
+                    : null,
+                child: Transform.translate(
+                  offset: const Offset(0, -1.0),
+                  child: Icon(
+                    Icons.badge_outlined,
+                    size: 18,
+                    color: cs.primary,
+                  ),
+                ),
+              ),
+      ),
     ];
 
     /// Single-row seamless desktop header bar (56px):
@@ -918,9 +974,13 @@ class _LanLinkShellState extends State<LanLinkShell>
 
     // Subtle 1px desktop frame hairline lives inside the home route (below Navigator's modal
     // scrim) so dialogs dim the entire window cleanly edge-to-edge with zero bright rim.
-    Widget wrapDesktopFrame(Widget scaffold) {
+    Widget wrapShellChrome(Widget scaffold) {
+      Widget wrapped = AnnotatedRegion<SystemUiOverlayStyle>(
+        value: systemOverlayStyle,
+        child: scaffold,
+      );
       if (!DesktopWindowService.instance.isDesktopWindowActive) {
-        return scaffold;
+        return wrapped;
       }
       return ValueListenableBuilder<bool>(
         valueListenable: DesktopWindowService.instance.maximizedNotifier,
@@ -937,12 +997,12 @@ class _LanLinkShellState extends State<LanLinkShell>
             child: child!,
           );
         },
-        child: scaffold,
+        child: wrapped,
       );
     }
 
     if (isCompactWidth) {
-      return wrapDesktopFrame(
+      return wrapShellChrome(
         PopScope(
           canPop: effectiveTab == NavTab.connect,
           onPopInvokedWithResult: (didPop, _) {
@@ -979,7 +1039,7 @@ class _LanLinkShellState extends State<LanLinkShell>
       );
     }
 
-    return wrapDesktopFrame(
+    return wrapShellChrome(
       PopScope(
         canPop: effectiveTab == NavTab.connect,
         onPopInvokedWithResult: (didPop, _) {

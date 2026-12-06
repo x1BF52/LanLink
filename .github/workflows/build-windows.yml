@@ -274,9 +274,28 @@ jobs:
 
           python3 scripts/prepare-android.py \
             --app-dir app \
-            --icon assets/app_icon.png \
+            --icon app/assets/app_icon.png \
             --ndk-version 26.3.11579264 \
             "${SO_ARGS[@]}"
+
+      - name: Derive Stable Android Release Keystore (from LANLINK_SIGNING_KEY)
+        env:
+          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${LANLINK_SIGNING_KEY:-}" ]; then
+            KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_SIGNING_KEY}" | sha256sum | cut -c1-32)"
+            echo "::add-mask::$KS_PASS"
+            python3 scripts/derive-android-keystore.py \
+              --out /tmp/lanlink-release.p12 \
+              --alias lanlink \
+              --password "$KS_PASS"
+            echo "LANLINK_ANDROID_KEYSTORE=/tmp/lanlink-release.p12" >> "$GITHUB_ENV"
+            echo "LANLINK_ANDROID_KEY_ALIAS=lanlink" >> "$GITHUB_ENV"
+            echo "LANLINK_ANDROID_KEY_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          else
+            echo "LANLINK_SIGNING_KEY secret unavailable (e.g. forked PR); using debug signing."
+          fi
 
       - name: Analyze, Test & Build Flutter Android Release APK (arm64-v8a)
         working-directory: app
@@ -286,6 +305,7 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test
           flutter build apk --release --target-platform android-arm64
+          rm -f /tmp/lanlink-release.p12
 
       - name: Package Android Release APK & SHA-256
         run: |
@@ -293,6 +313,7 @@ jobs:
           mkdir -p dist
           cp app/build/app/outputs/flutter-apk/app-release.apk dist/LanLink-android-arm64.apk
           (cd dist && sha256sum LanLink-android-arm64.apk > LanLink-android-arm64.apk.sha256)
+          keytool -printcert -jarfile dist/LanLink-android-arm64.apk | grep -E "Owner:|SHA256:" || true
           ls -lh dist/LanLink-android-arm64.apk dist/LanLink-android-arm64.apk.sha256
 
       - name: Upload Android APK Artifact

@@ -177,6 +177,8 @@ class _RelaysPageState extends State<RelaysPage> {
     final pingAllBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
         visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(0, 36),
       ),
       onPressed: (_pingingAll || !c.coreConnected)
           ? null
@@ -211,12 +213,19 @@ class _RelaysPageState extends State<RelaysPage> {
               ),
             )
           : const Icon(Icons.speed_rounded, size: 17),
-      label: Text(s.t('一键测速', 'Ping All')),
+      label: Text(
+        s.t('一键测速', 'Ping All'),
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+      ),
     );
 
     final syncPublicBtn = OutlinedButton.icon(
       style: OutlinedButton.styleFrom(
         visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(0, 36),
       ),
       onPressed: (_syncingPublic || !c.coreConnected)
           ? null
@@ -258,6 +267,9 @@ class _RelaysPageState extends State<RelaysPage> {
         customFeed.isEmpty
             ? s.t('同步社区节点', 'Sync Public')
             : s.t('同步订阅源', 'Sync Feed'),
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
       ),
     );
 
@@ -294,7 +306,7 @@ class _RelaysPageState extends State<RelaysPage> {
                             Flexible(
                               child: Text(
                                 s.t(
-                                  '已启用 $enabledCount 个节点 · 优先 P2P 直连，自动择优中继',
+                                  '已启用 $enabledCount 个节点 · 优先 P2P，自动择优中继',
                                   '$enabledCount nodes enabled · Auto-P2P & failover',
                                 ),
                                 style: tt.bodySmall?.copyWith(
@@ -398,21 +410,27 @@ class _RelaysPageState extends State<RelaysPage> {
                       trailing: FilledButton.tonalIcon(
                         style: FilledButton.styleFrom(
                           visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          minimumSize: const Size(0, 34),
                         ),
                         onPressed:
                             c.coreConnected ? _showAddRelayDialog : null,
                         icon: const Icon(Icons.add_rounded, size: 17),
-                        label: Text(s.t('添加节点', 'Add Node')),
+                        label: Text(
+                          s.t('添加节点', 'Add Node'),
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 8),
                     if (customRelays.isEmpty)
                       Text(
                         s.t(
-                          '暂无自定义节点。点右上角「添加节点」即可加入朋友分享的节点或自有中继。',
-                          'No custom nodes yet. Click "Add Node" on the right to add any EasyTier node.',
+                          '暂无自定义节点，点「添加节点」加入自有中继。',
+                          'No custom nodes yet. Tap "Add Node" to add one.',
                         ),
-                        style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       )
                     else
                       ..._buildRelayList(context, customRelays),
@@ -651,14 +669,15 @@ class _RelaysPageState extends State<RelaysPage> {
       final subtitleText =
           node.notes.isNotEmpty ? '${node.uri}  ·  ${node.notes}' : node.uri;
 
-      if (i > 0) items.add(const Divider(height: 16));
+      if (i > 0) items.add(const Divider(height: 12));
       items.add(
         LayoutBuilder(
           builder: (ctx, tileBox) {
-            // Spacious 2-row mobile layout (< 460px): full readable node name + URI without crushing!
+            // Compact 2-row mobile layout (< 460px): crisp sans-serif URI (zero wide mono stretch)
+            // and tight vertical spacing so cards stay balanced and readable.
             if (tileBox.maxWidth < 460) {
               return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
+                padding: const EdgeInsets.symmetric(vertical: 2),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -697,7 +716,7 @@ class _RelaysPageState extends State<RelaysPage> {
                         toggleSwitch,
                       ],
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 3),
                     Row(
                       children: [
                         const SizedBox(width: 38),
@@ -705,53 +724,61 @@ class _RelaysPageState extends State<RelaysPage> {
                           child: Text(
                             subtitleText,
                             maxLines: 1,
+                            softWrap: false,
                             overflow: TextOverflow.ellipsis,
                             style: tt.bodySmall?.copyWith(
+                              fontSize: 12.5,
+                              letterSpacing: -0.1,
                               color: cs.onSurfaceVariant,
-                              fontFamily: kLanLinkMonoFontFamily,
-                              fontFamilyFallback: kLanLinkMonoFontFallback,
+                              fontFeatures: kTabularFigures,
                             ),
                           ),
                         ),
                         if (latencyBadge != null) ...[
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           latencyBadge,
                         ],
-                        const SizedBox(width: 4),
-                        SizedBox(
-                          width: 32,
-                          height: 32,
-                          child: IconButton(
-                            padding: EdgeInsets.zero,
-                            tooltip: s.t('测速', 'Ping'),
-                            onPressed: isPinging ? null : onPing,
-                            icon: isPinging
-                                ? const SizedBox(
-                                    width: 15,
-                                    height: 15,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(
-                                    Icons.network_ping_rounded,
-                                    size: 17,
-                                  ),
+                        const SizedBox(width: 2),
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 28,
+                            height: 28,
                           ),
+                          style: const ButtonStyle(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          tooltip: s.t('测速', 'Ping'),
+                          onPressed: isPinging ? null : onPing,
+                          icon: isPinging
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.network_ping_rounded,
+                                  size: 16,
+                                ),
                         ),
                         if (!node.isBuiltin)
-                          SizedBox(
-                            width: 32,
-                            height: 32,
-                            child: IconButton(
-                              padding: EdgeInsets.zero,
-                              tooltip: s.t('删除', 'Delete'),
-                              onPressed:
-                                  _busyRelayIds.contains(node.id) ? null : onDelete,
-                              icon: const Icon(
-                                Icons.delete_outline_rounded,
-                                size: 17,
-                              ),
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 28,
+                              height: 28,
+                            ),
+                            style: const ButtonStyle(
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            tooltip: s.t('删除', 'Delete'),
+                            onPressed:
+                                _busyRelayIds.contains(node.id) ? null : onDelete,
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 16,
                             ),
                           ),
                       ],

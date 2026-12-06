@@ -211,7 +211,9 @@ class _GamesPageState extends State<GamesPage> {
 
     if (ok == true && mounted) {
       context.showToast(
-        s.t('端口映射已添加（免权限模式自动热生效）', 'Port rule added'),
+        Platform.isAndroid
+            ? s.t('端口映射已添加（免 VPN 模式热生效）', 'Port rule added')
+            : s.t('端口映射已添加（免权限模式自动热生效）', 'Port rule added'),
       );
     }
   }
@@ -307,7 +309,9 @@ class _GamesPageState extends State<GamesPage> {
                     Text(
                       tunOn
                           ? s.t('虚拟局域网 (TUN) 已启用', 'Virtual LAN (TUN) Active')
-                          : s.t('免权限端口隧道模式', 'Driver-free No-TUN Active'),
+                          : (Platform.isAndroid
+                              ? s.t('免 VPN 端口隧道模式', 'No-TUN Port Tunnel Active')
+                              : s.t('免权限端口隧道模式', 'Driver-free No-TUN Active')),
                       style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 3),
@@ -667,10 +671,12 @@ class _GamesPageState extends State<GamesPage> {
                     const SizedBox(height: 2),
                     Text(
                       !c.isTunEnabled
-                          ? s.t(
-                              '仅 TUN 模式生效（免权限模式不建虚拟网卡）。',
-                              'Requires TUN mode.',
-                            )
+                          ? (Platform.isAndroid
+                              ? s.t('仅 TUN 模式生效（免 VPN 模式不建虚拟网卡）。', 'Requires TUN mode.')
+                              : s.t(
+                                  '仅 TUN 模式生效（免权限模式不建虚拟网卡）。',
+                                  'Requires TUN mode.',
+                                ))
                           : isSessionActive
                               ? (effectiveEnabled
                                   ? s.t(
@@ -775,20 +781,30 @@ class _GamesPageState extends State<GamesPage> {
                 icon: Icons.swap_horiz_rounded,
                 title: isNarrow
                     ? s.t('端口转发规则', 'Port Forwarding')
-                    : s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules'),
+                    : (Platform.isAndroid
+                        ? s.t('端口转发规则（仅免 VPN 模式）', 'Port Forwarding Rules')
+                        : s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules')),
                 trailing: FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 34),
                   ),
                   onPressed: c.coreConnected ? _showAddPortDialog : null,
                   icon: const Icon(Icons.add_rounded, size: 17),
-                  label: Text(s.t('自定义端口', 'Add Port')),
+                  label: Text(
+                    s.t('自定义端口', 'Add Port'),
+                    maxLines: 1,
+                    softWrap: false,
+                  ),
                 ),
               ),
               if (isNarrow) ...[
                 const SizedBox(height: 4),
                 Text(
-                  s.t('仅免权限模式生效', 'Applies in No-TUN mode only'),
+                  Platform.isAndroid
+                      ? s.t('仅免 VPN 模式生效', 'Applies in No-TUN mode only')
+                      : s.t('仅免权限模式生效', 'Applies in No-TUN mode only'),
                   style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                 ),
               ],

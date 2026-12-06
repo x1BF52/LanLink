@@ -185,7 +185,7 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
     if observed.is_empty() {
         return (
             None,
-            "公网探测无响应（可能受防火墙限制，建议使用自建 VPS 中继）".to_string(),
+            "公网探测无响应（将自动走节点中继）".to_string(),
         );
     }
 
@@ -193,9 +193,9 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
     let nat_hint = if observed.len() >= 2 {
         let all_same_mapping = observed.iter().all(|a| *a == first);
         if all_same_mapping {
-            "锥型 NAT（P2P 直连打洞成功率高）".to_string()
+            "锥型 NAT（支持 P2P 直连）".to_string()
         } else {
-            "对称型 NAT（P2P 打洞较难，EasyTier 将自动无缝切换至 VPS 中继）".to_string()
+            "对称型 NAT（自动走节点中继）".to_string()
         }
     } else {
         "已获取公网映射（单点响应）".to_string()

@@ -7,6 +7,8 @@ const Duration kMd3ShortDuration = Duration(milliseconds: 180);
 const Duration kMd3MediumDuration = Duration(milliseconds: 240);
 
 /// Displays a Material Design 3 dialog with crisp scale (0.94 -> 1.0) + fade entrance.
+/// Automatically widens dialog insets on compact mobile widths so dialogs align with page cards
+/// instead of getting squeezed by Flutter's default 40dp horizontal dialog margins.
 Future<T?> showMd3Dialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
@@ -17,7 +19,22 @@ Future<T?> showMd3Dialog<T>({
     barrierDismissible: barrierDismissible,
     barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
     transitionDuration: const Duration(milliseconds: 220),
-    pageBuilder: (ctx, animation, secondaryAnimation) => builder(ctx),
+    pageBuilder: (ctx, animation, secondaryAnimation) {
+      final isCompact = MediaQuery.sizeOf(ctx).width < 600;
+      if (!isCompact) return builder(ctx);
+      final baseTheme = Theme.of(ctx);
+      return Theme(
+        data: baseTheme.copyWith(
+          dialogTheme: baseTheme.dialogTheme.copyWith(
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 20,
+            ),
+          ),
+        ),
+        child: builder(ctx),
+      );
+    },
     transitionBuilder: (ctx, animation, secondaryAnimation, child) {
       final curved = CurvedAnimation(
         parent: animation,

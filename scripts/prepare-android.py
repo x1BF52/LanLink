@@ -24,8 +24,7 @@ def copy_tree(src: Path, dst: Path) -> None:
 
 def generate_launcher_icons(source_png: Path, res_dir: Path) -> None:
     if not source_png.is_file():
-        print(f"Warning: icon source {source_png} not found; skipping mipmap generation")
-        return
+        raise FileNotFoundError(f"Required icon source not found: {source_png}")
 
     sizes = {
         "mipmap-mdpi": 48,
@@ -45,6 +44,7 @@ def generate_launcher_icons(source_png: Path, res_dir: Path) -> None:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 resized = rgba.resize((px, px), Image.Resampling.LANCZOS)
                 resized.save(out_dir / "ic_launcher.png", format="PNG")
+                resized.save(out_dir / "ic_launcher_round.png", format="PNG")
         print("Generated multi-DPI Android launcher icons via Pillow.")
         return
     except ImportError:
@@ -55,9 +55,11 @@ def generate_launcher_icons(source_png: Path, res_dir: Path) -> None:
         for folder, px in sizes.items():
             out_dir = res_dir / folder
             out_dir.mkdir(parents=True, exist_ok=True)
+            out_png = out_dir / "ic_launcher.png"
             subprocess.check_call(
-                [convert_bin, str(source_png), "-resize", f"{px}x{px}", str(out_dir / "ic_launcher.png")]
+                [convert_bin, str(source_png), "-resize", f"{px}x{px}", str(out_png)]
             )
+            shutil.copy2(out_png, out_dir / "ic_launcher_round.png")
         print(f"Generated multi-DPI Android launcher icons via {convert_bin}.")
         return
 
@@ -66,6 +68,7 @@ def generate_launcher_icons(source_png: Path, res_dir: Path) -> None:
         out_dir = res_dir / folder
         out_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_png, out_dir / "ic_launcher.png")
+        shutil.copy2(source_png, out_dir / "ic_launcher_round.png")
     print("Copied canonical icon PNG to Android mipmap folders.")
 
 
@@ -115,7 +118,7 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 '            )\n'
             )
             text = re.sub(
-                r'(getByName\("release"\)\s*\{)',
+                r'((?:getByName\("release"\)|release)\s*\{)',
                 r'\1\n' + proguard_line,
                 text,
                 count=1,
@@ -131,7 +134,53 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 count=1,
             )
 
-    # 5. Compress native .so libraries inside the APK (cuts download size ~40MB -> ~18MB)
+    # 5. Wire deterministic release signingConfig from LANLINK_ANDROID_KEYSTORE when present
+    if "LANLINK_ANDROID_KEYSTORE" not in text:
+        if is_kts:
+            signing_block = (
+                "\n    signingConfigs {\n"
+                '        create("release") {\n'
+                '            val ksPath = System.getenv("LANLINK_ANDROID_KEYSTORE")\n'
+                '            if (!ksPath.isNullOrBlank()) {\n'
+                '                storeFile = file(ksPath)\n'
+                '                storeType = "PKCS12"\n'
+                '                storePassword = System.getenv("LANLINK_ANDROID_KEY_PASS") ?: ""\n'
+                '                keyAlias = System.getenv("LANLINK_ANDROID_KEY_ALIAS") ?: "lanlink"\n'
+                '                keyPassword = System.getenv("LANLINK_ANDROID_KEY_PASS") ?: ""\n'
+                "            }\n"
+                "        }\n"
+                "    }\n"
+            )
+            text = re.sub(r'(android\s*\{)', r'\1' + signing_block, text, count=1)
+            text = re.sub(
+                r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
+                'signingConfig = if (!System.getenv("LANLINK_ANDROID_KEYSTORE").isNullOrBlank()) '
+                'signingConfigs.getByName("release") else signingConfigs.getByName("debug")',
+                text,
+            )
+        else:
+            signing_block = (
+                "\n    signingConfigs {\n"
+                "        release {\n"
+                '            def ksPath = System.getenv("LANLINK_ANDROID_KEYSTORE")\n'
+                "            if (ksPath != null && !ksPath.trim().isEmpty()) {\n"
+                "                storeFile file(ksPath)\n"
+                '                storeType "PKCS12"\n'
+                '                storePassword System.getenv("LANLINK_ANDROID_KEY_PASS") ?: ""\n'
+                '                keyAlias System.getenv("LANLINK_ANDROID_KEY_ALIAS") ?: "lanlink"\n'
+                '                keyPassword System.getenv("LANLINK_ANDROID_KEY_PASS") ?: ""\n'
+                "            }\n"
+                "        }\n"
+                "    }\n"
+            )
+            text = re.sub(r'(android\s*\{)', r'\1' + signing_block, text, count=1)
+            text = re.sub(
+                r'signingConfig\s+signingConfigs\.debug',
+                'signingConfig (System.getenv("LANLINK_ANDROID_KEYSTORE") ? signingConfigs.release : signingConfigs.debug)',
+                text,
+            )
+
+    # 6. Compress native .so libraries inside the APK (cuts download size ~40MB -> ~18MB)
     if "useLegacyPackaging" not in text:
         if is_kts:
             packaging_block = (

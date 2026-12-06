@@ -4,21 +4,17 @@
       <stop offset="0%" stop-color="#2563EB"/>
       <stop offset="100%" stop-color="#0EA5E9"/>
     </linearGradient>
-    <linearGradient id="linkGrad" x1="31%" y1="31%" x2="69%" y2="69%">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="65%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#DCFCE7"/>
-    </linearGradient>
   </defs>
   <rect x="10" y="10" width="236" height="236" rx="64" fill="url(#bg)"/>
-  <g opacity="0.44">
+  <g opacity="0.42">
     <path d="M172 172 V84 M172 172 H84" fill="none" stroke="#FFFFFF" stroke-width="21" stroke-linecap="round"/>
     <circle cx="172" cy="84" r="18.5" fill="#FFFFFF"/>
     <circle cx="84" cy="172" r="18.5" fill="#FFFFFF"/>
   </g>
-  <line x1="84" y1="84" x2="172" y2="172" stroke="url(#linkGrad)" stroke-width="28.5" stroke-linecap="round"/>
+  <line x1="84" y1="84" x2="172" y2="172" stroke="#FFFFFF" stroke-width="28.5" stroke-linecap="round"/>
+  <!-- Top-left hollow anchor ring -->
   <circle cx="84" cy="84" r="32" fill="#FFFFFF"/>
   <circle cx="84" cy="84" r="13.2" fill="#1D75EB"/>
-  <circle cx="172" cy="172" r="33" fill="#1196EB"/>
-  <circle cx="172" cy="172" r="24.5" fill="none" stroke="#FFFFFF" stroke-width="15" opacity="0.92"/>
+  <!-- Bottom-right solid anchor node -->
+  <circle cx="172" cy="172" r="32" fill="#FFFFFF"/>
 </svg>

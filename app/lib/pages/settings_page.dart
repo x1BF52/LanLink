@@ -105,7 +105,7 @@ class _SettingsPageState extends State<SettingsPage> {
       builder: (ctx, outerBox) {
         final isCompact = outerBox.maxWidth < 600;
         final hPad = isCompact ? 14.0 : 24.0;
-        final subIndent = outerBox.maxWidth < 500 ? 2.0 : 10.0;
+        final subIndent = outerBox.maxWidth < 500 ? 0.0 : 10.0;
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 32),
           child: Center(
@@ -137,43 +137,120 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                           ),
                           const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: kSeedColorPresets.map((preset) {
-                        final selected = settings.seedColorHex.toUpperCase() ==
-                            preset.hex.toUpperCase();
-                        return ChoiceChip(
-                          selected: selected,
-                          showCheckmark: false,
-                          selectedColor: cs.secondaryContainer,
-                          side: selected
-                              ? BorderSide(color: cs.primary, width: 1.2)
-                              : BorderSide(
-                                  color: cs.outlineVariant.withValues(alpha: 0.7),
-                                ),
-                          avatar: CircleAvatar(
-                            backgroundColor: preset.color,
-                            radius: 8,
+                          LayoutBuilder(
+                            builder: (ctx, chipBox) {
+                              final isNarrowChips = chipBox.maxWidth < 460;
+                              Widget buildPresetChip(
+                                SeedColorPreset preset, {
+                                bool expanded = false,
+                              }) {
+                                final selected =
+                                    settings.seedColorHex.toUpperCase() ==
+                                        preset.hex.toUpperCase();
+                                final chip = ChoiceChip(
+                                  selected: selected,
+                                  showCheckmark: false,
+                                  visualDensity: isNarrowChips
+                                      ? VisualDensity.compact
+                                      : VisualDensity.standard,
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  labelPadding: isNarrowChips
+                                      ? const EdgeInsets.only(left: 2, right: 4)
+                                      : null,
+                                  padding: isNarrowChips
+                                      ? const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 4,
+                                        )
+                                      : null,
+                                  selectedColor: cs.secondaryContainer,
+                                  side: selected
+                                      ? BorderSide(
+                                          color: cs.primary,
+                                          width: 1.2,
+                                        )
+                                      : BorderSide(
+                                          color: cs.outlineVariant
+                                              .withValues(alpha: 0.7),
+                                        ),
+                                  avatar: CircleAvatar(
+                                    backgroundColor: preset.color,
+                                    radius: isNarrowChips ? 7 : 8,
+                                  ),
+                                  label: Text(
+                                    s.isZh ? preset.nameZh : preset.nameEn,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: isNarrowChips ? 13 : null,
+                                      fontWeight: selected
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: selected
+                                          ? cs.onSecondaryContainer
+                                          : cs.onSurface,
+                                    ),
+                                  ),
+                                  onSelected: (_) {
+                                    _applySettings(
+                                      settings.copyWith(
+                                        seedColorHex: preset.hex,
+                                      ),
+                                    );
+                                  },
+                                );
+                                if (!expanded) return chip;
+                                return SizedBox(
+                                  width: double.infinity,
+                                  child: chip,
+                                );
+                              }
+
+                              if (isNarrowChips) {
+                                final cols = chipBox.maxWidth < 310 ? 2 : 3;
+                                final rows = <Widget>[];
+                                for (var i = 0;
+                                    i < kSeedColorPresets.length;
+                                    i += cols) {
+                                  if (i > 0) {
+                                    rows.add(const SizedBox(height: 8));
+                                  }
+                                  final slice = kSeedColorPresets
+                                      .skip(i)
+                                      .take(cols)
+                                      .toList();
+                                  rows.add(
+                                    Row(
+                                      children: [
+                                        for (var j = 0; j < cols; j++) ...[
+                                          if (j > 0) const SizedBox(width: 8),
+                                          Expanded(
+                                            child: j < slice.length
+                                                ? buildPresetChip(
+                                                    slice[j],
+                                                    expanded: true,
+                                                  )
+                                                : const SizedBox.shrink(),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  );
+                                }
+                                return Column(children: rows);
+                              }
+
+                              return Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: kSeedColorPresets
+                                    .map((p) => buildPresetChip(p))
+                                    .toList(),
+                              );
+                            },
                           ),
-                          label: Text(
-                            s.isZh ? preset.nameZh : preset.nameEn,
-                            style: TextStyle(
-                              fontWeight:
-                                  selected ? FontWeight.w700 : FontWeight.w500,
-                              color: selected
-                                  ? cs.onSecondaryContainer
-                                  : cs.onSurface,
-                            ),
-                          ),
-                          onSelected: (_) {
-                            _applySettings(
-                              settings.copyWith(seedColorHex: preset.hex),
-                            );
-                          },
-                        );
-                      }).toList(),
-                    ),
                     const SizedBox(height: 14),
                     const Divider(),
                     const SizedBox(height: 4),
@@ -474,10 +551,13 @@ class _SettingsPageState extends State<SettingsPage> {
                             focusNode: _feedFocus,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '自定义节点订阅源（留空使用内置社区节点）',
-                                'Custom Node Feed URL (Optional)',
+                                '自定义节点订阅源',
+                                'Custom Node Feed URL',
                               ),
-                              hintText: 'https://.../nodes.json',
+                              hintText: s.t(
+                                '留空使用内置社区节点',
+                                'Leave blank for built-in nodes',
+                              ),
                               prefixIcon:
                                   const Icon(Icons.rss_feed_rounded, size: 20),
                             ),
@@ -603,12 +683,18 @@ class _SettingsPageState extends State<SettingsPage> {
                           FilledButton.tonalIcon(
                             style: FilledButton.styleFrom(
                               visualDensity: VisualDensity.compact,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              minimumSize: const Size(0, 34),
                             ),
                             onPressed: controller.busy
                                 ? null
                                 : () => controller.runDiagnostics(),
-                            icon: const Icon(Icons.refresh_rounded, size: 17),
-                            label: Text(s.t('重新体检', 'Run Check')),
+                            icon: const Icon(Icons.refresh_rounded, size: 16),
+                            label: Text(
+                              s.t('重新体检', 'Run Check'),
+                              maxLines: 1,
+                              softWrap: false,
+                            ),
                           ),
                         ],
                       ),
@@ -617,36 +703,51 @@ class _SettingsPageState extends State<SettingsPage> {
                     _diagRow(
                       context,
                       Platform.isAndroid
-                          ? s.t('EasyTier 引擎 (Android JNI)', 'EasyTier Engine (Android JNI)')
+                          ? s.t('EasyTier 引擎', 'EasyTier Engine')
                           : s.t('EasyTier 核心文件', 'EasyTier Binary'),
                       Platform.isAndroid
-                          ? s.t('已内置', 'Bundled')
+                          ? ''
                           : diag.easytierFound
                               ? (diag.easytierPath ?? 'OK')
                               : s.t('未找到 easytier-core.exe', 'Missing easytier-core'),
                       ok: Platform.isAndroid || diag.easytierFound,
+                      indent: subIndent,
+                      titleBadge: Platform.isAndroid
+                          ? TonalBadge(
+                              backgroundColor: cs.primaryContainer,
+                              foregroundColor: cs.onPrimaryContainer,
+                              label: s.t('已内置', 'Bundled'),
+                            )
+                          : null,
                     ),
+                    if (!Platform.isAndroid) ...[
+                      const Divider(),
+                      _diagRow(
+                        context,
+                        s.t('TUN 授权状态', 'TUN Authorization'),
+                        diag.isElevatedAdmin
+                            ? s.t('已授权（TUN 与免权限双模式可用）', 'Authorized (TUN + No-TUN ready)')
+                            : s.t('标准权限（开启 TUN 时可一键授权）', 'Standard (toggle TUN to authorize)'),
+                        ok: diag.isElevatedAdmin,
+                        indent: subIndent,
+                      ),
+                    ],
                     const Divider(),
                     _diagRow(
                       context,
-                      Platform.isAndroid
-                          ? s.t('VPN 虚拟网卡已就绪', 'VPN Interface Ready')
-                          : s.t('TUN 授权状态', 'TUN Authorization'),
-                      Platform.isAndroid
-                          ? s.t('无需管理员权限', 'No admin rights required')
-                          : diag.isElevatedAdmin
-                              ? s.t('已授权（TUN 与免权限双模式可用）', 'Authorized (TUN + No-TUN ready)')
-                              : s.t('标准权限（开启 TUN 时可一键授权）', 'Standard (toggle TUN to authorize)'),
-                      ok: Platform.isAndroid || diag.isElevatedAdmin,
-                    ),
-                    const Divider(),
-                    _diagRow(
-                      context,
-                      s.t('公网 IPv6 状态', 'Public IPv6'),
+                      s.t('公网 IPv6', 'Public IPv6'),
                       diag.hasPublicIpv6
-                          ? '${s.t('可用', 'Available')} (${diag.localIpv6s.take(2).join(', ')})'
-                          : s.t('未检测到公网 IPv6（自动走 IPv4 联机）', 'Not detected'),
+                          ? diag.localIpv6s.take(2).join('\n')
+                          : s.t('未检测到（自动走 IPv4 联机）', 'Not detected (using IPv4)'),
                       ok: diag.hasPublicIpv6,
+                      indent: subIndent,
+                      titleBadge: diag.hasPublicIpv6
+                          ? TonalBadge(
+                              backgroundColor: cs.primaryContainer,
+                              foregroundColor: cs.onPrimaryContainer,
+                              label: s.t('可用', 'Available'),
+                            )
+                          : null,
                     ),
                     const Divider(),
                     _diagRow(
@@ -656,48 +757,57 @@ class _SettingsPageState extends State<SettingsPage> {
                           ? '${diag.stunPublicAddr}  ·  ${diag.natHint}'
                           : (diag.natHint.isEmpty ? '-' : diag.natHint),
                       ok: diag.stunPublicAddr != null,
+                      indent: subIndent,
                     ),
-                    const Divider(),
-                    _diagRow(
-                      context,
-                      s.t('代理 TUN 与网段检测', 'Proxy TUN & Subnets'),
-                      diag.proxyTunDetected
-                          ? s.t(
-                              '检测到代理 TUN（规则模式下通常可直接联机，无需改订阅文件；若持续中继可点右侧看建议）',
-                              'Proxy TUN detected (usually works in Rule mode without editing subscription YAML)',
-                            )
-                          : diag.occupiedSubnets.contains('10.144.144.0/24')
-                              ? s.t(
-                                  '10.144.144.0/24 已被占用，开房时将自动避让至空闲网段',
-                                  '10.144.144.0/24 in use — will auto-avoid on start',
-                                )
-                              : s.t(
-                                  '未检测到代理 TUN 或网段冲突（共 ${diag.occupiedSubnets.length} 个本地网段）',
-                                  'No proxy TUN or subnet conflicts detected',
+                    if (!Platform.isAndroid ||
+                        diag.occupiedSubnets.contains('10.144.144.0/24')) ...[
+                      const Divider(),
+                      _diagRow(
+                        context,
+                        Platform.isAndroid
+                            ? s.t('虚拟网段检测', 'Subnet Check')
+                            : s.t('代理 TUN 与网段检测', 'Proxy TUN & Subnets'),
+                        diag.proxyTunDetected && !Platform.isAndroid
+                            ? s.t(
+                                '检测到代理 TUN（规则模式下通常可直接联机，若持续中继可看建议）',
+                                'Proxy TUN detected (usually works in Rule mode)',
+                              )
+                            : diag.occupiedSubnets.contains('10.144.144.0/24')
+                                ? s.t(
+                                    '10.144.144.0/24 已被占用，开房时自动避让',
+                                    '10.144.144.0/24 in use — will auto-avoid',
+                                  )
+                                : s.t(
+                                    '未检测到代理 TUN 或网段冲突',
+                                    'No proxy TUN or subnet conflicts detected',
+                                  ),
+                        ok: !(diag.proxyTunDetected && !Platform.isAndroid),
+                        indent: subIndent,
+                        trailing: (diag.proxyTunDetected && !Platform.isAndroid)
+                            ? TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
                                 ),
-                      ok: !diag.proxyTunDetected,
-                      trailing: diag.proxyTunDetected
-                          ? TextButton.icon(
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                              ),
-                              onPressed: () =>
-                                  showProxyTunGuideDialog(context, controller),
-                              icon: const Icon(
-                                Icons.alt_route_rounded,
-                                size: 16,
-                              ),
-                              label: Text(s.t('共存指南', 'Guide')),
-                            )
-                          : null,
-                    ),
+                                onPressed: () =>
+                                    showProxyTunGuideDialog(context, controller),
+                                icon: const Icon(
+                                  Icons.alt_route_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(s.t('共存指南', 'Guide')),
+                              )
+                            : null,
+                      ),
+                    ],
                   ],
                 ),
               ),
               const SizedBox(height: 14),
 
               // 4. Software Update (Domestic Mirror Accelerated)
-              _buildUpdateCard(context, snap),
+              _buildUpdateCard(context, snap, subIndent: subIndent),
               const SizedBox(height: 14),
 
               // 5. Live Core Logs with Filter, Sanitized Copy & .txt Diagnostic Report Export
@@ -1172,7 +1282,11 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildUpdateCard(BuildContext context, AppSnapshot snap) {
+  Widget _buildUpdateCard(
+    BuildContext context,
+    AppSnapshot snap, {
+    double subIndent = 10.0,
+  }) {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
@@ -1182,12 +1296,12 @@ class _SettingsPageState extends State<SettingsPage> {
 
     final statusDesc = info == null
         ? s.t(
-            '当前版本 v${snap.coreVersion}（支持国内加速镜像一键更新，无需梯子）',
-            'Current v${snap.coreVersion} (supports 1-click mirror-accelerated updates)',
+            '当前版本 v${snap.coreVersion}（支持国内加速镜像更新）',
+            'Current v${snap.coreVersion} (mirror-accelerated updates)',
           )
         : hasUpdate
             ? s.t(
-                '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}，检测源：${info.checkedVia}）',
+                '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}，源：${info.checkedVia}）',
                 'Update available: v${info.latestVersion} (current v${info.currentVersion}, via ${info.checkedVia})',
               )
             : s.t(
@@ -1210,6 +1324,11 @@ class _SettingsPageState extends State<SettingsPage> {
               runSpacing: 6,
               children: [
                 OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 34),
+                  ),
                   onPressed: (!c.coreConnected || c.checkingUpdate)
                       ? null
                       : () async {
@@ -1247,21 +1366,30 @@ class _SettingsPageState extends State<SettingsPage> {
                     c.checkingUpdate
                         ? s.t('检查中...', 'Checking...')
                         : s.t('检查更新', 'Check Update'),
+                    maxLines: 1,
+                    softWrap: false,
                   ),
                 ),
                 if (info != null && info.hasUpdate)
                   FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size(0, 34),
+                    ),
                     onPressed: () => showUpdateDialog(
                       context,
                       c,
                       onExitForUpdate: widget.onExitForUpdate,
                     ),
-                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 18),
+                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 17),
                     label: Text(
                       s.t(
                         '立即升级 v${info.latestVersion}',
-                        'Update to v${info.latestVersion}',
+                        'Update v${info.latestVersion}',
                       ),
+                      maxLines: 1,
+                      softWrap: false,
                     ),
                   ),
               ],
@@ -1269,7 +1397,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const SizedBox(height: 8),
           Padding(
-            padding: const EdgeInsets.only(left: 10, right: 2),
+            padding: EdgeInsets.only(left: subIndent, right: 2),
             child: Text(
               statusDesc,
               style: tt.bodySmall?.copyWith(
@@ -1333,12 +1461,14 @@ class _SettingsPageState extends State<SettingsPage> {
     String title,
     String value, {
     required bool ok,
+    double indent = 10.0,
+    Widget? titleBadge,
     Widget? trailing,
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 7, 2, 7),
+      padding: EdgeInsets.fromLTRB(indent, 7, 2, 7),
       child: LayoutBuilder(
         builder: (ctx, box) {
           final isNarrow = box.maxWidth < 440;
@@ -1354,28 +1484,36 @@ class _SettingsPageState extends State<SettingsPage> {
                       color: ok ? cs.primary : cs.onSurfaceVariant,
                     ),
                     const SizedBox(width: 8),
-                    Expanded(
+                    Flexible(
                       child: Text(
                         title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
                       ),
                     ),
+                    if (titleBadge != null) ...[
+                      const SizedBox(width: 8),
+                      titleBadge,
+                    ],
                     if (trailing != null) ...[
+                      const Spacer(),
                       const SizedBox(width: 6),
                       trailing,
                     ],
                   ],
                 ),
-                Padding(
-                  padding: const EdgeInsets.only(left: 25, top: 3),
-                  child: Text(
-                    value,
-                    style: tt.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      fontFeatures: kTabularFigures,
+                if (value.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 25, top: 3),
+                    child: Text(
+                      value,
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: kTabularFigures,
+                      ),
                     ),
                   ),
-                ),
               ],
             );
           }
@@ -1389,9 +1527,21 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(width: 10),
               SizedBox(
                 width: 155,
-                child: Text(
-                  title,
-                  style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (titleBadge != null) ...[
+                      const SizedBox(width: 6),
+                      titleBadge,
+                    ],
+                  ],
                 ),
               ),
               Expanded(

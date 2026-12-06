@@ -6,9 +6,15 @@ import '../models/app_models.dart';
 import '../widgets/md3_motion.dart';
 
 /// Compute a finite AlertDialog content width that matches `preferred` on desktop
-/// while shrinking cleanly on narrow Android screens (never triggers IntrinsicWidth errors).
+/// while filling the comfortable mobile dialog width cleanly (zero horizontal squeezing).
 double responsiveDialogWidth(BuildContext context, double preferred) {
-  final available = MediaQuery.sizeOf(context).width - 80.0;
+  final screenW = MediaQuery.sizeOf(context).width;
+  if (screenW < 600) {
+    // Matches showMd3Dialog's 14dp horizontal insetPadding + 24dp AlertDialog contentPadding.
+    final available = screenW - 76.0;
+    return available.clamp(200.0, preferred);
+  }
+  final available = screenW - 128.0;
   return available.clamp(240.0, preferred);
 }
 

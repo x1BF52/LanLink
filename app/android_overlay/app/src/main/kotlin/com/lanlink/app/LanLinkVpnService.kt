@@ -23,10 +23,12 @@ class LanLinkVpnService : VpnService() {
 
         const val ACTION_START = "com.lanlink.app.action.START_VPN"
         const val ACTION_STOP = "com.lanlink.app.action.STOP_VPN"
+        const val ACTION_UPDATE_NOTIFICATION = "com.lanlink.app.action.UPDATE_NOTIFICATION"
         const val ACTION_DISCONNECT_NOTIFICATION = "com.lanlink.app.action.DISCONNECT_NOTIFICATION"
 
         const val EXTRA_VIRTUAL_IP = "virtual_ip"
         const val EXTRA_ROOM_NAME = "room_name"
+        const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_IS_TUN = "is_tun"
     }
 
@@ -56,19 +58,30 @@ class LanLinkVpnService : VpnService() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_UPDATE_NOTIFICATION -> {
+                val virtualIp = intent?.getStringExtra(EXTRA_VIRTUAL_IP)?.trim().orEmpty()
+                val roomName = intent?.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
+                val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
+                val isTun = intent?.getBooleanExtra(EXTRA_IS_TUN, true) ?: true
+                val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.notify(NOTIF_ID, notif)
+                return START_STICKY
+            }
         }
 
         val virtualIp = intent?.getStringExtra(EXTRA_VIRTUAL_IP)?.trim().orEmpty()
         val roomName = intent?.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
+        val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
         val isTun = intent?.getBooleanExtra(EXTRA_IS_TUN, true) ?: true
 
-        val notif = buildNotification(roomName, virtualIp, isTun)
+        val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
         startAsForeground(notif)
 
         thread(name = "lanlink-vpn-setup") {
             acquireMulticastLock()
             if (isTun) {
-                val ok = establishTunAndBind(virtualIp)
+                val ok = establishTunAndBind(virtualIp, roomName)
                 if (!ok) {
                     MainActivity.emitAndroidEvent("vpn_failed")
                     teardown(notifyCore = true, eventName = null)
@@ -110,7 +123,7 @@ class LanLinkVpnService : VpnService() {
         }
     }
 
-    private fun establishTunAndBind(virtualIp: String): Boolean {
+    private fun establishTunAndBind(virtualIp: String, roomName: String): Boolean {
         val cleanIp = virtualIp.substringBefore('/').trim()
         val octets = cleanIp.split('.')
         if (octets.size != 4 || octets.any { it.toIntOrNull() !in 0..255 }) {
@@ -122,8 +135,9 @@ class LanLinkVpnService : VpnService() {
         closeTunInterface()
 
         return try {
+            val sessionLabel = if (roomName.isNotEmpty()) "LanLink · $roomName" else "LanLink"
             val builder = Builder()
-                .setSession("LanLink")
+                .setSession(sessionLabel)
                 .addAddress(cleanIp, 24)
                 .addRoute(subnet, 24)
                 .setMtu(1380)
@@ -248,7 +262,12 @@ class LanLinkVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(roomName: String, virtualIp: String, isTun: Boolean): Notification {
+    private fun buildNotification(
+        roomName: String,
+        virtualIp: String,
+        subtitle: String,
+        isTun: Boolean,
+    ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -260,9 +279,13 @@ class LanLinkVpnService : VpnService() {
         }
         val stopPi = PendingIntent.getService(this, 1, stopIntent, piFlags)
 
-        val modeLabel = if (isTun) "VPN 虚拟局域网" else "免 VPN 转发模式"
+        val modeLabel = if (isTun) "TUN 虚拟局域网" else "免 VPN 模式"
         val title = if (roomName.isNotEmpty()) "LanLink · $roomName" else "LanLink 联机运行中"
-        val text = if (virtualIp.isNotEmpty()) "$modeLabel · $virtualIp" else modeLabel
+        val text = when {
+            subtitle.isNotEmpty() -> subtitle
+            virtualIp.isNotEmpty() -> "$modeLabel · $virtualIp"
+            else -> modeLabel
+        }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)

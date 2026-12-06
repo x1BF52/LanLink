@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -336,7 +337,11 @@ Future<void> showRoomEditorDialog(
                                   ),
                                   ButtonSegment(
                                     value: 'no_tun',
-                                    label: Text(s.t('免权限隧道', 'No-TUN')),
+                                    label: Text(
+                                      Platform.isAndroid
+                                          ? s.t('免 VPN 模式', 'No-TUN')
+                                          : s.t('免权限隧道', 'No-TUN'),
+                                    ),
                                   ),
                                 ],
                                 selected: {mode},
@@ -784,7 +789,9 @@ Widget _buildInvitePreviewCard(
               foregroundColor: cs.onPrimaryContainer,
               label: payload.recommendedMode == 'tun'
                   ? 'TUN 虚拟局域网'
-                  : s.t('免权限隧道', 'No-TUN'),
+                  : (Platform.isAndroid
+                      ? s.t('免 VPN 模式', 'No-TUN')
+                      : s.t('免权限隧道', 'No-TUN')),
             ),
             TonalBadge(
               icon: Icons.dns_outlined,
@@ -1306,7 +1313,11 @@ Future<void> showShareInviteDialog(
                           : Icons.swap_horiz_rounded,
                       backgroundColor: cs.primaryContainer,
                       foregroundColor: cs.onPrimaryContainer,
-                      label: isTun ? 'TUN 模式' : s.t('免权限模式', 'No-TUN'),
+                      label: isTun
+                          ? 'TUN 模式'
+                          : (Platform.isAndroid
+                              ? s.t('免 VPN 模式', 'No-TUN')
+                              : s.t('免权限模式', 'No-TUN')),
                     ),
                     if (broadcastOn)
                       TonalBadge(

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -310,7 +312,9 @@ class DashboardPage extends StatelessWidget {
           Tooltip(
             message: tunOn
                 ? s.t('TUN：直连虚拟局域网（推荐）', 'TUN: Direct virtual LAN')
-                : s.t('免权限：免授权，按端口转发', 'No-TUN: Driver-free'),
+                : (Platform.isAndroid
+                    ? s.t('免 VPN：不占系统 VPN，按端口转发', 'No-TUN: No VPN slot needed')
+                    : s.t('免权限：免授权，按端口转发', 'No-TUN: Driver-free')),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -323,7 +327,9 @@ class DashboardPage extends StatelessWidget {
                 Text(
                   tunOn
                       ? s.t('TUN 模式', 'TUN Mode')
-                      : s.t('免权限模式', 'No-TUN'),
+                      : (Platform.isAndroid
+                          ? s.t('免 VPN 模式', 'No-TUN')
+                          : s.t('免权限模式', 'No-TUN')),
                   style: tt.labelLarge?.copyWith(
                     fontWeight: FontWeight.w600,
                     color: tunOn ? cs.primary : cs.onSurfaceVariant,
@@ -495,7 +501,9 @@ class DashboardPage extends StatelessWidget {
                     TonalBadge(
                       label: active.mode == 'tun'
                           ? 'TUN'
-                          : s.t('免权限', 'No-TUN'),
+                          : (Platform.isAndroid
+                              ? s.t('免 VPN', 'No-TUN')
+                              : s.t('免权限', 'No-TUN')),
                     ),
                     for (final pid in active.gamePresets.take(3))
                       TonalBadge(
@@ -706,8 +714,8 @@ class DashboardPage extends StatelessWidget {
               const SizedBox(height: 12),
               Text(
                 s.t(
-                  '复制好友的邀请口令即可一键进房，常玩房间可随时收藏。',
-                  'Copy a friend\'s invite to join in one click; bookmark only if you want to reuse it.',
+                  '复制好友口令即可一键进房，常玩可随时收藏。',
+                  'Copy a friend\'s invite to join in one click; bookmark anytime.',
                 ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -752,15 +760,24 @@ class DashboardPage extends StatelessWidget {
     final newRoomBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
         visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(0, 36),
       ),
       onPressed: c.coreConnected ? () => showRoomEditorDialog(context, c) : null,
       icon: const Icon(Icons.add_rounded, size: 17),
-      label: Text(s.t('新建房间', 'New Room')),
+      label: Text(
+        s.t('新建房间', 'New Room'),
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+      ),
     );
 
     final quickTempBtn = OutlinedButton.icon(
       style: OutlinedButton.styleFrom(
         visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(0, 36),
       ),
       onPressed: (c.coreConnected && !c.busy)
           ? () async {
@@ -788,7 +805,12 @@ class DashboardPage extends StatelessWidget {
             }
           : null,
       icon: const Icon(Icons.bolt_rounded, size: 17),
-      label: Text(s.t('临时开一局', 'Quick Temp')),
+      label: Text(
+        s.t('临时开一局', 'Quick Temp'),
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+      ),
     );
 
     return CommonCard(
@@ -1004,7 +1026,11 @@ class DashboardPage extends StatelessWidget {
                     : s.t('加入者', 'Client'),
               ),
               TonalBadge(
-                label: r.mode == 'tun' ? 'TUN' : s.t('免权限', 'No-TUN'),
+                label: r.mode == 'tun'
+                    ? 'TUN'
+                    : (Platform.isAndroid
+                        ? s.t('免 VPN', 'No-TUN')
+                        : s.t('免权限', 'No-TUN')),
               ),
               TonalBadge(label: r.roomName),
               for (final pid in r.gamePresets.take(2))

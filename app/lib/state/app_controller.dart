@@ -66,6 +66,7 @@ class AppController extends ChangeNotifier {
   bool _applyingUpdate = false;
   StreamSubscription<String>? _androidEventSub;
   String? _activeAndroidVpnKey;
+  String? _activeAndroidNotifKey;
   UpdateProgress? _updateProgress;
   String? _connectionBannerError;
   Timer? _reconnectTimer;
@@ -264,26 +265,64 @@ class AppController extends ChangeNotifier {
     final session = snap.session;
     if (session.isConnected) {
       final vip = session.virtualIp.trim();
-      final room = session.roomName.trim();
+      final roomCode = session.roomName.trim();
       final isTun = session.mode == 'tun';
-      final key = '$vip|$room|$isTun';
-      if (_activeAndroidVpnKey != key) {
-        _activeAndroidVpnKey = key;
+      final isHost = session.role == 'host';
+      final displayTitle = snap.runningSavedRoom?.label.trim().isNotEmpty == true
+          ? snap.runningSavedRoom!.label.trim()
+          : (roomCode.isNotEmpty
+              ? strings.t('临时房间 ($roomCode)', 'Temp ($roomCode)')
+              : '');
+      final players = snap.playerPeers.length;
+      final hostIp = session.hostVirtualIp.trim().isNotEmpty
+          ? session.hostVirtualIp.trim()
+          : vip;
+      final rolePart = isHost
+          ? strings.t('房主', 'Host')
+          : strings.t('已加入', 'Joined');
+      final addrPart = isTun
+          ? (isHost ? vip : '${strings.t('房主', 'Host')} $hostIp')
+          : strings.t('免 VPN', 'No-TUN');
+      final playersPart = players > 0
+          ? strings.t('$players 人在线', '$players online')
+          : '';
+      final subtitle = [rolePart, addrPart, playersPart]
+          .where((e) => e.isNotEmpty)
+          .join(' · ');
+
+      final vpnKey = '$vip|$roomCode|$isTun';
+      final notifKey = '$displayTitle|$subtitle|$isTun';
+      if (_activeAndroidVpnKey != vpnKey) {
+        _activeAndroidVpnKey = vpnKey;
+        _activeAndroidNotifKey = notifKey;
         unawaited(() async {
           final ok = await AndroidBridge.instance.startVpn(
             virtualIp: vip,
-            roomName: room,
+            roomName: displayTitle,
+            subtitle: subtitle,
             isTun: isTun,
           );
           if (!ok && isTun && !_disposed) {
             _activeAndroidVpnKey = null;
+            _activeAndroidNotifKey = null;
             addLocalClientLog('error', 'Android VPN 服务启动失败（可能缺少 VPN 授权）');
             await stopSession();
           }
         }());
+      } else if (_activeAndroidNotifKey != notifKey) {
+        _activeAndroidNotifKey = notifKey;
+        unawaited(
+          AndroidBridge.instance.updateVpnNotification(
+            virtualIp: vip,
+            roomName: displayTitle,
+            subtitle: subtitle,
+            isTun: isTun,
+          ),
+        );
       }
     } else if (!session.isActive && _activeAndroidVpnKey != null) {
       _activeAndroidVpnKey = null;
+      _activeAndroidNotifKey = null;
       unawaited(AndroidBridge.instance.stopVpn());
     }
   }

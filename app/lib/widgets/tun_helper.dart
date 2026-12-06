@@ -23,10 +23,11 @@ Future<void> handleTunToggle(
     if (!enable) {
       final restarted = await controller.switchNetworkMode('no_tun');
       if (context.mounted) {
+        final modeName = Platform.isAndroid ? '免 VPN 模式' : '免权限模式';
         context.showToast(
           restarted
-              ? s.t('已切回免权限模式并重连', 'Switched to No-TUN & reconnected')
-              : s.t('已切回免权限模式', 'Switched to No-TUN'),
+              ? s.t('已切回$modeName并重连', 'Switched to No-TUN & reconnected')
+              : s.t('已切回$modeName', 'Switched to No-TUN'),
         );
       }
       return;

@@ -2,13 +2,13 @@ import 'package:flutter/material.dart';
 
 import 'md3_motion.dart';
 
-/// Original geometric vector brand logo for LanLink (Option A — Integrated Live Node):
-/// A Material You rounded squircle carrying a symmetrical 4-node mirrored ⅃-mesh emblem.
-/// - Disconnected / standby: bottom-right node renders as a balanced hollow standby socket
-///   matching the top-left ring's outer diameter (100% symmetrical, zero missing corner).
-/// - Connected: the bottom-right node smoothly powers on in-place into a glowing emerald node
-///   with a subtle energy gradient along the diagonal link — zero overlapping corner sticker.
-class LanLinkLogo extends StatelessWidget {
+/// Original geometric vector brand logo for LanLink:
+/// A Material You rounded squircle carrying a 4-node mirrored ⅃-mesh emblem
+/// (hollow top-left anchor ring + solid bottom-right status node).
+/// - Standby: bottom-right node renders as a solid theme-colored anchor dot.
+/// - Connected: bottom-right node smoothly turns pure emerald green and emits a
+///   clean, periodic outward radar ripple ring every ~3.2s (zero muddy glow).
+class LanLinkLogo extends StatefulWidget {
   const LanLinkLogo({
     super.key,
     required this.size,
@@ -19,34 +19,83 @@ class LanLinkLogo extends StatelessWidget {
   final double size;
   final bool isConnected;
 
-  /// Kept for backward compatibility; the status node is now integrated inside the emblem.
+  /// Kept for backward compatibility; the status node is integrated inside the emblem.
   final Color? ringColor;
+
+  @override
+  State<LanLinkLogo> createState() => _LanLinkLogoState();
+}
+
+class _LanLinkLogoState extends State<LanLinkLogo>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _rippleCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _rippleCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 3200),
+    );
+    if (widget.isConnected) {
+      _rippleCtrl.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant LanLinkLogo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isConnected != oldWidget.isConnected) {
+      if (widget.isConnected) {
+        _rippleCtrl.forward(from: 0.0).whenComplete(() {
+          if (mounted && widget.isConnected) {
+            _rippleCtrl.repeat();
+          }
+        });
+      } else {
+        _rippleCtrl.stop();
+        _rippleCtrl.value = 0.0;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _rippleCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
+    final disableAnims = MediaQuery.disableAnimationsOf(context);
     final activeColor =
-        isDark ? const Color(0xFF34D399) : const Color(0xFF16A34A);
+        isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
 
     return TweenAnimationBuilder<double>(
-      tween: Tween<double>(end: isConnected ? 1.0 : 0.0),
+      tween: Tween<double>(end: widget.isConnected ? 1.0 : 0.0),
       duration: kMd3MediumDuration,
       curve: Curves.easeOutCubic,
-      builder: (context, t, _) {
-        return SizedBox(
-          width: size,
-          height: size,
-          child: CustomPaint(
-            painter: _LanLinkLogoPainter(
-              bgColor: cs.primaryContainer,
-              fgColor: cs.onPrimaryContainer,
-              activeColor: activeColor,
-              connectedT: t,
-              isDark: isDark,
-            ),
-          ),
+      builder: (context, connectedT, _) {
+        return AnimatedBuilder(
+          animation: _rippleCtrl,
+          builder: (context, _) {
+            return SizedBox(
+              width: widget.size,
+              height: widget.size,
+              child: CustomPaint(
+                painter: _LanLinkLogoPainter(
+                  bgColor: cs.primaryContainer,
+                  fgColor: cs.onPrimaryContainer,
+                  activeColor: activeColor,
+                  connectedT: connectedT,
+                  ripplePhase: disableAnims ? 1.0 : _rippleCtrl.value,
+                ),
+              ),
+            );
+          },
         );
       },
     );
@@ -59,14 +108,14 @@ class _LanLinkLogoPainter extends CustomPainter {
     required this.fgColor,
     required this.activeColor,
     required this.connectedT,
-    required this.isDark,
+    required this.ripplePhase,
   });
 
   final Color bgColor;
   final Color fgColor;
   final Color activeColor;
   final double connectedT;
-  final bool isDark;
+  final double ripplePhase;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -87,11 +136,9 @@ class _LanLinkLogoPainter extends CustomPainter {
     final bl = Offset(w * 0.31, h * 0.69);
 
     // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes
-    //    (single saveLayer prevents overlapping alpha seams at junctions)
-    final secAlpha = 0.36 + 0.08 * connectedT;
     canvas.saveLayer(
       rect,
-      Paint()..color = Color.fromRGBO(255, 255, 255, secAlpha),
+      Paint()..color = const Color.fromRGBO(255, 255, 255, 0.36),
     );
     final secStroke = Paint()
       ..color = fgColor
@@ -107,73 +154,61 @@ class _LanLinkLogoPainter extends CustomPainter {
     canvas.drawCircle(bl, w * 0.078, secFill);
     canvas.restore();
 
-    // 3. Primary diagonal link (gently warms toward the bottom-right node when connected)
+    // 3. Primary diagonal link
     final linkPaint = Paint()
+      ..color = fgColor
       ..strokeWidth = w * 0.122
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
-    if (connectedT > 0.01) {
-      final tailColor = Color.lerp(fgColor, activeColor, 0.42 * connectedT)!;
-      linkPaint.shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [fgColor, fgColor, tailColor],
-        stops: const [0.0, 0.55, 1.0],
-      ).createShader(Rect.fromPoints(tl, br));
-    } else {
-      linkPaint.color = fgColor;
-    }
     canvas.drawLine(tl, br, linkPaint);
 
-    // 4. Top-left primary anchor ring node
+    // 4. Top-left hollow anchor ring node
     canvas.drawCircle(tl, w * 0.136, Paint()..color = fgColor);
     canvas.drawCircle(tl, w * 0.056, Paint()..color = bgColor);
 
-    // 5. Bottom-right integrated status node:
-    //    - Standby (t=0): clean hollow socket ring matching top-left outer diameter (0.136w)
-    //    - Active (t=1): smoothly powers on in-place with a calm, subtle emerald glow
+    // 5. Periodic expanding emerald ripple wave (clipped cleanly inside the logo squircle)
+    //    Active wave takes the first 42% (~1.35s) of each 3.2s cycle, followed by calm stillness.
+    if (connectedT > 0.05 && ripplePhase < 0.42) {
+      final rawU = (ripplePhase / 0.42).clamp(0.0, 1.0);
+      final u = Curves.easeOutCubic.transform(rawU);
+      final fadeIn = rawU < 0.08 ? (rawU / 0.08) : 1.0;
+      final fadeOut = (1.0 - u) * (1.0 - u);
+      final rippleAlpha = 0.65 * connectedT * fadeIn * fadeOut;
+      if (rippleAlpha > 0.01) {
+        canvas.save();
+        canvas.clipRRect(rrect);
+        final rippleRadius = w * (0.132 + 0.215 * u);
+        final rippleStroke = w * (0.048 - 0.024 * u);
+        canvas.drawCircle(
+          br,
+          rippleRadius,
+          Paint()
+            ..color = activeColor.withValues(alpha: rippleAlpha)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = rippleStroke,
+        );
+        canvas.restore();
+      }
+    }
+
+    // 6. Clean cutout ring around bottom-right dot when connected so pure emerald pops cleanly
     if (connectedT > 0.01) {
-      final glowRadius = w * (0.138 + 0.042 * connectedT);
       canvas.drawCircle(
         br,
-        glowRadius,
-        Paint()..color = activeColor.withValues(alpha: 0.16 * connectedT),
+        w * (0.132 + 0.024 * connectedT),
+        Paint()..color = bgColor.withValues(alpha: connectedT),
       );
     }
 
-    // Mask line terminations cleanly behind the bottom-right node
-    final maskRadius = w * (0.134 + 0.012 * connectedT);
-    canvas.drawCircle(br, maskRadius, Paint()..color = bgColor);
-
-    if (connectedT < 0.99) {
-      // Hollow standby socket ring (outer radius = 0.104 + 0.032 = 0.136w)
-      final ringAlpha = (1.0 - connectedT) * 0.80;
-      canvas.drawCircle(
-        br,
-        w * 0.104,
-        Paint()
-          ..color = fgColor.withValues(alpha: ringAlpha)
-          ..strokeWidth = w * 0.064
-          ..style = PaintingStyle.stroke,
-      );
-    }
-
-    if (connectedT > 0.01) {
-      // Powered-on calm emerald node
-      final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
-      canvas.drawCircle(
-        br,
-        w * (0.116 + 0.014 * connectedT),
-        Paint()..color = nodeColor.withValues(alpha: connectedT),
-      );
-      // Restrained soft inner sheen (subtle LED finish, not overly bright)
-      final innerTint = isDark ? const Color(0xFFD1FAE5) : Colors.white;
-      canvas.drawCircle(
-        br,
-        w * (0.032 * connectedT),
-        Paint()..color = innerTint.withValues(alpha: 0.45 * connectedT),
-      );
-    }
+    // 7. Bottom-right solid status node:
+    //    - Standby (t=0): solid theme anchor dot matching top-left outer diameter
+    //    - Connected (t=1): pure crisp solid emerald green circle (zero glow / zero sheen)
+    final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
+    canvas.drawCircle(
+      br,
+      w * 0.132,
+      Paint()..color = nodeColor,
+    );
   }
 
   @override
@@ -182,6 +217,6 @@ class _LanLinkLogoPainter extends CustomPainter {
         oldDelegate.fgColor != fgColor ||
         oldDelegate.activeColor != activeColor ||
         oldDelegate.connectedT != connectedT ||
-        oldDelegate.isDark != isDark;
+        oldDelegate.ripplePhase != ripplePhase;
   }
 }

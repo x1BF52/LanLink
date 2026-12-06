@@ -615,4 +615,99 @@ void main() {
     expect(find.textContaining('easytier-core 意外退出'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'Ultra-narrow 280x720 phone renders all 5 tabs cleanly without overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = AppController(
+      initialSnapshot: const AppSnapshot(
+        coreVersion: '0.9.0',
+        session: ActiveSessionInfo(
+          status: 'connected',
+          role: 'host',
+          mode: 'tun',
+          nickname: '超级长的测试昵称玩家12345',
+          roomName: 'lan-skinny',
+          virtualIp: '10.144.144.1',
+          hostVirtualIp: '10.144.144.1',
+          totalTxBytes: 12000,
+          totalRxBytes: 34000,
+          connectedRelayRttMs: 42,
+        ),
+        settings: UserSettings(
+          nickname: '超级长的测试昵称玩家12345',
+          nicknameCustomized: true,
+        ),
+        diagnostics: DiagnosticReport(
+          easytierFound: true,
+          hasPublicIpv6: true,
+          localIpv6s: ['2408:8445:15f0:3699:8cae:60ff:fe69:f42e'],
+          stunPublicAddr: '220.205.253.132:34633',
+          natHint: '对称型 NAT（自动走节点中继）',
+        ),
+        rooms: [
+          RoomProfile(
+            id: 'r1',
+            label: '默认开黑房间',
+            role: 'host',
+            mode: 'tun',
+            roomName: 'lan-skinny',
+          ),
+        ],
+        peers: [
+          PeerInfo(
+            id: 'self',
+            hostname: '超级长的测试昵称玩家12345',
+            virtualIp: '10.144.144.1',
+            routeType: 'local',
+            isSelf: true,
+            natType: 'Symmetric',
+          ),
+        ],
+        relays: [
+          RelayNode(
+            id: 'pub1',
+            name: '社区 · 重庆电信 (Zkitefly)',
+            uri: 'tcp://183.66.27.22:11010',
+            isPublic: true,
+            isBuiltin: true,
+            enabled: true,
+            reachable: true,
+            lastRttMs: 57,
+          ),
+        ],
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(controller.dispose);
+
+    final theme = buildLanLinkTheme(
+      seedColor: parseSeedColor('#1A73E8'),
+      brightness: Brightness.light,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: controller),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    for (final tabLabel in ['房间', '游戏', '节点', '设置', '联机']) {
+      await tester.tap(find.text(tabLabel).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 280));
+      expect(
+        tester.takeException(),
+        isNull,
+        reason: 'Tab "$tabLabel" overflowed at 280x720',
+      );
+    }
+  });
 }
