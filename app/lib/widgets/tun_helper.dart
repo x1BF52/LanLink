@@ -135,7 +135,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
         icon: const Icon(Icons.vpn_lock_outlined),
         title: Text(s.t('未授予 VPN 权限', 'VPN Permission Needed')),
         content: SizedBox(
-          width: responsiveDialogWidth(ctx, 400),
+          width: responsiveDialogWidth(ctx, 480),
           child: Text(
             s.t(
               '虚拟局域网 (TUN) 需要 Android 系统 VPN 授权（仅路由虚拟局域网段，不影响正常上网）。也可改用免 VPN 模式连接。',
@@ -188,7 +188,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
       icon: const Icon(Icons.admin_panel_settings_outlined),
       title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
       content: SizedBox(
-        width: responsiveDialogWidth(ctx, 400),
+        width: responsiveDialogWidth(ctx, 480),
         child: Text(
           s.t(
             '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分应用需在「应用」页开端口）。',
@@ -262,7 +262,7 @@ Future<bool> ensureCoreElevatedForRoom(
         icon: const Icon(Icons.vpn_lock_outlined),
         title: Text(s.t('未授予 VPN 权限', 'VPN Permission Needed')),
         content: SizedBox(
-          width: responsiveDialogWidth(ctx, 400),
+          width: responsiveDialogWidth(ctx, 480),
           child: Text(
             s.t(
               '虚拟局域网 (TUN) 需要 Android 系统 VPN 授权（仅路由虚拟局域网段，不影响正常上网）。也可改用免 VPN 模式连接。',
@@ -321,7 +321,7 @@ Future<bool> ensureCoreElevatedForRoom(
       icon: const Icon(Icons.admin_panel_settings_outlined),
       title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
       content: SizedBox(
-        width: responsiveDialogWidth(ctx, 400),
+        width: responsiveDialogWidth(ctx, 480),
         child: Text(
           s.t(
             '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分应用需在「应用」页开端口）。',

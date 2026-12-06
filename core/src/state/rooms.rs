@@ -38,6 +38,7 @@ impl AppState {
                 use_public_relays: true,
                 civ6_addon: false,
                 broadcast_relay: false,
+                broadcast_ports: Vec::new(),
                 game_presets: Vec::new(),
                 host_virtual_ip: Some(suggested_vip),
             },
@@ -120,6 +121,8 @@ impl AppState {
                 clean_presets.push(trimmed.to_string());
             }
         }
+        let clean_broadcast_ports =
+            crate::config::sanitize_broadcast_ports(&input.broadcast_ports, self.listen_port);
 
         let stored = StoredRoomProfile {
             id: id.clone(),
@@ -132,6 +135,7 @@ impl AppState {
             use_public_relays: input.use_public_relays,
             civ6_addon: input.civ6_addon,
             broadcast_relay: input.broadcast_relay,
+            broadcast_ports: clean_broadcast_ports.clone(),
             game_presets: clean_presets.clone(),
             host_virtual_ip: host_virtual_ip.clone(),
             updated_at: now,
@@ -167,6 +171,7 @@ impl AppState {
             use_public_relays: input.use_public_relays,
             civ6_addon: input.civ6_addon,
             broadcast_relay: input.broadcast_relay,
+            broadcast_ports: clean_broadcast_ports,
             game_presets: clean_presets,
             host_virtual_ip,
             updated_at: now,
@@ -299,20 +304,35 @@ impl AppState {
             peer_uris,
             civ6_suggested,
             broadcast_suggested,
+            broadcast_ports,
             room_presets,
         ) = if use_live_session {
             let slot = focused_slot.as_ref().unwrap();
             let secret = slot.room_secret.read().await.clone();
-            let civ6_for_slot = self.civ6_owner_session_id.read().await.as_deref()
-                == Some(slot.session_id.as_str())
-                && self.civ6.lock().await.is_enabled();
-            let presets_for_slot = {
-                let sp = slot.last_req.read().await.game_presets.clone();
-                if !sp.is_empty() {
-                    sp
+            let is_civ6_owner =
+                self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
+            let civ6_for_slot = is_civ6_owner && self.civ6.lock().await.is_enabled();
+            let (presets_for_slot, bports_for_slot) = {
+                let req_guard = slot.last_req.read().await;
+                let sp = req_guard.game_presets.clone();
+                let bp = req_guard.broadcast_ports.clone();
+                (if !sp.is_empty() { sp } else { active_presets }, bp)
+            };
+            let live_bports = if session.broadcast_relay && session.mode == NetworkMode::Tun {
+                let bound = self
+                    .broadcast_relay
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|r| r.bound_ports.clone())
+                    .unwrap_or_default();
+                if !bound.is_empty() {
+                    bound
                 } else {
-                    active_presets
+                    bports_for_slot
                 }
+            } else {
+                Vec::new()
             };
             (
                 session.room_name,
@@ -322,6 +342,7 @@ impl AppState {
                 session.peer_uris,
                 civ6_for_slot,
                 session.broadcast_relay && session.mode == NetworkMode::Tun,
+                live_bports,
                 presets_for_slot,
             )
         } else {
@@ -416,6 +437,11 @@ impl AppState {
                 uris,
                 stored.civ6_addon,
                 stored.broadcast_relay && stored.mode == NetworkMode::Tun,
+                if stored.broadcast_relay && stored.mode == NetworkMode::Tun {
+                    stored.broadcast_ports.clone()
+                } else {
+                    Vec::new()
+                },
                 presets,
             )
         };
@@ -437,6 +463,7 @@ impl AppState {
             host_virtual_ip: host_vip,
             game_presets: room_presets,
             broadcast_relay: broadcast_suggested,
+            broadcast_ports,
             civ6_addon_suggested: civ6_suggested,
         };
         let invite_code = encode_invite(&payload).map_err(|e| e.to_string())?;

@@ -79,7 +79,7 @@ Future<void> showPortTestDialog(
             icon: const Icon(Icons.troubleshoot_rounded),
             title: Text(s.t('端口连通性测试', 'Port Connectivity Test')),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 440),
+              width: responsiveDialogWidth(ctx, 520),
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,

@@ -86,7 +86,7 @@ class _GamesPageState extends State<GamesPage> {
             icon: const Icon(Icons.add_road_rounded),
             title: Text(s.t('添加自定义端口转发', 'Add Custom Port Forward')),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 420),
+              width: responsiveDialogWidth(ctx, 500),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -244,8 +244,10 @@ class _GamesPageState extends State<GamesPage> {
                   _buildBroadcastRelayCard(context, snap.broadcastRelay),
                   const SizedBox(height: 14),
                   _buildPortForwardsCard(context, snap.portForwards),
-                  const SizedBox(height: 14),
-                  _buildSpecialPluginsCard(context, snap.civ6),
+                  if (!Platform.isAndroid) ...[
+                    const SizedBox(height: 14),
+                    _buildSpecialPluginsCard(context, snap.civ6),
+                  ],
                 ],
               ),
             ),
@@ -637,7 +639,10 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  Future<void> _showAddBroadcastPortDialog(BroadcastRelayStatus relay) async {
+  Future<void> _showAddBroadcastPortDialog(
+    List<int> currentPorts, {
+    required bool currentlyEnabled,
+  }) async {
     final c = widget.controller;
     final s = c.strings;
     final portCtrl = TextEditingController();
@@ -651,23 +656,62 @@ class _GamesPageState extends State<GamesPage> {
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
             icon: const Icon(Icons.campaign_outlined),
-            title: Text(s.t('添加局域网广播端口 (UDP)', 'Add LAN Broadcast Port')),
+            title: Text(s.t('添加当前房间广播端口 (UDP)', 'Add Room Broadcast Port')),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 360),
-              child: TextField(
-                controller: portCtrl,
-                autofocus: true,
-                keyboardType: TextInputType.number,
-                onChanged: (_) {
-                  if (errorMsg != null) {
-                    setDialogState(() => errorMsg = null);
-                  }
-                },
-                decoration: InputDecoration(
-                  labelText: s.t('UDP 端口号 (1-65535)', 'UDP Port'),
-                  hintText: '19132',
-                  errorText: errorMsg,
-                ),
+              width: responsiveDialogWidth(ctx, 480),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t(
+                      '仅对当前房间生效，可点选常见游戏端口或输入自定义 UDP 端口：',
+                      'Applies to this room only. Pick a common port or enter a custom UDP port:',
+                    ),
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          height: 1.4,
+                        ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final quick in const [
+                        (4445, 'MC Java · 4445'),
+                        (19132, 'MC 基岩 · 19132'),
+                        (27015, 'Source · 27015'),
+                      ])
+                        ActionChip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text(quick.$2),
+                          onPressed: submitting
+                              ? null
+                              : () {
+                                  portCtrl.text = '${quick.$1}';
+                                  setDialogState(() => errorMsg = null);
+                                },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: portCtrl,
+                    autofocus: true,
+                    keyboardType: TextInputType.number,
+                    onChanged: (_) {
+                      if (errorMsg != null) {
+                        setDialogState(() => errorMsg = null);
+                      }
+                    },
+                    decoration: InputDecoration(
+                      labelText: s.t('UDP 端口号 (1024-65535)', 'UDP Port (1024-65535)'),
+                      hintText: '19132',
+                      errorText: errorMsg,
+                    ),
+                  ),
+                ],
               ),
             ),
             actions: [
@@ -680,10 +724,16 @@ class _GamesPageState extends State<GamesPage> {
                     ? null
                     : () async {
                         final p = int.tryParse(portCtrl.text.trim()) ?? 0;
-                        if (p < 1 || p > 65535) {
+                        if (p < 1024 ||
+                            p > 65535 ||
+                            p == 1900 ||
+                            p == 5353 ||
+                            p == 17892) {
                           setDialogState(
-                            () => errorMsg =
-                                s.t('请输入有效端口号 (1~65535)', 'Invalid port'),
+                            () => errorMsg = s.t(
+                              '请输入 1024~65535 非保留 UDP 端口',
+                              'Enter a non-reserved port (1024-65535)',
+                            ),
                           );
                           return;
                         }
@@ -692,11 +742,11 @@ class _GamesPageState extends State<GamesPage> {
                           errorMsg = null;
                         });
                         try {
-                          final nextPorts = <int>{...relay.ports, p}.toList()
+                          final nextPorts = <int>{...currentPorts, p}.toList()
                             ..sort();
                           final activeSid = c.snapshot.session.sessionId;
                           await c.toggleBroadcastRelay(
-                            true,
+                            currentlyEnabled || true,
                             ports: nextPorts,
                             sessionId: activeSid.isNotEmpty ? activeSid : null,
                           );
@@ -746,7 +796,12 @@ class _GamesPageState extends State<GamesPage> {
             (relay.ownerSessionId == null ||
                 relay.ownerSessionId == snap.session.sessionId))
         : (snap.activeRoom?.broadcastRelay ?? false);
-    final displayPorts = relay.ports.isEmpty ? const [4445] : relay.ports;
+    final roomSavedPorts = snap.activeRoom?.broadcastPorts ?? const <int>[];
+    final displayPorts = isSessionActive
+        ? (relay.ports.isEmpty
+            ? (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts)
+            : relay.ports)
+        : (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts);
 
     return CommonCard(
       selected: effectiveEnabled,
@@ -816,17 +871,6 @@ class _GamesPageState extends State<GamesPage> {
                   ],
                 ),
               ),
-              if (c.isTunEnabled && isSessionActive) ...[
-                const SizedBox(width: 8),
-                IconButton.filledTonal(
-                  tooltip: s.t('添加自定义广播端口', 'Add Broadcast Port'),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: c.coreConnected
-                      ? () => _showAddBroadcastPortDialog(relay)
-                      : null,
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                ),
-              ],
               const SizedBox(width: 8),
               Switch(
                 value: effectiveEnabled,
@@ -855,14 +899,60 @@ class _GamesPageState extends State<GamesPage> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               for (final p in displayPorts)
-                TonalBadge(
+                InputChip(
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   backgroundColor: effectiveEnabled
                       ? cs.primaryContainer
                       : cs.surfaceContainerHighest,
-                  foregroundColor: effectiveEnabled
-                      ? cs.onPrimaryContainer
-                      : cs.onSurfaceVariant,
-                  label: 'UDP $p',
+                  side: BorderSide.none,
+                  labelStyle: tt.labelSmall?.copyWith(
+                    color: effectiveEnabled
+                        ? cs.onPrimaryContainer
+                        : cs.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: kTabularFigures,
+                  ),
+                  label: Text('UDP $p'),
+                  onDeleted: (c.coreConnected &&
+                          c.isTunEnabled &&
+                          displayPorts.length > 1)
+                      ? () async {
+                          final next =
+                              displayPorts.where((x) => x != p).toList();
+                          try {
+                            await c.toggleBroadcastRelay(
+                              effectiveEnabled,
+                              ports: next,
+                              sessionId: isSessionActive &&
+                                      snap.session.sessionId.isNotEmpty
+                                  ? snap.session.sessionId
+                                  : null,
+                            );
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                          }
+                        }
+                      : null,
+                ),
+              if (c.coreConnected && c.isTunEnabled)
+                ActionChip(
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  avatar: Icon(Icons.add_rounded, size: 15, color: cs.primary),
+                  label: Text(
+                    s.t('添加端口', 'Add Port'),
+                    style: tt.labelSmall?.copyWith(
+                      color: cs.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  onPressed: () => _showAddBroadcastPortDialog(
+                    displayPorts,
+                    currentlyEnabled: effectiveEnabled,
+                  ),
                 ),
               if (isSessionActive && relay.enabled && relay.forwardedPackets > 0)
                 TonalBadge(

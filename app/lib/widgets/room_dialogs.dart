@@ -178,11 +178,18 @@ Future<void> showRoomEditorDialog(
   final hostIpCtrl = TextEditingController(
     text: existing?.hostVirtualIp ?? '',
   );
+  final broadcastPortCtrl = TextEditingController();
 
   var role = existing?.role ?? 'host';
   var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
   var broadcastRelay = existing?.broadcastRelay ?? false;
+  final broadcastPorts = <int>[
+    if (existing != null && existing.broadcastPorts.isNotEmpty)
+      ...existing.broadcastPorts
+    else
+      4445,
+  ];
   var obscure = isEdit;
   var submitting = false;
   String? submitError;
@@ -193,7 +200,14 @@ Future<void> showRoomEditorDialog(
   final saved = await showMd3Dialog<bool>(
     context: context,
     builder: (ctx) => DialogControllerScope(
-      notifiers: [labelCtrl, roomNameCtrl, secretCtrl, extraPeerCtrl, hostIpCtrl],
+      notifiers: [
+        labelCtrl,
+        roomNameCtrl,
+        secretCtrl,
+        extraPeerCtrl,
+        hostIpCtrl,
+        broadcastPortCtrl,
+      ],
       child: StatefulBuilder(
         builder: (ctx, setState) {
           final customRelays =
@@ -203,7 +217,7 @@ Future<void> showRoomEditorDialog(
               horizontal: 20,
               vertical: 24,
             ),
-            contentPadding: const EdgeInsets.fromLTRB(24, 16, 12, 12),
+            contentPadding: const EdgeInsets.fromLTRB(26, 18, 16, 14),
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
             title: Text(
               isEdit
@@ -211,9 +225,9 @@ Future<void> showRoomEditorDialog(
                   : s.t('新建房间', 'New Room'),
             ),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 472),
+              width: responsiveDialogWidth(ctx, 560),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(0, 8, 14, 4),
+                padding: const EdgeInsets.fromLTRB(2, 8, 12, 6),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -230,12 +244,16 @@ Future<void> showRoomEditorDialog(
                         ),
                       ),
                     ),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 16),
                     Text(
                       s.t('我的身份', 'My Role'),
-                      style: Theme.of(ctx).textTheme.labelMedium,
+                      style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: Theme.of(ctx).colorScheme.onSurface,
+                          ),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 8),
                     LayoutBuilder(
                       builder: (ctx, box) {
                         final seg = SegmentedButton<String>(
@@ -275,58 +293,93 @@ Future<void> showRoomEditorDialog(
                         return SizedBox(width: double.infinity, child: seg);
                       },
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 8),
                     Text(
                       role == 'host'
-                          ? s.t('房主负责开房并分享邀请口令，默认分配房主 IP (.1)', 'Hosts the game and shares invite links (.1)')
-                          : s.t('加入者连入房主虚拟局域网，在游戏内连接房主 IP', 'Joins the host virtual LAN room'),
+                          ? s.t('房主负责开房并分享邀请口令，默认分配房主 IP (.1)', 'Hosts the room and shares invite links (.1)')
+                          : s.t('加入者连入房主虚拟局域网，在应用或游戏中连接房主 IP', 'Joins the host virtual LAN room'),
                       style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            fontSize: 12.5,
+                            height: 1.45,
                             color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                           ),
                     ),
-                    const SizedBox(height: 12),
-                    Theme(
-                      data: Theme.of(ctx).copyWith(
-                        dividerColor: Colors.transparent,
+                    const SizedBox(height: 16),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Theme.of(ctx)
+                            .colorScheme
+                            .surfaceContainerLow
+                            .withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: Theme.of(ctx)
+                              .colorScheme
+                              .outlineVariant
+                              .withValues(alpha: 0.45),
+                        ),
                       ),
-                      child: ExpansionTile(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                      clipBehavior: Clip.antiAlias,
+                      child: Theme(
+                        data: Theme.of(ctx).copyWith(
+                          dividerColor: Colors.transparent,
                         ),
-                        collapsedShape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        tilePadding: const EdgeInsets.symmetric(horizontal: 6),
-                        childrenPadding: const EdgeInsets.fromLTRB(6, 8, 6, 4),
-                        initiallyExpanded: false,
-                        leading: const Icon(Icons.tune_rounded, size: 19),
-                        title: Text(
-                          s.t('高级网络设置', 'Advanced Network Settings'),
-                          style: Theme.of(ctx)
-                              .textTheme
-                              .titleSmall
-                              ?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        subtitle: Text(
-                          s.t(
-                            '房间号、加密口令与虚拟局域网已自动配置，一般无需修改',
-                            'Room ID, secret & TUN mode are auto-configured',
+                        child: ExpansionTile(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
                           ),
-                          style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                                color: Theme.of(ctx)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                              ),
-                        ),
-                        children: [
-                          Align(
-                            alignment: Alignment.centerLeft,
+                          collapsedShape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          tilePadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 6,
+                          ),
+                          childrenPadding:
+                              const EdgeInsets.fromLTRB(14, 6, 14, 14),
+                          initiallyExpanded: false,
+                          leading: const Icon(Icons.tune_rounded, size: 20),
+                          title: Text(
+                            s.t('高级网络设置', 'Advanced Network Settings'),
+                            style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Theme.of(ctx).colorScheme.onSurface,
+                                ),
+                          ),
+                          subtitle: Padding(
+                            padding: const EdgeInsets.only(top: 3),
                             child: Text(
-                              s.t('联机模式', 'Network Mode'),
-                              style: Theme.of(ctx).textTheme.labelMedium,
+                              s.t(
+                                '房间号、加密口令、广播转发与虚拟网段可按需自定义',
+                                'Room ID, secret, broadcast ports & virtual subnet',
+                              ),
+                              style:
+                                  Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                                        fontSize: 12.5,
+                                        height: 1.4,
+                                        color: Theme.of(ctx)
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                      ),
                             ),
                           ),
-                          const SizedBox(height: 6),
+                          children: [
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                s.t('联机模式', 'Network Mode'),
+                                style:
+                                    Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w700,
+                                          color: Theme.of(ctx)
+                                              .colorScheme
+                                              .onSurface,
+                                        ),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
                           LayoutBuilder(
                             builder: (ctx, box) {
                               final seg = SegmentedButton<String>(
@@ -402,37 +455,36 @@ Future<void> showRoomEditorDialog(
                               ),
                             ),
                           ),
-                          const SizedBox(height: 8),
-                          SwitchListTile(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                            ),
+                          const SizedBox(height: 10),
+                          _buildDialogSwitchRow(
+                            ctx,
                             value: usePublicRelays,
                             onChanged: (v) =>
                                 setState(() => usePublicRelays = v),
-                            title: Text(
-                              s.t('自动使用已启用的社区公共节点', 'Use enabled public nodes'),
-                            ),
-                            subtitle: Text(
-                              s.t(
-                                '推荐开启，自动并联低延迟可用节点协助打洞或中继',
-                                'Recommended; connects to fastest enabled public nodes',
-                              ),
+                            title: s.t('自动使用已启用的社区公共节点', 'Use enabled public nodes'),
+                            subtitle: s.t(
+                              '推荐开启，自动并联低延迟可用节点协助打洞或中继',
+                              'Recommended; connects to fastest enabled public nodes',
                             ),
                           ),
                           if (customRelays.isNotEmpty) ...[
-                            const SizedBox(height: 6),
+                            const SizedBox(height: 10),
                             Align(
                               alignment: Alignment.centerLeft,
                               child: Text(
                                 s.t('附加指定节点（可选）', 'Extra Custom Nodes'),
-                                style: Theme.of(ctx).textTheme.labelMedium,
+                                style: Theme.of(ctx)
+                                    .textTheme
+                                    .titleSmall
+                                    ?.copyWith(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color:
+                                          Theme.of(ctx).colorScheme.onSurface,
+                                    ),
                               ),
                             ),
-                            const SizedBox(height: 6),
+                            const SizedBox(height: 8),
                             Wrap(
                               spacing: 6,
                               runSpacing: 6,
@@ -478,32 +530,151 @@ Future<void> showRoomEditorDialog(
                                   const Icon(Icons.lan_outlined, size: 20),
                             ),
                           ),
-                          if (!Platform.isAndroid) ...[
-                            const SizedBox(height: 6),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              dense: true,
-                              value: broadcastRelay,
-                              onChanged: (v) =>
-                                  setState(() => broadcastRelay = v),
-                              title: Text(
-                                s.t(
-                                  '为此房间开启局域网广播转发',
-                                  'Enable LAN Broadcast Relay for this room',
-                                ),
-                                style: Theme.of(ctx).textTheme.bodyMedium,
-                              ),
-                              subtitle: Text(
-                                s.t(
-                                  '默认关闭；仅需局域网自动发现房间或服务时开启',
-                                  'Off by default; enable only for LAN auto-discovery',
-                                ),
-                                style: Theme.of(ctx).textTheme.bodySmall,
-                              ),
+                          const SizedBox(height: 10),
+                          _buildDialogSwitchRow(
+                            ctx,
+                            value: broadcastRelay,
+                            onChanged: (v) => setState(() {
+                              broadcastRelay = v;
+                              if (v && broadcastPorts.isEmpty) {
+                                broadcastPorts.add(4445);
+                              }
+                            }),
+                            title: s.t(
+                              '为此房间开启局域网广播转发',
+                              'Enable LAN Broadcast Relay',
                             ),
-                          ],
+                            subtitle: s.t(
+                              mode == 'tun'
+                                  ? '默认关闭；仅按需转发本房间勾选的 UDP 端口（互不干扰其他房间）'
+                                  : '仅 TUN 模式生效；切换到 TUN 后将仅转发本房间勾选的端口',
+                              mode == 'tun'
+                                  ? 'Off by default; forwards only the selected UDP ports for this room'
+                                  : 'Applies in TUN mode only',
+                            ),
+                            extraContent: broadcastRelay
+                                ? Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      const SizedBox(height: 8),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 6,
+                                        children: [
+                                          for (final quick in const [
+                                            (4445, 'MC Java · 4445'),
+                                            (19132, 'MC 基岩 · 19132'),
+                                            (27015, 'Source · 27015'),
+                                          ])
+                                            FilterChip(
+                                              showCheckmark: false,
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              selected: broadcastPorts
+                                                  .contains(quick.$1),
+                                              label: Text(quick.$2),
+                                              onSelected: (sel) => setState(() {
+                                                if (sel) {
+                                                  if (!broadcastPorts
+                                                      .contains(quick.$1)) {
+                                                    broadcastPorts
+                                                        .add(quick.$1);
+                                                  }
+                                                } else if (broadcastPorts
+                                                        .length >
+                                                    1) {
+                                                  broadcastPorts
+                                                      .remove(quick.$1);
+                                                }
+                                              }),
+                                            ),
+                                          for (final port in broadcastPorts
+                                              .where((p) =>
+                                                  p != 4445 &&
+                                                  p != 19132 &&
+                                                  p != 27015))
+                                            InputChip(
+                                              label: Text('UDP $port'),
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              onDeleted:
+                                                  broadcastPorts.length > 1
+                                                      ? () => setState(() {
+                                                            broadcastPorts
+                                                                .remove(port);
+                                                          })
+                                                      : null,
+                                            ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: TextField(
+                                              controller: broadcastPortCtrl,
+                                              keyboardType:
+                                                  TextInputType.number,
+                                              decoration: InputDecoration(
+                                                isDense: true,
+                                                hintText: s.t(
+                                                  '添加 UDP 端口（如 19132）',
+                                                  'Add UDP port (e.g. 19132)',
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          FilledButton.tonal(
+                                            style: FilledButton.styleFrom(
+                                              minimumSize: const Size(0, 40),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 12,
+                                              ),
+                                              tapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                            ),
+                                            onPressed: () {
+                                              final parsed = int.tryParse(
+                                                broadcastPortCtrl.text.trim(),
+                                              );
+                                              if (parsed == null ||
+                                                  parsed < 1 ||
+                                                  parsed > 65535) {
+                                                setState(() {
+                                                  submitError = s.t(
+                                                    '请输入 1~65535 的有效端口号',
+                                                    'Enter a valid port (1-65535)',
+                                                  );
+                                                });
+                                                return;
+                                              }
+                                              if (broadcastPorts.length >= 16) {
+                                                return;
+                                              }
+                                              setState(() {
+                                                submitError = null;
+                                                if (!broadcastPorts
+                                                    .contains(parsed)) {
+                                                  broadcastPorts.add(parsed);
+                                                }
+                                                broadcastPortCtrl.clear();
+                                              });
+                                            },
+                                            child: Text(s.t('添加', 'Add')),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  )
+                                : null,
+                          ),
                         ],
                       ),
+                    ),
                     ),
                     if (submitError != null) ...[
                       const SizedBox(height: 10),
@@ -549,6 +720,9 @@ Future<void> showRoomEditorDialog(
                             usePublicRelays: usePublicRelays,
                             civ6Addon: existing?.civ6Addon ?? false,
                             broadcastRelay: broadcastRelay,
+                            broadcastPorts: broadcastRelay
+                                ? List<int>.from(broadcastPorts)
+                                : const [],
                             gamePresets: existing?.gamePresets ?? const [],
                             hostVirtualIp: hostIpCtrl.text.trim().isEmpty
                                 ? null
@@ -642,7 +816,7 @@ Future<void> showNicknameDialog(
           icon: const Icon(Icons.badge_outlined),
           title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
           content: SizedBox(
-            width: responsiveDialogWidth(ctx, 420),
+            width: responsiveDialogWidth(ctx, 480),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -985,7 +1159,7 @@ Future<void> showClipboardInvitePromptDialog(
           icon: const Icon(Icons.content_paste_go_rounded),
           title: Text(s.t('检测到剪贴板联机链接', 'Invite Link Detected in Clipboard')),
           content: SizedBox(
-            width: responsiveDialogWidth(ctx, 460),
+            width: responsiveDialogWidth(ctx, 540),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1014,13 +1188,16 @@ Future<void> showClipboardInvitePromptDialog(
                       ),
                     ),
                   ],
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 8),
                   CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 2,
+                    ),
                     controlAffinity: ListTileControlAffinity.leading,
                     dense: true,
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(12),
                     ),
                     value: saveToRooms,
                     onChanged: (v) => setState(() => saveToRooms = v ?? false),
@@ -1148,7 +1325,7 @@ Future<void> showImportInviteDialog(
             icon: const Icon(Icons.content_paste_go_rounded),
             title: Text(s.t('粘贴口令加入', 'Join via Invite')),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 460),
+              width: responsiveDialogWidth(ctx, 540),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(top: 6),
                 child: Column(
@@ -1201,13 +1378,16 @@ Future<void> showImportInviteDialog(
                       ),
                     ],
                     if (parsed != null) ...[
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 8),
                       CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 2,
+                        ),
                         controlAffinity: ListTileControlAffinity.leading,
                         dense: true,
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(12),
                         ),
                         value: saveToRooms,
                         onChanged: (v) =>
@@ -1340,7 +1520,7 @@ Future<void> showShareInviteDialog(
           icon: const Icon(Icons.share_rounded),
           title: Text(s.t('分享一键联机链接', 'Share Invite Link')),
           content: SizedBox(
-            width: responsiveDialogWidth(ctx, 480),
+            width: responsiveDialogWidth(ctx, 560),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1387,9 +1567,8 @@ Future<void> showShareInviteDialog(
                   ],
                 ),
                 const SizedBox(height: 12),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
+                _buildDialogSwitchRow(
+                  ctx,
                   value: includeSecret,
                   onChanged: regenerating
                       ? null
@@ -1397,17 +1576,15 @@ Future<void> showShareInviteDialog(
                           setState(() => includeSecret = v);
                           await regen();
                         },
-                  title: Text(s.t('包含房间密码（免手动输入）', 'Include room password')),
-                  subtitle: Text(
-                    s.t(
-                      '关闭后仅分享房间号，密码可语音告知好友',
-                      'Disable to share password separately',
-                    ),
+                  title: s.t('包含房间密码（免手动输入）', 'Include room password'),
+                  subtitle: s.t(
+                    '关闭后仅分享房间号，密码可语音告知好友',
+                    'Disable to share password separately',
                   ),
                 ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
+                const SizedBox(height: 8),
+                _buildDialogSwitchRow(
+                  ctx,
                   value: includeRelays,
                   onChanged: regenerating
                       ? null
@@ -1415,12 +1592,10 @@ Future<void> showShareInviteDialog(
                           setState(() => includeRelays = v);
                           await regen();
                         },
-                  title: Text(s.t('同步最优可用节点（推荐）', 'Sync fastest nodes')),
-                  subtitle: Text(
-                    s.t(
-                      '确保双方连入相同节点以便快速发现与打洞',
-                      'Ensures both sides share common nodes for fast discovery',
-                    ),
+                  title: s.t('同步最优可用节点（推荐）', 'Sync fastest nodes'),
+                  subtitle: s.t(
+                    '确保双方连入相同节点以便快速发现与打洞',
+                    'Ensures both sides share common nodes for fast discovery',
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -1498,6 +1673,84 @@ Future<void> showShareInviteDialog(
           ],
         );
       },
+    ),
+  );
+}
+
+/// Rounded, evenly padded dialog switch row that prevents labels from ever touching card/hover borders.
+Widget _buildDialogSwitchRow(
+  BuildContext context, {
+  required bool value,
+  required ValueChanged<bool>? onChanged,
+  required String title,
+  String? subtitle,
+  Widget? extraContent,
+}) {
+  final cs = Theme.of(context).colorScheme;
+  final tt = Theme.of(context).textTheme;
+  return Container(
+    decoration: BoxDecoration(
+      color: cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(
+        color: cs.outlineVariant.withValues(alpha: 0.55),
+      ),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(12),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onChanged == null ? null : () => onChanged(!value),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          style: tt.titleSmall?.copyWith(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        if (subtitle != null && subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            subtitle,
+                            style: tt.bodySmall?.copyWith(
+                              fontSize: 12.5,
+                              height: 1.4,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Switch(
+                    value: value,
+                    onChanged: onChanged,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (extraContent != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+            child: extraContent,
+          ),
+      ],
     ),
   );
 }

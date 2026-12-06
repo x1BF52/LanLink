@@ -297,7 +297,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
         ].join(' · ');
 
         return AlertDialog(
-          contentPadding: const EdgeInsets.fromLTRB(24, 16, 16, 12),
+          contentPadding: const EdgeInsets.fromLTRB(26, 18, 18, 14),
           icon: Container(
             width: 48,
             height: 48,
@@ -319,7 +319,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
             textAlign: TextAlign.center,
           ),
           content: SizedBox(
-            width: responsiveDialogWidth(context, 470),
+            width: responsiveDialogWidth(context, 540),
             child: SingleChildScrollView(
               padding: const EdgeInsets.only(right: 8),
               child: Column(
@@ -363,7 +363,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: Text(
-                              info.checkedVia,
+                              '${t('检测源：', 'Source: ')}${info.checkedVia}',
                               style: tt.labelSmall?.copyWith(
                                 color: cs.onSurfaceVariant,
                               ),
@@ -618,7 +618,7 @@ Future<void> showProxyTunGuideDialog(
         s.t('梯子 (FlClash / Clash) 联机共存指南', 'Proxy TUN Coexistence Tips'),
       ),
       content: SizedBox(
-        width: responsiveDialogWidth(ctx, 480),
+        width: responsiveDialogWidth(ctx, 540),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,

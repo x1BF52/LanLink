@@ -137,6 +137,7 @@ class RoomProfile {
     this.usePublicRelays = true,
     this.civ6Addon = false,
     this.broadcastRelay = false,
+    this.broadcastPorts = const [],
     this.gamePresets = const [],
     this.hostVirtualIp,
     this.updatedAt = '',
@@ -152,12 +153,14 @@ class RoomProfile {
   final bool usePublicRelays;
   final bool civ6Addon;
   final bool broadcastRelay;
+  final List<int> broadcastPorts;
   final List<String> gamePresets;
   final String? hostVirtualIp;
   final String updatedAt;
 
   RoomProfile copyWith({
     bool? broadcastRelay,
+    List<int>? broadcastPorts,
   }) {
     return RoomProfile(
       id: id,
@@ -170,6 +173,7 @@ class RoomProfile {
       usePublicRelays: usePublicRelays,
       civ6Addon: civ6Addon,
       broadcastRelay: broadcastRelay ?? this.broadcastRelay,
+      broadcastPorts: broadcastPorts ?? this.broadcastPorts,
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
       updatedAt: updatedAt,
@@ -190,6 +194,11 @@ class RoomProfile {
       usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
       civ6Addon: (json['civ6_addon'] as bool?) ?? false,
       broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
+      broadcastPorts: ((json['broadcast_ports'] as List?) ?? const [])
+          .whereType<num>()
+          .map((e) => e.toInt())
+          .where((p) => p >= 1 && p <= 65535)
+          .toList(),
       gamePresets: ((json['game_presets'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
@@ -973,6 +982,7 @@ class InvitePayload {
     this.hostVirtualIp = '10.144.144.1',
     this.gamePresets = const [],
     this.broadcastRelay = false,
+    this.broadcastPorts = const [],
     this.civ6AddonSuggested = false,
   });
 
@@ -984,6 +994,7 @@ class InvitePayload {
   final String hostVirtualIp;
   final List<String> gamePresets;
   final bool broadcastRelay;
+  final List<int> broadcastPorts;
   final bool civ6AddonSuggested;
 
   factory InvitePayload.fromJson(Map<String, dynamic> json) {
@@ -1000,7 +1011,38 @@ class InvitePayload {
           .map((e) => e.toString())
           .toList(),
       broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
+      broadcastPorts: ((json['broadcast_ports'] as List?) ?? const [])
+          .whereType<num>()
+          .map((e) => e.toInt())
+          .where((p) => p >= 1 && p <= 65535)
+          .toList(),
       civ6AddonSuggested: (json['civ6_addon_suggested'] as bool?) ?? false,
+    );
+  }
+}
+
+class PokeEvent {
+  const PokeEvent({
+    required this.sessionId,
+    required this.roomLabel,
+    required this.fromNickname,
+    required this.fromIp,
+    this.timestamp = '',
+  });
+
+  final String sessionId;
+  final String roomLabel;
+  final String fromNickname;
+  final String fromIp;
+  final String timestamp;
+
+  factory PokeEvent.fromJson(Map<String, dynamic> json) {
+    return PokeEvent(
+      sessionId: (json['session_id'] as String?) ?? '',
+      roomLabel: (json['room_label'] as String?) ?? '',
+      fromNickname: (json['from_nickname'] as String?) ?? '',
+      fromIp: (json['from_ip'] as String?) ?? '',
+      timestamp: (json['timestamp'] as String?) ?? '',
     );
   }
 }
@@ -1072,9 +1114,18 @@ class AppSnapshot {
 
   bool isRoomRunning(RoomProfile r) {
     if (sessions.isNotEmpty) {
-      return findRunningSessionForRoom(r) != null;
+      final entry = findRunningSessionForRoom(r);
+      return entry != null && entry.session.isConnected;
     }
     return session.isConnected && session.roomName == r.roomName;
+  }
+
+  bool isRoomStarting(RoomProfile r) {
+    if (sessions.isNotEmpty) {
+      final entry = findRunningSessionForRoom(r);
+      return entry != null && entry.session.isStarting;
+    }
+    return session.isStarting && session.roomName == r.roomName;
   }
 
   RoomProfile? get activeRoom {

@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
@@ -30,6 +31,7 @@ use crate::models::{
 use crate::network::{
     fix_windows_firewall_for_lanlink_adapter, is_elevated_admin, run_diagnostics,
 };
+use crate::poke::PokeListener;
 use crate::updater::{check_for_update, download_and_apply_update, ApplyUpdateResponse};
 
 const MAX_RECENT_LOGS: usize = 200;
@@ -55,6 +57,7 @@ pub(crate) struct SessionSlot {
     pub peer_vips_shared: Arc<RwLock<Vec<Ipv4Addr>>>,
     pub runner: Mutex<Option<EasyTierRunner>>,
     pub poller_task: Mutex<Option<JoinHandle<()>>>,
+    pub poke_listener: Mutex<Option<PokeListener>>,
     pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
     pub bound_notun_ports: RwLock<Vec<(PortProtocol, u16)>>,
 }
@@ -161,6 +164,7 @@ pub struct AppState {
     pub diagnostics: RwLock<DiagnosticReport>,
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
     pub civ6: Mutex<Civ6AddonManager>,
+    pub(crate) poke_cooldowns: Mutex<HashMap<(String, Ipv4Addr), Instant>>,
     pub update_info: RwLock<Option<UpdateInfo>>,
     pub logs: RwLock<VecDeque<LogEntry>>,
     log_seq: AtomicU64,
@@ -326,6 +330,7 @@ impl AppState {
             diagnostics: RwLock::new(init_diag),
             broadcast_relay: Mutex::new(None),
             civ6: Mutex::new(Civ6AddonManager::default()),
+            poke_cooldowns: Mutex::new(HashMap::new()),
             update_info: RwLock::new(None),
             logs: RwLock::new(initial_logs),
             log_seq: AtomicU64::new(next_log_seq),

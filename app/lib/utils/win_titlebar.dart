@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:ui' show Color;
@@ -117,6 +118,37 @@ typedef _ShellExecuteWDart = int Function(
   Pointer<Utf16> lpParameters,
   Pointer<Utf16> lpDirectory,
   int nShowCmd,
+);
+
+typedef _ShellNotifyIconWNative = Int32 Function(
+  Uint32 dwMessage,
+  Pointer<Uint8> lpData,
+);
+typedef _ShellNotifyIconWDart = int Function(
+  int dwMessage,
+  Pointer<Uint8> lpData,
+);
+
+typedef _SendMessageWNative = IntPtr Function(
+  IntPtr hWnd,
+  Uint32 msg,
+  IntPtr wParam,
+  IntPtr lParam,
+);
+typedef _SendMessageWDart = int Function(
+  int hWnd,
+  int msg,
+  int wParam,
+  int lParam,
+);
+
+typedef _LoadIconWNative = IntPtr Function(
+  IntPtr hInstance,
+  IntPtr lpIconName,
+);
+typedef _LoadIconWDart = int Function(
+  int hInstance,
+  int lpIconName,
 );
 
 /// Locates THIS process's own Flutter Win32 window (`FLUTTER_RUNNER_WIN32_WINDOW` matching `pid`),
@@ -489,4 +521,154 @@ Future<void> revealFileInOsManager(String filePath) async {
       }
     } catch (_) {}
   }
+}
+
+const int _kWinNotifyIconId = 0x4C4B50; // Distinct uID so it never collides with tray_manager
+const int _kNotifyIconDataWSizeX64 = 976;
+int _winNotifyHwnd = 0;
+bool _winNotifyIconAdded = false;
+Timer? _winNotifyCleanupTimer;
+
+void _writeUtf16Fixed(Pointer<Uint8> base, int byteOffset, int maxCodeUnits, String text) {
+  final out = base.cast<Uint16>();
+  final startIdx = byteOffset ~/ 2;
+  final limit = maxCodeUnits - 1;
+  var written = 0;
+  // Walk Unicode scalar values (runes) so truncation never splits a UTF-16 surrogate pair
+  // and embedded NUL characters are stripped cleanly.
+  for (final rune in text.runes) {
+    if (rune == 0) continue;
+    if (rune <= 0xFFFF) {
+      if (rune >= 0xD800 && rune <= 0xDFFF) continue;
+      if (written + 1 > limit) break;
+      out[startIdx + written] = rune;
+      written += 1;
+    } else {
+      if (written + 2 > limit) break;
+      final adj = rune - 0x10000;
+      out[startIdx + written] = 0xD800 + (adj >> 10);
+      out[startIdx + written + 1] = 0xDC00 + (adj & 0x3FF);
+      written += 2;
+    }
+  }
+  out[startIdx + written] = 0;
+}
+
+/// Displays a native Windows 10/11 Action Center toast notification via Win32 `Shell_NotifyIconW`
+/// (`NIF_INFO`), using zero child processes and zero shell/PowerShell invocation.
+bool showWindowsSystemNotification({
+  required String title,
+  required String body,
+  String windowTitle = 'LanLink',
+}) {
+  if (!Platform.isWindows || sizeOf<IntPtr>() != 8) return false;
+  try {
+    final user32 = _user32Dll;
+    final shell32 = _shell32Dll;
+    final hwnd = _findOwnFlutterHwndWindows(user32, windowTitle);
+    if (hwnd == 0) return false;
+
+    final shellNotifyIconW =
+        shell32.lookupFunction<_ShellNotifyIconWNative, _ShellNotifyIconWDart>(
+      'Shell_NotifyIconW',
+    );
+    final sendMessageW =
+        user32.lookupFunction<_SendMessageWNative, _SendMessageWDart>(
+      'SendMessageW',
+    );
+    final loadIconW =
+        user32.lookupFunction<_LoadIconWNative, _LoadIconWDart>(
+      'LoadIconW',
+      isLeaf: true,
+    );
+
+    // Reuse LanLink's own window icon (WM_GETICON = 0x007F, ICON_SMALL = 0 / ICON_BIG = 1)
+    var hIcon = sendMessageW(hwnd, 0x007F, 0, 0);
+    if (hIcon == 0) {
+      hIcon = sendMessageW(hwnd, 0x007F, 1, 0);
+    }
+    if (hIcon == 0) {
+      // IDI_APPLICATION = 32512
+      hIcon = loadIconW(0, 32512);
+    }
+
+    final data = calloc<Uint8>(_kNotifyIconDataWSizeX64);
+    try {
+      // x64 NOTIFYICONDATAW exact offsets:
+      // 0: cbSize (u32), 8: hWnd (u64), 16: uID (u32), 20: uFlags (u32),
+      // 32: hIcon (u64), 40: szTip[128], 304: szInfo[256], 816: uTimeout (u32),
+      // 820: szInfoTitle[64], 948: dwInfoFlags (u32)
+      data.cast<Uint32>().value = _kNotifyIconDataWSizeX64;
+      (data + 8).cast<IntPtr>().value = hwnd;
+      (data + 16).cast<Uint32>().value = _kWinNotifyIconId;
+      // NIF_ICON (0x02) | NIF_TIP (0x04) | NIF_INFO (0x10)
+      (data + 20).cast<Uint32>().value = 0x02 | 0x04 | 0x10;
+      (data + 32).cast<IntPtr>().value = hIcon;
+      _writeUtf16Fixed(data, 40, 128, 'LanLink');
+      _writeUtf16Fixed(data, 304, 256, body.trim());
+      (data + 816).cast<Uint32>().value = 0;
+      _writeUtf16Fixed(data, 820, 64, title.trim().isEmpty ? 'LanLink' : title.trim());
+      // NIIF_INFO (0x01)
+      (data + 948).cast<Uint32>().value = 0x01;
+
+      // NIM_ADD = 0, NIM_MODIFY = 1, NIM_SETVERSION = 4 (NOTIFYICON_VERSION_4 = 4)
+      var ok = false;
+      if (_winNotifyIconAdded && _winNotifyHwnd == hwnd) {
+        ok = shellNotifyIconW(1, data) != 0;
+        if (!ok) {
+          // Recover automatically if explorer.exe restarted and dropped our shell icon slot.
+          _winNotifyIconAdded = false;
+          _winNotifyHwnd = 0;
+        }
+      }
+      if (!ok) {
+        ok = shellNotifyIconW(0, data) != 0;
+        if (ok) {
+          (data + 816).cast<Uint32>().value = 4; // NOTIFYICON_VERSION_4
+          shellNotifyIconW(4, data);
+        }
+      }
+      if (ok) {
+        _winNotifyIconAdded = true;
+        _winNotifyHwnd = hwnd;
+        _winNotifyCleanupTimer?.cancel();
+        _winNotifyCleanupTimer = Timer(const Duration(seconds: 15), () {
+          cleanupWindowsSystemNotification();
+        });
+      }
+      return ok;
+    } finally {
+      calloc.free(data);
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Cleans up the temporary Win32 balloon notification slot if still registered.
+void cleanupWindowsSystemNotification() {
+  _winNotifyCleanupTimer?.cancel();
+  _winNotifyCleanupTimer = null;
+  if (!Platform.isWindows || !_winNotifyIconAdded || _winNotifyHwnd == 0) {
+    _winNotifyIconAdded = false;
+    return;
+  }
+  try {
+    final shellNotifyIconW = _shell32Dll
+        .lookupFunction<_ShellNotifyIconWNative, _ShellNotifyIconWDart>(
+      'Shell_NotifyIconW',
+    );
+    final data = calloc<Uint8>(_kNotifyIconDataWSizeX64);
+    try {
+      data.cast<Uint32>().value = _kNotifyIconDataWSizeX64;
+      (data + 8).cast<IntPtr>().value = _winNotifyHwnd;
+      (data + 16).cast<Uint32>().value = _kWinNotifyIconId;
+      // NIM_DELETE = 2
+      shellNotifyIconW(2, data);
+    } finally {
+      calloc.free(data);
+    }
+  } catch (_) {}
+  _winNotifyIconAdded = false;
+  _winNotifyHwnd = 0;
 }

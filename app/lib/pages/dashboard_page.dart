@@ -51,17 +51,29 @@ class DashboardPage extends StatelessWidget {
       builder: (ctx, box) {
         final isCompact = box.maxWidth < 600;
         final hPad = isCompact ? 14.0 : 24.0;
-        // Centered maxWidth is 960px; only add FAB clearance when the right edge of the
-        // constrained content could actually intersect the bottom-right capsule (~160px wide).
+        // Centered maxWidth is 960px; only add FAB clearance when BOTH:
+        // 1) right gutter could intersect the bottom-right capsule (~168px wide), AND
+        // 2) actual content height is tall enough to reach the bottom FAB zone (avoids phantom scroll!).
         final contentWidth = (box.maxWidth - hPad * 2).clamp(0.0, 960.0);
-        final rightGutter = (box.maxWidth - contentWidth) / 2;
         final twoCols = contentWidth >= 580;
+        final rightGutter = (box.maxWidth - contentWidth) / 2;
         final hasRightSideBottomCard =
             snap.rooms.isNotEmpty && (!twoCols || snap.rooms.length.isEven);
-        final fabOverlapsContent = rightGutter < 168 && hasRightSideBottomCard;
-        final bottomPad = isCompact
-            ? 92.0
-            : (fabOverlapsContent ? 90.0 : 18.0);
+        final anyConnected = snap.sessions.any((e) => e.session.isConnected) ||
+            session.isConnected;
+        final liveCount = snap.sessions.where((e) => e.session.isConnected).length;
+        final heroHeight = anyConnected
+            ? (liveCount >= 2 ? 104.0 + liveCount * 58.0 : 148.0)
+            : (contentWidth >= 620 ? 196.0 : 340.0);
+        final roomRows = snap.rooms.isEmpty
+            ? 1
+            : (twoCols ? (snap.rooms.length + 1) ~/ 2 : snap.rooms.length);
+        final roomsSectionHeight = 92.0 + roomRows * 144.0;
+        final estimatedHeight = 56.0 + 14.0 + heroHeight + 16.0 + roomsSectionHeight;
+        final reachesFabZone = estimatedHeight > box.maxHeight - 86.0;
+        final fabOverlapsContent =
+            reachesFabZone && (isCompact || (rightGutter < 168 && hasRightSideBottomCard));
+        final bottomPad = fabOverlapsContent ? 90.0 : 18.0;
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(hPad, 8, hPad, bottomPad),
           child: Center(
@@ -1142,7 +1154,7 @@ class DashboardPage extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (snap.session.isConnected)
+                    if (anyActiveNow)
                       IconButton.outlined(
                         tooltip: s.t('粘贴口令加入', 'Paste Invite'),
                         visualDensity: VisualDensity.compact,
@@ -1240,11 +1252,13 @@ class DashboardPage extends StatelessWidget {
                   final isSelected = r.id == activeId;
                   final runningEntry = snap.findRunningSessionForRoom(r);
                   final isRunning = snap.isRoomRunning(r);
+                  final isStarting = snap.isRoomStarting(r);
                   return _buildRoomCard(
                     context,
                     r,
                     isSelected: isSelected,
                     isRunning: isRunning,
+                    isStarting: isStarting,
                     runningSessionId: runningEntry?.sessionId,
                   );
                 }
@@ -1296,44 +1310,119 @@ class DashboardPage extends StatelessWidget {
     RoomProfile r, {
     required bool isSelected,
     required bool isRunning,
+    required bool isStarting,
     String? runningSessionId,
   }) {
     final c = controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final anyConnected = c.snapshot.sessions.any((e) => e.session.isConnected) ||
+        c.snapshot.session.isConnected;
     final anySessionActive =
         c.snapshot.activeSessionCount > 0 || c.snapshot.session.isActive;
     final canMultiConnect = c.snapshot.supportsMultiSession;
+    final isLocked = isRunning || isStarting;
+
+    Future<void> triggerConnectOrSwitch() async {
+      if (!c.coreConnected || c.busy) return;
+      if (isRunning) {
+        if (runningSessionId != null &&
+            runningSessionId.isNotEmpty &&
+            runningSessionId != c.snapshot.focusedSessionId) {
+          try {
+            await c.focusSession(runningSessionId);
+          } catch (_) {}
+        }
+        onOpenLiveRoom();
+        return;
+      }
+      var concurrent = false;
+      if (anySessionActive) {
+        final choice = await showMd3Dialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            icon: Icon(
+              canMultiConnect
+                  ? Icons.hub_outlined
+                  : Icons.swap_horiz_rounded,
+            ),
+            title: Text(
+              canMultiConnect
+                  ? s.t('连接「${r.label}」', 'Connect "${r.label}"')
+                  : s.t('切换到「${r.label}」？', 'Switch to "${r.label}"?'),
+            ),
+            content: Text(
+              canMultiConnect
+                  ? s.t(
+                      '你可以保留当前房间并同时多连「${r.label}」，或断开当前房间再切换。',
+                      'Keep current room(s) and connect "${r.label}" concurrently, or disconnect and switch.',
+                    )
+                  : s.t(
+                      '将断开当前房间并启动「${r.label}」。',
+                      'Will disconnect current room and start "${r.label}".',
+                    ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'cancel'),
+                child: Text(s.t('取消', 'Cancel')),
+              ),
+              if (canMultiConnect)
+                OutlinedButton(
+                  onPressed: () => Navigator.pop(ctx, 'replace'),
+                  child: Text(s.t('断开并切换', 'Switch')),
+                ),
+              FilledButton(
+                onPressed: () => Navigator.pop(
+                  ctx,
+                  canMultiConnect ? 'concurrent' : 'replace',
+                ),
+                child: Text(
+                  canMultiConnect
+                      ? s.t('同时连接', 'Multi-Connect')
+                      : s.t('断开并切换', 'Switch'),
+                ),
+              ),
+            ],
+          ),
+        );
+        if (choice == null || choice == 'cancel' || !context.mounted) {
+          return;
+        }
+        concurrent = choice == 'concurrent';
+      }
+      try {
+        await c.selectRoom(r.id);
+        if (!context.mounted) return;
+        final ready = await ensureCoreElevatedForRoom(
+          context,
+          c,
+          roomId: r.id,
+          expectedMode: r.mode,
+        );
+        if (!ready) return;
+        await c.startActiveRoom(
+          roomId: r.id,
+          concurrent: concurrent,
+        );
+      } catch (e) {
+        if (context.mounted) context.showToast(e.toString());
+      }
+    }
+
+    // While connected, highlight ONLY actually-running room(s) so unstarted cards never look
+    // falsely "selected" in blue; clicking an unstarted card directly opens the Connect/Switch dialog.
+    final showCardSelected = anyConnected ? isRunning : isSelected;
+    final mutedActionColor = cs.onSurfaceVariant.withValues(alpha: 0.78);
 
     return CommonCard(
-      selected: isSelected,
-      color: isSelected ? null : cs.surfaceContainerLow,
+      selected: showCardSelected,
+      color: showCardSelected ? null : cs.surfaceContainerLow,
       padding: const EdgeInsets.all(14),
-      onTap: anySessionActive
-          ? (isRunning
-              ? () async {
-                  if (runningSessionId != null &&
-                      runningSessionId.isNotEmpty &&
-                      runningSessionId != c.snapshot.focusedSessionId) {
-                    try {
-                      await c.focusSession(runningSessionId);
-                    } catch (_) {}
-                  }
-                  onOpenLiveRoom();
-                }
-              : () => context.showToast(
-                    canMultiConnect
-                        ? s.t(
-                            '联机中：点「连接」可同时多连或切换此房间',
-                            'Connected — click Connect to multi-connect or switch',
-                          )
-                        : s.t(
-                            '联机中：点「切换」换到此房间',
-                            'Connected — click Switch to change rooms',
-                          ),
-                  ))
-          : () => c.selectRoom(r.id),
+      onTap: anyConnected
+          ? triggerConnectOrSwitch
+          : (anySessionActive ? null : () => c.selectRoom(r.id)),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1343,31 +1432,39 @@ class DashboardPage extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Icon(
-                    isSelected
-                        ? Icons.radio_button_checked_rounded
-                        : Icons.radio_button_unchecked_rounded,
-                    size: 18,
-                    color: isSelected ? cs.primary : cs.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      r.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+              // Fixed 26px header row guarantees zero vertical height jump when the "运行中" badge appears.
+              SizedBox(
+                height: 26,
+                child: Row(
+                  children: [
+                    if (!anyConnected) ...[
+                      Icon(
+                        isSelected
+                            ? Icons.radio_button_checked_rounded
+                            : Icons.radio_button_unchecked_rounded,
+                        size: 18,
+                        color: isSelected ? cs.primary : cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Expanded(
+                      child: Text(
+                        r.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                      ),
                     ),
-                  ),
-                  if (isRunning)
-                    TonalBadge(
-                      label: s.t('运行中', 'Live'),
-                      backgroundColor: cs.primaryContainer,
-                      foregroundColor: cs.onPrimaryContainer,
-                    ),
-                ],
+                    if (isRunning) ...[
+                      const SizedBox(width: 6),
+                      TonalBadge(
+                        label: s.t('运行中', 'Live'),
+                        backgroundColor: cs.primaryContainer,
+                        foregroundColor: cs.onPrimaryContainer,
+                      ),
+                    ],
+                  ],
+                ),
               ),
               const SizedBox(height: 8),
               Wrap(
@@ -1404,8 +1501,9 @@ class DashboardPage extends StatelessWidget {
                 tooltip: s.t('复制邀请口令', 'Copy Invite'),
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                style: const ButtonStyle(
+                style: IconButton.styleFrom(
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor: mutedActionColor,
                 ),
                 onPressed: c.coreConnected
                     ? () => copyFriendlyInviteMessage(
@@ -1418,30 +1516,40 @@ class DashboardPage extends StatelessWidget {
               ),
               const SizedBox(width: 2),
               IconButton(
-                tooltip: isRunning
+                tooltip: isLocked
                     ? s.t('停止联机后可编辑', 'Stop to edit')
                     : s.t('编辑', 'Edit'),
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                style: const ButtonStyle(
+                style: IconButton.styleFrom(
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor: mutedActionColor,
                 ),
-                onPressed: (!c.coreConnected || isRunning)
+                onPressed: (!c.coreConnected || isLocked)
                     ? null
                     : () => showRoomEditorDialog(context, c, existing: r),
                 icon: const Icon(Icons.edit_outlined, size: 18),
               ),
               const SizedBox(width: 2),
               IconButton(
-                tooltip: isRunning
+                tooltip: isLocked
                     ? s.t('停止联机后可删除', 'Stop to delete')
                     : s.t('删除', 'Delete'),
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                style: const ButtonStyle(
+                style: ButtonStyle(
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.contains(WidgetState.disabled)) {
+                      return cs.onSurface.withValues(alpha: 0.30);
+                    }
+                    if (states.contains(WidgetState.hovered)) {
+                      return cs.error;
+                    }
+                    return mutedActionColor;
+                  }),
                 ),
-                onPressed: (!c.coreConnected || isRunning)
+                onPressed: (!c.coreConnected || isLocked)
                     ? null
                     : () async {
                         final confirmed = await showMd3ConfirmDeleteDialog(
@@ -1472,108 +1580,17 @@ class DashboardPage extends StatelessWidget {
                 ),
                 onPressed: (!c.coreConnected || c.busy)
                     ? null
-                    : () async {
-                        if (isRunning) {
-                          if (runningSessionId != null &&
-                              runningSessionId.isNotEmpty &&
-                              runningSessionId != c.snapshot.focusedSessionId) {
-                            try {
-                              await c.focusSession(runningSessionId);
-                            } catch (_) {}
-                          }
-                          onOpenLiveRoom();
-                          return;
-                        }
-                        var concurrent = false;
-                        if (anySessionActive) {
-                          final choice = await showMd3Dialog<String>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              icon: Icon(
-                                canMultiConnect
-                                    ? Icons.hub_outlined
-                                    : Icons.swap_horiz_rounded,
-                              ),
-                              title: Text(
-                                canMultiConnect
-                                    ? s.t(
-                                        '连接「${r.label}」',
-                                        'Connect "${r.label}"',
-                                      )
-                                    : s.t(
-                                        '切换到「${r.label}」？',
-                                        'Switch to "${r.label}"?',
-                                      ),
-                              ),
-                              content: Text(
-                                canMultiConnect
-                                    ? s.t(
-                                        '你可以保留当前房间并同时多连「${r.label}」，或断开当前房间再切换。',
-                                        'Keep current room(s) and connect "${r.label}" concurrently, or disconnect and switch.',
-                                      )
-                                    : s.t(
-                                        '将断开当前房间并启动「${r.label}」。',
-                                        'Will disconnect current room and start "${r.label}".',
-                                      ),
-                              ),
-                              actions: [
-                                TextButton(
-                                  onPressed: () => Navigator.pop(ctx, 'cancel'),
-                                  child: Text(s.t('取消', 'Cancel')),
-                                ),
-                                if (canMultiConnect)
-                                  OutlinedButton(
-                                    onPressed: () =>
-                                        Navigator.pop(ctx, 'replace'),
-                                    child: Text(s.t('断开并切换', 'Switch')),
-                                  ),
-                                FilledButton(
-                                  onPressed: () => Navigator.pop(
-                                    ctx,
-                                    canMultiConnect ? 'concurrent' : 'replace',
-                                  ),
-                                  child: Text(
-                                    canMultiConnect
-                                        ? s.t('同时连接', 'Multi-Connect')
-                                        : s.t('断开并切换', 'Switch'),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                          if (choice == null ||
-                              choice == 'cancel' ||
-                              !context.mounted) {
-                            return;
-                          }
-                          concurrent = choice == 'concurrent';
-                        }
-                        try {
-                          await c.selectRoom(r.id);
-                          if (!context.mounted) return;
-                          final ready = await ensureCoreElevatedForRoom(
-                            context,
-                            c,
-                            roomId: r.id,
-                            expectedMode: r.mode,
-                          );
-                          if (!ready) return;
-                          await c.startActiveRoom(
-                            roomId: r.id,
-                            concurrent: concurrent,
-                          );
-                        } catch (e) {
-                          if (context.mounted) context.showToast(e.toString());
-                        }
-                      },
+                    : triggerConnectOrSwitch,
                 child: Text(
                   isRunning
                       ? s.t('进入', 'Open')
-                      : anySessionActive
-                          ? (canMultiConnect
-                              ? s.t('连接', 'Join')
-                              : s.t('切换', 'Switch'))
-                          : s.t('启动', 'Start'),
+                      : isStarting
+                          ? s.t('连接中', 'Starting')
+                          : anyConnected
+                              ? (canMultiConnect
+                                  ? s.t('连接', 'Join')
+                                  : s.t('切换', 'Switch'))
+                              : s.t('启动', 'Start'),
                 ),
               ),
             ],

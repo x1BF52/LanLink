@@ -350,7 +350,9 @@ class _SettingsPageState extends State<SettingsPage> {
                             maxLength: 24,
                             decoration: InputDecoration(
                               labelText: s.t('联机昵称', 'Display Nickname'),
-                              hintText: s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
+                              hintText: isCompact
+                                  ? s.t('输入昵称', 'Nickname')
+                                  : s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
                               prefixIcon: const Icon(
                                 Icons.badge_outlined,
                                 size: 20,
@@ -1188,20 +1190,33 @@ class _SettingsPageState extends State<SettingsPage> {
     final info = snap.updateInfo;
     final hasUpdate = info != null && info.hasUpdate;
 
+    final isMobileCompact = Platform.isAndroid;
     final statusDesc = info == null
-        ? s.t(
-            '当前版本 v${snap.coreVersion}（支持国内加速镜像更新）',
-            'Current v${snap.coreVersion} (mirror-accelerated updates)',
-          )
-        : hasUpdate
-            ? s.t(
-                '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}，源：${info.checkedVia}）',
-                'Update available: v${info.latestVersion} (current v${info.currentVersion}, via ${info.checkedVia})',
-              )
+        ? (isMobileCompact
+            ? s.t('当前版本 v${snap.coreVersion}', 'Current v${snap.coreVersion}')
             : s.t(
-                '已是最新版本 v${info.currentVersion}（检测源：${info.checkedVia}）',
-                'Up to date: v${info.currentVersion} (via ${info.checkedVia})',
-              );
+                '当前版本 v${snap.coreVersion}（支持国内加速镜像更新）',
+                'Current v${snap.coreVersion} (mirror-accelerated updates)',
+              ))
+        : hasUpdate
+            ? (isMobileCompact
+                ? s.t(
+                    '发现新版本 v${info.latestVersion}',
+                    'Update available: v${info.latestVersion}',
+                  )
+                : s.t(
+                    '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}，源：${info.checkedVia}）',
+                    'Update available: v${info.latestVersion} (current v${info.currentVersion}, via ${info.checkedVia})',
+                  ))
+            : (isMobileCompact
+                ? s.t(
+                    '已是最新版本 v${info.currentVersion}',
+                    'Up to date: v${info.currentVersion}',
+                  )
+                : s.t(
+                    '已是最新版本 v${info.currentVersion}（检测源：${info.checkedVia}）',
+                    'Up to date: v${info.currentVersion} (via ${info.checkedVia})',
+                  ));
 
     return CommonCard(
       selected: hasUpdate,
@@ -1385,48 +1400,51 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Material(
-      color: Colors.transparent,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => onChanged(!value),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 12),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: tt.bodyMedium?.copyWith(
-                        fontSize: 15.5,
-                        height: 1.25,
-                        fontWeight: FontWeight.w600,
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => onChanged(!value),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: tt.bodyMedium?.copyWith(
+                          fontSize: 15.5,
+                          height: 1.25,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle,
-                      style: tt.bodySmall?.copyWith(
-                        fontSize: 13,
-                        height: 1.35,
-                        color: cs.onSurfaceVariant,
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        style: tt.bodySmall?.copyWith(
+                          fontSize: 13,
+                          height: 1.35,
+                          color: cs.onSurfaceVariant,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Switch(
-                value: value,
-                onChanged: onChanged,
-              ),
-            ],
+                const SizedBox(width: 14),
+                Switch(
+                  value: value,
+                  onChanged: onChanged,
+                ),
+              ],
+            ),
           ),
         ),
       ),

@@ -156,4 +156,32 @@ class AndroidBridge {
       return null;
     }
   }
+
+  /// Show a native high-priority Android notification (used for peer pokes).
+  Future<bool> showPokeNotification({
+    required String title,
+    required String body,
+  }) async {
+    if (!isAndroid) return false;
+    try {
+      final ok = await _method.invokeMethod<bool>('showPokeNotification', {
+        'title': title,
+        'body': body,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Returns true when another third-party Android VPN (e.g. Clash/v2ray) is active.
+  Future<bool> hasExternalVpn() async {
+    if (!isAndroid) return false;
+    try {
+      final active = await _method.invokeMethod<bool>('hasExternalVpn');
+      return active ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 }

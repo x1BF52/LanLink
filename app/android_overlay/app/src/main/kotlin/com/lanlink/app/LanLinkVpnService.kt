@@ -255,12 +255,11 @@ class LanLinkVpnService : VpnService() {
                 .addRoute(subnet, 24)
                 .setMtu(1380)
 
-            // Exclude LanLink itself so EasyTier's external P2P/relay sockets never loop into TUN.
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (e: Exception) {
-                Log.w(TAG, "addDisallowedApplication skipped: ${e.message}")
-            }
+            // Note: Do NOT call `addDisallowedApplication(packageName)` here!
+            // Because we strictly route ONLY the single private virtual /24 subnet (`addRoute(subnet, 24)`)
+            // and never hijack `0.0.0.0/0`, EasyTier's public/physical-LAN sockets already bypass TUN
+            // naturally — whereas excluding `packageName` would block LanLink's own virtual-LAN port tester,
+            // LAN broadcast relay, and peer poke UDP sockets from reaching `10.144.x.y` peers over TUN.
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)

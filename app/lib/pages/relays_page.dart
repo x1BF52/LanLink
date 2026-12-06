@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
+import '../services/android_bridge.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
@@ -17,11 +21,43 @@ class RelaysPage extends StatefulWidget {
   State<RelaysPage> createState() => _RelaysPageState();
 }
 
-class _RelaysPageState extends State<RelaysPage> {
+class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
   final Set<String> _pingingIds = {};
   final Set<String> _busyRelayIds = {};
   bool _pingingAll = false;
   bool _syncingPublic = false;
+  bool _externalVpnActive = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isAndroid) {
+      WidgetsBinding.instance.addObserver(this);
+      unawaited(_refreshExternalVpnStatus());
+    }
+  }
+
+  @override
+  void dispose() {
+    if (Platform.isAndroid) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && Platform.isAndroid) {
+      unawaited(_refreshExternalVpnStatus());
+    }
+  }
+
+  Future<void> _refreshExternalVpnStatus() async {
+    final active = await AndroidBridge.instance.hasExternalVpn();
+    if (mounted && active != _externalVpnActive) {
+      setState(() => _externalVpnActive = active);
+    }
+  }
 
   static const String _dockerWhitelistCmd =
       'docker run -d --name easytier --restart always --network host '
@@ -46,7 +82,7 @@ class _RelaysPageState extends State<RelaysPage> {
             icon: const Icon(Icons.dns_rounded),
             title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 440),
+              width: responsiveDialogWidth(ctx, 500),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.only(top: 8),
                 child: Column(
@@ -285,6 +321,38 @@ class _RelaysPageState extends State<RelaysPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (Platform.isAndroid && _externalVpnActive) ...[
+                    CommonCard(
+                      color: cs.tertiaryContainer.withValues(alpha: 0.42),
+                      borderColor: cs.tertiary.withValues(alpha: 0.35),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.vpn_lock_outlined,
+                            size: 18,
+                            color: cs.tertiary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              s.t(
+                                '检测到其他 VPN 运行中，节点测速延迟可能受代理分流影响。',
+                                'Another VPN is active; node latency results may be affected by proxy routing.',
+                              ),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onTertiaryContainer,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   // Unified compact status & action bar (parallel node status + Ping All / Sync Public)
                   CommonCard(
                     color: cs.surfaceContainerLow,

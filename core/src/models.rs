@@ -101,6 +101,9 @@ pub struct RoomProfile {
     /// Per-room LAN broadcast relay switch (default OFF so remote desktop / non-broadcast rooms stay clean).
     #[serde(default)]
     pub broadcast_relay: bool,
+    /// Per-room custom UDP broadcast relay ports (empty = default UDP 4445 when `broadcast_relay` is enabled).
+    #[serde(default)]
+    pub broadcast_ports: Vec<u16>,
     #[serde(default)]
     pub game_presets: Vec<String>,
     #[serde(default)]
@@ -126,6 +129,8 @@ pub struct StoredRoomProfile {
     #[serde(default)]
     pub broadcast_relay: bool,
     #[serde(default)]
+    pub broadcast_ports: Vec<u16>,
+    #[serde(default)]
     pub game_presets: Vec<String>,
     #[serde(default)]
     pub host_virtual_ip: Option<String>,
@@ -147,6 +152,8 @@ pub struct RoomProfileInput {
     pub civ6_addon: bool,
     #[serde(default)]
     pub broadcast_relay: bool,
+    #[serde(default)]
+    pub broadcast_ports: Vec<u16>,
     #[serde(default)]
     pub game_presets: Vec<String>,
     #[serde(default)]
@@ -175,6 +182,9 @@ pub struct StartSessionRequest {
     /// Optional per-room LAN broadcast relay toggle (default false).
     #[serde(default)]
     pub broadcast_relay: bool,
+    /// Optional per-room UDP broadcast relay ports (empty = default UDP 4445 when enabled).
+    #[serde(default)]
+    pub broadcast_ports: Vec<u16>,
     /// Desktop-only: when true, keep existing active room(s) running and connect this room concurrently.
     #[serde(default)]
     pub concurrent: bool,
@@ -415,6 +425,9 @@ pub struct InvitePayload {
     /// Whether LAN broadcast relay should be enabled on join.
     #[serde(default)]
     pub broadcast_relay: bool,
+    /// Optional custom UDP broadcast ports configured on the room.
+    #[serde(default)]
+    pub broadcast_ports: Vec<u16>,
     /// Optional Civilization VI adapter flag.
     #[serde(default)]
     pub civ6_addon_suggested: bool,
@@ -706,6 +719,24 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Incoming authenticated peer poke event forwarded over WebSocket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PokeEvent {
+    pub session_id: String,
+    pub room_label: String,
+    pub from_nickname: String,
+    pub from_ip: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Request to nudge/poke an online peer inside an active TUN session.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PokePeerRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub target_ip: String,
+}
+
 /// WebSocket envelope sent from Rust core to Flutter client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -713,4 +744,5 @@ pub enum WsEvent {
     Snapshot { data: Box<AppSnapshot> },
     Log { entry: LogEntry },
     UpdateProgress { progress: UpdateProgress },
+    Poke { event: PokeEvent },
 }

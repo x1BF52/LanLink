@@ -196,6 +196,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/session/save-current", post(save_current_session))
         .route("/api/v1/session/stop", post(stop_session))
         .route("/api/v1/session/focus", post(focus_session))
+        .route("/api/v1/session/poke", post(poke_peer))
         .route("/api/v1/session/mode", post(switch_session_mode))
         .route("/api/v1/session/switch-to-client", post(switch_to_client))
         .route("/api/v1/invite/generate", post(generate_invite))
@@ -468,6 +469,20 @@ async fn focus_session(
 ) -> impl IntoResponse {
     match state.focus_session(&req.session_id).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn poke_peer(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::models::PokePeerRequest>,
+) -> impl IntoResponse {
+    match state.poke_peer(req).await {
+        Ok(target_name) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "target": target_name})),
+        )
+            .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -989,6 +1004,7 @@ mod tests {
                     use_public_relays: true,
                     civ6_addon: false,
                     broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
                     game_presets: Vec::new(),
                     host_virtual_ip: None,
                 },
@@ -1074,6 +1090,7 @@ mod tests {
                 virtual_ip_override: None,
                 host_virtual_ip_override: Some(host_vip.into()),
                 broadcast_relay: false,
+                broadcast_ports: Vec::new(),
                 concurrent: false,
                 room_id: None,
                 label: Some(room.into()),
@@ -1107,6 +1124,7 @@ mod tests {
                 peer_vips_shared: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 runner: tokio::sync::Mutex::new(None),
                 poller_task: tokio::sync::Mutex::new(None),
+                poke_listener: tokio::sync::Mutex::new(None),
                 civ6_notun_tunnel_port: tokio::sync::RwLock::new(None),
                 bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
             })
@@ -1133,6 +1151,7 @@ mod tests {
                 virtual_ip_override: None,
                 host_virtual_ip_override: Some("10.144.88.1".into()),
                 broadcast_relay: false,
+                broadcast_ports: Vec::new(),
                 concurrent: true,
                 room_id: None,
                 label: Some("dup".into()),
@@ -1155,6 +1174,7 @@ mod tests {
                 virtual_ip_override: None,
                 host_virtual_ip_override: Some("10.144.88.1".into()),
                 broadcast_relay: false,
+                broadcast_ports: Vec::new(),
                 concurrent: true,
                 room_id: None,
                 label: Some("beta".into()),

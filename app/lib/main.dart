@@ -1,16 +1,18 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show AppExitResponse, PlatformDispatcher;
+import 'dart:ui' show AppExitResponse, PlatformDispatcher, PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart' show DragToResizeArea;
 
+import 'models/app_models.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/games_page.dart';
 import 'pages/live_room_page.dart';
 import 'pages/relays_page.dart';
 import 'pages/settings_page.dart';
+import 'services/android_bridge.dart';
 import 'services/desktop_window_service.dart';
 import 'state/app_controller.dart';
 import 'theme/md3_theme.dart';
@@ -275,6 +277,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     final existing = _exitFuture;
     if (existing != null) return existing;
     _exiting = true;
+    cleanupWindowsSystemNotification();
     final fut = () async {
       // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
       if (DesktopWindowService.instance.isDesktopWindowActive) {
@@ -381,6 +384,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           navigatorKey: _navKey,
           title: 'LanLink',
           debugShowCheckedModeBanner: false,
+          scrollBehavior: const _LanLinkScrollBehavior(),
           themeMode: mode,
           theme: _cachedLightTheme,
           darkTheme: _cachedDarkTheme,
@@ -463,6 +467,7 @@ class _LanLinkShellState extends State<LanLinkShell>
   String? _lastPromptedClipboardCode;
   bool _startupGraceElapsed = false;
   Timer? _startupGraceTimer;
+  DateTime? _lastPokeSystemNotifAt;
 
   @override
   void initState() {
@@ -481,6 +486,7 @@ class _LanLinkShellState extends State<LanLinkShell>
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerUpdated);
     widget.controller.onPeerNotification = _onPeerNotification;
+    widget.controller.onPokeReceived = _onPokeReceived;
   }
 
   @override
@@ -488,6 +494,9 @@ class _LanLinkShellState extends State<LanLinkShell>
     _startupGraceTimer?.cancel();
     if (widget.controller.onPeerNotification == _onPeerNotification) {
       widget.controller.onPeerNotification = null;
+    }
+    if (widget.controller.onPokeReceived == _onPokeReceived) {
+      widget.controller.onPokeReceived = null;
     }
     widget.controller.removeListener(_onControllerUpdated);
     WidgetsBinding.instance.removeObserver(this);
@@ -498,6 +507,38 @@ class _LanLinkShellState extends State<LanLinkShell>
     if (!mounted) return;
     unawaited(SystemSound.play(SystemSoundType.alert));
     context.showToast(isJoin ? '🎉 $message' : message);
+  }
+
+  void _onPokeReceived(PokeEvent event) {
+    final s = widget.controller.strings;
+    final title = s.t('LanLink · 成员互动提醒', 'LanLink · Room Nudge');
+    final roomPart =
+        event.roomLabel.isNotEmpty ? '（${event.roomLabel}）' : '';
+    final safeNick = event.fromNickname.length > 18
+        ? '${event.fromNickname.substring(0, 18)}…'
+        : event.fromNickname;
+    final body = s.t(
+      '「$safeNick」戳了你一下$roomPart',
+      '"$safeNick" nudged you${event.roomLabel.isNotEmpty ? ' (${event.roomLabel})' : ''}',
+    );
+    final now = DateTime.now();
+    final allowSystemNotif = _lastPokeSystemNotifAt == null ||
+        now.difference(_lastPokeSystemNotifAt!).inSeconds >= 5;
+    if (allowSystemNotif) {
+      _lastPokeSystemNotifAt = now;
+      unawaited(SystemSound.play(SystemSoundType.alert));
+      if (Platform.isWindows) {
+        showWindowsSystemNotification(title: title, body: body);
+      } else if (Platform.isAndroid) {
+        unawaited(AndroidBridge.instance.showPokeNotification(
+          title: title,
+          body: body,
+        ));
+      }
+    }
+    if (mounted) {
+      context.showToast('👆 $body');
+    }
   }
 
   void _onControllerUpdated() {
@@ -774,6 +815,33 @@ class _LanLinkShellState extends State<LanLinkShell>
               ),
             ),
           ),
+        ),
+      if (effectiveTab == NavTab.liveRoom &&
+          c.snapshot.supportsMultiSession &&
+          c.snapshot.sessions.length == 1)
+        Padding(
+          padding: const EdgeInsets.only(right: 4),
+          child: showActionLabels
+              ? TextButton.icon(
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 36),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: c.busy
+                      ? null
+                      : () => showAddConcurrentRoomDialog(context, c),
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: Text(s.t('多连', 'Add Room')),
+                )
+              : IconButton(
+                  tooltip: s.t('同时连接更多房间', 'Connect Another Room'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: c.busy
+                      ? null
+                      : () => showAddConcurrentRoomDialog(context, c),
+                  icon: const Icon(Icons.add_rounded, size: 20),
+                ),
         ),
       if (showActionLabels)
         TextButton.icon(
@@ -1433,15 +1501,16 @@ class _KeepAliveTabDeckState extends State<_KeepAliveTabDeck>
     final Offset offset =
         widget.horizontalAxis ? Offset(shift, 0) : Offset(0, shift);
 
-    Widget child = page;
-    if (isActive || isOutgoing) {
-      if (opacity < 0.999) {
-        child = Opacity(opacity: opacity.clamp(0.0, 1.0), child: child);
-      }
-      if (shift.abs() > 0.05) {
-        child = Transform.translate(offset: offset, child: child);
-      }
-    }
+    // Always keep the exact same Transform -> Opacity -> page widget hierarchy so Flutter
+    // never unmounts & remounts tab subtrees when opacity/shift reaches 1.0/0.0 (which caused
+    // LiveRoomPage member items to replay entrance animations & jitter on mobile tab switches!).
+    final Widget child = Transform.translate(
+      offset: visible ? offset : Offset.zero,
+      child: Opacity(
+        opacity: visible ? opacity.clamp(0.0, 1.0) : 0.0,
+        child: page,
+      ),
+    );
 
     return Offstage(
       key: ValueKey('tab-slot-${tab.name}'),
@@ -1455,4 +1524,19 @@ class _KeepAliveTabDeckState extends State<_KeepAliveTabDeck>
       ),
     );
   }
+}
+
+/// Enables mouse & trackpad drag scrolling across all horizontal/vertical scroll views on desktop.
+class _LanLinkScrollBehavior extends MaterialScrollBehavior {
+  const _LanLinkScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+        PointerDeviceKind.invertedStylus,
+        PointerDeviceKind.unknown,
+      };
 }

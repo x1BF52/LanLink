@@ -341,6 +341,7 @@ impl ConfigStore {
                 use_public_relays: true,
                 civ6_addon: false,
                 broadcast_relay: false,
+                broadcast_ports: Vec::new(),
                 game_presets: Vec::new(),
                 host_virtual_ip: None,
                 updated_at: Utc::now(),
@@ -383,6 +384,7 @@ impl ConfigStore {
                 use_public_relays: r.use_public_relays,
                 civ6_addon: r.civ6_addon,
                 broadcast_relay: r.broadcast_relay,
+                broadcast_ports: r.broadcast_ports.clone(),
                 game_presets: r.game_presets.clone(),
                 host_virtual_ip: r.host_virtual_ip.clone(),
                 updated_at: r.updated_at,
@@ -568,6 +570,18 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
             && !crate::models::has_forbidden_control_or_format_chars(t)
     });
     payload.game_presets.truncate(16);
+    // Only accept safe well-known game LAN discovery ports from untrusted invites so a crafted
+    // invite can never hijack local DNS/mDNS/SSDP/privileged UDP services.
+    let mut clean_bports = Vec::new();
+    for p in payload.broadcast_ports {
+        if SAFE_INVITE_BROADCAST_PORTS.contains(&p) && !clean_bports.contains(&p) {
+            clean_bports.push(p);
+            if clean_bports.len() >= 16 {
+                break;
+            }
+        }
+    }
+    payload.broadcast_ports = clean_bports;
     // Enforce RFC1918 private unicast IPv4 for `host_virtual_ip` so a crafted invite
     // can never redirect No-TUN port forwards or Civ6 probes toward public/loopback hosts.
     payload.host_virtual_ip = payload
@@ -585,6 +599,35 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "10.144.144.1".to_string());
     Ok(payload)
+}
+
+/// Well-known LAN game discovery UDP ports safe to accept automatically from an invite link.
+pub(crate) const SAFE_INVITE_BROADCAST_PORTS: &[u16] =
+    &[4445, 19132, 19133, 27015, 27036, 25565, 7777, 62900];
+
+/// Sanitizes user-configured UDP broadcast relay ports:
+/// - Rejects privileged ports (<1024), reserved LAN discovery/system ports (1900 SSDP, 5353 mDNS),
+///   LanLink's own core API port, and the authenticated poke port (17892).
+/// - Deduplicates and caps at 16 ports.
+pub(crate) fn sanitize_broadcast_ports(ports: &[u16], core_listen_port: u16) -> Vec<u16> {
+    let mut out = Vec::new();
+    for &p in ports {
+        if p < 1024
+            || p == 1900
+            || p == 5353
+            || p == core_listen_port
+            || p == crate::poke::POKE_UDP_PORT
+        {
+            continue;
+        }
+        if !out.contains(&p) {
+            out.push(p);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Reject loopback (`127.0.0.0/8`, `::1`, `localhost`), link-local / cloud metadata (`169.254.0.0/16`,
@@ -688,6 +731,7 @@ mod tests {
             host_virtual_ip: "10.144.144.1".into(),
             game_presets: vec!["minecraft_java".into()],
             broadcast_relay: true,
+            broadcast_ports: vec![4445, 19132],
             civ6_addon_suggested: true,
         };
         let code = encode_invite(&payload).unwrap();
@@ -696,15 +740,23 @@ mod tests {
         assert_eq!(decoded.room_secret.as_deref(), Some("pass123"));
         assert_eq!(decoded.game_presets, vec!["minecraft_java"]);
         assert!(decoded.broadcast_relay);
+        assert_eq!(decoded.broadcast_ports, vec![4445, 19132]);
         assert!(decoded.civ6_addon_suggested);
 
-        // Public/non-RFC1918 host_virtual_ip in crafted invite must be sanitized to default private VIP
+        // Public/non-RFC1918 host_virtual_ip and privileged/service broadcast_ports in crafted invite must be stripped
         let evil_payload = InvitePayload {
             host_virtual_ip: "8.8.8.8".into(),
+            broadcast_ports: vec![53, 123, 1900, 5353, 17892, 4445, 27015],
             ..payload
         };
         let evil_decoded = decode_invite(&encode_invite(&evil_payload).unwrap()).unwrap();
         assert_eq!(evil_decoded.host_virtual_ip, "10.144.144.1");
+        assert_eq!(evil_decoded.broadcast_ports, vec![4445, 27015]);
+
+        assert_eq!(
+            sanitize_broadcast_ports(&[0, 53, 1023, 1900, 5353, 17890, 17892, 4445, 19132, 4445], 17890),
+            vec![4445, 19132]
+        );
 
         assert!(decode_invite("c6vps://legacy").is_err());
     }

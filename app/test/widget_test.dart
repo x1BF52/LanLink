@@ -869,4 +869,119 @@ void main() {
     expect(find.text('家庭局域网'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'Host sorts first above self client, starting room does not flash Live badge, and 4-room wrap switcher has zero overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(760, 620);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final theme = buildLanLinkTheme(
+      seedColor: kSeedColorPresets.first.color,
+      brightness: Brightness.dark,
+    );
+
+    const roomA = RoomProfile(
+      id: 'ra',
+      label: '开黑房 A',
+      role: 'host',
+      mode: 'tun',
+      roomName: 'lan-ra',
+      roomSecret: 'sec',
+    );
+    const startingSnap = AppSnapshot(
+      rooms: [roomA],
+      activeRoomId: 'ra',
+      session: ActiveSessionInfo(
+        sessionId: 's-start',
+        roomId: 'ra',
+        status: 'starting',
+        roomName: 'lan-ra',
+      ),
+      sessions: [
+        ActiveSessionEntry(
+          sessionId: 's-start',
+          roomId: 'ra',
+          label: '开黑房 A',
+          session: ActiveSessionInfo(
+            sessionId: 's-start',
+            roomId: 'ra',
+            status: 'starting',
+            roomName: 'lan-ra',
+          ),
+        ),
+      ],
+    );
+    expect(startingSnap.isRoomRunning(roomA), isFalse);
+    expect(startingSnap.isRoomStarting(roomA), isTrue);
+
+    const hostPeer = PeerInfo(
+      id: 'p-host',
+      hostname: '房主大哥',
+      virtualIp: '10.144.144.1',
+      routeType: 'p2p',
+      latencyMs: 18.0,
+      isSelf: false,
+    );
+    const selfClientPeer = PeerInfo(
+      id: 'p-self',
+      hostname: '我的客户端',
+      virtualIp: '10.144.144.23',
+      routeType: 'local',
+      isSelf: true,
+    );
+    const liveSess = ActiveSessionInfo(
+      sessionId: 's1',
+      status: 'connected',
+      role: 'client',
+      mode: 'tun',
+      roomName: 'lan-1',
+      label: '房间一名称很长很长',
+      virtualIp: '10.144.144.23',
+      hostVirtualIp: '10.144.144.1',
+    );
+    final fourRoomCtrl = AppController(
+      initialSnapshot: AppSnapshot(
+        session: liveSess,
+        peers: const [selfClientPeer, hostPeer],
+        sessions: [
+          for (var i = 1; i <= 4; i++)
+            ActiveSessionEntry(
+              sessionId: 's$i',
+              label: '联机房 $i 号测试',
+              session: ActiveSessionInfo(
+                sessionId: 's$i',
+                status: 'connected',
+                role: 'client',
+                mode: 'tun',
+                roomName: 'lan-$i',
+                label: '联机房 $i 号测试',
+                virtualIp: '10.144.${143 + i}.23',
+                hostVirtualIp: '10.144.${143 + i}.1',
+              ),
+              peers: const [selfClientPeer, hostPeer],
+            ),
+        ],
+        focusedSessionId: 's1',
+        supportsMultiSession: true,
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(fourRoomCtrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(body: LiveRoomPage(controller: fourRoomCtrl)),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    final hostTop = tester.getTopLeft(find.text('房主大哥')).dy;
+    final selfTop = tester.getTopLeft(find.text('我的客户端')).dy;
+    expect(hostTop, lessThanOrEqualTo(selfTop));
+  });
 }

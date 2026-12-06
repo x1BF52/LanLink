@@ -552,6 +552,7 @@ class CoreClient {
     required bool usePublicRelays,
     required bool civ6Addon,
     bool broadcastRelay = false,
+    List<int> broadcastPorts = const [],
     List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
@@ -565,6 +566,7 @@ class CoreClient {
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
       'broadcast_relay': broadcastRelay,
+      'broadcast_ports': broadcastPorts,
       'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
@@ -583,6 +585,7 @@ class CoreClient {
     required bool usePublicRelays,
     required bool civ6Addon,
     bool broadcastRelay = false,
+    List<int> broadcastPorts = const [],
     List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
@@ -596,6 +599,7 @@ class CoreClient {
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
       'broadcast_relay': broadcastRelay,
+      'broadcast_ports': broadcastPorts,
       'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
@@ -630,6 +634,7 @@ class CoreClient {
     bool enableKcp = true,
     String? hostVirtualIpOverride,
     bool broadcastRelay = false,
+    List<int> broadcastPorts = const [],
     bool concurrent = false,
     String? roomId,
     String? label,
@@ -644,6 +649,7 @@ class CoreClient {
       'peer_uris': peerUris,
       'enable_kcp': enableKcp,
       'broadcast_relay': broadcastRelay,
+      if (broadcastPorts.isNotEmpty) 'broadcast_ports': broadcastPorts,
       if (concurrent) 'concurrent': true,
       if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
       if (label != null && label.isNotEmpty) 'label': label,
@@ -685,6 +691,18 @@ class CoreClient {
     await _request('POST', '/api/v1/session/focus', body: {
       'session_id': sessionId,
     });
+  }
+
+  Future<String> pokePeer({
+    required String targetIp,
+    String? sessionId,
+  }) async {
+    final data = await _request('POST', '/api/v1/session/poke', body: {
+      'target_ip': targetIp,
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+    });
+    final map = _expectMap(data, 'pokePeer');
+    return (map['target'] as String?) ?? targetIp;
   }
 
   /// Switch active room mode (`tun` / `no_tun`), auto-restarting EasyTier if currently connected.

@@ -1,4 +1,4 @@
-name: Build Release (Windows & Android)
+name: Build Release (Windows, Android & Linux CLI)
 
 on:
   push:
@@ -341,9 +341,154 @@ jobs:
             dist/LanLink-android-arm64.apk.sha256
           if-no-files-found: error
 
+  build-linux-cli:
+    name: Build LanLink CLI (Linux ${{ matrix.arch }})
+    if: "!contains(github.ref, '-android')"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            easytier_regex: 'easytier-linux-x86_64.*\.zip$'
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            easytier_regex: 'easytier-linux-aarch64.*\.zip$'
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl static toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools unzip curl python3
+
+      - name: Setup Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+          key: linux-cli-${{ matrix.arch }}
+
+      - name: Build static Linux CLI (${{ matrix.rust_target }})
+        working-directory: core
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
+          FILE_OUT=$(file target/${{ matrix.rust_target }}/release/lanlink-cli)
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -q "statically linked"
+
+      - name: Download EasyTier Linux (${{ matrix.arch }}) binaries with SHA-256 verification
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EASYTIER_REGEX: ${{ matrix.easytier_regex }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess, tempfile, urllib.request, zipfile
+          headers = {"User-Agent": "LanLink-Builder"}
+          tok = os.environ.get("GITHUB_TOKEN", "")
+          if tok:
+              headers["Authorization"] = f"Bearer {tok}"
+          req = urllib.request.Request(
+              "https://api.github.com/repos/EasyTier/EasyTier/releases/tags/v2.6.4",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode())
+          pat = re.compile(os.environ["EASYTIER_REGEX"])
+          asset = next((a for a in rel.get("assets", []) if pat.fullmatch(a["name"])), None)
+          if not asset:
+              raise SystemExit(f"Asset not found for regex {os.environ['EASYTIER_REGEX']}")
+          digest = asset.get("digest") or ""
+          if not digest.startswith("sha256:"):
+              raise SystemExit(f"Missing required sha256 digest on EasyTier asset {asset['name']}")
+          os.makedirs("linux-bin", exist_ok=True)
+          with tempfile.TemporaryDirectory() as td:
+              zpath = os.path.join(td, asset["name"])
+              print(f"Downloading {asset['name']}...")
+              dreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
+              with urllib.request.urlopen(dreq, timeout=120) as r, open(zpath, "wb") as f:
+                  shutil.copyfileobj(r, f)
+              expected = digest.split(":", 1)[1].lower()
+              actual = hashlib.sha256(open(zpath, "rb").read()).hexdigest().lower()
+              if actual != expected:
+                  raise SystemExit(f"SHA-256 mismatch: expected={expected} actual={actual}")
+              print(f"Verified SHA-256: {actual}")
+              with zipfile.ZipFile(zpath) as zf:
+                  for info in zf.infolist():
+                      base = os.path.basename(info.filename)
+                      if base in ("easytier-core", "easytier-cli"):
+                          out = os.path.join("linux-bin", base)
+                          with zf.open(info) as src, open(out, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                          os.chmod(out, 0o755)
+                          print(f"Extracted {out}")
+          want_marker = "x86-64" if os.environ["EXPECTED_ARCH"] == "x86_64" else "ARM aarch64"
+          for req_bin in ("easytier-core", "easytier-cli"):
+              p = os.path.join("linux-bin", req_bin)
+              if not os.path.isfile(p):
+                  raise SystemExit(f"Missing required binary: {req_bin}")
+              info = subprocess.check_output(["file", p], text=True)
+              print(info.strip())
+              if want_marker not in info:
+                  raise SystemExit(f"Architecture mismatch for {req_bin}: expected '{want_marker}', got: {info}")
+          PY
+
+      - name: Package portable Linux CLI tarball (${{ matrix.arch }})
+        run: |
+          PKG_DIR="dist/lanlink-cli-linux-${{ matrix.arch }}"
+          mkdir -p "$PKG_DIR/bin" dist
+          cp "core/target/${{ matrix.rust_target }}/release/lanlink-cli" "$PKG_DIR/lanlink-cli"
+          chmod +x "$PKG_DIR/lanlink-cli"
+          cp linux-bin/easytier-core linux-bin/easytier-cli "$PKG_DIR/bin/"
+          chmod +x "$PKG_DIR/bin/easytier-core" "$PKG_DIR/bin/easytier-cli"
+          cat > "$PKG_DIR/README-LINUX.txt" <<'EOF'
+          LanLink Linux CLI (Static musl binary — works on Debian/Ubuntu/Arch/Fedora/Rocky/openSUSE/Alpine/NAS)
+          ====================================================================================================
+
+          Quick Start (Interactive 1/2/3 Menu):
+            ./lanlink-cli                # Driver-free No-TUN mode works without root
+            sudo ./lanlink-cli           # Required only for Virtual LAN (TUN) mode
+
+          Headless / Server / NAS Quick Flags:
+            sudo ./lanlink-cli --host
+            sudo ./lanlink-cli --join "lanlink://v1/..."
+            ./lanlink-cli --host --mode no-tun
+
+          Optional System-Wide Install:
+            sudo install -Dm755 lanlink-cli /usr/local/bin/lanlink-cli
+            sudo install -Dm755 bin/easytier-core /usr/local/bin/easytier-core
+            sudo install -Dm755 bin/easytier-cli /usr/local/bin/easytier-cli
+          EOF
+          TAR_NAME="LanLink-cli-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/$TAR_NAME" -C dist "lanlink-cli-linux-${{ matrix.arch }}"
+          (cd dist && sha256sum "$TAR_NAME" > "$TAR_NAME.sha256")
+          cat "dist/$TAR_NAME.sha256"
+
+      - name: Upload Linux CLI (${{ matrix.arch }}) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanLink-cli-linux-${{ matrix.arch }}
+          path: |
+            dist/LanLink-cli-linux-${{ matrix.arch }}.tar.gz
+            dist/LanLink-cli-linux-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [ build-windows, build-android ]
+    needs: [ build-windows, build-android, build-linux-cli ]
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-android')
     runs-on: ubuntu-latest
     permissions:
@@ -355,10 +500,27 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Verify all release assets exist
+        run: |
+          for f in \
+            dist/LanLink.exe \
+            dist/LanLink.exe.sha256 \
+            dist/LanLink.exe.sig \
+            dist/LanLink-windows-x64.zip \
+            dist/LanLink-android-arm64.apk \
+            dist/LanLink-android-arm64.apk.sha256 \
+            dist/LanLink-cli-linux-x86_64.tar.gz \
+            dist/LanLink-cli-linux-x86_64.tar.gz.sha256 \
+            dist/LanLink-cli-linux-arm64.tar.gz \
+            dist/LanLink-cli-linux-arm64.tar.gz.sha256; do
+            test -f "$f" || { echo "Missing release asset: $f"; exit 1; }
+          done
+
       - name: Publish GitHub Release (on tag push)
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref, '-') }}
+          fail_on_unmatched_files: true
           files: |
             dist/LanLink.exe
             dist/LanLink.exe.sha256
@@ -366,6 +528,10 @@ jobs:
             dist/LanLink-windows-x64.zip
             dist/LanLink-android-arm64.apk
             dist/LanLink-android-arm64.apk.sha256
+            dist/LanLink-cli-linux-x86_64.tar.gz
+            dist/LanLink-cli-linux-x86_64.tar.gz.sha256
+            dist/LanLink-cli-linux-arm64.tar.gz
+            dist/LanLink-cli-linux-arm64.tar.gz.sha256
           generate_release_notes: true
 
   publish-android-fix:

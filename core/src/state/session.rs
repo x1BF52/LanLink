@@ -14,12 +14,12 @@ use crate::easytier::{
     assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_udp_port,
     query_peers_json_from, EasyTierRunner, HOST_DEFAULT_VIP,
 };
-#[cfg(not(target_os = "android"))]
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
-    ActiveSessionInfo, NetworkMode, PeerInfo, PortForwardRule, PortProtocol, RelayNode,
-    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
+    ActiveSessionInfo, NetworkMode, PeerInfo, PokePeerRequest, PortForwardRule, PortProtocol,
+    RelayNode, RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
 };
+use crate::poke::{send_poke_udp, PokeListener, OUTGOING_PER_TARGET_COOLDOWN};
 use crate::network::{
     cleanup_windows_virtual_lan_firewall_rule_for, detect_occupied_ipv4_networks,
     pick_non_conflicting_host_vip_cidr, suggest_room_host_vip, Ipv4Network,
@@ -121,6 +121,7 @@ impl AppState {
                 use_public_relays: stored.use_public_relays,
                 civ6_addon: stored.civ6_addon,
                 broadcast_relay: stored.broadcast_relay,
+                broadcast_ports: stored.broadcast_ports.clone(),
                 game_presets: stored.game_presets.clone(),
                 host_virtual_ip: stored.host_virtual_ip.clone(),
                 updated_at: stored.updated_at,
@@ -156,6 +157,7 @@ impl AppState {
                 virtual_ip_override: None,
                 host_virtual_ip_override: profile.host_virtual_ip,
                 broadcast_relay: profile.broadcast_relay,
+                broadcast_ports: profile.broadcast_ports,
                 concurrent,
                 room_id: Some(profile.id),
                 label: Some(profile.label),
@@ -170,7 +172,14 @@ impl AppState {
 
     pub async fn start_session(self: &Arc<Self>, req: StartSessionRequest) -> Result<(), String> {
         let _op_guard = self.session_op_lock.lock().await;
-        let (matched_room_id, matched_label, matched_civ6, matched_broadcast, matched_presets) = {
+        let (
+            matched_room_id,
+            matched_label,
+            matched_civ6,
+            matched_broadcast,
+            matched_broadcast_ports,
+            matched_presets,
+        ) = {
             let cfg = self.persisted.read().await;
             if let Some(r) = cfg.rooms.iter().find(|r| r.room_name == req.room_name.trim()) {
                 (
@@ -178,10 +187,11 @@ impl AppState {
                     Some(r.label.clone()),
                     r.civ6_addon,
                     r.broadcast_relay,
+                    r.broadcast_ports.clone(),
                     r.game_presets.clone(),
                 )
             } else {
-                (None, None, false, false, Vec::new())
+                (None, None, false, false, Vec::new(), Vec::new())
             }
         };
         let is_ephemeral = req.room_id.is_none() && matched_room_id.is_none();
@@ -189,6 +199,11 @@ impl AppState {
             room_id: req.room_id.or(matched_room_id),
             label: req.label.or(matched_label),
             broadcast_relay: req.broadcast_relay || matched_broadcast,
+            broadcast_ports: if req.broadcast_ports.is_empty() {
+                matched_broadcast_ports
+            } else {
+                req.broadcast_ports
+            },
             game_presets: if req.game_presets.is_empty() {
                 matched_presets
             } else {
@@ -570,6 +585,7 @@ impl AppState {
             peer_vips_shared: Arc::new(RwLock::new(Vec::new())),
             runner: Mutex::new(None),
             poller_task: Mutex::new(None),
+            poke_listener: Mutex::new(None),
             civ6_notun_tunnel_port: RwLock::new(civ6_tunnel_port),
             bound_notun_ports: RwLock::new(bound_notun_pairs),
         });
@@ -722,41 +738,43 @@ impl AppState {
             }
         }
 
-        // Per-room LAN Broadcast Relay (OFF by default; only starts if THIS room opted in or bound a broadcast preset)
-        #[cfg(not(target_os = "android"))]
+        // Per-room virtual-LAN UDP poke listener (strictly bound to this session's virtual IPv4).
         if normalized_req.mode == NetworkMode::Tun {
-            let preset_broadcast_ports = {
-                let mut extra = Vec::new();
-                let room_preset_ids: HashSet<&str> = normalized_req
-                    .game_presets
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect();
-                for p in self.all_game_presets() {
-                    if room_preset_ids.contains(p.id.as_str()) {
-                        if let Some(bp) = p.broadcast_port {
-                            if bp != 0 && !extra.contains(&bp) {
-                                extra.push(bp);
-                            }
-                        }
-                    }
+            if let Ok(local_v4) = virtual_ip.parse::<Ipv4Addr>() {
+                let listener = PokeListener::spawn(
+                    slot.session_id.clone(),
+                    display_label.clone(),
+                    normalized_req.room_name.clone(),
+                    normalized_req.room_secret.clone(),
+                    local_v4,
+                    slot.peer_vips_shared.clone(),
+                    self.ws_tx.clone(),
+                );
+                if let Some(old) = slot.poke_listener.lock().await.replace(listener) {
+                    old.stop();
                 }
-                extra
-            };
-            let desired_ports = {
-                let mut ports = match was_broadcast_ports {
-                    Some(prev) => prev,
-                    None if normalized_req.broadcast_relay => {
-                        crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec()
-                    }
-                    None => Vec::new(),
-                };
-                for bp in preset_broadcast_ports {
-                    if !ports.contains(&bp) {
-                        ports.push(bp);
-                    }
+            }
+        }
+
+        // Per-room LAN Broadcast Relay (OFF by default; only starts if THIS room opted in or bound a broadcast preset)
+        if normalized_req.mode == NetworkMode::Tun {
+            // Strictly per-room opt-in: ONLY enable broadcast relay when THIS room enabled it,
+            // and ONLY forward THIS room's explicitly configured ports (falling back to 4445 if empty).
+            let desired_ports = if let Some(prev) = was_broadcast_ports {
+                let clean = crate::config::sanitize_broadcast_ports(&prev, self.listen_port);
+                (!clean.is_empty()).then_some(clean)
+            } else if normalized_req.broadcast_relay {
+                let custom = crate::config::sanitize_broadcast_ports(
+                    &normalized_req.broadcast_ports,
+                    self.listen_port,
+                );
+                if !custom.is_empty() {
+                    Some(custom)
+                } else {
+                    Some(crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
                 }
-                (!ports.is_empty()).then_some(ports)
+            } else {
+                None
             };
             if let Some(ports) = desired_ports {
                 let local_v4 = virtual_ip
@@ -1174,9 +1192,9 @@ impl AppState {
 
         if let Some(next_vip) = synced_host_vip {
             slot.last_req.write().await.host_virtual_ip_override = Some(next_vip.clone());
-            if self.civ6_owner_session_id.read().await.as_deref()
-                == Some(slot.session_id.as_str())
-            {
+            let is_civ6_owner =
+                self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
+            if is_civ6_owner {
                 let mut civ6 = self.civ6.lock().await;
                 if civ6.is_enabled() {
                     civ6.set_target_host_ip(next_vip.clone());
@@ -1325,6 +1343,7 @@ impl AppState {
                 virtual_ip_override: None,
                 host_virtual_ip_override: Some(suggested_vip),
                 broadcast_relay: false,
+                broadcast_ports: Vec::new(),
                 concurrent,
                 room_id: None,
                 label: Some(format!("临时房间 ({room_name})")),
@@ -1387,10 +1406,17 @@ impl AppState {
                     .unwrap_or(&session.room_name);
                 format!("联机房 · {suffix}")
             });
-        let (saved_presets, saved_peers) = {
+        let (saved_presets, saved_peers, saved_bports) = {
             let lr = slot.last_req.read().await;
-            (lr.game_presets.clone(), lr.peer_uris.clone())
+            (
+                lr.game_presets.clone(),
+                lr.peer_uris.clone(),
+                lr.broadcast_ports.clone(),
+            )
         };
+        let is_civ6_owner =
+            self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
+        let civ6_addon_active = is_civ6_owner && self.civ6.lock().await.is_enabled();
         let saved = self
             .upsert_room(
                 None,
@@ -1402,10 +1428,9 @@ impl AppState {
                     room_secret: secret,
                     peer_uris: saved_peers,
                     use_public_relays: true,
-                    civ6_addon: self.civ6_owner_session_id.read().await.as_deref()
-                        == Some(slot.session_id.as_str())
-                        && self.civ6.lock().await.is_enabled(),
+                    civ6_addon: civ6_addon_active,
                     broadcast_relay: session.broadcast_relay,
+                    broadcast_ports: saved_bports,
                     game_presets: saved_presets,
                     host_virtual_ip: (!session.host_virtual_ip.is_empty())
                         .then_some(session.host_virtual_ip.clone()),
@@ -1517,6 +1542,13 @@ impl AppState {
         if let Some(handle) = slot.poller_task.lock().await.take() {
             handle.abort();
         }
+        if let Some(listener) = slot.poke_listener.lock().await.take() {
+            listener.stop();
+        }
+        {
+            let mut cds = self.poke_cooldowns.lock().await;
+            cds.retain(|(sid, _), _| sid != session_id);
+        }
         if let Some(mut r) = slot.runner.lock().await.take() {
             r.stop().await;
         }
@@ -1542,7 +1574,8 @@ impl AppState {
             }
         }
 
-        if self.civ6_owner_session_id.read().await.as_deref() == Some(session_id) {
+        let is_civ6_owner = self.civ6_owner_session_id.read().await.as_deref() == Some(session_id);
+        if is_civ6_owner {
             self.civ6.lock().await.disable();
             *self.civ6_owner_session_id.write().await = None;
         }
@@ -1552,12 +1585,15 @@ impl AppState {
                 relay.stop();
             }
             *self.broadcast_owner_session_id.write().await = None;
-            // Hand off broadcast relay cleanly to another connected TUN room that wants it
-            #[cfg(not(target_os = "android"))]
+            // Hand off broadcast relay cleanly to another connected TUN room that explicitly enabled it,
+            // preserving ONLY that room's configured broadcast ports.
             {
                 let remaining = self.sessions.read().await.clone();
                 for cand in remaining {
-                    let wants = cand.last_req.read().await.broadcast_relay;
+                    let (wants, custom_ports) = {
+                        let lr = cand.last_req.read().await;
+                        (lr.broadcast_relay, lr.broadcast_ports.clone())
+                    };
                     let (is_conn_tun, vip_str, host_vip_str) = {
                         let s = cand.info.read().await;
                         (
@@ -1575,9 +1611,16 @@ impl AppState {
                         let local_v4 = vip_str
                             .parse::<Ipv4Addr>()
                             .unwrap_or(Ipv4Addr::new(pfx.0, pfx.1, pfx.2, 1));
+                        let mut handoff_ports = crate::config::sanitize_broadcast_ports(
+                            &custom_ports,
+                            self.listen_port,
+                        );
+                        if handoff_ports.is_empty() {
+                            handoff_ports = crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
+                        }
                         let mut guard = self.broadcast_relay.lock().await;
                         if let Ok(relay) = LanBroadcastRelay::start(
-                            crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec(),
+                            handoff_ports,
                             cand.peer_vips_shared.clone(),
                             local_v4,
                             pfx,
@@ -1732,5 +1775,85 @@ impl AppState {
                     .await;
             }
         })
+    }
+
+    /// Send an authenticated virtual-LAN UDP poke to an online peer inside a TUN session.
+    pub async fn poke_peer(&self, req: PokePeerRequest) -> Result<String, String> {
+        let target_ip: Ipv4Addr = req
+            .target_ip
+            .trim()
+            .parse()
+            .map_err(|_| "目标成员虚拟 IP 无效".to_string())?;
+        let Some(slot) = self.find_slot(req.session_id.as_deref()).await else {
+            return Err("当前未在联机房间中".into());
+        };
+        let (status, mode, local_vip_str, room_name, my_nick) = {
+            let s = slot.info.read().await;
+            (
+                s.status,
+                s.mode,
+                s.virtual_ip.clone(),
+                s.room_name.clone(),
+                s.nickname.clone(),
+            )
+        };
+        if status != SessionStatus::Connected {
+            return Err("当前房间尚未连接就绪".into());
+        }
+        if mode != NetworkMode::Tun {
+            return Err("该房间当前为免权限端口隧道模式，无法使用虚拟局域网通知".into());
+        }
+        let local_vip: Ipv4Addr = local_vip_str
+            .parse()
+            .map_err(|_| "本机虚拟 IP 尚未就绪".to_string())?;
+        if target_ip == local_vip {
+            return Err("不能戳自己".into());
+        }
+
+        // Verify target IP is currently a live non-self peer in this room
+        let target_name = {
+            let peers = slot.peers.read().await;
+            peers
+                .iter()
+                .find(|p| !p.is_self && p.virtual_ip == target_ip.to_string())
+                .map(|p| {
+                    if p.hostname.trim().is_empty() {
+                        p.virtual_ip.clone()
+                    } else {
+                        p.hostname.clone()
+                    }
+                })
+        }
+        .ok_or_else(|| "对方当前不在此房间在线列表中".to_string())?;
+
+        // Enforce per-target outgoing cooldown to prevent spam
+        {
+            let now = std::time::Instant::now();
+            let mut cds = self.poke_cooldowns.lock().await;
+            let key = (slot.session_id.clone(), target_ip);
+            if let Some(&prev) = cds.get(&key) {
+                if now.duration_since(prev) < OUTGOING_PER_TARGET_COOLDOWN {
+                    let remain = (OUTGOING_PER_TARGET_COOLDOWN - now.duration_since(prev))
+                        .as_secs()
+                        .max(1);
+                    return Err(format!("操作太频繁，请 {remain} 秒后再试"));
+                }
+            }
+            if cds.len() >= 128 {
+                cds.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
+            }
+            cds.insert(key, now);
+        }
+
+        let secret = slot
+            .room_secret
+            .read()
+            .await
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "当前房间凭证不可用".to_string())?;
+
+        send_poke_udp(local_vip, target_ip, &room_name, &secret, &my_nick).await?;
+        Ok(target_name)
     }
 }

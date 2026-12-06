@@ -7,6 +7,7 @@ pub mod easytier;
 pub mod lan_broadcast;
 pub mod models;
 pub mod network;
+pub mod poke;
 pub mod process_guard;
 pub mod state;
 pub mod updater;

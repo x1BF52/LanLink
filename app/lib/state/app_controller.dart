@@ -117,6 +117,9 @@ class AppController extends ChangeNotifier {
   /// Optional UI hook fired when a remote teammate joins or leaves an active room.
   void Function(String message, {required bool isJoin})? onPeerNotification;
 
+  /// Optional UI hook fired when an authenticated peer poke arrives over the virtual LAN.
+  void Function(PokeEvent event)? onPokeReceived;
+
   bool _peerBaselineReady = false;
   DateTime? _connectedAtUtc;
   Map<String, String> _knownRemotePeers = const {};
@@ -515,6 +518,12 @@ class AppController extends ChangeNotifier {
                 msg['progress'] as Map<String, dynamic>,
               );
               notifyListeners();
+            } else if (type == 'poke' &&
+                msg['event'] is Map<String, dynamic>) {
+              final poke = PokeEvent.fromJson(
+                msg['event'] as Map<String, dynamic>,
+              );
+              onPokeReceived?.call(poke);
             }
           } catch (_) {}
         },
@@ -960,6 +969,7 @@ class AppController extends ChangeNotifier {
     required bool usePublicRelays,
     bool civ6Addon = false,
     bool broadcastRelay = false,
+    List<int> broadcastPorts = const [],
     List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
@@ -975,6 +985,7 @@ class AppController extends ChangeNotifier {
         usePublicRelays: usePublicRelays,
         civ6Addon: civ6Addon,
         broadcastRelay: broadcastRelay,
+        broadcastPorts: broadcastPorts,
         gamePresets: gamePresets,
         hostVirtualIp: hostVirtualIp,
       );
@@ -989,6 +1000,7 @@ class AppController extends ChangeNotifier {
       usePublicRelays: usePublicRelays,
       civ6Addon: civ6Addon,
       broadcastRelay: broadcastRelay,
+      broadcastPorts: broadcastPorts,
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
     );
@@ -1020,6 +1032,7 @@ class AppController extends ChangeNotifier {
       usePublicRelays: target.usePublicRelays,
       civ6Addon: target.civ6Addon,
       broadcastRelay: target.broadcastRelay,
+      broadcastPorts: target.broadcastPorts,
       gamePresets: target.gamePresets,
       hostVirtualIp: target.hostVirtualIp,
     );
@@ -1119,6 +1132,7 @@ class AppController extends ChangeNotifier {
         usePublicRelays: payload.peerUris.isEmpty,
         civ6Addon: payload.civ6AddonSuggested,
         broadcastRelay: payload.broadcastRelay,
+        broadcastPorts: payload.broadcastPorts,
         gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
@@ -1133,6 +1147,7 @@ class AppController extends ChangeNotifier {
         usePublicRelays: payload.peerUris.isEmpty,
         civ6Addon: payload.civ6AddonSuggested,
         broadcastRelay: payload.broadcastRelay,
+        broadcastPorts: payload.broadcastPorts,
         gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
@@ -1155,6 +1170,7 @@ class AppController extends ChangeNotifier {
     List<String> peerUris = const [],
     String? hostVirtualIp,
     bool broadcastRelay = false,
+    List<int> broadcastPorts = const [],
     bool concurrent = false,
     List<String> gamePresets = const [],
   }) async {
@@ -1168,9 +1184,17 @@ class AppController extends ChangeNotifier {
       enableKcp: settings.enableKcp,
       hostVirtualIpOverride: hostVirtualIp,
       broadcastRelay: broadcastRelay,
+      broadcastPorts: broadcastPorts,
       concurrent: concurrent,
       gamePresets: gamePresets,
     );
+  }
+
+  Future<String> pokePeer({
+    required String targetIp,
+    String? sessionId,
+  }) {
+    return _client.pokePeer(targetIp: targetIp, sessionId: sessionId);
   }
 
   /// Joins an invite link directly as a temporary (ephemeral) session WITHOUT cluttering Saved Rooms.
@@ -1199,6 +1223,7 @@ class AppController extends ChangeNotifier {
         peerUris: payload.peerUris,
         hostVirtualIp: payload.hostVirtualIp,
         broadcastRelay: payload.broadcastRelay,
+        broadcastPorts: payload.broadcastPorts,
         concurrent: concurrent,
         gamePresets: payload.gamePresets,
       );

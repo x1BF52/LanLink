@@ -238,6 +238,7 @@ impl AppState {
         custom_ports: Option<Vec<u16>>,
         session_id: Option<&str>,
     ) -> Result<(), String> {
+        let _op_guard = self.session_op_lock.lock().await;
         let target_slot = self.find_slot(session_id).await;
         let is_target_tun = if let Some(ref slot) = target_slot {
             slot.info.read().await.mode == NetworkMode::Tun
@@ -247,6 +248,19 @@ impl AppState {
         if enable && !is_target_tun {
             return Err(
                 "局域网广播转发仅在虚拟局域网 (TUN) 模式下生效，请先切换为 TUN 模式".into(),
+            );
+        }
+
+        let sanitized_custom = custom_ports
+            .as_ref()
+            .map(|cp| crate::config::sanitize_broadcast_ports(cp, self.listen_port));
+        if custom_ports.is_some()
+            && sanitized_custom
+                .as_ref()
+                .is_some_and(|clean| clean.is_empty())
+        {
+            return Err(
+                "请提供有效的非保留 UDP 广播端口（1024~65535，排除 1900/5353/17892）".into(),
             );
         }
 
@@ -261,13 +275,20 @@ impl AppState {
                 let mut cfg = self.persisted.write().await;
                 if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
                     room.broadcast_relay = enable;
+                    if let Some(ref clean) = sanitized_custom {
+                        room.broadcast_ports = clean.clone();
+                    }
                 }
                 cfg.clone()
             };
             self.save_config_snapshot(cfg_clone).await?;
         }
         if let Some(ref slot) = target_slot {
-            slot.last_req.write().await.broadcast_relay = enable;
+            let mut lr = slot.last_req.write().await;
+            lr.broadcast_relay = enable;
+            if let Some(ref clean) = sanitized_custom {
+                lr.broadcast_ports = clean.clone();
+            }
         }
 
         let connected_tun_slot = match target_slot {
@@ -306,42 +327,18 @@ impl AppState {
                 self.broadcast_snapshot().await;
                 return Ok(());
             };
-            // Compute ports, presets, and local VIP BEFORE locking broadcast_relay mutex (no file I/O under lock!)
-            let mut ports: Vec<u16> = Vec::new();
-            let source_ports = custom_ports
+            // Strictly respect THIS room's configured broadcast ports (never pull in unrelated global presets!).
+            let room_saved_ports = slot.last_req.read().await.broadcast_ports.clone();
+            let source_ports = sanitized_custom
                 .filter(|p| !p.is_empty())
+                .or_else(|| (!room_saved_ports.is_empty()).then_some(room_saved_ports))
                 .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
-            for p in source_ports {
-                if p != 0 && !ports.contains(&p) {
-                    ports.push(p);
-                }
-                if ports.len() >= 16 {
-                    break;
-                }
-            }
+            let ports =
+                crate::config::sanitize_broadcast_ports(&source_ports, self.listen_port);
             if ports.is_empty() {
-                return Err("请至少提供一个有效的 UDP 广播端口（1~65535）".into());
-            }
-            {
-                let cfg = self.persisted.read().await;
-                let enabled_preset_ids: std::collections::HashSet<&str> = cfg
-                    .port_forwards
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .filter_map(|r| r.preset_id.as_deref())
-                    .collect();
-                for p in self.all_game_presets() {
-                    if ports.len() >= 16 {
-                        break;
-                    }
-                    if enabled_preset_ids.contains(p.id.as_str()) {
-                        if let Some(bp) = p.broadcast_port {
-                            if bp != 0 && !ports.contains(&bp) {
-                                ports.push(bp);
-                            }
-                        }
-                    }
-                }
+                return Err(
+                    "请至少提供一个有效的非保留 UDP 广播端口（1024~65535）".into(),
+                );
             }
             let (local_vip, subnet_prefix) = {
                 let s = slot.info.read().await;
@@ -537,17 +534,22 @@ impl AppState {
 
         let mut civ6 = self.civ6.lock().await;
         civ6.set_target_host_ip(host_ip.clone());
+        let mut set_owner_sid: Option<String> = None;
         if session.status == SessionStatus::Connected {
             civ6.enable(session.mode, session.role, &local_ip, &host_ip, notun_port)
                 .await?;
             if let Some(ref slot) = focused {
-                *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
+                set_owner_sid = Some(slot.session_id.clone());
             }
         } else {
             civ6.enable(NetworkMode::Tun, RoomRole::Host, &local_ip, &host_ip, None)
                 .await?;
         }
+        // Release `civ6` mutex BEFORE acquiring `civ6_owner_session_id` write lock to eliminate any lock-order cycle.
         drop(civ6);
+        if let Some(sid) = set_owner_sid {
+            *self.civ6_owner_session_id.write().await = Some(sid);
+        }
 
         self.append_log(
             "ok",

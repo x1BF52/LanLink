@@ -2,9 +2,15 @@ package com.lanlink.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -16,6 +22,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
@@ -24,6 +31,9 @@ class MainActivity : FlutterActivity() {
         private const val EVENT_CHANNEL = "com.lanlink.app/android_events"
         private const val REQ_VPN_PREPARE = 17891
         private const val REQ_POST_NOTIFICATIONS = 17892
+        private const val POKE_CHANNEL_ID = "lanlink_poke_channel"
+        private const val POKE_NOTIF_BASE_ID = 17910
+        private val pokeNotifSeq = AtomicInteger(0)
 
         private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -214,6 +224,16 @@ class MainActivity : FlutterActivity() {
                 result.success(combined.take(28))
             }
 
+            "showPokeNotification" -> {
+                val title = call.argument<String>("title")?.trim().orEmpty().take(64)
+                val body = call.argument<String>("body")?.trim().orEmpty().take(200)
+                result.success(showPokeNotificationNative(title, body))
+            }
+
+            "hasExternalVpn" -> {
+                result.success(detectExternalVpnActive())
+            }
+
             else -> result.notImplemented()
         }
     }
@@ -223,6 +243,78 @@ class MainActivity : FlutterActivity() {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    private fun showPokeNotificationNative(title: String, body: String): Boolean {
+        if (title.isEmpty() && body.isEmpty()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    POKE_CHANNEL_ID,
+                    "房间互动提醒",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "房间成员互动通知提醒"
+                    enableVibration(true)
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+            val contentIntent = PendingIntent.getActivity(this, 17901, launchIntent, piFlags)
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, POKE_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            builder
+                .setSmallIcon(R.drawable.ic_stat_lanlink)
+                .setContentTitle(if (title.isNotEmpty()) title else "LanLink")
+                .setContentText(body)
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent)
+                .setCategory(Notification.CATEGORY_MESSAGE)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                @Suppress("DEPRECATION")
+                builder.setPriority(Notification.PRIORITY_HIGH)
+            }
+            val slot = Math.floorMod(pokeNotifSeq.getAndIncrement(), 8)
+            nm.notify(POKE_NOTIF_BASE_ID + slot, builder.build())
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun detectExternalVpnActive(): Boolean {
+        if (LanLinkVpnService.isServiceActive()) {
+            return false
+        }
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+            @Suppress("DEPRECATION")
+            val networks = cm.allNetworks
+            for (net in networks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
         }
     }
 

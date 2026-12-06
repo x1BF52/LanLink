@@ -934,10 +934,18 @@ pub fn is_elevated_admin() -> bool {
     }
     #[cfg(all(unix, not(target_os = "android")))]
     {
-        std::env::var("USER").is_ok_and(|u| u == "root")
-            || std::fs::read_to_string("/proc/self/status")
-                .map(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")))
-                .unwrap_or(false)
+        // Inspect kernel-reported effective UID from /proc/self/status (never trust spoofable USER env var).
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    let mut cols = rest.split_whitespace();
+                    let _ruid = cols.next();
+                    let euid = cols.next();
+                    return euid == Some("0");
+                }
+            }
+        }
+        false
     }
 }
 
