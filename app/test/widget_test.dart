@@ -656,6 +656,7 @@ void main() {
             role: 'host',
             mode: 'tun',
             roomName: 'lan-skinny',
+            roomSecret: 'secret123',
           ),
         ],
         peers: [
@@ -664,6 +665,7 @@ void main() {
             hostname: '超级长的测试昵称玩家12345',
             virtualIp: '10.144.144.1',
             routeType: 'local',
+            tunnelProto: '-',
             isSelf: true,
             natType: 'Symmetric',
           ),
