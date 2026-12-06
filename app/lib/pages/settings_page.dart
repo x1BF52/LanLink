@@ -123,144 +123,85 @@ class _SettingsPageState extends State<SettingsPage> {
                           icon: Icons.palette_outlined,
                           title: s.t('外观与语言', 'Appearance & Language'),
                         ),
-                        const SizedBox(height: 14),
+                        const SizedBox(height: 6),
                         Padding(
                           padding: EdgeInsets.only(left: subIndent, right: 2),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            s.t('主题色', 'Theme Color'),
-                            style: tt.bodyMedium?.copyWith(
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          LayoutBuilder(
-                            builder: (ctx, chipBox) {
-                              final isNarrowChips = chipBox.maxWidth < 460;
-                              Widget buildPresetChip(
-                                SeedColorPreset preset, {
-                                bool expanded = false,
-                              }) {
+                          _buildSettingControlRow(
+                            context,
+                            label: s.t('主题色', 'Theme Color'),
+                            minInlineWidth: 268,
+                            control: Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.end,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: kSeedColorPresets.map((preset) {
                                 final selected =
                                     settings.seedColorHex.toUpperCase() ==
                                         preset.hex.toUpperCase();
-                                final chip = ChoiceChip(
-                                  selected: selected,
-                                  showCheckmark: false,
-                                  visualDensity: isNarrowChips
-                                      ? VisualDensity.compact
-                                      : VisualDensity.standard,
-                                  materialTapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  labelPadding: isNarrowChips
-                                      ? const EdgeInsets.only(left: 2, right: 4)
-                                      : null,
-                                  padding: isNarrowChips
-                                      ? const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 4,
-                                        )
-                                      : null,
-                                  selectedColor: cs.secondaryContainer,
-                                  side: selected
-                                      ? BorderSide(
-                                          color: cs.primary,
-                                          width: 1.2,
-                                        )
-                                      : BorderSide(
-                                          color: cs.outlineVariant
-                                              .withValues(alpha: 0.7),
-                                        ),
-                                  avatar: CircleAvatar(
-                                    backgroundColor: preset.color,
-                                    radius: isNarrowChips ? 7 : 8,
-                                  ),
-                                  label: Text(
-                                    s.isZh ? preset.nameZh : preset.nameEn,
-                                    maxLines: 1,
-                                    softWrap: false,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: isNarrowChips ? 13 : null,
-                                      fontWeight: selected
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      color: selected
-                                          ? cs.onSecondaryContainer
-                                          : cs.onSurface,
-                                    ),
-                                  ),
-                                  onSelected: (_) {
-                                    _applySettings(
+                                final label =
+                                    s.isZh ? preset.nameZh : preset.nameEn;
+                                return Tooltip(
+                                  message: label,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(999),
+                                    onTap: () => _applySettings(
                                       settings.copyWith(
                                         seedColorHex: preset.hex,
                                       ),
-                                    );
-                                  },
-                                );
-                                if (!expanded) return chip;
-                                return SizedBox(
-                                  width: double.infinity,
-                                  child: chip,
-                                );
-                              }
-
-                              if (isNarrowChips) {
-                                final cols = chipBox.maxWidth < 310 ? 2 : 3;
-                                final rows = <Widget>[];
-                                for (var i = 0;
-                                    i < kSeedColorPresets.length;
-                                    i += cols) {
-                                  if (i > 0) {
-                                    rows.add(const SizedBox(height: 8));
-                                  }
-                                  final slice = kSeedColorPresets
-                                      .skip(i)
-                                      .take(cols)
-                                      .toList();
-                                  rows.add(
-                                    Row(
-                                      children: [
-                                        for (var j = 0; j < cols; j++) ...[
-                                          if (j > 0) const SizedBox(width: 8),
-                                          Expanded(
-                                            child: j < slice.length
-                                                ? buildPresetChip(
-                                                    slice[j],
-                                                    expanded: true,
-                                                  )
-                                                : const SizedBox.shrink(),
-                                          ),
-                                        ],
-                                      ],
                                     ),
-                                  );
-                                }
-                                return Column(children: rows);
-                              }
-
-                              return Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: kSeedColorPresets
-                                    .map((p) => buildPresetChip(p))
-                                    .toList(),
-                              );
-                            },
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 180),
+                                      width: 28,
+                                      height: 28,
+                                      padding: const EdgeInsets.all(2),
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: selected
+                                              ? preset.color
+                                              : cs.outlineVariant
+                                                  .withValues(alpha: 0.45),
+                                          width: selected ? 2.0 : 1.0,
+                                        ),
+                                      ),
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: preset.color,
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: selected
+                                            ? const Icon(
+                                                Icons.check_rounded,
+                                                size: 14,
+                                                color: Colors.white,
+                                              )
+                                            : null,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
                           ),
-                    const SizedBox(height: 14),
                     const Divider(),
-                    const SizedBox(height: 4),
                     _buildSettingControlRow(
                       context,
                       label: s.t('明暗主题', 'Theme Mode'),
+                      minInlineWidth: 315,
                       control: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: SegmentedButton<String>(
                           showSelectedIcon: false,
+                          style: ButtonStyle(
+                            visualDensity: isCompact
+                                ? VisualDensity.compact
+                                : VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
                           segments: [
                             ButtonSegment(
                               value: 'system',
@@ -298,10 +239,17 @@ class _SettingsPageState extends State<SettingsPage> {
                     _buildSettingControlRow(
                       context,
                       label: s.t('界面语言', 'Language'),
+                      minInlineWidth: 255,
                       control: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: SegmentedButton<String>(
                           showSelectedIcon: false,
+                          style: ButtonStyle(
+                            visualDensity: isCompact
+                                ? VisualDensity.compact
+                                : VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
                           segments: const [
                             ButtonSegment(value: 'zh', label: Text('简体中文')),
                             ButtonSegment(value: 'en', label: Text('English')),
@@ -317,6 +265,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     _buildSettingControlRow(
                       context,
                       label: s.t('界面缩放', 'UI Scale'),
+                      minInlineWidth: 325,
                       control: Wrap(
                         spacing: 8,
                         runSpacing: 8,
@@ -327,6 +276,12 @@ class _SettingsPageState extends State<SettingsPage> {
                             scrollDirection: Axis.horizontal,
                             child: SegmentedButton<double>(
                               showSelectedIcon: false,
+                              style: ButtonStyle(
+                                visualDensity: isCompact
+                                    ? VisualDensity.compact
+                                    : VisualDensity.standard,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
                               segments: const [
                                 ButtonSegment(value: 0.9, label: Text('90%')),
                                 ButtonSegment(value: 1.0, label: Text('100%')),
@@ -411,23 +366,29 @@ class _SettingsPageState extends State<SettingsPage> {
                                 Icons.badge_outlined,
                                 size: 20,
                               ),
+                              suffixIcon: IconButton(
+                                tooltip: s.t('随机昵称', 'Random'),
+                                onPressed: () {
+                                  _nicknameCtrl.text = pickRandomFriendlyNickname(
+                                    s.isZh,
+                                    avoid: _nicknameCtrl.text,
+                                  );
+                                },
+                                icon: const Icon(
+                                  Icons.auto_awesome_outlined,
+                                  size: 19,
+                                ),
+                              ),
                               counterText: '',
                             ),
                           ),
                         ),
                         const SizedBox(width: 8),
-                        IconButton.filledTonal(
-                          tooltip: s.t('随机昵称', 'Random'),
-                          onPressed: () {
-                            _nicknameCtrl.text = pickRandomFriendlyNickname(
-                              s.isZh,
-                              avoid: _nicknameCtrl.text,
-                            );
-                          },
-                          icon: const Icon(Icons.auto_awesome_outlined, size: 18),
-                        ),
-                        const SizedBox(width: 8),
                         FilledButton.tonal(
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 44),
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                          ),
                           onPressed: !controller.coreConnected
                               ? null
                               : () async {
@@ -476,8 +437,8 @@ class _SettingsPageState extends State<SettingsPage> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 2,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: subIndent > 0 ? 2 : 0,
                         vertical: 2,
                       ),
                       value: settings.enableKcp,
@@ -682,18 +643,25 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                           FilledButton.tonalIcon(
                             style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              minimumSize: const Size(0, 34),
+                              minimumSize: const Size(0, 38),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 0,
+                              ),
                             ),
                             onPressed: controller.busy
                                 ? null
                                 : () => controller.runDiagnostics(),
-                            icon: const Icon(Icons.refresh_rounded, size: 16),
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
                             label: Text(
                               s.t('重新体检', 'Run Check'),
                               maxLines: 1,
                               softWrap: false,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                         ],
@@ -1325,9 +1293,12 @@ class _SettingsPageState extends State<SettingsPage> {
               children: [
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 34),
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 0,
+                    ),
                   ),
                   onPressed: (!c.coreConnected || c.checkingUpdate)
                       ? null
@@ -1357,32 +1328,39 @@ class _SettingsPageState extends State<SettingsPage> {
                         },
                   icon: c.checkingUpdate
                       ? const SizedBox(
-                          width: 14,
-                          height: 14,
+                          width: 15,
+                          height: 15,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : const Icon(Icons.refresh_rounded, size: 16),
+                      : const Icon(Icons.refresh_rounded, size: 17),
                   label: Text(
                     c.checkingUpdate
                         ? s.t('检查中...', 'Checking...')
                         : s.t('检查更新', 'Check Update'),
                     maxLines: 1,
                     softWrap: false,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 if (info != null && info.hasUpdate)
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      minimumSize: const Size(0, 34),
+                      minimumSize: const Size(0, 38),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 0,
+                      ),
                     ),
                     onPressed: () => showUpdateDialog(
                       context,
                       c,
                       onExitForUpdate: widget.onExitForUpdate,
                     ),
-                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 17),
+                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 18),
                     label: Text(
                       s.t(
                         '立即升级 v${info.latestVersion}',
@@ -1390,6 +1368,10 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                       maxLines: 1,
                       softWrap: false,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
               ],
@@ -1411,12 +1393,13 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  /// Balanced desktop setting row: left label + right control on wide screens,
-  /// cleanly stacked on narrow (< 460px) viewports so 320px/125%-scale never overflows.
+  /// Balanced setting row: keeps label + control on ONE horizontal row whenever they fit;
+  /// if too narrow, drops control cleanly to the right side of row 2 (zero awkward left gaps).
   Widget _buildSettingControlRow(
     BuildContext context, {
     required String label,
     required Widget control,
+    double minInlineWidth = 340,
   }) {
     final tt = Theme.of(context).textTheme;
     final labelStyle = tt.bodyMedium?.copyWith(
@@ -1424,23 +1407,26 @@ class _SettingsPageState extends State<SettingsPage> {
       fontWeight: FontWeight.w600,
     );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 11),
+      padding: const EdgeInsets.symmetric(vertical: 10),
       child: LayoutBuilder(
         builder: (ctx, box) {
-          if (box.maxWidth < 460) {
+          if (box.maxWidth < minInlineWidth) {
             return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(label, style: labelStyle),
                 const SizedBox(height: 8),
-                control,
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: control,
+                ),
               ],
             );
           }
           return Row(
             children: [
               Text(label, style: labelStyle),
-              const SizedBox(width: 16),
+              const SizedBox(width: 12),
               Expanded(
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.end,

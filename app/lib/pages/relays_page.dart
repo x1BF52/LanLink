@@ -409,17 +409,24 @@ class _RelaysPageState extends State<RelaysPage> {
                       ),
                       trailing: FilledButton.tonalIcon(
                         style: FilledButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          minimumSize: const Size(0, 34),
+                          minimumSize: const Size(0, 38),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 0,
+                          ),
                         ),
                         onPressed:
                             c.coreConnected ? _showAddRelayDialog : null,
-                        icon: const Icon(Icons.add_rounded, size: 17),
+                        icon: const Icon(Icons.add_rounded, size: 18),
                         label: Text(
                           s.t('添加节点', 'Add Node'),
                           maxLines: 1,
                           softWrap: false,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ),
@@ -673,8 +680,8 @@ class _RelaysPageState extends State<RelaysPage> {
       items.add(
         LayoutBuilder(
           builder: (ctx, tileBox) {
-            // Compact 2-row mobile layout (< 460px): crisp sans-serif URI (zero wide mono stretch)
-            // and tight vertical spacing so cards stay balanced and readable.
+            // Clean 2-row mobile layout (< 460px): omits redundant globe icon so full node
+            // name and full URI + port breathe edge-to-edge without truncation.
             if (tileBox.maxWidth < 460) {
               return Padding(
                 padding: const EdgeInsets.symmetric(vertical: 2),
@@ -683,22 +690,6 @@ class _RelaysPageState extends State<RelaysPage> {
                   children: [
                     Row(
                       children: [
-                        Container(
-                          width: 28,
-                          height: 28,
-                          decoration: BoxDecoration(
-                            color: badgeBg,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Icon(
-                            node.isPublic
-                                ? Icons.public_rounded
-                                : Icons.dns_rounded,
-                            size: 16,
-                            color: badgeFg,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
                         Expanded(
                           child: Text(
                             node.name,
@@ -719,10 +710,9 @@ class _RelaysPageState extends State<RelaysPage> {
                     const SizedBox(height: 3),
                     Row(
                       children: [
-                        const SizedBox(width: 38),
                         Expanded(
                           child: Text(
-                            subtitleText,
+                            node.uri,
                             maxLines: 1,
                             softWrap: false,
                             overflow: TextOverflow.ellipsis,

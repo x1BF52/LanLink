@@ -786,16 +786,23 @@ class _GamesPageState extends State<GamesPage> {
                         : s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules')),
                 trailing: FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 34),
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 0,
+                    ),
                   ),
                   onPressed: c.coreConnected ? _showAddPortDialog : null,
-                  icon: const Icon(Icons.add_rounded, size: 17),
+                  icon: const Icon(Icons.add_rounded, size: 18),
                   label: Text(
                     s.t('自定义端口', 'Add Port'),
                     maxLines: 1,
                     softWrap: false,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),

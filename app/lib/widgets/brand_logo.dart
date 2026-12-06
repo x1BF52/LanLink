@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'md3_motion.dart';
@@ -6,8 +8,8 @@ import 'md3_motion.dart';
 /// A Material You rounded squircle carrying a 4-node mirrored ⅃-mesh emblem
 /// (hollow top-left anchor ring + solid bottom-right status node).
 /// - Standby: bottom-right node renders as a solid theme-colored anchor dot.
-/// - Connected: bottom-right node smoothly turns pure emerald green and emits a
-///   clean, periodic outward radar ripple ring every ~3.2s (zero muddy glow).
+/// - Connected: bottom-right node smoothly turns pure emerald green (flush, no white ring)
+///   and emits a smooth, organic outward radar ripple wave every ~2.0s.
 class LanLinkLogo extends StatefulWidget {
   const LanLinkLogo({
     super.key,
@@ -35,7 +37,7 @@ class _LanLinkLogoState extends State<LanLinkLogo>
     super.initState();
     _rippleCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 3200),
+      duration: const Duration(milliseconds: 2000),
     );
     if (widget.isConnected) {
       _rippleCtrl.repeat();
@@ -130,19 +132,22 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     canvas.drawRRect(rrect, Paint()..color = bgColor);
 
-    final tl = Offset(w * 0.31, h * 0.31);
-    final br = Offset(w * 0.69, h * 0.69);
-    final tr = Offset(w * 0.69, h * 0.31);
-    final bl = Offset(w * 0.31, h * 0.69);
+    // Unified v2 coordinates (normalized from 256px canonical mark: 78..176)
+    // Clean breathing room between diagonal link & translucent arms so both enter
+    // the exact 12:00 and 9:00 centerlines of the bottom-right node.
+    final tl = Offset(w * 0.305, h * 0.305);
+    final br = Offset(w * 0.688, h * 0.688);
+    final tr = Offset(w * 0.688, h * 0.305);
+    final bl = Offset(w * 0.305, h * 0.688);
 
     // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes
     canvas.saveLayer(
       rect,
-      Paint()..color = const Color.fromRGBO(255, 255, 255, 0.36),
+      Paint()..color = const Color.fromRGBO(255, 255, 255, 0.38),
     );
     final secStroke = Paint()
       ..color = fgColor
-      ..strokeWidth = w * 0.088
+      ..strokeWidth = w * 0.068
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     final secFill = Paint()
@@ -150,63 +155,67 @@ class _LanLinkLogoPainter extends CustomPainter {
       ..style = PaintingStyle.fill;
     canvas.drawLine(br, tr, secStroke);
     canvas.drawLine(br, bl, secStroke);
-    canvas.drawCircle(tr, w * 0.078, secFill);
-    canvas.drawCircle(bl, w * 0.078, secFill);
+    canvas.drawCircle(tr, w * 0.070, secFill);
+    canvas.drawCircle(bl, w * 0.070, secFill);
     canvas.restore();
 
     // 3. Primary diagonal link
     final linkPaint = Paint()
       ..color = fgColor
-      ..strokeWidth = w * 0.122
+      ..strokeWidth = w * 0.098
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     canvas.drawLine(tl, br, linkPaint);
 
     // 4. Top-left hollow anchor ring node
-    canvas.drawCircle(tl, w * 0.136, Paint()..color = fgColor);
-    canvas.drawCircle(tl, w * 0.056, Paint()..color = bgColor);
+    canvas.drawCircle(tl, w * 0.124, Paint()..color = fgColor);
+    canvas.drawCircle(tl, w * 0.052, Paint()..color = bgColor);
 
-    // 5. Periodic expanding emerald ripple wave (clipped cleanly inside the logo squircle)
-    //    Active wave takes the first 42% (~1.35s) of each 3.2s cycle, followed by calm stillness.
-    if (connectedT > 0.05 && ripplePhase < 0.42) {
-      final rawU = (ripplePhase / 0.42).clamp(0.0, 1.0);
-      final u = Curves.easeOutCubic.transform(rawU);
-      final fadeIn = rawU < 0.08 ? (rawU / 0.08) : 1.0;
-      final fadeOut = (1.0 - u) * (1.0 - u);
-      final rippleAlpha = 0.65 * connectedT * fadeIn * fadeOut;
-      if (rippleAlpha > 0.01) {
+    // 5. Smooth organic radar ripple wave (72% silky ease-out expansion + 28% calm breath)
+    //    Reaches max radius 0.285w (0.688 + 0.285 = 0.973 < 1.0) so it dissolves naturally
+    //    inside the squircle without slamming into a harsh clip border.
+    if (connectedT > 0.05 && ripplePhase < 0.72) {
+      final rawU = (ripplePhase / 0.72).clamp(0.0, 1.0);
+      final u = Curves.easeOutQuart.transform(rawU);
+      // Smooth sine-in + soft exponential-out envelope for liquid-smooth radar pulse
+      final envelope = math.sin(math.min(rawU * 3.5, 1.0) * math.pi * 0.5) *
+          math.pow(1.0 - rawU, 1.65).toDouble();
+      final coreAlpha = 0.52 * connectedT * envelope;
+      final haloAlpha = 0.26 * connectedT * envelope;
+      if (coreAlpha > 0.008) {
         canvas.save();
         canvas.clipRRect(rrect);
-        final rippleRadius = w * (0.132 + 0.215 * u);
-        final rippleStroke = w * (0.048 - 0.024 * u);
+        final rippleRadius = w * (0.124 + 0.168 * u);
+        // Soft feathered glow halo behind the wave
         canvas.drawCircle(
           br,
           rippleRadius,
           Paint()
-            ..color = activeColor.withValues(alpha: rippleAlpha)
+            ..color = activeColor.withValues(alpha: haloAlpha)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = rippleStroke,
+            ..strokeWidth = w * (0.052 - 0.020 * u)
+            ..maskFilter = MaskFilter.blur(BlurStyle.normal, w * 0.026),
+        );
+        // Thin silky inner wave crest
+        canvas.drawCircle(
+          br,
+          rippleRadius,
+          Paint()
+            ..color = activeColor.withValues(alpha: coreAlpha)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = w * (0.032 - 0.018 * u),
         );
         canvas.restore();
       }
     }
 
-    // 6. Clean cutout ring around bottom-right dot when connected so pure emerald pops cleanly
-    if (connectedT > 0.01) {
-      canvas.drawCircle(
-        br,
-        w * (0.132 + 0.024 * connectedT),
-        Paint()..color = bgColor.withValues(alpha: connectedT),
-      );
-    }
-
-    // 7. Bottom-right solid status node:
+    // 6. Bottom-right solid status node (flush on the diagonal — zero white cutout ring!):
     //    - Standby (t=0): solid theme anchor dot matching top-left outer diameter
-    //    - Connected (t=1): pure crisp solid emerald green circle (zero glow / zero sheen)
+    //    - Connected (t=1): pure crisp solid emerald green circle
     final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
     canvas.drawCircle(
       br,
-      w * 0.132,
+      w * 0.124,
       Paint()..color = nodeColor,
     );
   }

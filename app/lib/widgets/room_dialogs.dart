@@ -1100,22 +1100,26 @@ Future<void> showImportInviteDialog(
 
           return AlertDialog(
             icon: const Icon(Icons.content_paste_go_rounded),
-            title: Text(s.t('粘贴链接一键加入', 'Join via Invite Link')),
+            title: Text(s.t('粘贴口令加入', 'Join via Invite')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 460),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.only(top: 6),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     TextField(
                       controller: inputCtrl,
-                      maxLines: 3,
+                      minLines: 1,
+                      maxLines: 4,
                       onChanged: (_) => tryParse(),
                       decoration: InputDecoration(
-                        labelText: s.t('联机链接 (lanlink://v1/...)', 'Invite Link'),
-                        hintText: 'lanlink://v1/...',
+                        labelText: s.t('邀请口令或聊天消息', 'Invite Message or Link'),
+                        hintText: s.t(
+                          '整条粘贴好友发的邀请即可自动识别',
+                          'Paste friend\'s invite message or link',
+                        ),
                         errorText: errorMsg,
                         suffixIcon: IconButton(
                           tooltip: s.t('从剪贴板粘贴', 'Paste'),
