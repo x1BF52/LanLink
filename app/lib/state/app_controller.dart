@@ -433,7 +433,7 @@ class AppController extends ChangeNotifier {
         break;
       } finally {
         _settingsWritesInFlight =
-            (_settingsWritesInFlight - 1).clamp(0, 1 << 20);
+            _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
       }
     }
   }
@@ -1511,7 +1511,7 @@ class AppController extends ChangeNotifier {
       rethrow;
     } finally {
       _settingsWritesInFlight =
-          (_settingsWritesInFlight - 1).clamp(0, 1 << 20);
+          _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
     }
   }
 

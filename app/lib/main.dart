@@ -1219,7 +1219,7 @@ class _SidebarNavItem extends StatelessWidget {
                 children: [
                   AnimatedContainer(
                     duration: kMd3ShortDuration,
-                    curve: kMd3EmphasizedCurve,
+                    curve: kMd3EmphasizedDecelerate,
                     width: 56,
                     height: 32,
                     decoration: BoxDecoration(

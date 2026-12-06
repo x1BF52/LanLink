@@ -7,6 +7,7 @@ import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
+import '../widgets/md3_motion.dart';
 import '../widgets/tun_helper.dart';
 
 /// Unified Games & Add-ons page:
