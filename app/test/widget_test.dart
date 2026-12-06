@@ -164,7 +164,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     const richSnapshot = AppSnapshot(
-      coreVersion: '0.8.14',
+      coreVersion: '0.8.15',
       session: ActiveSessionInfo(
         status: 'connected',
         role: 'host',
@@ -348,7 +348,7 @@ void main() {
     // 1. Dashboard with 1 room vs 4 rooms (2 rows): top hero card Y must stay identical!
     final ctrlOne = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.14',
+        coreVersion: '0.8.15',
         rooms: [makeRoom(1)],
         activeRoomId: 'r1',
       ),
@@ -373,7 +373,7 @@ void main() {
 
     final ctrlFour = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.8.14',
+        coreVersion: '0.8.15',
         rooms: [makeRoom(1), makeRoom(2), makeRoom(3), makeRoom(4)],
         activeRoomId: 'r1',
       ),
@@ -403,7 +403,7 @@ void main() {
     //    and 5-tab NavigationRail must also have maxScrollExtent == 0!
     final ctrlConnected = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.8.14',
+        coreVersion: '0.8.15',
         session: ActiveSessionInfo(
           status: 'connected',
           role: 'host',
@@ -549,7 +549,7 @@ void main() {
 
     final controller = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.8.14',
+        coreVersion: '0.8.15',
         session: ActiveSessionInfo(
           status: 'error',
           role: 'host',

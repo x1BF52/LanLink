@@ -676,19 +676,22 @@ class _LanLinkShellState extends State<LanLinkShell>
           padding: const EdgeInsets.only(right: 6),
           child: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              minimumSize: const Size(0, 32),
+              minimumSize: const Size(0, 36),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              backgroundColor: cs.tertiaryContainer,
-              foregroundColor: cs.onTertiaryContainer,
-              padding: const EdgeInsets.fromLTRB(10, 0, 12, 0),
+              backgroundColor: cs.primaryContainer,
+              foregroundColor: cs.onPrimaryContainer,
+              side: BorderSide(
+                color: cs.primary.withValues(alpha: 0.28),
+                width: 1,
+              ),
+              padding: const EdgeInsets.fromLTRB(12, 0, 14, 0),
             ),
             onPressed: () => showUpdateDialog(
               context,
               c,
               onExitForUpdate: widget.onExitForUpdate,
             ),
-            icon: const Icon(Icons.arrow_circle_up_rounded, size: 16),
+            icon: const Icon(Icons.arrow_circle_up_rounded, size: 17),
             label: Text(
               showActionLabels
                   ? s.t(
@@ -697,7 +700,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                     )
                   : 'v${updateInfo.latestVersion}',
               style: const TextStyle(
-                fontSize: 12.5,
+                fontSize: 13,
                 height: 1.0,
                 fontWeight: FontWeight.w700,
               ),
@@ -1043,7 +1046,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                       destinations: visibleTabs
                           .map(
                             (tab) => NavigationRailDestination(
-                              padding: EdgeInsets.zero,
+                              padding: const EdgeInsets.symmetric(vertical: 2),
                               icon: iconFor(tab, selected: false),
                               selectedIcon: iconFor(tab, selected: true),
                               label: Text(labelFor(tab)),

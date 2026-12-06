@@ -70,6 +70,9 @@ jobs:
           }
           Copy-Item -Path "../assets/app_icon.ico" -Destination "windows/runner/resources/app_icon.ico" -Force
           Copy-Item -Path "../assets/app_icon.ico" -Destination "assets/app_icon.ico" -Force
+          if (Test-Path "../assets/app_icon_active.ico") {
+            Copy-Item -Path "../assets/app_icon_active.ico" -Destination "assets/app_icon_active.ico" -Force
+          }
           if (Test-Path "windows/runner/main.cpp") {
             $cpp = Get-Content "windows/runner/main.cpp" -Raw
             $cpp = $cpp -replace 'L"lanlink_app"', 'L"LanLink"'

@@ -20,6 +20,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   bool _windowRevealed = false;
   bool _trayReady = false;
   bool _isMaximized = false;
+  bool? _lastTrayIconConnected;
   String _lastMenuSignature = '';
   String _desiredMenuSignature = '';
   int _trayUpdateGen = 0;
@@ -245,6 +246,13 @@ class DesktopWindowService with TrayListener, WindowListener {
         : (isZh ? '未连接' : 'Disconnected');
 
     try {
+      if (_lastTrayIconConnected != isConnected) {
+        await trayManager.setIcon(
+          isConnected ? 'assets/app_icon_active.ico' : 'assets/app_icon.ico',
+        );
+        if (myGen != _trayUpdateGen || !_trayReady) return;
+        _lastTrayIconConnected = isConnected;
+      }
       await trayManager.setToolTip('LanLink — $statusText');
       if (myGen != _trayUpdateGen || !_trayReady) return;
       await trayManager.setContextMenu(

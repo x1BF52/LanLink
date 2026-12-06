@@ -51,7 +51,7 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
 
-  static const String expectedCoreVersion = '0.8.14';
+  static const String expectedCoreVersion = '0.8.15';
 
   /// Optional client-side log hook so daemon launch failures / early exits are captured
   /// in diagnostic exports even if `lanlink-core.exe` never came online.

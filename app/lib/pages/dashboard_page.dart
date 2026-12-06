@@ -279,10 +279,10 @@ class DashboardPage extends StatelessWidget {
                       : cs.onSurfaceVariant,
                   label: nodesOk
                       ? s.t(
-                          '网络就绪 · $reachableNodes/$enabledNodes 节点可用',
-                          'Ready · $reachableNodes/$enabledNodes nodes',
+                          '$reachableNodes/$enabledNodes 节点可用',
+                          '$reachableNodes/$enabledNodes nodes ready',
                         )
-                      : s.t('正在检测联机节点...', 'Checking nodes...'),
+                      : s.t('正在检测节点...', 'Checking nodes...'),
                 ),
               ),
               if (activePresets.isNotEmpty)
@@ -311,14 +311,14 @@ class DashboardPage extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(
-                  tunOn ? Icons.router_rounded : Icons.swap_horiz_rounded,
+                  tunOn ? Icons.lan_rounded : Icons.swap_horiz_rounded,
                   size: 16,
                   color: tunOn ? cs.primary : cs.onSurfaceVariant,
                 ),
                 const SizedBox(width: 5),
                 Text(
                   tunOn
-                      ? s.t('虚拟局域网 TUN', 'TUN Mode')
+                      ? s.t('TUN 模式', 'TUN Mode')
                       : s.t('免权限模式', 'No-TUN'),
                   style: tt.labelLarge?.copyWith(
                     fontWeight: FontWeight.w600,

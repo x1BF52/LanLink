@@ -203,7 +203,7 @@ class _RelaysPageState extends State<RelaysPage> {
                           Flexible(
                             child: Text(
                               s.t(
-                                '已启用 $enabledCount 个节点并联 · 自动 P2P 直连与择优容灾',
+                                '已启用 $enabledCount 个节点 · 优先 P2P 直连，自动择优中继',
                                 '$enabledCount nodes enabled · Auto-P2P & failover',
                               ),
                               style: tt.bodySmall?.copyWith(
@@ -417,13 +417,13 @@ class _RelaysPageState extends State<RelaysPage> {
                     childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                     leading: Icon(Icons.terminal_rounded, color: cs.primary),
                     title: Text(
-                      s.t('进阶：在自己的服务器部署私有节点 (Docker)', 'Advanced: Self-Host a Node (Docker)'),
+                      s.t('自建私有节点 (Docker)', 'Self-Host a Node (Docker)'),
                       style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                     ),
                     subtitle: Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
-                        s.t('可选，有云服务器时 30 秒搭建独享低延迟中继', 'Optional 30s Docker command'),
+                        s.t('有云服务器时可快速部署独享低延迟节点', 'Optional 30s Docker command'),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
                     ),
@@ -661,9 +661,9 @@ class _RelaysPageState extends State<RelaysPage> {
                   fit: BoxFit.contain,
                   child: Switch(
                     value: node.enabled,
-                    onChanged: (c.coreConnected &&
-                            !_busyRelayIds.contains(node.id))
+                    onChanged: c.coreConnected
                         ? (v) async {
+                            if (_busyRelayIds.contains(node.id)) return;
                             setState(() => _busyRelayIds.add(node.id));
                             try {
                               await c.toggleRelay(node.id, v);

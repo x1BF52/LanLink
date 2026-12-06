@@ -28,7 +28,7 @@ class LanLinkLogo extends StatelessWidget {
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final activeColor =
-        isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A);
+        isDark ? const Color(0xFF34D399) : const Color(0xFF16A34A);
 
     return TweenAnimationBuilder<double>(
       tween: Tween<double>(end: isConnected ? 1.0 : 0.0),
@@ -107,18 +107,18 @@ class _LanLinkLogoPainter extends CustomPainter {
     canvas.drawCircle(bl, w * 0.078, secFill);
     canvas.restore();
 
-    // 3. Primary diagonal link (subtly energizes toward the bottom-right node when connected)
+    // 3. Primary diagonal link (gently warms toward the bottom-right node when connected)
     final linkPaint = Paint()
       ..strokeWidth = w * 0.122
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     if (connectedT > 0.01) {
-      final tailColor = Color.lerp(fgColor, activeColor, 0.72 * connectedT)!;
+      final tailColor = Color.lerp(fgColor, activeColor, 0.42 * connectedT)!;
       linkPaint.shader = LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: [fgColor, fgColor, tailColor],
-        stops: const [0.0, 0.45, 1.0],
+        stops: const [0.0, 0.55, 1.0],
       ).createShader(Rect.fromPoints(tl, br));
     } else {
       linkPaint.color = fgColor;
@@ -131,18 +131,18 @@ class _LanLinkLogoPainter extends CustomPainter {
 
     // 5. Bottom-right integrated status node:
     //    - Standby (t=0): clean hollow socket ring matching top-left outer diameter (0.136w)
-    //    - Active (t=1): smoothly powers on in-place with soft emerald halo + glowing core
+    //    - Active (t=1): smoothly powers on in-place with a calm, subtle emerald glow
     if (connectedT > 0.01) {
-      final glowRadius = w * (0.145 + 0.075 * connectedT);
+      final glowRadius = w * (0.138 + 0.042 * connectedT);
       canvas.drawCircle(
         br,
         glowRadius,
-        Paint()..color = activeColor.withValues(alpha: 0.28 * connectedT),
+        Paint()..color = activeColor.withValues(alpha: 0.16 * connectedT),
       );
     }
 
     // Mask line terminations cleanly behind the bottom-right node
-    final maskRadius = w * (0.134 + 0.014 * connectedT);
+    final maskRadius = w * (0.134 + 0.012 * connectedT);
     canvas.drawCircle(br, maskRadius, Paint()..color = bgColor);
 
     if (connectedT < 0.99) {
@@ -159,21 +159,19 @@ class _LanLinkLogoPainter extends CustomPainter {
     }
 
     if (connectedT > 0.01) {
-      // Powered-on emerald node
+      // Powered-on calm emerald node
       final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
       canvas.drawCircle(
         br,
-        w * (0.118 + 0.016 * connectedT),
+        w * (0.116 + 0.014 * connectedT),
         Paint()..color = nodeColor.withValues(alpha: connectedT),
       );
-      // Subtle luminous inner specular dot
-      final innerTint = isDark
-          ? const Color(0xFFDCFCE7)
-          : Colors.white;
+      // Restrained soft inner sheen (subtle LED finish, not overly bright)
+      final innerTint = isDark ? const Color(0xFFD1FAE5) : Colors.white;
       canvas.drawCircle(
         br,
-        w * (0.042 * connectedT),
-        Paint()..color = innerTint.withValues(alpha: 0.85 * connectedT),
+        w * (0.032 * connectedT),
+        Paint()..color = innerTint.withValues(alpha: 0.45 * connectedT),
       );
     }
   }

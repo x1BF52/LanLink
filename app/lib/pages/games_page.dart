@@ -288,7 +288,7 @@ class _GamesPageState extends State<GamesPage> {
                 foregroundColor:
                     tunOn ? cs.onPrimaryContainer : cs.onSecondaryContainer,
                 child: Icon(
-                  tunOn ? Icons.router_outlined : Icons.swap_horiz_rounded,
+                  tunOn ? Icons.lan_outlined : Icons.swap_horiz_rounded,
                   size: 20,
                 ),
               ),
@@ -299,19 +299,19 @@ class _GamesPageState extends State<GamesPage> {
                   children: [
                     Text(
                       tunOn
-                          ? s.t('当前为虚拟局域网 (TUN) 模式', 'Virtual LAN (TUN) Active')
-                          : s.t('当前为免权限端口隧道模式', 'Driver-free No-TUN Active'),
+                          ? s.t('虚拟局域网 (TUN) 已启用', 'Virtual LAN (TUN) Active')
+                          : s.t('免权限端口隧道模式', 'Driver-free No-TUN Active'),
                       style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 3),
                     Text(
                       tunOn
                           ? s.t(
-                              '所有局域网游戏可直接填房主虚拟 IP（$hostIp）联机；需要自动搜房时打开下方广播转发即可。',
-                              'All LAN games connect directly via virtual IP ($hostIp).',
+                              '游戏内直接连接房主 IP（$hostIp）即可联机；自动搜房请开启下方广播转发。',
+                              'Connect directly via host virtual IP ($hostIp); enable broadcast relay for LAN auto-discovery.',
                             )
                           : s.t(
-                              '免权限模式下，打开下方游戏开关会自动添加端口映射并热重载（也推荐一键切到 TUN 省去端口配置）。',
+                              '打开下方游戏开关会自动配置端口转发；建议一键切到 TUN 省去端口配置。',
                               'Toggle any game below to auto-forward its ports, or switch to TUN with one click.',
                             ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -355,7 +355,7 @@ class _GamesPageState extends State<GamesPage> {
         children: [
           CardHeader(
             icon: Icons.sports_esports_outlined,
-            title: s.t('常用局域网游戏联动开关', 'LAN Game Presets'),
+            title: s.t('常用游戏预设', 'LAN Game Presets'),
             trailing: Wrap(
               spacing: 4,
               runSpacing: 6,
@@ -442,9 +442,13 @@ class _GamesPageState extends State<GamesPage> {
                       child: CommonCard(
                         selected: active,
                         padding: const EdgeInsets.all(14),
-                        onTap: (!c.coreConnected || busyThis)
+                        onTap: !c.coreConnected
                             ? null
-                            : () => _onTogglePreset(p, !active),
+                            : () {
+                                if (!busyThis) {
+                                  _onTogglePreset(p, !active);
+                                }
+                              },
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
@@ -468,9 +472,13 @@ class _GamesPageState extends State<GamesPage> {
                                     fit: BoxFit.contain,
                                     child: Switch(
                                       value: active,
-                                      onChanged: (!c.coreConnected || busyThis)
+                                      onChanged: !c.coreConnected
                                           ? null
-                                          : (v) => _onTogglePreset(p, v),
+                                          : (v) {
+                                              if (!busyThis) {
+                                                _onTogglePreset(p, v);
+                                              }
+                                            },
                                     ),
                                   ),
                                 ),
@@ -656,12 +664,12 @@ class _GamesPageState extends State<GamesPage> {
                           : isSessionActive
                               ? (effectiveEnabled
                                   ? s.t(
-                                      '运行中 · 默认仅监听 4445（MC 自动刷房），不冲突其他端口。',
-                                      'Active · listens on 4445 (MC auto-discovery) by default.',
+                                      '运行中 · 监听 UDP 4445（支持 MC 等自动搜房）',
+                                      'Active · listens on UDP 4445 (LAN auto-discovery)',
                                     )
                                   : s.t(
-                                      '已关闭 · 已记住设置，下次开房不会自动开启。',
-                                      'Disabled · preference saved for future rooms.',
+                                      '已关闭 · 开启后支持局域网自动发现房间',
+                                      'Disabled · enable for LAN auto-discovery',
                                     ))
                               : (effectiveEnabled
                                   ? s.t(
@@ -752,7 +760,7 @@ class _GamesPageState extends State<GamesPage> {
         children: [
           CardHeader(
             icon: Icons.swap_horiz_rounded,
-            title: s.t('端口映射规则（免权限模式生效）', 'Port Forwarding Rules'),
+            title: s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules'),
             trailing: FilledButton.tonalIcon(
               onPressed: c.coreConnected ? _showAddPortDialog : null,
               icon: const Icon(Icons.add_rounded, size: 17),

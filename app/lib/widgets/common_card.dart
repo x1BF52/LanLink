@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
 
-import 'md3_motion.dart';
-
 /// MD3 card with tonal surface, crisp thin outline, and subtle desktop hover feedback.
 class CommonCard extends StatefulWidget {
   const CommonCard({
@@ -62,8 +60,8 @@ class _CommonCardState extends State<CommonCard> {
           ? (_) => setState(() => _hovered = false)
           : null,
       child: AnimatedContainer(
-        duration: kMd3ShortDuration,
-        curve: kMd3StandardCurve,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(widget.radius),
@@ -163,13 +161,14 @@ class CardHeader extends StatelessWidget {
     final titleRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 20, color: iconColor ?? cs.primary),
+        Icon(icon, size: 21, color: iconColor ?? cs.primary),
         const SizedBox(width: 8),
         Flexible(
           child: Text(
             title,
             style: tt.titleMedium?.copyWith(
-              fontWeight: FontWeight.w600,
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
               color: cs.onSurface,
             ),
             maxLines: 1,

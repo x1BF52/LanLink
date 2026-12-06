@@ -127,7 +127,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           Text(
                             s.t('主题色', 'Theme Color'),
                             style: tt.bodyMedium?.copyWith(
-                              fontSize: 14,
+                              fontSize: 15.5,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -262,7 +262,10 @@ class _SettingsPageState extends State<SettingsPage> {
                           if (Platform.isWindows)
                             OutlinedButton.icon(
                               style: OutlinedButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
+                                minimumSize: const Size(0, 40),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                ),
                               ),
                               onPressed: () async {
                                 final sz = await DesktopWindowService.instance
@@ -304,7 +307,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   children: [
                     CardHeader(
                       icon: Icons.tune_rounded,
-                      title: s.t('联机昵称与引擎偏好', 'Nickname & Engine'),
+                      title: s.t('昵称与联机偏好', 'Profile & Network'),
                     ),
                     const SizedBox(height: 12),
                     Padding(
@@ -402,16 +405,17 @@ class _SettingsPageState extends State<SettingsPage> {
                       title: Text(
                         s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
                         style: tt.bodyMedium?.copyWith(
-                          fontSize: 14,
+                          fontSize: 15.5,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                       subtitle: Text(
                         s.t(
-                          '跨运营商丢包时自动加速 TCP，减少掉线卡顿',
+                          '弱网或跨运营商丢包时自动加速，减少卡顿掉线',
                           'Accelerates TCP over lossy links',
                         ),
                         style: tt.bodySmall?.copyWith(
+                          fontSize: 13,
                           color: cs.onSurfaceVariant,
                         ),
                       ),
@@ -434,20 +438,21 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                         title: Text(
                           s.t(
-                            '联机中关闭窗口最小化到托盘',
+                            '联机时关闭窗口缩至托盘',
                             'Minimize to tray while connected',
                           ),
                           style: tt.bodyMedium?.copyWith(
-                            fontSize: 14,
+                            fontSize: 15.5,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                         subtitle: Text(
                           s.t(
-                            '联机时点 × 后台不断线，未联机直接彻底退出',
+                            '联机中点 × 保持后台运行，未联机则直接退出',
                             'Stays connected in tray; idle close exits cleanly',
                           ),
                           style: tt.bodySmall?.copyWith(
+                            fontSize: 13,
                             color: cs.onSurfaceVariant,
                           ),
                         ),
@@ -516,7 +521,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   children: [
                     CardHeader(
                       icon: Icons.health_and_safety_outlined,
-                      title: s.t('网络与运行环境体检', 'Network & Environment Check'),
+                      title: s.t('网络与环境状态', 'Network & Environment'),
                       trailing: Wrap(
                         spacing: 8,
                         runSpacing: 6,
@@ -1071,7 +1076,7 @@ class _SettingsPageState extends State<SettingsPage> {
             icon: hasUpdate
                 ? Icons.arrow_circle_up_rounded
                 : Icons.verified_outlined,
-            title: s.t('软件更新与版本', 'App Updates'),
+            title: s.t('版本与更新', 'Version & Updates'),
             trailing: Wrap(
               spacing: 8,
               runSpacing: 6,
@@ -1159,7 +1164,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final tt = Theme.of(context).textTheme;
     final labelStyle = tt.bodyMedium?.copyWith(
-      fontSize: 14,
+      fontSize: 15.5,
       fontWeight: FontWeight.w600,
     );
     return Padding(
