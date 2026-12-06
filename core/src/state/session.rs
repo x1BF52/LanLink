@@ -22,8 +22,11 @@ use crate::models::{
 };
 use crate::network::{
     cleanup_windows_virtual_lan_firewall_rule, detect_occupied_ipv4_networks,
-    fix_windows_firewall_for_lanlink, is_elevated_admin, pick_non_conflicting_host_vip_cidr,
-    set_lanlink_adapter_metric_win32,
+    pick_non_conflicting_host_vip_cidr,
+};
+#[cfg(windows)]
+use crate::network::{
+    fix_windows_firewall_for_lanlink, is_elevated_admin, set_lanlink_adapter_metric_win32,
 };
 
 use super::AppState;
@@ -501,6 +504,7 @@ impl AppState {
         }
 
         // Best-effort automatic Windows Firewall private-profile + virtual subnet setup for TUN mode
+        #[cfg(windows)]
         if normalized_req.mode == NetworkMode::Tun && is_elevated_admin() {
             // Fast-poll Win32 native InterfaceMetric = 200 (<1ms per attempt, lock-free) as soon as
             // EasyTier creates the Wintun adapter so it never briefly holds Metric 5.

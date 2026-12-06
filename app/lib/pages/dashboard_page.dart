@@ -46,14 +46,18 @@ class DashboardPage extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (ctx, box) {
-        // Only add extra bottom scroll tail when cards would approach the bottom-right FAB.
-        final needsFabClearance = snap.rooms.length > 2 ||
+        final isCompact = box.maxWidth < 600;
+        final needsFabClearance = isCompact ||
+            snap.rooms.length > 2 ||
             (snap.rooms.length >= 2 && box.maxHeight < 560) ||
             box.maxWidth < 620 ||
             box.maxHeight < 480;
-        final hPad = box.maxWidth >= 600 ? 24.0 : 16.0;
+        final hPad = isCompact ? 14.0 : 24.0;
+        final bottomPad = isCompact
+            ? 104.0
+            : (needsFabClearance ? 84.0 : 18.0);
         return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, needsFabClearance ? 84 : 18),
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, bottomPad),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 960),
@@ -745,95 +749,150 @@ class DashboardPage extends StatelessWidget {
     final rooms = snap.rooms;
     final activeId = snap.activeRoom?.id;
 
+    final newRoomBtn = FilledButton.tonalIcon(
+      style: FilledButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+      ),
+      onPressed: c.coreConnected ? () => showRoomEditorDialog(context, c) : null,
+      icon: const Icon(Icons.add_rounded, size: 17),
+      label: Text(s.t('新建房间', 'New Room')),
+    );
+
+    final quickTempBtn = OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+      ),
+      onPressed: (c.coreConnected && !c.busy)
+          ? () async {
+              try {
+                final resolved = await resolveElevatedModeForTemporarySession(
+                  context,
+                  c,
+                  desiredMode: c.isTunEnabled ? 'tun' : 'no_tun',
+                );
+                if (resolved == null) return;
+                await c.startQuickTemporaryHost(mode: resolved);
+                if (context.mounted) {
+                  context.showToast(
+                    s.t(
+                      '已开启临时随机房（不占常用列表）',
+                      'Started temporary quick room',
+                    ),
+                  );
+                }
+              } catch (e) {
+                if (context.mounted) {
+                  context.showToast(e.toString());
+                }
+              }
+            }
+          : null,
+      icon: const Icon(Icons.bolt_rounded, size: 17),
+      label: Text(s.t('临时开一局', 'Quick Temp')),
+    );
+
     return CommonCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            alignment: WrapAlignment.spaceBetween,
+      child: LayoutBuilder(
+        builder: (ctx, sectionBox) {
+          final isNarrow = sectionBox.maxWidth < 460;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.meeting_room_outlined, size: 21, color: cs.primary),
-                  const SizedBox(width: 8),
-                  Text(
-                    s.t('常用房间 (${rooms.length})', 'Saved Rooms (${rooms.length})'),
-                    style: tt.titleMedium?.copyWith(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
+              if (isNarrow) ...[
+                Row(
+                  children: [
+                    Icon(
+                      Icons.meeting_room_outlined,
+                      size: 21,
+                      color: cs.primary,
                     ),
-                  ),
-                ],
-              ),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (snap.session.isConnected)
-                    OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '常用房间 (${rooms.length})',
+                          'Saved Rooms (${rooms.length})',
+                        ),
+                        style: tt.titleMedium?.copyWith(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (snap.session.isConnected)
+                      IconButton.outlined(
+                        tooltip: s.t('粘贴口令加入', 'Paste Invite'),
                         visualDensity: VisualDensity.compact,
+                        onPressed: c.coreConnected
+                            ? () => joinFriendOneClick(context, c)
+                            : null,
+                        icon: const Icon(
+                          Icons.content_paste_go_rounded,
+                          size: 17,
+                        ),
                       ),
-                      onPressed: c.coreConnected
-                          ? () => joinFriendOneClick(context, c)
-                          : null,
-                      icon: const Icon(
-                        Icons.content_paste_go_rounded,
-                        size: 16,
-                      ),
-                      label: Text(s.t('粘贴口令', 'Paste Invite')),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(child: newRoomBtn),
+                    const SizedBox(width: 8),
+                    Expanded(child: quickTempBtn),
+                  ],
+                ),
+              ] else
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  alignment: WrapAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.meeting_room_outlined,
+                          size: 21,
+                          color: cs.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          s.t(
+                            '常用房间 (${rooms.length})',
+                            'Saved Rooms (${rooms.length})',
+                          ),
+                          style: tt.titleMedium?.copyWith(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
                     ),
-                  FilledButton.tonalIcon(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (snap.session.isConnected)
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: c.coreConnected
+                                ? () => joinFriendOneClick(context, c)
+                                : null,
+                            icon: const Icon(
+                              Icons.content_paste_go_rounded,
+                              size: 16,
+                            ),
+                            label: Text(s.t('粘贴口令', 'Paste Invite')),
+                          ),
+                        newRoomBtn,
+                        quickTempBtn,
+                      ],
                     ),
-                    onPressed: c.coreConnected
-                        ? () => showRoomEditorDialog(context, c)
-                        : null,
-                    icon: const Icon(Icons.add_rounded, size: 17),
-                    label: Text(s.t('新建房间', 'New Room')),
-                  ),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: (c.coreConnected && !c.busy)
-                        ? () async {
-                            try {
-                              final resolved =
-                                  await resolveElevatedModeForTemporarySession(
-                                context,
-                                c,
-                                desiredMode: c.isTunEnabled ? 'tun' : 'no_tun',
-                              );
-                              if (resolved == null) return;
-                              await c.startQuickTemporaryHost(mode: resolved);
-                              if (context.mounted) {
-                                context.showToast(
-                                  s.t(
-                                    '已开启临时随机房（不占常用列表）',
-                                    'Started temporary quick room',
-                                  ),
-                                );
-                              }
-                            } catch (e) {
-                              if (context.mounted) {
-                                context.showToast(e.toString());
-                              }
-                            }
-                          }
-                        : null,
-                    icon: const Icon(Icons.bolt_rounded, size: 17),
-                    label: Text(s.t('临时开一局', 'Quick Temp')),
-                  ),
-                ],
-              ),
-            ],
-          ),
+                  ],
+                ),
           const SizedBox(height: 12),
           if (rooms.isEmpty)
             Padding(
@@ -871,7 +930,9 @@ class DashboardPage extends StatelessWidget {
                 );
               },
             ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -955,7 +1016,6 @@ class DashboardPage extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Row(
-            mainAxisAlignment: MainAxisAlignment.end,
             children: [
               IconButton(
                 tooltip: s.t('复制邀请口令', 'Copy Invite'),
@@ -1006,7 +1066,7 @@ class DashboardPage extends StatelessWidget {
                       },
                 icon: const Icon(Icons.delete_outline_rounded, size: 18),
               ),
-              const SizedBox(width: 6),
+              const Spacer(),
               FilledButton.tonal(
                 onPressed: (!c.coreConnected || c.busy)
                     ? null

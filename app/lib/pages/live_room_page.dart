@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -87,9 +88,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     return LayoutBuilder(
       builder: (outerCtx, outerBox) {
-        final hPad = outerBox.maxWidth >= 600 ? 24.0 : 16.0;
+        final isCompact = outerBox.maxWidth < 600;
+        final hPad = isCompact ? 14.0 : 24.0;
         return Padding(
-          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 12),
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, isCompact ? 8 : 12),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 980),
@@ -448,49 +450,57 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           )
         : null;
 
+    final metricBadges = <Widget>[
+      TonalBadge(
+        icon: Icons.tag_rounded,
+        label: session.roomName.isEmpty ? '-' : session.roomName,
+      ),
+      _LiveUptimeBadge(
+        startedAtIso: session.startedAt,
+        active: session.isConnected,
+      ),
+      TonalBadge(
+        icon: Icons.swap_vert_rounded,
+        label:
+            '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
+      ),
+      TonalBadge(
+        icon: Icons.cloud_done_rounded,
+        backgroundColor: session.connectedRelayRttMs != null
+            ? cs.primaryContainer
+            : cs.surfaceContainerHighest,
+        foregroundColor: session.connectedRelayRttMs != null
+            ? cs.onPrimaryContainer
+            : cs.onSurfaceVariant,
+        label: session.connectedRelayRttMs != null
+            ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
+            : s.t('节点测速中', 'Node …'),
+      ),
+      if (session.subnetAvoidedConflict)
+        TonalBadge(
+          icon: Icons.auto_fix_high_rounded,
+          backgroundColor: cs.tertiaryContainer,
+          foregroundColor: cs.onTertiaryContainer,
+          label: s.t('已避让冲突网段', 'Subnet adjusted'),
+        ),
+    ];
+
     final metricsStrip = SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
         children: [
-          TonalBadge(
-            icon: Icons.tag_rounded,
-            label: session.roomName.isEmpty ? '-' : session.roomName,
-          ),
-          const SizedBox(width: 6),
-          _LiveUptimeBadge(
-            startedAtIso: session.startedAt,
-            active: session.isConnected,
-          ),
-          const SizedBox(width: 6),
-          TonalBadge(
-            icon: Icons.swap_vert_rounded,
-            label:
-                '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
-          ),
-          const SizedBox(width: 6),
-          TonalBadge(
-            icon: Icons.cloud_done_rounded,
-            backgroundColor: session.connectedRelayRttMs != null
-                ? cs.primaryContainer
-                : cs.surfaceContainerHighest,
-            foregroundColor: session.connectedRelayRttMs != null
-                ? cs.onPrimaryContainer
-                : cs.onSurfaceVariant,
-            label: session.connectedRelayRttMs != null
-                ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
-                : s.t('节点测速中', 'Node …'),
-          ),
-          if (session.subnetAvoidedConflict) ...[
-            const SizedBox(width: 6),
-            TonalBadge(
-              icon: Icons.auto_fix_high_rounded,
-              backgroundColor: cs.tertiaryContainer,
-              foregroundColor: cs.onTertiaryContainer,
-              label: s.t('已避让冲突网段', 'Subnet adjusted'),
-            ),
+          for (var i = 0; i < metricBadges.length; i++) ...[
+            if (i > 0) const SizedBox(width: 6),
+            metricBadges[i],
           ],
         ],
       ),
+    );
+
+    final metricsWrap = Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: metricBadges,
     );
 
     return CommonCard(
@@ -607,29 +617,30 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   if (bookmarkTempBtn != null) bookmarkTempBtn,
                 ],
               ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                alignment: WrapAlignment.spaceBetween,
+              const SizedBox(height: 10),
+              // Row 2: Host IP copy chip (left) + TUN quick switch (right)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  hostIpChip,
-                  Wrap(
-                    spacing: 4,
-                    runSpacing: 6,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      portTestBtn,
-                      tunToggleRow,
-                      shareOptionsBtn,
-                      copyInviteBtn,
-                    ],
-                  ),
+                  Flexible(child: hostIpChip),
+                  const SizedBox(width: 8),
+                  tunToggleRow,
                 ],
               ),
-              const SizedBox(height: 8),
-              metricsStrip,
+              const SizedBox(height: 10),
+              // Row 3: Full-width Invite CTA + compact Port Test & Share buttons
+              Row(
+                children: [
+                  Expanded(child: copyInviteBtn),
+                  const SizedBox(width: 8),
+                  portTestBtn,
+                  const SizedBox(width: 2),
+                  shareOptionsBtn,
+                ],
+              ),
+              const SizedBox(height: 10),
+              // Row 4: Wrapped metrics badges (zero horizontal clipping on phones)
+              metricsWrap,
             ],
           );
         },
@@ -1036,9 +1047,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   );
                 }
                 if (allPlayers.length <= 1 && _searchQuery.isEmpty) {
-                  // Only add bottom FAB clearance on very short viewports so the waiting
-                  // onboarding card never triggers needless slight scrolling on normal windows.
-                  final bottomPad = box.maxHeight < 250 ? 68.0 : 8.0;
+                  // Ensure mobile viewports and short windows clear the bottom-right Stop FAB.
+                  final bottomPad =
+                      (box.maxWidth < 520 || box.maxHeight < 280) ? 92.0 : 12.0;
                   return SingleChildScrollView(
                     padding: EdgeInsets.only(bottom: bottomPad),
                     child: Column(
@@ -1071,10 +1082,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 final tileExtent = tileWidth < 340 ? 94.0 : 68.0;
                 final rows = (visiblePlayers.length / cols).ceil();
                 final contentHeight = rows * tileExtent + (rows - 1) * 8;
-                final needsFabPad = contentHeight > box.maxHeight - 84;
+                final needsFabPad =
+                    box.maxWidth < 520 || contentHeight > box.maxHeight - 92;
 
                 return GridView.builder(
-                  padding: EdgeInsets.only(bottom: needsFabPad ? 72 : 12),
+                  padding: EdgeInsets.only(bottom: needsFabPad ? 92 : 12),
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: cols,
                     crossAxisSpacing: 10,
@@ -1354,7 +1366,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             backgroundColor: badgeBg,
             foregroundColor: badgeFg,
             child: Icon(
-              p.isSelf ? Icons.computer_rounded : Icons.person_rounded,
+              p.isSelf
+                  ? (Platform.isAndroid
+                      ? Icons.smartphone_rounded
+                      : Icons.computer_rounded)
+                  : Icons.person_rounded,
               size: 17,
             ),
           ),

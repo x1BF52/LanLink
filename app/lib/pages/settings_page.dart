@@ -101,26 +101,31 @@ class _SettingsPageState extends State<SettingsPage> {
       _feedUrlCtrl.text = _syncedFeedValue;
     }
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 900),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // 1. Appearance & Language
-              CommonCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    CardHeader(
-                      icon: Icons.palette_outlined,
-                      title: s.t('外观与语言', 'Appearance & Language'),
-                    ),
-                    const SizedBox(height: 14),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 10, right: 2),
+    return LayoutBuilder(
+      builder: (ctx, outerBox) {
+        final isCompact = outerBox.maxWidth < 600;
+        final hPad = isCompact ? 14.0 : 24.0;
+        final subIndent = outerBox.maxWidth < 500 ? 2.0 : 10.0;
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 32),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 900),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // 1. Appearance & Language
+                  CommonCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        CardHeader(
+                          icon: Icons.palette_outlined,
+                          title: s.t('外观与语言', 'Appearance & Language'),
+                        ),
+                        const SizedBox(height: 14),
+                        Padding(
+                          padding: EdgeInsets.only(left: subIndent, right: 2),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -311,7 +316,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 12),
                     Padding(
-                      padding: const EdgeInsets.only(left: 10, right: 2),
+                      padding: EdgeInsets.only(left: subIndent, right: 2),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -596,6 +601,9 @@ class _SettingsPageState extends State<SettingsPage> {
                               label: Text(s.t('一键修复防火墙', 'Fix Firewall')),
                             ),
                           FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
                             onPressed: controller.busy
                                 ? null
                                 : () => controller.runDiagnostics(),
@@ -709,182 +717,255 @@ class _SettingsPageState extends State<SettingsPage> {
                         .toList(),
                   };
 
-                  return CommonCard(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        CardHeader(
-                          icon: Icons.receipt_long_outlined,
-                          title: s.t('实时运行日志', 'Live Logs'),
-                          trailing: Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              TonalBadge(label: 'Core v${snap.coreVersion}'),
-                              if (!Platform.isAndroid &&
-                                  diag.logFilePath != null)
-                                OutlinedButton.icon(
-                                  onPressed: () => controller.openLogsDirectory(),
-                                  icon: const Icon(
-                                    Icons.folder_open_rounded,
-                                    size: 16,
-                                  ),
-                                  label: Text(s.t('日志目录', 'Log Folder')),
+                  final copyLogsBtn = OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () async {
+                      final report = controller.buildSanitizedDiagnosticLog(
+                        errorsOnly: _logFilter == _LogFilterMode.errors,
+                      );
+                      await Clipboard.setData(
+                        ClipboardData(text: report),
+                      );
+                      if (context.mounted) {
+                        context.showToast(
+                          _logFilter == _LogFilterMode.errors
+                              ? s.t(
+                                  '已复制脱敏错误报告',
+                                  'Sanitized error report copied',
+                                )
+                              : s.t(
+                                  '已复制脱敏诊断日志',
+                                  'Sanitized logs copied',
                                 ),
-                              OutlinedButton.icon(
-                                onPressed: () async {
-                                  final report =
-                                      controller.buildSanitizedDiagnosticLog(
-                                    errorsOnly:
-                                        _logFilter == _LogFilterMode.errors,
-                                  );
-                                  await Clipboard.setData(
-                                    ClipboardData(text: report),
-                                  );
-                                  if (context.mounted) {
-                                    context.showToast(
-                                      _logFilter == _LogFilterMode.errors
-                                          ? s.t(
-                                              '已复制脱敏错误报告',
-                                              'Sanitized error report copied',
-                                            )
-                                          : s.t(
-                                              '已复制脱敏诊断日志',
-                                              'Sanitized logs copied',
-                                            ),
-                                    );
-                                  }
-                                },
-                                icon: const Icon(Icons.copy_rounded, size: 16),
-                                label: Text(s.t('复制日志', 'Copy Logs')),
-                              ),
-                              OutlinedButton.icon(
-                                onPressed: _exportingLog
-                                    ? null
-                                    : () async {
-                                        setState(() => _exportingLog = true);
-                                        try {
-                                          final savedPath = await controller
-                                              .exportSanitizedDiagnosticReport();
-                                          if (context.mounted) {
-                                            final fileName = savedPath
-                                                .split(Platform.pathSeparator)
-                                                .last;
-                                            context.showToast(
-                                              s.t(
-                                                '已导出脱敏诊断报告：$fileName',
-                                                'Exported report: $fileName',
-                                              ),
-                                            );
-                                          }
-                                        } catch (e) {
-                                          if (context.mounted) {
-                                            context.showToast(
-                                              s.t('导出失败: $e', 'Export failed: $e'),
-                                            );
-                                          }
-                                        } finally {
-                                          if (mounted) {
-                                            setState(() => _exportingLog = false);
-                                          }
-                                        }
-                                      },
-                                icon: _exportingLog
-                                    ? const SizedBox(
-                                        width: 14,
-                                        height: 14,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                        ),
-                                      )
-                                    : const Icon(
-                                        Icons.download_rounded,
-                                        size: 16,
-                                      ),
-                                label: Text(s.t('导出报告', 'Export .txt')),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        SizedBox(
-                          width: double.infinity,
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 6,
-                                children: [
-                                  ChoiceChip(
-                                    visualDensity: VisualDensity.compact,
-                                    showCheckmark: false,
-                                    label: Text(
-                                      s.t(
-                                        '全部 (${allLogs.length})',
-                                        'All (${allLogs.length})',
-                                      ),
-                                    ),
-                                    selected: _logFilter == _LogFilterMode.all,
-                                    onSelected: (_) => setState(
-                                      () => _logFilter = _LogFilterMode.all,
-                                    ),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: Text(s.t('复制日志', 'Copy Logs')),
+                  );
+
+                  final exportLogsBtn = OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: _exportingLog
+                        ? null
+                        : () async {
+                            setState(() => _exportingLog = true);
+                            try {
+                              final savedPath = await controller
+                                  .exportSanitizedDiagnosticReport();
+                              if (context.mounted) {
+                                final fileName = savedPath
+                                    .split(Platform.pathSeparator)
+                                    .last;
+                                context.showToast(
+                                  s.t(
+                                    '已导出脱敏诊断报告：$fileName',
+                                    'Exported report: $fileName',
                                   ),
-                                  ChoiceChip(
-                                    visualDensity: VisualDensity.compact,
-                                    showCheckmark: false,
-                                    label: Text(
-                                      s.t(
+                                );
+                              }
+                            } catch (e) {
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t('导出失败: $e', 'Export failed: $e'),
+                                );
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _exportingLog = false);
+                              }
+                            }
+                          },
+                    icon: _exportingLog
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                            ),
+                          )
+                        : const Icon(
+                            Icons.download_rounded,
+                            size: 16,
+                          ),
+                    label: Text(s.t('导出报告', 'Export .txt')),
+                  );
+
+                  return CommonCard(
+                    child: LayoutBuilder(
+                      builder: (ctx, logBox) {
+                        final isNarrowLog = logBox.maxWidth < 500;
+                        final filterChips = Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              labelPadding: isNarrowLog
+                                  ? const EdgeInsets.symmetric(horizontal: 6)
+                                  : null,
+                              showCheckmark: false,
+                              label: Text(
+                                s.t(
+                                  '全部 (${allLogs.length})',
+                                  'All (${allLogs.length})',
+                                ),
+                              ),
+                              selected: _logFilter == _LogFilterMode.all,
+                              onSelected: (_) => setState(
+                                () => _logFilter = _LogFilterMode.all,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              labelPadding: isNarrowLog
+                                  ? const EdgeInsets.symmetric(horizontal: 6)
+                                  : null,
+                              showCheckmark: false,
+                              label: Text(
+                                isNarrowLog
+                                    ? s.t('异常 ($errorCount)', 'Warn ($errorCount)')
+                                    : s.t(
                                         '仅错误与警告 ($errorCount)',
                                         'Errors & Warnings ($errorCount)',
                                       ),
+                              ),
+                              selected: _logFilter == _LogFilterMode.errors,
+                              onSelected: (_) => setState(
+                                () => _logFilter = _LogFilterMode.errors,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              labelPadding: isNarrowLog
+                                  ? const EdgeInsets.symmetric(horizontal: 6)
+                                  : null,
+                              showCheckmark: false,
+                              label: Text(
+                                isNarrowLog
+                                    ? s.t('核心', 'Core')
+                                    : s.t('仅核心事件', 'Events Only'),
+                              ),
+                              selected: _logFilter == _LogFilterMode.coreOnly,
+                              onSelected: (_) => setState(
+                                () => _logFilter = _LogFilterMode.coreOnly,
+                              ),
+                            ),
+                          ],
+                        );
+
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            CardHeader(
+                              icon: Icons.receipt_long_outlined,
+                              title: s.t('实时运行日志', 'Live Logs'),
+                              trailing: isNarrowLog
+                                  ? TonalBadge(
+                                      label: 'Core v${snap.coreVersion}',
+                                    )
+                                  : Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        TonalBadge(
+                                          label: 'Core v${snap.coreVersion}',
+                                        ),
+                                        if (!Platform.isAndroid &&
+                                            diag.logFilePath != null)
+                                          OutlinedButton.icon(
+                                            style: OutlinedButton.styleFrom(
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                            ),
+                                            onPressed: () =>
+                                                controller.openLogsDirectory(),
+                                            icon: const Icon(
+                                              Icons.folder_open_rounded,
+                                              size: 16,
+                                            ),
+                                            label: Text(
+                                              s.t('日志目录', 'Log Folder'),
+                                            ),
+                                          ),
+                                        copyLogsBtn,
+                                        exportLogsBtn,
+                                      ],
                                     ),
-                                    selected:
-                                        _logFilter == _LogFilterMode.errors,
-                                    onSelected: (_) => setState(
-                                      () => _logFilter = _LogFilterMode.errors,
+                            ),
+                            if (isNarrowLog) ...[
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
+                                  Expanded(child: copyLogsBtn),
+                                  const SizedBox(width: 8),
+                                  Expanded(child: exportLogsBtn),
+                                ],
+                              ),
+                            ],
+                            const SizedBox(height: 10),
+                            if (isNarrowLog)
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      child: filterChips,
                                     ),
                                   ),
-                                  ChoiceChip(
+                                  const SizedBox(width: 4),
+                                  IconButton(
+                                    tooltip: s.t('清空日志', 'Clear Logs'),
                                     visualDensity: VisualDensity.compact,
-                                    showCheckmark: false,
-                                    label: Text(
-                                      s.t('仅核心事件', 'Events Only'),
-                                    ),
-                                    selected:
-                                        _logFilter == _LogFilterMode.coreOnly,
-                                    onSelected: (_) => setState(
-                                      () =>
-                                          _logFilter = _LogFilterMode.coreOnly,
+                                    onPressed: allLogs.isEmpty
+                                        ? null
+                                        : () => controller.clearLogs(),
+                                    icon: Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 19,
+                                      color: cs.onSurfaceVariant,
                                     ),
                                   ),
                                 ],
-                              ),
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                  foregroundColor: cs.onSurfaceVariant,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 4,
-                                  ),
+                              )
+                            else
+                              SizedBox(
+                                width: double.infinity,
+                                child: Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  alignment: WrapAlignment.spaceBetween,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    filterChips,
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        foregroundColor: cs.onSurfaceVariant,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
+                                        ),
+                                      ),
+                                      onPressed: allLogs.isEmpty
+                                          ? null
+                                          : () => controller.clearLogs(),
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text(s.t('清空日志', 'Clear')),
+                                    ),
+                                  ],
                                 ),
-                                onPressed: allLogs.isEmpty
-                                    ? null
-                                    : () => controller.clearLogs(),
-                                icon: const Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 16,
-                                ),
-                                label: Text(s.t('清空日志', 'Clear')),
                               ),
-                            ],
-                          ),
-                        ),
                         const SizedBox(height: 10),
                         Container(
                           height: 210,
@@ -951,7 +1032,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ),
                                 ),
                         ),
-                      ],
+                          ],
+                        );
+                      },
                     ),
                   );
                 },
@@ -964,6 +1047,8 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ),
       ),
+        );
+      },
     );
   }
 
@@ -1014,39 +1099,73 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
           ),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                ),
+          LayoutBuilder(
+            builder: (ctx, aboutBox) {
+              final isNarrow = aboutBox.maxWidth < 460;
+              final compactStyle = OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: isNarrow
+                    ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+                    : null,
+              );
+              final githubBtn = OutlinedButton.icon(
+                style: compactStyle,
                 onPressed: () =>
                     c.openExternalUrl('https://github.com/x1BF52/LanLink'),
-                icon: const Icon(Icons.code_rounded, size: 16),
-                label: Text(s.t('GitHub 项目主页', 'GitHub Repo')),
-              ),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.code_rounded, size: 15),
+                label: Text(
+                  isNarrow
+                      ? 'GitHub'
+                      : s.t('GitHub 项目主页', 'GitHub Repo'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
+              );
+              final releaseBtn = OutlinedButton.icon(
+                style: compactStyle,
                 onPressed: () => c.openExternalUrl(
                   'https://github.com/x1BF52/LanLink/releases',
                 ),
-                icon: const Icon(Icons.new_releases_outlined, size: 16),
-                label: Text(s.t('版本发布页', 'Releases')),
-              ),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.new_releases_outlined, size: 15),
+                label: Text(
+                  isNarrow
+                      ? s.t('版本页', 'Releases')
+                      : s.t('版本发布页', 'Releases'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
+              );
+              final easytierBtn = OutlinedButton.icon(
+                style: compactStyle,
                 onPressed: () =>
                     c.openExternalUrl('https://github.com/EasyTier/EasyTier'),
-                icon: const Icon(Icons.hub_outlined, size: 16),
-                label: Text(s.t('EasyTier 引擎', 'EasyTier')),
-              ),
-            ],
+                icon: const Icon(Icons.hub_outlined, size: 15),
+                label: Text(
+                  isNarrow
+                      ? 'EasyTier'
+                      : s.t('EasyTier 引擎', 'EasyTier'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              );
+
+              if (isNarrow) {
+                return Row(
+                  children: [
+                    Expanded(child: githubBtn),
+                    const SizedBox(width: 6),
+                    Expanded(child: releaseBtn),
+                    const SizedBox(width: 6),
+                    Expanded(child: easytierBtn),
+                  ],
+                );
+              }
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [githubBtn, releaseBtn, easytierBtn],
+              );
+            },
           ),
         ],
       ),

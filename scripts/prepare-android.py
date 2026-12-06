@@ -131,7 +131,31 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 count=1,
             )
 
-    # 5. Ensure packaging extracts native libs if needed & avoids duplicate .so collisions
+    # 5. Compress native .so libraries inside the APK (cuts download size ~40MB -> ~18MB)
+    if "useLegacyPackaging" not in text:
+        if is_kts:
+            packaging_block = (
+                "\n    packaging {\n"
+                "        jniLibs {\n"
+                "            useLegacyPackaging = true\n"
+                "        }\n"
+                "    }\n"
+            )
+        else:
+            packaging_block = (
+                "\n    packaging {\n"
+                "        jniLibs {\n"
+                "            useLegacyPackaging true\n"
+                "        }\n"
+                "    }\n"
+            )
+        text = re.sub(
+            r'(android\s*\{)',
+            r'\1' + packaging_block,
+            text,
+            count=1,
+        )
+
     target.write_text(text, encoding="utf-8")
     print(f"Patched {target}")
 

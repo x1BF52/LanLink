@@ -174,142 +174,174 @@ class _RelaysPageState extends State<RelaysPage> {
     final enabledCount = relays.where((r) => r.enabled).length;
     final customFeed = c.settings.relayFeedUrl.trim();
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Unified compact status & action bar (parallel node status + Ping All / Sync Public)
-              CommonCard(
-                color: cs.surfaceContainerLow,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: Wrap(
-                    spacing: 12,
-                    runSpacing: 10,
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.hub_outlined, size: 19, color: cs.primary),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: Text(
-                              s.t(
-                                '已启用 $enabledCount 个节点 · 优先 P2P 直连，自动择优中继',
-                                '$enabledCount nodes enabled · Auto-P2P & failover',
-                              ),
-                              style: tt.bodySmall?.copyWith(
-                                color: cs.onSurfaceVariant,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          FilledButton.tonalIcon(
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                            ),
-                            onPressed: (_pingingAll || !c.coreConnected)
-                                ? null
-                                : () async {
-                                    setState(() => _pingingAll = true);
-                                    try {
-                                      await c.pingAllRelays();
-                                      if (context.mounted) {
-                                        context.showToast(
-                                          s.t(
-                                            '全部节点测速完成',
-                                            'Finished probing all nodes',
-                                          ),
-                                        );
-                                      }
-                                    } catch (e) {
-                                      if (context.mounted) {
-                                        context.showToast(e.toString());
-                                      }
-                                    } finally {
-                                      if (mounted) {
-                                        setState(() => _pingingAll = false);
-                                      }
-                                    }
-                                  },
-                            icon: _pingingAll
-                                ? const SizedBox(
-                                    width: 15,
-                                    height: 15,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.speed_rounded, size: 17),
-                            label: Text(s.t('一键测速', 'Ping All')),
-                          ),
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                            ),
-                            onPressed: (_syncingPublic || !c.coreConnected)
-                                ? null
-                                : () async {
-                                    setState(() => _syncingPublic = true);
-                                    try {
-                                      await c.syncPublicRelays();
-                                      if (context.mounted) {
-                                        context.showToast(
-                                          s.t(
-                                            '已同步节点列表并完成测速',
-                                            'Synced nodes & probed',
-                                          ),
-                                        );
-                                      }
-                                    } catch (e) {
-                                      if (context.mounted) {
-                                        context.showToast(e.toString());
-                                      }
-                                    } finally {
-                                      if (mounted) {
-                                        setState(() => _syncingPublic = false);
-                                      }
-                                    }
-                                  },
-                            icon: _syncingPublic
-                                ? const SizedBox(
-                                    width: 15,
-                                    height: 15,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(
-                                    Icons.cloud_sync_outlined,
-                                    size: 17,
-                                  ),
-                            label: Text(
-                              customFeed.isEmpty
-                                  ? s.t('同步社区节点', 'Sync Public')
-                                  : s.t('同步订阅源', 'Sync Feed'),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
+    final pingAllBtn = FilledButton.tonalIcon(
+      style: FilledButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+      ),
+      onPressed: (_pingingAll || !c.coreConnected)
+          ? null
+          : () async {
+              setState(() => _pingingAll = true);
+              try {
+                await c.pingAllRelays();
+                if (context.mounted) {
+                  context.showToast(
+                    s.t(
+                      '全部节点测速完成',
+                      'Finished probing all nodes',
+                    ),
+                  );
+                }
+              } catch (e) {
+                if (context.mounted) {
+                  context.showToast(e.toString());
+                }
+              } finally {
+                if (mounted) {
+                  setState(() => _pingingAll = false);
+                }
+              }
+            },
+      icon: _pingingAll
+          ? const SizedBox(
+              width: 15,
+              height: 15,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
               ),
+            )
+          : const Icon(Icons.speed_rounded, size: 17),
+      label: Text(s.t('一键测速', 'Ping All')),
+    );
+
+    final syncPublicBtn = OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+      ),
+      onPressed: (_syncingPublic || !c.coreConnected)
+          ? null
+          : () async {
+              setState(() => _syncingPublic = true);
+              try {
+                await c.syncPublicRelays();
+                if (context.mounted) {
+                  context.showToast(
+                    s.t(
+                      '已同步节点列表并完成测速',
+                      'Synced nodes & probed',
+                    ),
+                  );
+                }
+              } catch (e) {
+                if (context.mounted) {
+                  context.showToast(e.toString());
+                }
+              } finally {
+                if (mounted) {
+                  setState(() => _syncingPublic = false);
+                }
+              }
+            },
+      icon: _syncingPublic
+          ? const SizedBox(
+              width: 15,
+              height: 15,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+              ),
+            )
+          : const Icon(
+              Icons.cloud_sync_outlined,
+              size: 17,
+            ),
+      label: Text(
+        customFeed.isEmpty
+            ? s.t('同步社区节点', 'Sync Public')
+            : s.t('同步订阅源', 'Sync Feed'),
+      ),
+    );
+
+    return LayoutBuilder(
+      builder: (ctx, outerBox) {
+        final isCompact = outerBox.maxWidth < 600;
+        final hPad = isCompact ? 14.0 : 24.0;
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 32),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 920),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Unified compact status & action bar (parallel node status + Ping All / Sync Public)
+                  CommonCard(
+                    color: cs.surfaceContainerLow,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    child: LayoutBuilder(
+                      builder: (ctx, barBox) {
+                        final statusRow = Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.hub_outlined,
+                              size: 19,
+                              color: cs.primary,
+                            ),
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: Text(
+                                s.t(
+                                  '已启用 $enabledCount 个节点 · 优先 P2P 直连，自动择优中继',
+                                  '$enabledCount nodes enabled · Auto-P2P & failover',
+                                ),
+                                style: tt.bodySmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                        if (barBox.maxWidth < 500) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              statusRow,
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
+                                  Expanded(child: pingAllBtn),
+                                  const SizedBox(width: 8),
+                                  Expanded(child: syncPublicBtn),
+                                ],
+                              ),
+                            ],
+                          );
+                        }
+                        return SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            spacing: 12,
+                            runSpacing: 10,
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              statusRow,
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [pingAllBtn, syncPublicBtn],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
               const SizedBox(height: 14),
 
               // Section 1: Community Public Nodes
@@ -359,23 +391,18 @@ class _RelaysPageState extends State<RelaysPage> {
                   children: [
                     CardHeader(
                       icon: Icons.dns_outlined,
-                      title: s.t('自定义节点', 'Custom Nodes'),
-                      trailing: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          TonalBadge(label: '${customRelays.length}'),
-                          FilledButton.tonalIcon(
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                            ),
-                            onPressed:
-                                c.coreConnected ? _showAddRelayDialog : null,
-                            icon: const Icon(Icons.add_rounded, size: 17),
-                            label: Text(s.t('添加节点', 'Add Node')),
-                          ),
-                        ],
+                      title: s.t(
+                        '自定义节点 (${customRelays.length})',
+                        'Custom Nodes (${customRelays.length})',
+                      ),
+                      trailing: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed:
+                            c.coreConnected ? _showAddRelayDialog : null,
+                        icon: const Icon(Icons.add_rounded, size: 17),
+                        label: Text(s.t('添加节点', 'Add Node')),
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -496,6 +523,8 @@ class _RelaysPageState extends State<RelaysPage> {
           ),
         ),
       ),
+        );
+      },
     );
   }
 
@@ -512,177 +541,302 @@ class _RelaysPageState extends State<RelaysPage> {
       final ok = node.reachable == true;
       final failed = node.reachable == false;
 
-      if (i > 0) items.add(const Divider());
-      items.add(
-        ListTile(
-          visualDensity: const VisualDensity(vertical: -2),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: 0,
-          ),
-          leading: CircleAvatar(
-            radius: 18,
-            backgroundColor: !node.enabled
-                ? cs.surfaceContainerHighest
-                : ok
-                    ? cs.primaryContainer
-                    : failed
-                        ? cs.errorContainer
-                        : cs.surfaceContainerHighest,
-            foregroundColor: !node.enabled
-                ? cs.onSurfaceVariant
-                : ok
-                    ? cs.onPrimaryContainer
-                    : failed
-                        ? cs.onErrorContainer
-                        : cs.onSurfaceVariant,
-            child: Icon(
-              node.isPublic ? Icons.public_rounded : Icons.dns_rounded,
-              size: 18,
-            ),
-          ),
-          title: Row(
-            children: [
-              Flexible(
-                child: Text(
-                  node.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                    color: node.enabled ? cs.onSurface : cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (node.lastRttMs != null)
-                TonalBadge(
-                  backgroundColor: cs.primaryContainer,
-                  foregroundColor: cs.onPrimaryContainer,
-                  label: '${node.lastRttMs!.toStringAsFixed(0)} ms',
-                )
-              else if (ok && node.isUdpLike)
-                TonalBadge(
+      final badgeBg = !node.enabled
+          ? cs.surfaceContainerHighest
+          : ok
+              ? cs.primaryContainer
+              : failed
+                  ? cs.errorContainer
+                  : cs.surfaceContainerHighest;
+      final badgeFg = !node.enabled
+          ? cs.onSurfaceVariant
+          : ok
+              ? cs.onPrimaryContainer
+              : failed
+                  ? cs.onErrorContainer
+                  : cs.onSurfaceVariant;
+
+      final Widget? latencyBadge = node.lastRttMs != null
+          ? TonalBadge(
+              backgroundColor: cs.primaryContainer,
+              foregroundColor: cs.onPrimaryContainer,
+              label: '${node.lastRttMs!.toStringAsFixed(0)} ms',
+            )
+          : (ok && node.isUdpLike)
+              ? TonalBadge(
                   backgroundColor: cs.secondaryContainer,
                   foregroundColor: cs.onSecondaryContainer,
                   label: s.t('UDP 就绪', 'UDP Ready'),
                 )
-              else if (failed)
-                TonalBadge(
-                  backgroundColor: cs.errorContainer,
-                  foregroundColor: cs.onErrorContainer,
-                  label: s.t('不可达', 'Offline'),
-                ),
-            ],
+              : failed
+                  ? TonalBadge(
+                      backgroundColor: cs.errorContainer,
+                      foregroundColor: cs.onErrorContainer,
+                      label: s.t('不可达', 'Offline'),
+                    )
+                  : null;
+
+      Future<void> onPing() async {
+        setState(() => _pingingIds.add(node.id));
+        try {
+          final res = await c.pingRelay(node.id);
+          if (context.mounted) {
+            final msg = res.reachable == true
+                ? (res.lastRttMs != null
+                    ? '${res.name}: ${res.lastRttMs!.toStringAsFixed(0)} ms'
+                    : '${res.name}: ${s.t('UDP 解析正常', 'UDP ready')}')
+                : '${res.name}: ${s.t('连接超时', 'Timeout')}';
+            context.showToast(msg);
+          }
+        } catch (e) {
+          if (context.mounted) context.showToast(e.toString());
+        } finally {
+          if (mounted) {
+            setState(() => _pingingIds.remove(node.id));
+          }
+        }
+      }
+
+      Future<void> onDelete() async {
+        final confirmed = await showMd3ConfirmDeleteDialog(
+          context: context,
+          title: s.t('删除节点？', 'Delete Node?'),
+          message: s.t(
+            '确定删除节点「${node.name}」（${node.uri}）吗？',
+            'Remove relay node "${node.name}" (${node.uri})?',
           ),
-          subtitle: Padding(
-            padding: const EdgeInsets.only(top: 3),
-            child: Text(
-              node.notes.isNotEmpty
-                  ? '${node.uri}  ·  ${node.notes}'
-                  : node.uri,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tt.bodySmall?.copyWith(
-                color: cs.onSurfaceVariant,
-                fontFamily: kLanLinkMonoFontFamily,
-                fontFamilyFallback: kLanLinkMonoFontFallback,
-              ),
-            ),
+          confirmLabel: s.t('删除', 'Delete'),
+          cancelLabel: s.t('取消', 'Cancel'),
+        );
+        if (!confirmed || !mounted) return;
+        setState(() => _busyRelayIds.add(node.id));
+        try {
+          await c.removeRelay(node.id);
+        } catch (e) {
+          if (context.mounted) context.showToast(e.toString());
+        } finally {
+          if (mounted) {
+            setState(() => _busyRelayIds.remove(node.id));
+          }
+        }
+      }
+
+      final toggleSwitch = SizedBox(
+        height: 28,
+        child: FittedBox(
+          fit: BoxFit.contain,
+          child: Switch(
+            value: node.enabled,
+            onChanged: c.coreConnected
+                ? (v) async {
+                    if (_busyRelayIds.contains(node.id)) return;
+                    setState(() => _busyRelayIds.add(node.id));
+                    try {
+                      await c.toggleRelay(node.id, v);
+                    } catch (e) {
+                      if (context.mounted) {
+                        context.showToast(e.toString());
+                      }
+                    } finally {
+                      if (mounted) {
+                        setState(() => _busyRelayIds.remove(node.id));
+                      }
+                    }
+                  }
+                : null,
           ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              IconButton(
-                tooltip: s.t('测速', 'Ping'),
-                onPressed: isPinging
-                    ? null
-                    : () async {
-                        setState(() => _pingingIds.add(node.id));
-                        try {
-                          final res = await c.pingRelay(node.id);
-                          if (context.mounted) {
-                            final msg = res.reachable == true
-                                ? (res.lastRttMs != null
-                                    ? '${res.name}: ${res.lastRttMs!.toStringAsFixed(0)} ms'
-                                    : '${res.name}: ${s.t('UDP 解析正常', 'UDP ready')}')
-                                : '${res.name}: ${s.t('连接超时', 'Timeout')}';
-                            context.showToast(msg);
-                          }
-                        } catch (e) {
-                          if (context.mounted) context.showToast(e.toString());
-                        } finally {
-                          if (mounted) {
-                            setState(() => _pingingIds.remove(node.id));
-                          }
-                        }
-                      },
-                icon: isPinging
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.network_ping_rounded, size: 18),
-              ),
-              if (!node.isBuiltin)
-                IconButton(
-                  tooltip: s.t('删除', 'Delete'),
-                  onPressed: _busyRelayIds.contains(node.id)
-                      ? null
-                      : () async {
-                          final confirmed = await showMd3ConfirmDeleteDialog(
-                            context: context,
-                            title: s.t('删除节点？', 'Delete Node?'),
-                            message: s.t(
-                              '确定删除节点「${node.name}」（${node.uri}）吗？',
-                              'Remove relay node "${node.name}" (${node.uri})?',
+        ),
+      );
+
+      final subtitleText =
+          node.notes.isNotEmpty ? '${node.uri}  ·  ${node.notes}' : node.uri;
+
+      if (i > 0) items.add(const Divider(height: 16));
+      items.add(
+        LayoutBuilder(
+          builder: (ctx, tileBox) {
+            // Spacious 2-row mobile layout (< 460px): full readable node name + URI without crushing!
+            if (tileBox.maxWidth < 460) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: badgeBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Icon(
+                            node.isPublic
+                                ? Icons.public_rounded
+                                : Icons.dns_rounded,
+                            size: 16,
+                            color: badgeFg,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            node.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: node.enabled
+                                  ? cs.onSurface
+                                  : cs.onSurfaceVariant,
                             ),
-                            confirmLabel: s.t('删除', 'Delete'),
-                            cancelLabel: s.t('取消', 'Cancel'),
-                          );
-                          if (!confirmed || !mounted) return;
-                          setState(() => _busyRelayIds.add(node.id));
-                          try {
-                            await c.removeRelay(node.id);
-                          } catch (e) {
-                            if (context.mounted) context.showToast(e.toString());
-                          } finally {
-                            if (mounted) {
-                              setState(() => _busyRelayIds.remove(node.id));
-                            }
-                          }
-                        },
-                  icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        toggleSwitch,
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        const SizedBox(width: 38),
+                        Expanded(
+                          child: Text(
+                            subtitleText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              fontFamily: kLanLinkMonoFontFamily,
+                              fontFamilyFallback: kLanLinkMonoFontFallback,
+                            ),
+                          ),
+                        ),
+                        if (latencyBadge != null) ...[
+                          const SizedBox(width: 8),
+                          latencyBadge,
+                        ],
+                        const SizedBox(width: 4),
+                        SizedBox(
+                          width: 32,
+                          height: 32,
+                          child: IconButton(
+                            padding: EdgeInsets.zero,
+                            tooltip: s.t('测速', 'Ping'),
+                            onPressed: isPinging ? null : onPing,
+                            icon: isPinging
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.network_ping_rounded,
+                                    size: 17,
+                                  ),
+                          ),
+                        ),
+                        if (!node.isBuiltin)
+                          SizedBox(
+                            width: 32,
+                            height: 32,
+                            child: IconButton(
+                              padding: EdgeInsets.zero,
+                              tooltip: s.t('删除', 'Delete'),
+                              onPressed:
+                                  _busyRelayIds.contains(node.id) ? null : onDelete,
+                              icon: const Icon(
+                                Icons.delete_outline_rounded,
+                                size: 17,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
                 ),
-              SizedBox(
-                height: 30,
-                child: FittedBox(
-                  fit: BoxFit.contain,
-                  child: Switch(
-                    value: node.enabled,
-                    onChanged: c.coreConnected
-                        ? (v) async {
-                            if (_busyRelayIds.contains(node.id)) return;
-                            setState(() => _busyRelayIds.add(node.id));
-                            try {
-                              await c.toggleRelay(node.id, v);
-                            } catch (e) {
-                              if (context.mounted) {
-                                context.showToast(e.toString());
-                              }
-                            } finally {
-                              if (mounted) {
-                                setState(() => _busyRelayIds.remove(node.id));
-                              }
-                            }
-                          }
-                        : null,
+              );
+            }
+
+            // Desktop 1-line ListTile (>= 460px)
+            return ListTile(
+              visualDensity: const VisualDensity(vertical: -2),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 8,
+                vertical: 0,
+              ),
+              leading: CircleAvatar(
+                radius: 18,
+                backgroundColor: badgeBg,
+                foregroundColor: badgeFg,
+                child: Icon(
+                  node.isPublic ? Icons.public_rounded : Icons.dns_rounded,
+                  size: 18,
+                ),
+              ),
+              title: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      node.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: node.enabled
+                            ? cs.onSurface
+                            : cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  if (latencyBadge != null) ...[
+                    const SizedBox(width: 8),
+                    latencyBadge,
+                  ],
+                ],
+              ),
+              subtitle: Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: Text(
+                  subtitleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontFamily: kLanLinkMonoFontFamily,
+                    fontFamilyFallback: kLanLinkMonoFontFallback,
                   ),
                 ),
               ),
-            ],
-          ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: s.t('测速', 'Ping'),
+                    onPressed: isPinging ? null : onPing,
+                    icon: isPinging
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.network_ping_rounded, size: 18),
+                  ),
+                  if (!node.isBuiltin)
+                    IconButton(
+                      tooltip: s.t('删除', 'Delete'),
+                      onPressed:
+                          _busyRelayIds.contains(node.id) ? null : onDelete,
+                      icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                    ),
+                  toggleSwitch,
+                ],
+              ),
+            );
+          },
         ),
       );
     }

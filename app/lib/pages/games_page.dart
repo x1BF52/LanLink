@@ -223,27 +223,32 @@ class _GamesPageState extends State<GamesPage> {
     final genericPresets =
         c.presets.where((p) => !p.requiresSpecialAdapter).toList();
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _buildModeBannerCard(context),
-              const SizedBox(height: 14),
-              _buildPresetsCard(context, genericPresets),
-              const SizedBox(height: 14),
-              _buildBroadcastRelayCard(context, snap.broadcastRelay),
-              const SizedBox(height: 14),
-              _buildPortForwardsCard(context, snap.portForwards),
-              const SizedBox(height: 14),
-              _buildSpecialPluginsCard(context, snap.civ6),
-            ],
+    return LayoutBuilder(
+      builder: (ctx, outerBox) {
+        final hPad = outerBox.maxWidth >= 600 ? 24.0 : 14.0;
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 32),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 920),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _buildModeBannerCard(context),
+                  const SizedBox(height: 14),
+                  _buildPresetsCard(context, genericPresets),
+                  const SizedBox(height: 14),
+                  _buildBroadcastRelayCard(context, snap.broadcastRelay),
+                  const SizedBox(height: 14),
+                  _buildPortForwardsCard(context, snap.portForwards),
+                  const SizedBox(height: 14),
+                  _buildSpecialPluginsCard(context, snap.civ6),
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -760,93 +765,116 @@ class _GamesPageState extends State<GamesPage> {
     final tt = Theme.of(context).textTheme;
 
     return CommonCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CardHeader(
-            icon: Icons.swap_horiz_rounded,
-            title: s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules'),
-            trailing: FilledButton.tonalIcon(
-              onPressed: c.coreConnected ? _showAddPortDialog : null,
-              icon: const Icon(Icons.add_rounded, size: 17),
-              label: Text(s.t('自定义端口', 'Add Port')),
-            ),
-          ),
-          const SizedBox(height: 10),
-            if (rules.isEmpty)
-              Text(
-                s.t('暂无规则。打开上方游戏开关或点「自定义端口」添加。', 'No port rules yet.'),
-                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-              )
-          else
-            ListView.separated(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: rules.length,
-              separatorBuilder: (_, __) => const Divider(),
-              itemBuilder: (ctx, i) {
-                final r = rules[i];
-                return ListTile(
-                  visualDensity: const VisualDensity(vertical: -2),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
+      child: LayoutBuilder(
+        builder: (ctx, cardBox) {
+          final isNarrow = cardBox.maxWidth < 460;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CardHeader(
+                icon: Icons.swap_horiz_rounded,
+                title: isNarrow
+                    ? s.t('端口转发规则', 'Port Forwarding')
+                    : s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules'),
+                trailing: FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
                   ),
-                  leading: TonalBadge(
-                    label: r.protocol.toUpperCase(),
-                    backgroundColor: cs.secondaryContainer,
-                    foregroundColor: cs.onSecondaryContainer,
-                  ),
-                  title: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          r.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: tt.bodyMedium
-                              ?.copyWith(fontWeight: FontWeight.w600),
+                  onPressed: c.coreConnected ? _showAddPortDialog : null,
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: Text(s.t('自定义端口', 'Add Port')),
+                ),
+              ),
+              if (isNarrow) ...[
+                const SizedBox(height: 4),
+                Text(
+                  s.t('仅免权限模式生效', 'Applies in No-TUN mode only'),
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ],
+              const SizedBox(height: 10),
+              if (rules.isEmpty)
+                Text(
+                  s.t('暂无规则。打开上方游戏开关或点「自定义端口」添加。', 'No port rules yet.'),
+                  style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                )
+              else
+                ListView.separated(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: rules.length,
+                  separatorBuilder: (_, __) => const Divider(),
+                  itemBuilder: (ctx, i) {
+                    final r = rules[i];
+                    return ListTile(
+                      visualDensity: const VisualDensity(vertical: -2),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: isNarrow ? 2 : 8,
+                        vertical: 2,
+                      ),
+                      leading: TonalBadge(
+                        label: r.protocol.toUpperCase(),
+                        backgroundColor: cs.secondaryContainer,
+                        foregroundColor: cs.onSecondaryContainer,
+                      ),
+                      title: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              r.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: tt.bodyMedium
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          if (r.presetId != null) ...[
+                            const SizedBox(width: 8),
+                            TonalBadge(label: s.t('预设联动', 'Preset')),
+                          ],
+                        ],
+                      ),
+                      subtitle: Text(
+                        '127.0.0.1:${r.localPort}  →  Host:${r.remotePort}',
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontFeatures: kTabularFigures,
                         ),
                       ),
-                      if (r.presetId != null) ...[
-                        const SizedBox(width: 8),
-                        TonalBadge(label: s.t('预设联动', 'Preset')),
-                      ],
-                    ],
-                  ),
-                  subtitle: Text(
-                    '127.0.0.1:${r.localPort}  →  Host:${r.remotePort}',
-                    style: tt.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                  trailing: IconButton(
-                    tooltip: s.t('删除规则', 'Delete'),
-                    onPressed: () async {
-                      final confirmed = await showMd3ConfirmDeleteDialog(
-                        context: context,
-                        title: s.t('删除端口转发规则？', 'Delete Port Forward?'),
-                        message: s.t(
-                          '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
-                          'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                      trailing: IconButton(
+                        tooltip: s.t('删除规则', 'Delete'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () async {
+                          final confirmed = await showMd3ConfirmDeleteDialog(
+                            context: context,
+                            title: s.t('删除端口转发规则？', 'Delete Port Forward?'),
+                            message: s.t(
+                              '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                              'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                            ),
+                            confirmLabel: s.t('删除', 'Delete'),
+                            cancelLabel: s.t('取消', 'Cancel'),
+                          );
+                          if (!confirmed || !context.mounted) return;
+                          try {
+                            await c.removePortForward(r.id);
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                          }
+                        },
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 19,
                         ),
-                        confirmLabel: s.t('删除', 'Delete'),
-                        cancelLabel: s.t('取消', 'Cancel'),
-                      );
-                      if (!confirmed || !context.mounted) return;
-                      try {
-                        await c.removePortForward(r.id);
-                      } catch (e) {
-                        if (context.mounted) context.showToast(e.toString());
-                      }
-                    },
-                    icon: const Icon(Icons.delete_outline_rounded, size: 19),
-                  ),
-                );
-              },
-            ),
-        ],
+                      ),
+                    );
+                  },
+                ),
+            ],
+          );
+        },
       ),
     );
   }
