@@ -1045,7 +1045,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 62),
+                          constraints: const BoxConstraints(minHeight: 68),
                           child: _buildMemberTile(
                             context,
                             visiblePlayers.first,
@@ -1066,8 +1066,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
                 final cols = box.maxWidth >= 680 ? 2 : 1;
                 final tileWidth = (box.maxWidth - (cols - 1) * 10) / cols;
-                // Only add extra row height when tile is narrow enough that badges wrap to a 2nd line.
-                final tileExtent = tileWidth < 330 ? 84.0 : 64.0;
+                // Keep normal 2-column desktop tiles slim (68px); only expand to 94px when narrow
+                // enough (<340px, e.g. 320px/125% scale) that badges wrap onto a 2nd line.
+                final tileExtent = tileWidth < 340 ? 94.0 : 68.0;
                 final rows = (visiblePlayers.length / cols).ceil();
                 final contentHeight = rows * tileExtent + (rows - 1) * 8;
                 final needsFabPad = contentHeight > box.maxHeight - 84;
