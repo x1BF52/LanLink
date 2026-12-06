@@ -153,6 +153,8 @@ function Invoke-CoreApiRaw {
                 $sr.Close()
                 $_.Exception.Response.Close()
             } catch {}
+        } else {
+            $errBody = "$($_.Exception.Status): $($_.Exception.Message)"
         }
         return [PSCustomObject]@{ StatusCode = $code; Text = $errBody }
     }
@@ -257,6 +259,27 @@ if (-not (Test-Path $easytierDir)) { $easytierDir = $coreDir }
 $stderrLog = Join-Path $tempDataDir "core-stderr.log"
 $stdoutLog = Join-Path $tempDataDir "core-stdout.log"
 $coreProc = $null
+
+function Write-CoreCrashDiagnostics([string]$Context) {
+    if ($coreProc) {
+        $exited = $coreProc.HasExited
+        $ec = if ($exited) { $coreProc.ExitCode } else { "running" }
+        Write-Host "  [DIAG][$Context] coreProc HasExited=$exited ExitCode=$ec" -ForegroundColor DarkYellow
+        if ($exited) {
+            if (Test-Path $stdoutLog) {
+                Write-Host "  --- core-stdout.log (last 20 lines) ---" -ForegroundColor DarkGray
+                Get-Content $stdoutLog -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+            }
+            if (Test-Path $stderrLog) {
+                $errLines = @(Get-Content $stderrLog -Tail 20 -ErrorAction SilentlyContinue)
+                if ($errLines.Count -gt 0) {
+                    Write-Host "  --- core-stderr.log (last 20 lines) ---" -ForegroundColor DarkRed
+                    $errLines | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkRed }
+                }
+            }
+        }
+    }
+}
 
 try {
     # Launch isolated lanlink-core daemon
@@ -512,69 +535,75 @@ try {
             }
         } catch {
             Add-Result "FAIL" "TUN <-> No-TUN 热切换" "$_"
+            Write-CoreCrashDiagnostics "T4"
             try { $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/stop" -TimeoutSec 15 } catch {}
         }
     }
 
     # ==================== T5: Concurrency Chaos / Rapid-Click Race ====================
     Write-Section "T5. 并发疯狂连点 / 竞态抗死锁压测"
-    $pool = [RunspaceFactory]::CreateRunspacePool(1, 6)
-    $pool.Open()
-    $jobs = @()
-    $actions = @(
-        @{ Method = "POST"; Path = "/api/v1/session/quick-host"; Body = @{ mode = $testMode } },
-        @{ Method = "POST"; Path = "/api/v1/diagnostics/run"; Body = $null },
-        @{ Method = "POST"; Path = "/api/v1/session/mode"; Body = @{ mode = "no_tun" } },
-        @{ Method = "POST"; Path = "/api/v1/session/stop"; Body = $null },
-        @{ Method = "POST"; Path = "/api/v1/session/quick-host"; Body = @{ mode = $testMode } },
-        @{ Method = "POST"; Path = "/api/v1/session/stop"; Body = $null }
-    )
-    $chaosSw = [System.Diagnostics.Stopwatch]::StartNew()
-    foreach ($act in $actions) {
-        $ps = [PowerShell]::Create()
-        $ps.RunspacePool = $pool
-        $null = $ps.AddScript({
-            param($pPort, $pToken, $pMethod, $pPath, $pBody)
-            try {
-                $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$pPort$pPath")
-                $req.Method = $pMethod
-                $req.Proxy = $null
-                $req.Timeout = 20000
-                $req.ReadWriteTimeout = 20000
-                $req.KeepAlive = $false
-                $req.Headers["X-LanLink-Token"] = $pToken
-                if ($null -ne $pBody) {
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($pBody | ConvertTo-Json -Compress))
-                    $req.ContentType = "application/json; charset=utf-8"
-                    $req.ContentLength = $bytes.Length
-                    $s = $req.GetRequestStream()
-                    $s.Write($bytes, 0, $bytes.Length)
-                    $s.Close()
-                } elseif ($pMethod -eq "POST") {
-                    $req.ContentLength = 0
-                }
-                $r = $req.GetResponse()
-                $r.Close()
-                return "OK"
-            } catch { return "ERR:$($_.Exception.Message)" }
-        }).AddArgument($Port).AddArgument($script:AuthToken).AddArgument($act.Method).AddArgument($act.Path).AddArgument($act.Body)
-        $jobs += [PSCustomObject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
-    }
-    foreach ($j in $jobs) {
-        $null = $j.PS.EndInvoke($j.Handle)
-        $j.PS.Dispose()
-    }
-    $pool.Close()
-    $pool.Dispose()
-    $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/stop" -TimeoutSec 15
-    $chaosSw.Stop()
-    Start-Sleep -Milliseconds 400
-    $snapChaos = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
-    $etChaos = Get-ChildEasyTierPids $coreProc.Id
-    if ($snapChaos.session.status -eq "disconnected" -and $etChaos.Count -eq 0) {
-        Add-Result "PASS" "并发竞态抗死锁" "6 路并发冲突请求 + 终态断开全部完成 ($($chaosSw.ElapsedMilliseconds)ms)，状态干净且 0 残留进程"
-    } else {
-        Add-Result "FAIL" "并发竞态抗死锁" "终态 status=$($snapChaos.session.status)，残留 easytier=$($etChaos.Count)"
+    try {
+        $pool = [RunspaceFactory]::CreateRunspacePool(1, 6)
+        $pool.Open()
+        $jobs = @()
+        $actions = @(
+            @{ Method = "POST"; Path = "/api/v1/session/quick-host"; Body = @{ mode = $testMode } },
+            @{ Method = "POST"; Path = "/api/v1/diagnostics/run"; Body = $null },
+            @{ Method = "POST"; Path = "/api/v1/session/mode"; Body = @{ mode = "no_tun" } },
+            @{ Method = "POST"; Path = "/api/v1/session/stop"; Body = $null },
+            @{ Method = "POST"; Path = "/api/v1/session/quick-host"; Body = @{ mode = $testMode } },
+            @{ Method = "POST"; Path = "/api/v1/session/stop"; Body = $null }
+        )
+        $chaosSw = [System.Diagnostics.Stopwatch]::StartNew()
+        foreach ($act in $actions) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            $null = $ps.AddScript({
+                param($pPort, $pToken, $pMethod, $pPath, $pBody)
+                try {
+                    $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$pPort$pPath")
+                    $req.Method = $pMethod
+                    $req.Proxy = $null
+                    $req.Timeout = 20000
+                    $req.ReadWriteTimeout = 20000
+                    $req.KeepAlive = $false
+                    $req.Headers["X-LanLink-Token"] = $pToken
+                    if ($null -ne $pBody) {
+                        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($pBody | ConvertTo-Json -Compress))
+                        $req.ContentType = "application/json; charset=utf-8"
+                        $req.ContentLength = $bytes.Length
+                        $s = $req.GetRequestStream()
+                        $s.Write($bytes, 0, $bytes.Length)
+                        $s.Close()
+                    } elseif ($pMethod -eq "POST") {
+                        $req.ContentLength = 0
+                    }
+                    $r = $req.GetResponse()
+                    $r.Close()
+                    return "OK"
+                } catch { return "ERR:$($_.Exception.Message)" }
+            }).AddArgument($Port).AddArgument($script:AuthToken).AddArgument($act.Method).AddArgument($act.Path).AddArgument($act.Body)
+            $jobs += [PSCustomObject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+        }
+        foreach ($j in $jobs) {
+            $null = $j.PS.EndInvoke($j.Handle)
+            $j.PS.Dispose()
+        }
+        $pool.Close()
+        $pool.Dispose()
+        $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/stop" -TimeoutSec 15
+        $chaosSw.Stop()
+        Start-Sleep -Milliseconds 400
+        $snapChaos = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
+        $etChaos = Get-ChildEasyTierPids $coreProc.Id
+        if ($snapChaos.session.status -eq "disconnected" -and $etChaos.Count -eq 0) {
+            Add-Result "PASS" "并发竞态抗死锁" "6 路并发冲突请求 + 终态断开全部完成 ($($chaosSw.ElapsedMilliseconds)ms)，状态干净且 0 残留进程"
+        } else {
+            Add-Result "FAIL" "并发竞态抗死锁" "终态 status=$($snapChaos.session.status)，残留 easytier=$($etChaos.Count)"
+        }
+    } catch {
+        Add-Result "FAIL" "并发竞态抗死锁" "$_"
+        Write-CoreCrashDiagnostics "T5"
     }
 
     # ==================== T6: Rooms, Invite Hardening, Port Forward Guards ====================
