@@ -182,6 +182,7 @@ Future<void> showRoomEditorDialog(
   var role = existing?.role ?? 'host';
   var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
+  var broadcastRelay = existing?.broadcastRelay ?? false;
   var obscure = isEdit;
   var submitting = false;
   String? submitError;
@@ -473,7 +474,7 @@ Future<void> showRoomEditorDialog(
                             controller: hostIpCtrl,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '自定义房主虚拟 IP（可选，留空自动避让冲突）',
+                                '自定义房主虚拟 IP（可选，留空自动分配独立网段）',
                                 'Custom Host Virtual IP (Optional)',
                               ),
                               hintText: '10.144.144.1',
@@ -481,6 +482,30 @@ Future<void> showRoomEditorDialog(
                                   const Icon(Icons.lan_outlined, size: 20),
                             ),
                           ),
+                          if (!Platform.isAndroid) ...[
+                            const SizedBox(height: 6),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              value: broadcastRelay,
+                              onChanged: (v) =>
+                                  setState(() => broadcastRelay = v),
+                              title: Text(
+                                s.t(
+                                  '为此房间开启局域网广播转发',
+                                  'Enable LAN Broadcast Relay for this room',
+                                ),
+                                style: Theme.of(ctx).textTheme.bodyMedium,
+                              ),
+                              subtitle: Text(
+                                s.t(
+                                  '默认关闭；仅 MC 等需要自动刷房的 TUN 房间开启',
+                                  'Off by default; enable only for LAN auto-discovery games',
+                                ),
+                                style: Theme.of(ctx).textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -527,6 +552,7 @@ Future<void> showRoomEditorDialog(
                             peerUris: peers,
                             usePublicRelays: usePublicRelays,
                             civ6Addon: existing?.civ6Addon ?? false,
+                            broadcastRelay: broadcastRelay,
                             gamePresets: existing?.gamePresets ?? const [],
                             hostVirtualIp: hostIpCtrl.text.trim().isEmpty
                                 ? null

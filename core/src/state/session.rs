@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::config::{
     generate_random_room_credentials, normalize_easytier_uri, PersistedConfig,
@@ -17,19 +17,20 @@ use crate::easytier::{
 #[cfg(not(target_os = "android"))]
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
-    ActiveSessionInfo, NetworkMode, PeerInfo, RelayNode, RoomProfile, RoomProfileInput, RoomRole,
-    SessionStatus, StartSessionRequest,
+    ActiveSessionInfo, NetworkMode, PeerInfo, PortForwardRule, PortProtocol, RelayNode,
+    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
 };
 use crate::network::{
-    cleanup_windows_virtual_lan_firewall_rule, detect_occupied_ipv4_networks,
-    pick_non_conflicting_host_vip_cidr,
+    cleanup_windows_virtual_lan_firewall_rule_for, detect_occupied_ipv4_networks,
+    pick_non_conflicting_host_vip_cidr, suggest_room_host_vip, Ipv4Network,
 };
 #[cfg(windows)]
 use crate::network::{
-    fix_windows_firewall_for_lanlink, is_elevated_admin, set_lanlink_adapter_metric_win32,
+    fix_windows_firewall_for_lanlink_adapter, is_elevated_admin,
+    set_lanlink_adapter_metric_win32_for,
 };
 
-use super::AppState;
+use super::{AppState, SessionSlot, SessionTrafficTracker, MAX_CONCURRENT_SESSIONS};
 
 /// Collect enabled custom relays plus up to 4 fastest reachable/untested public relays.
 fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool) -> Vec<String> {
@@ -60,8 +61,40 @@ fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool) -> Vec<St
     relay_uris
 }
 
+fn expand_protocols(p: PortProtocol) -> &'static [PortProtocol] {
+    match p {
+        PortProtocol::Tcp => &[PortProtocol::Tcp],
+        PortProtocol::Udp => &[PortProtocol::Udp],
+        PortProtocol::Both => &[PortProtocol::Tcp, PortProtocol::Udp],
+    }
+}
+
+/// Allocate the first unused Wintun device name (`LanLink`, `LanLink-2`, `LanLink-3`, `LanLink-4`, ...).
+fn pick_free_dev_name(used: &[String]) -> String {
+    if cfg!(target_os = "android") {
+        return "LanLink".to_string();
+    }
+    const CANDIDATES: &[&str] = &["LanLink", "LanLink-2", "LanLink-3", "LanLink-4"];
+    for cand in CANDIDATES {
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(cand)) {
+            return (*cand).to_string();
+        }
+    }
+    for idx in 5u32..=64u32 {
+        let cand = format!("LanLink-{idx}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    format!("LanLink-{}", &uuid::Uuid::new_v4().simple().to_string()[..6])
+}
+
 impl AppState {
-    pub async fn start_active_room(self: &Arc<Self>, room_id: Option<&str>) -> Result<(), String> {
+    pub async fn start_active_room(
+        self: &Arc<Self>,
+        room_id: Option<&str>,
+        concurrent: bool,
+    ) -> Result<(), String> {
         let (profile, nickname, enable_kcp, selected_relays) = {
             let cfg = self.persisted.read().await;
             let target_id = room_id
@@ -87,12 +120,12 @@ impl AppState {
                 peer_uris: stored.peer_uris.clone(),
                 use_public_relays: stored.use_public_relays,
                 civ6_addon: stored.civ6_addon,
+                broadcast_relay: stored.broadcast_relay,
                 game_presets: stored.game_presets.clone(),
                 host_virtual_ip: stored.host_virtual_ip.clone(),
                 updated_at: stored.updated_at,
             };
 
-            // EasyTier natively connects to multiple [[peer]] nodes simultaneously for failover & best-route selection.
             let relay_uris = collect_default_relay_uris(&cfg, profile.use_public_relays);
 
             (
@@ -122,60 +155,191 @@ impl AppState {
                 enable_kcp,
                 virtual_ip_override: None,
                 host_virtual_ip_override: profile.host_virtual_ip,
+                broadcast_relay: profile.broadcast_relay,
+                concurrent,
+                room_id: Some(profile.id),
+                label: Some(profile.label),
+                game_presets: profile.game_presets,
             },
             false,
             profile.civ6_addon,
+            None,
         )
         .await
     }
 
     pub async fn start_session(self: &Arc<Self>, req: StartSessionRequest) -> Result<(), String> {
         let _op_guard = self.session_op_lock.lock().await;
-        let has_saved = {
+        let (matched_room_id, matched_label, matched_civ6, matched_broadcast, matched_presets) = {
             let cfg = self.persisted.read().await;
-            cfg.rooms.iter().any(|r| r.room_name == req.room_name.trim())
+            if let Some(r) = cfg.rooms.iter().find(|r| r.room_name == req.room_name.trim()) {
+                (
+                    Some(r.id.clone()),
+                    Some(r.label.clone()),
+                    r.civ6_addon,
+                    r.broadcast_relay,
+                    r.game_presets.clone(),
+                )
+            } else {
+                (None, None, false, false, Vec::new())
+            }
         };
-        self.start_session_locked(req, !has_saved, false).await
+        let is_ephemeral = req.room_id.is_none() && matched_room_id.is_none();
+        let req = StartSessionRequest {
+            room_id: req.room_id.or(matched_room_id),
+            label: req.label.or(matched_label),
+            broadcast_relay: req.broadcast_relay || matched_broadcast,
+            game_presets: if req.game_presets.is_empty() {
+                matched_presets
+            } else {
+                req.game_presets
+            },
+            ..req
+        };
+        self.start_session_locked(req, is_ephemeral, matched_civ6, None)
+            .await
     }
 
+    /// Switch the UI focus to a specific active session slot in multi-connect mode.
+    pub async fn focus_session(&self, session_id: &str) -> Result<(), String> {
+        let trimmed = session_id.trim();
+        let exists = {
+            let slots = self.sessions.read().await;
+            slots.iter().any(|s| s.session_id == trimmed)
+        };
+        if !exists {
+            return Err("指定的联机会话不存在或已断开".into());
+        }
+        *self.focused_session_id.write().await = Some(trimmed.to_string());
+        self.broadcast_snapshot().await;
+        Ok(())
+    }
+
+    /// Internal locked entry point for starting or replacing a session slot.
+    /// - When `replace_slot_id` is `Some(id)`: replaces ONLY that slot (used by mode switch / hot-reload).
+    /// - When `req.concurrent` is `true` (Desktop only): keeps existing active slots running and adds a new slot.
+    /// - Otherwise: tears down existing active slots first (single-room behavior).
     async fn start_session_locked(
         self: &Arc<Self>,
         req: StartSessionRequest,
         is_ephemeral: bool,
         force_civ6_addon: bool,
+        replace_slot_id: Option<String>,
     ) -> Result<(), String> {
-        if req.room_name.trim().is_empty() {
+        let trimmed_room_name = req.room_name.trim().to_string();
+        if trimmed_room_name.is_empty() {
             return Err("房间名称不能为空".into());
         }
         if req.room_secret.trim().is_empty() {
             return Err("房间密码不能为空（EasyTier 将使用密码进行端到端加密）".into());
         }
-        if req.room_name.chars().any(char::is_control)
+        if trimmed_room_name.chars().any(char::is_control)
             || req.room_secret.chars().any(char::is_control)
         {
             return Err("房间名称或密码不能包含控制字符或换行符".into());
         }
 
-        // Preserve active add-ons across restarts / mode switches / hot-reloads
-        let was_civ6_enabled = self.civ6.lock().await.is_enabled() || force_civ6_addon;
-        #[allow(unused_variables)]
-        let was_broadcast_ports: Option<Vec<u16>> = {
-            let guard = self.broadcast_relay.lock().await;
-            guard.as_ref().map(|r| r.ports.clone())
-        };
+        // Android strictly allows 1 active session (single VpnService).
+        let effective_concurrent =
+            cfg!(not(target_os = "android")) && req.concurrent && replace_slot_id.is_none();
 
-        // Always perform serialized teardown if any previous runner/poller/session was active
-        let had_active = self.runner.lock().await.is_some()
-            || self.poller_task.lock().await.is_some()
-            || self.session.read().await.status != SessionStatus::Disconnected;
-        if had_active {
-            self.stop_session_locked().await;
+        if !effective_concurrent && replace_slot_id.is_none() {
+            *self.last_error_session.write().await = None;
         }
 
+        // Preserve Civ6 & broadcast ports when replacing an existing slot (inspected BEFORE teardown!)
+        let mut was_civ6_enabled = force_civ6_addon;
+        #[allow(unused_variables)]
+        let mut was_broadcast_ports: Option<Vec<u16>> = None;
+        let mut preserve_session_id: Option<String> = None;
+
+        if let Some(ref repl_id) = replace_slot_id {
+            if self.civ6_owner_session_id.read().await.as_deref() == Some(repl_id.as_str()) {
+                was_civ6_enabled = was_civ6_enabled || self.civ6.lock().await.is_enabled();
+            }
+            if self.broadcast_owner_session_id.read().await.as_deref() == Some(repl_id.as_str()) {
+                was_broadcast_ports = self
+                    .broadcast_relay
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|r| r.ports.clone());
+            }
+            preserve_session_id = Some(repl_id.clone());
+        } else if effective_concurrent {
+            // Multi-connect conflict checks BEFORE touching any running session!
+            let active_slots = self.sessions.read().await.clone();
+            if active_slots.len() >= MAX_CONCURRENT_SESSIONS {
+                return Err(format!(
+                    "最多同时连接 {MAX_CONCURRENT_SESSIONS} 个房间，请先断开一个房间再添加"
+                ));
+            }
+            for existing in &active_slots {
+                let info = existing.info.read().await;
+                if info.room_name.eq_ignore_ascii_case(&trimmed_room_name) {
+                    return Err(format!(
+                        "房间「{}」已在连接中，无需重复连接",
+                        existing.label
+                    ));
+                }
+            }
+        }
+
+        // Gather occupied subnets, TUN adapter names, and No-TUN ports from OTHER slots that will remain live.
+        // All validation runs BEFORE tearing down `replace_slot_id` or existing sessions so any validation
+        // or TUN subnet conflict error never destroys an already-running room!
+        let other_slots: Vec<Arc<SessionSlot>> = if effective_concurrent {
+            self.sessions.read().await.clone()
+        } else if let Some(ref repl_id) = replace_slot_id {
+            self.sessions
+                .read()
+                .await
+                .iter()
+                .filter(|s| s.session_id != *repl_id)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut other_tun_subnets: Vec<(Ipv4Network, String)> = Vec::new();
+        let mut used_dev_names: Vec<String> = Vec::new();
+        let mut other_notun_binds: HashMap<(PortProtocol, u16), String> = HashMap::new();
+        for s in &other_slots {
+            let info = s.info.read().await;
+            if info.mode == NetworkMode::Tun {
+                used_dev_names.push(s.dev_name.clone());
+                let (a, b, c) = parse_subnet_prefix(if !info.host_virtual_ip.is_empty() {
+                    &info.host_virtual_ip
+                } else {
+                    &info.virtual_ip
+                });
+                other_tun_subnets.push((
+                    Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24),
+                    s.label.clone(),
+                ));
+            } else if info.role == RoomRole::Client {
+                for &(proto, port) in s.bound_notun_ports.read().await.iter() {
+                    other_notun_binds.insert((proto, port), s.label.clone());
+                }
+            }
+        }
+
+        let dev_name = if req.mode == NetworkMode::Tun {
+            pick_free_dev_name(&used_dev_names)
+        } else {
+            "LanLink".to_string()
+        };
+
         let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.session_is_ephemeral
-            .store(is_ephemeral, Ordering::SeqCst);
-        self.traffic_tracker.write().await.reset();
+        let session_id = preserve_session_id
+            .unwrap_or_else(|| format!("sess-{}-{}", my_gen, &uuid::Uuid::new_v4().to_string()[..8]));
+        let display_label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| trimmed_room_name.clone());
 
         let (nickname, machine_salt, fallback_relays) = {
             let cfg = self.persisted.read().await;
@@ -207,14 +371,29 @@ impl AppState {
             }
         }
 
+        // Subnet allocation + strict multi-session TUN collision check
         let seed = format!(
             "{}:{}",
             self.store.data_dir().to_string_lossy(),
             machine_salt
         );
         let (host_virtual_ip, subnet_avoided_conflict) = if req.role == RoomRole::Host {
-            let occupied = detect_occupied_ipv4_networks();
-            pick_non_conflicting_host_vip_cidr(req.host_virtual_ip_override.as_deref(), &occupied)
+            let mut occupied = detect_occupied_ipv4_networks();
+            for (net, _) in &other_tun_subnets {
+                occupied.push(*net);
+            }
+            if req.host_virtual_ip_override.is_some() {
+                pick_non_conflicting_host_vip_cidr(
+                    req.host_virtual_ip_override.as_deref(),
+                    &occupied,
+                )
+            } else if !other_tun_subnets.is_empty() {
+                // Concurrent Host without explicit IP: deterministically assign a clean non-colliding /24
+                let suggested = suggest_room_host_vip(&trimmed_room_name, &occupied);
+                (suggested, true)
+            } else {
+                pick_non_conflicting_host_vip_cidr(None, &occupied)
+            }
         } else {
             let h = req
                 .host_virtual_ip_override
@@ -229,8 +408,21 @@ impl AppState {
                 })
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string());
+
+            if req.mode == NetworkMode::Tun {
+                let (a, b, c) = parse_subnet_prefix(&h);
+                let cand_net = Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24);
+                if let Some((_, other_label)) =
+                    other_tun_subnets.iter().find(|(net, _)| net.overlaps(&cand_net))
+                {
+                    return Err(format!(
+                        "该房间虚拟网段 {a}.{b}.{c}.0/24 与已连接的房间「{other_label}」冲突，请先断开后者或切换为免权限模式连接"
+                    ));
+                }
+            }
             (h, false)
         };
+
         let subnet_prefix = parse_subnet_prefix(&host_virtual_ip);
         let virtual_ip = assign_virtual_ip(
             req.role,
@@ -239,12 +431,23 @@ impl AppState {
             subnet_prefix,
             req.virtual_ip_override.as_deref(),
         );
+
+        // Pre-validation passed! Now safely tear down the replaced slot (or all slots for single-session start).
+        if let Some(ref repl_id) = replace_slot_id {
+            self.stop_single_slot_locked(repl_id, false).await;
+        } else if !effective_concurrent {
+            let had_any = !self.sessions.read().await.is_empty();
+            if had_any {
+                self.stop_all_sessions_locked(false).await;
+            }
+        }
+
         if subnet_avoided_conflict {
             self.append_log(
                 "ok",
                 "session",
                 format!(
-                    "检测到默认 10.144.144.0/24 网段已被占用，已自动避让并切换为 {}.{}.{}.0/24（房主 IP: {}）",
+                    "房间「{display_label}」检测到网段冲突，已自动分配独立网段 {}.{}.{}.0/24（房主 IP: {}）",
                     subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, host_virtual_ip
                 ),
             )
@@ -252,48 +455,131 @@ impl AppState {
         }
 
         let civ6_enabled = was_civ6_enabled;
+        // Determine per-session No-TUN port forwards & filter out local bind conflicts with other rooms
+        let (effective_port_forwards, mut bound_notun_pairs) = if req.mode == NetworkMode::NoTun
+            && req.role == RoomRole::Client
+        {
+            let all_rules = self.persisted.read().await.port_forwards.clone();
+            let room_preset_set: HashSet<&str> =
+                req.game_presets.iter().map(|s| s.as_str()).collect();
+            let filter_by_room_presets = !room_preset_set.is_empty() && !other_slots.is_empty();
+            let mut filtered: Vec<PortForwardRule> = Vec::new();
+            let mut bound: Vec<(PortProtocol, u16)> = Vec::new();
+            for rule in all_rules.into_iter().filter(|r| r.enabled) {
+                if filter_by_room_presets {
+                    if let Some(ref pid) = rule.preset_id {
+                        if !room_preset_set.contains(pid.as_str()) {
+                            continue;
+                        }
+                    }
+                }
+                let mut conflict_owner: Option<String> = None;
+                for &p in expand_protocols(rule.protocol) {
+                    if let Some(owner) = other_notun_binds.get(&(p, rule.local_port)) {
+                        conflict_owner = Some(owner.clone());
+                        break;
+                    }
+                }
+                if let Some(owner) = conflict_owner {
+                    self.append_log(
+                        "warn",
+                        "session",
+                        format!(
+                            "本地端口 {} 已被同时连接的房间「{}」占用，房间「{}」已自动跳过该转发以避免冲突",
+                            rule.local_port, owner, display_label
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
+                for &p in expand_protocols(rule.protocol) {
+                    bound.push((p, rule.local_port));
+                }
+                filtered.push(rule);
+            }
+            (filtered, bound)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let civ6_tunnel_port =
             if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client && civ6_enabled {
-                let p = pick_free_local_udp_port();
-                *self.civ6_notun_tunnel_port.write().await = Some(p);
-                Some(p)
+                let mut picked = pick_free_local_udp_port();
+                for _ in 0..8 {
+                    let collides = other_notun_binds.contains_key(&(PortProtocol::Udp, picked))
+                        || bound_notun_pairs.contains(&(PortProtocol::Udp, picked));
+                    if !collides {
+                        break;
+                    }
+                    picked = pick_free_local_udp_port();
+                }
+                bound_notun_pairs.push((PortProtocol::Udp, picked));
+                Some(picked)
             } else {
-                *self.civ6_notun_tunnel_port.write().await = None;
                 None
             };
 
-        {
-            let mut s = self.session.write().await;
-            *s = ActiveSessionInfo {
-                status: SessionStatus::Starting,
-                role: req.role,
-                mode: req.mode,
-                nickname: nickname.clone(),
-                room_name: req.room_name.trim().to_string(),
-                virtual_ip: virtual_ip.clone(),
-                host_virtual_ip: host_virtual_ip.clone(),
-                peer_uris: normalized_peers.clone(),
-                enable_kcp: req.enable_kcp,
-                started_at: Some(Utc::now()),
-                error_message: None,
-                connected_relay_name: None,
-                connected_relay_rtt_ms: None,
-                total_rx_bytes: 0,
-                total_tx_bytes: 0,
-                subnet_avoided_conflict,
-                config_dirty_reason: None,
-                ip_conflict_warning: None,
-            };
-        }
-        *self.active_room_secret.write().await = Some(req.room_secret.clone());
-
         let normalized_req = StartSessionRequest {
             nickname: nickname.clone(),
-            room_name: req.room_name.trim().to_string(),
-            peer_uris: normalized_peers,
+            room_name: trimmed_room_name.clone(),
+            peer_uris: normalized_peers.clone(),
+            host_virtual_ip_override: Some(host_virtual_ip.clone()),
             ..req
         };
-        *self.last_session_req.write().await = Some(normalized_req.clone());
+
+        let init_info = ActiveSessionInfo {
+            session_id: session_id.clone(),
+            room_id: normalized_req.room_id.clone(),
+            label: display_label.clone(),
+            dev_name: dev_name.clone(),
+            broadcast_relay: false,
+            status: SessionStatus::Starting,
+            role: normalized_req.role,
+            mode: normalized_req.mode,
+            nickname: nickname.clone(),
+            room_name: trimmed_room_name.clone(),
+            virtual_ip: virtual_ip.clone(),
+            host_virtual_ip: host_virtual_ip.clone(),
+            peer_uris: normalized_peers,
+            enable_kcp: normalized_req.enable_kcp,
+            started_at: Some(Utc::now()),
+            error_message: None,
+            connected_relay_name: None,
+            connected_relay_rtt_ms: None,
+            total_rx_bytes: 0,
+            total_tx_bytes: 0,
+            subnet_avoided_conflict,
+            config_dirty_reason: None,
+            ip_conflict_warning: None,
+        };
+
+        let slot = Arc::new(SessionSlot {
+            session_id: session_id.clone(),
+            room_id: normalized_req.room_id.clone(),
+            label: display_label.clone(),
+            dev_name: dev_name.clone(),
+            gen: my_gen,
+            is_ephemeral,
+            seen_expected_host: AtomicBool::new(false),
+            fw_subnet_cidr: RwLock::new(None),
+            traffic_tracker: RwLock::new(SessionTrafficTracker::default()),
+            info: RwLock::new(init_info),
+            room_secret: RwLock::new(Some(normalized_req.room_secret.clone())),
+            last_req: RwLock::new(normalized_req.clone()),
+            peers: RwLock::new(Vec::new()),
+            peer_vips_shared: Arc::new(RwLock::new(Vec::new())),
+            runner: Mutex::new(None),
+            poller_task: Mutex::new(None),
+            civ6_notun_tunnel_port: RwLock::new(civ6_tunnel_port),
+            bound_notun_ports: RwLock::new(bound_notun_pairs),
+        });
+
+        *self.last_error_session.write().await = None;
+        {
+            let mut slots = self.sessions.write().await;
+            slots.push(Arc::clone(&slot));
+        }
+        *self.focused_session_id.write().await = Some(session_id.clone());
 
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
@@ -309,7 +595,6 @@ impl AppState {
         self.broadcast_snapshot().await;
 
         let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
-        let port_forwards = self.persisted.read().await.port_forwards.clone();
 
         let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
         let state_for_logs = Arc::clone(self);
@@ -325,21 +610,16 @@ impl AppState {
             &normalized_req,
             virtual_ip.clone(),
             &host_virtual_ip,
-            &port_forwards,
+            &effective_port_forwards,
             civ6_tunnel_port,
+            &dev_name,
             log_tx,
         )
         .await
         {
             Ok(r) => r,
             Err(err) => {
-                {
-                    let mut s = self.session.write().await;
-                    s.status = SessionStatus::Error;
-                    s.error_message = Some(err.clone());
-                }
-                self.append_log("error", "session", &err).await;
-                self.broadcast_snapshot().await;
+                self.fail_and_remove_starting_slot(&slot, err.clone()).await;
                 return Err(err);
             }
         };
@@ -352,6 +632,7 @@ impl AppState {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if self.is_shutting_down() {
                 runner.stop().await;
+                self.remove_slot_from_list(&slot.session_id).await;
                 return Err("核心引擎正在退出，已中止启动".to_string());
             }
             if let Some(exit_err) = runner.try_check_exited() {
@@ -364,16 +645,10 @@ impl AppState {
                 } else {
                     exit_err
                 };
-                {
-                    let mut s = self.session.write().await;
-                    s.status = SessionStatus::Error;
-                    s.error_message = Some(friendly.clone());
-                }
-                self.append_log("error", "easytier", &friendly).await;
-                self.broadcast_snapshot().await;
+                self.fail_and_remove_starting_slot(&slot, friendly.clone())
+                    .await;
                 return Err(friendly);
             }
-            // Fast readiness probe: TCP RPC connect on desktop, in-memory FFI state on Android.
             let rpc_ready = runner.probe_ready().await;
             if !rpc_ready {
                 continue;
@@ -393,34 +668,31 @@ impl AppState {
                 "EasyTier 内核 RPC 接口在 3.5 秒内未就绪（可能被安全软件拦截或端口异常），请重试。"
                     .to_string()
             };
-            {
-                let mut s = self.session.write().await;
-                s.status = SessionStatus::Error;
-                s.error_message = Some(err_msg.clone());
-            }
-            self.append_log("error", "easytier", &err_msg).await;
-            self.broadcast_snapshot().await;
+            self.fail_and_remove_starting_slot(&slot, err_msg.clone())
+                .await;
             return Err(err_msg);
         }
 
         let rpc_port = runner.rpc_port;
-        *self.runner.lock().await = Some(runner);
-        self.seen_expected_host.store(false, Ordering::SeqCst);
+        *slot.runner.lock().await = Some(runner);
+        slot.seen_expected_host.store(false, Ordering::SeqCst);
 
         {
-            let mut s = self.session.write().await;
+            let mut s = slot.info.write().await;
             s.status = SessionStatus::Connected;
         }
         if let Some(peers) = initial_peers {
-            self.apply_peers_update(peers, false).await;
+            self.apply_peers_update_for(&slot, peers, false).await;
         }
         self.append_log(
             "ok",
             "session",
             format!(
-                "房间 `{}` 已就绪（虚拟 IP: {}，模式: {:?}，节点数: {}，RPC: 127.0.0.1:{}）",
+                "房间「{}」({}) 已就绪（虚拟 IP: {}，网卡: {}，模式: {:?}，节点数: {}，RPC: 127.0.0.1:{}）",
+                display_label,
                 normalized_req.room_name,
                 virtual_ip,
+                dev_name,
                 normalized_req.mode,
                 normalized_req.peer_uris.len(),
                 rpc_port
@@ -430,7 +702,7 @@ impl AppState {
 
         if civ6_enabled {
             let mut civ6 = self.civ6.lock().await;
-            if let Err(e) = civ6
+            match civ6
                 .enable(
                     normalized_req.mode,
                     normalized_req.role,
@@ -440,24 +712,28 @@ impl AppState {
                 )
                 .await
             {
-                self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
-                    .await;
+                Ok(()) => {
+                    *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
+                }
+                Err(e) => {
+                    self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
+                        .await;
+                }
             }
         }
 
+        // Per-room LAN Broadcast Relay (OFF by default; only starts if THIS room opted in or bound a broadcast preset)
         #[cfg(not(target_os = "android"))]
         if normalized_req.mode == NetworkMode::Tun {
-            let (broadcast_pref_enabled, preset_broadcast_ports) = {
-                let cfg = self.persisted.read().await;
-                let enabled_preset_ids: std::collections::HashSet<&str> = cfg
-                    .port_forwards
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .filter_map(|r| r.preset_id.as_deref())
-                    .collect();
+            let preset_broadcast_ports = {
                 let mut extra = Vec::new();
+                let room_preset_ids: HashSet<&str> = normalized_req
+                    .game_presets
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
                 for p in self.all_game_presets() {
-                    if enabled_preset_ids.contains(p.id.as_str()) {
+                    if room_preset_ids.contains(p.id.as_str()) {
                         if let Some(bp) = p.broadcast_port {
                             if bp != 0 && !extra.contains(&bp) {
                                 extra.push(bp);
@@ -465,12 +741,12 @@ impl AppState {
                         }
                     }
                 }
-                (cfg.settings.broadcast_relay_enabled, extra)
+                extra
             };
             let desired_ports = {
                 let mut ports = match was_broadcast_ports {
                     Some(prev) => prev,
-                    None if broadcast_pref_enabled => {
+                    None if normalized_req.broadcast_relay => {
                         crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec()
                     }
                     None => Vec::new(),
@@ -486,16 +762,75 @@ impl AppState {
                 let local_v4 = virtual_ip
                     .parse::<Ipv4Addr>()
                     .unwrap_or(Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 1));
+                let prev_owner_id = self.broadcast_owner_session_id.read().await.clone();
+                let prev_owner_restore = if let Some(ref oid) = prev_owner_id {
+                    if let Some(prev_slot) = self.find_slot(Some(oid)).await {
+                        let s = prev_slot.info.read().await;
+                        let pfx = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
+                            HOST_DEFAULT_VIP
+                        } else {
+                            &s.host_virtual_ip
+                        });
+                        let vip = s
+                            .virtual_ip
+                            .parse::<Ipv4Addr>()
+                            .unwrap_or(Ipv4Addr::new(pfx.0, pfx.1, pfx.2, 1));
+                        Some((prev_slot.peer_vips_shared.clone(), vip, pfx))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut guard = self.broadcast_relay.lock().await;
+                let prev_ports = guard.as_ref().map(|r| r.bound_ports.clone());
+                if let Some(mut prev_relay) = guard.take() {
+                    prev_relay.stop();
+                }
                 match LanBroadcastRelay::start(
                     ports,
-                    self.peer_vips_shared.clone(),
+                    slot.peer_vips_shared.clone(),
                     local_v4,
                     subnet_prefix,
                 ) {
                     Ok(relay) => {
-                        *self.broadcast_relay.lock().await = Some(relay);
+                        *guard = Some(relay);
+                        drop(guard);
+                        // Clear broadcast flag on any previous owner slot so ownership stays single-master
+                        if let Some(prev_owner) = prev_owner_id {
+                            if prev_owner != slot.session_id {
+                                if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
+                                    prev_slot.info.write().await.broadcast_relay = false;
+                                    prev_slot.last_req.write().await.broadcast_relay = false;
+                                }
+                            }
+                        }
+                        *self.broadcast_owner_session_id.write().await = Some(slot.session_id.clone());
+                        slot.info.write().await.broadcast_relay = true;
                     }
                     Err(e) => {
+                        // Restore previous owner's relay if starting for the new room failed!
+                        if let (Some(old_ports), Some((old_peers, old_vip, old_pfx))) = (
+                            prev_ports.filter(|p| !p.is_empty()),
+                            prev_owner_restore,
+                        ) {
+                            if let Ok(restored) =
+                                LanBroadcastRelay::start(old_ports, old_peers, old_vip, old_pfx)
+                            {
+                                *guard = Some(restored);
+                            } else {
+                                drop(guard);
+                                *self.broadcast_owner_session_id.write().await = None;
+                                if let Some(prev_owner) = prev_owner_id {
+                                    if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
+                                        prev_slot.info.write().await.broadcast_relay = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            drop(guard);
+                            *self.broadcast_owner_session_id.write().await = None;
+                        }
                         self.append_log("warn", "broadcast", format!("广播转发自动启动跳过: {e}"))
                             .await;
                     }
@@ -503,197 +838,261 @@ impl AppState {
             }
         }
 
-        // Best-effort automatic Windows Firewall private-profile + virtual subnet setup for TUN mode
+        // Best-effort automatic Windows Firewall private-profile + scoped virtual subnet setup for TUN mode
         #[cfg(windows)]
         if normalized_req.mode == NetworkMode::Tun && is_elevated_admin() {
-            // Fast-poll Win32 native InterfaceMetric = 200 (<1ms per attempt, lock-free) as soon as
-            // EasyTier creates the Wintun adapter so it never briefly holds Metric 5.
             let state_metric = Arc::clone(self);
+            let slot_metric = Arc::clone(&slot);
+            let dev_metric = dev_name.clone();
             tokio::spawn(async move {
-                for delay_ms in [0u64, 150, 250, 350, 450] {
+                for delay_ms in [0u64, 150, 250, 400, 600, 800, 1000] {
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
-                    if state_metric.session_gen.load(Ordering::SeqCst) != my_gen {
+                    let still_live = state_metric
+                        .sessions
+                        .read()
+                        .await
+                        .iter()
+                        .any(|s| s.session_id == slot_metric.session_id && s.gen == my_gen);
+                    if !still_live {
                         break;
                     }
-                    if set_lanlink_adapter_metric_win32(200) {
+                    if set_lanlink_adapter_metric_win32_for(&dev_metric, 200) {
                         break;
                     }
                 }
             });
             let core_bin = bins.core_path.clone();
-            let subnet_cidr = format!("{}.{}.{}.0/24", subnet_prefix.0, subnet_prefix.1, subnet_prefix.2);
             let state_fw = Arc::clone(self);
+            let slot_fw = Arc::clone(&slot);
+            let dev_fw = dev_name.clone();
+            let subnet_cidr = format!(
+                "{}.{}.{}.0/24",
+                subnet_prefix.0, subnet_prefix.1, subnet_prefix.2
+            );
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let still_live = state_fw
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id == slot_fw.session_id && s.gen == my_gen);
+                if !still_live {
+                    return;
+                }
                 let _fw_guard = state_fw.firewall_op_lock.lock().await;
-                if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
+                let still_live = state_fw
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id == slot_fw.session_id && s.gen == my_gen);
+                if !still_live {
                     return;
                 }
-                let fw_res =
-                    fix_windows_firewall_for_lanlink(core_bin.as_deref(), Some(&subnet_cidr)).await;
-                if fw_res.is_ok() {
-                    state_fw
-                        .virtual_lan_fw_rule_added
-                        .store(true, Ordering::SeqCst);
-                }
-                if state_fw.session_gen.load(Ordering::SeqCst) != my_gen {
-                    // Session stopped while firewall setup was running: always clean up immediately.
-                    cleanup_windows_virtual_lan_firewall_rule().await;
-                    state_fw
-                        .virtual_lan_fw_rule_added
-                        .store(false, Ordering::SeqCst);
-                    return;
-                }
-                if let Ok(msg) = fw_res {
-                    state_fw.append_log("info", "firewall", msg).await;
+                match fix_windows_firewall_for_lanlink_adapter(
+                    core_bin.as_deref(),
+                    Some(&subnet_cidr),
+                    &dev_fw,
+                )
+                .await
+                {
+                    Ok(msg) => {
+                        *slot_fw.fw_subnet_cidr.write().await = Some(subnet_cidr.clone());
+                        let still_live = state_fw
+                            .sessions
+                            .read()
+                            .await
+                            .iter()
+                            .any(|s| s.session_id == slot_fw.session_id && s.gen == my_gen);
+                        if !still_live {
+                            let used_elsewhere = state_fw
+                                .any_active_tun_uses_subnet(&subnet_cidr, Some(&slot_fw.session_id))
+                                .await;
+                            if !used_elsewhere {
+                                cleanup_windows_virtual_lan_firewall_rule_for(Some(&subnet_cidr))
+                                    .await;
+                            }
+                            return;
+                        }
+                        state_fw.append_log("info", "firewall", msg).await;
+                    }
+                    Err(e) => {
+                        state_fw
+                            .append_log("warn", "firewall", format!("自动配置防火墙跳过: {e}"))
+                            .await;
+                    }
                 }
             });
         }
 
-        // Background RPC peer poller (every 1.5s) — NEVER holds `runner` Mutex across `easytier-cli` await!
+        // Spawn background peer/health poller for THIS slot
         let state_poll = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            let mut consecutive_cli_failures: u32 = 0;
+        let slot_poll = Arc::clone(&slot);
+        let poller = tokio::spawn(async move {
+            let mut ticks: u64 = 0;
             loop {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                let is_live = state_poll
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id == slot_poll.session_id && s.gen == my_gen);
+                if !is_live || state_poll.is_shutting_down() {
                     break;
                 }
-                let check_res = {
-                    let mut guard = state_poll.runner.lock().await;
-                    let Some(ref mut r) = *guard else {
-                        break;
-                    };
-                    if let Some(exit_err) = r.try_check_exited() {
-                        Err(exit_err)
-                    } else {
-                        Ok(r.rpc_target())
+
+                let (exited_msg, rpc_target) = {
+                    let mut guard = slot_poll.runner.lock().await;
+                    match guard.as_mut() {
+                        Some(r) => (r.try_check_exited(), Some(r.rpc_target())),
+                        None => (None, None),
                     }
                 };
 
-                if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
+                if let Some(msg) = exited_msg {
+                    state_poll
+                        .append_log(
+                            "error",
+                            "easytier",
+                            format!("房间「{}」引擎异常退出: {msg}", slot_poll.label),
+                        )
+                        .await;
+                    let _op = state_poll.session_op_lock.lock().await;
+                    let mut err_info = slot_poll.info.read().await.clone();
+                    err_info.status = SessionStatus::Error;
+                    err_info.error_message = Some(msg);
+                    state_poll
+                        .stop_single_slot_locked(&slot_poll.session_id, false)
+                        .await;
+                    if state_poll.sessions.read().await.is_empty() {
+                        *state_poll.last_error_session.write().await = Some(err_info);
+                    }
+                    state_poll.broadcast_snapshot().await;
                     break;
                 }
 
-                match check_res {
-                    Err(err) => {
-                        let dead_runner = {
-                            let mut guard = state_poll.runner.lock().await;
-                            // Atomically advance session_gen under runner lock so any pending
-                            // background firewall task (`state_fw`) immediately aborts instead of
-                            // re-adding firewall rules after a crash!
-                            if state_poll
-                                .session_gen
-                                .compare_exchange(
-                                    my_gen,
-                                    my_gen.wrapping_add(1),
-                                    Ordering::SeqCst,
-                                    Ordering::SeqCst,
-                                )
-                                .is_err()
-                            {
-                                break;
-                            }
-                            guard.take()
-                        };
-                        let crashed_gen = my_gen.wrapping_add(1);
-                        if let Some(mut r) = dead_runner {
-                            r.stop().await;
-                        }
-                        if state_poll.session_gen.load(Ordering::SeqCst) != crashed_gen {
-                            break;
-                        }
-                        state_poll.civ6.lock().await.disable();
-                        if let Some(mut relay) = state_poll.broadcast_relay.lock().await.take() {
-                            relay.stop();
-                        }
-                        let was_tun = state_poll.session.read().await.mode == NetworkMode::Tun;
-                        if was_tun {
-                            if let Ok(_fw_guard) = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                state_poll.firewall_op_lock.lock(),
-                            )
-                            .await
-                            {
-                                if state_poll.session_gen.load(Ordering::SeqCst) == crashed_gen {
-                                    cleanup_windows_virtual_lan_firewall_rule().await;
-                                }
-                            }
-                        }
-                        *state_poll.peers.write().await = Vec::new();
-                        *state_poll.peer_vips_shared.write().await = Vec::new();
-                        {
-                            let mut s = state_poll.session.write().await;
-                            s.status = SessionStatus::Error;
-                            s.error_message = Some(err.clone());
-                            s.ip_conflict_warning = None;
-                        }
-                        state_poll.append_log("error", "easytier", err).await;
-                        state_poll.broadcast_snapshot().await;
-                        break;
-                    }
-                    Ok(rpc_target) => {
-                        if let Some(peers) = query_peers_json_from(&rpc_target).await {
-                            if state_poll.session_gen.load(Ordering::SeqCst) != my_gen {
-                                break;
-                            }
-                            consecutive_cli_failures = 0;
-                            let changed = state_poll.apply_peers_update(peers, true).await;
-                            if changed {
-                                state_poll.broadcast_snapshot().await;
-                            }
-                        } else {
-                            consecutive_cli_failures = consecutive_cli_failures.saturating_add(1);
-                            if consecutive_cli_failures == 3 {
-                                let mut s = state_poll.session.write().await;
-                                if s.ip_conflict_warning.take().is_some() {
-                                    drop(s);
-                                    state_poll.broadcast_snapshot().await;
-                                }
-                            }
-                        }
+                let mut changed = false;
+                if let Some(target) = rpc_target {
+                    if let Some(peers) = query_peers_json_from(&target).await {
+                        changed = state_poll
+                            .apply_peers_update_for(&slot_poll, peers, true)
+                            .await;
                     }
                 }
+
+                let is_still_live = state_poll
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id == slot_poll.session_id && s.gen == my_gen);
+                if !is_still_live {
+                    break;
+                }
+
+                // Periodically push snapshot if broadcast/civ6 counters changed or peers changed
+                let addons_active = ticks.is_multiple_of(3)
+                    && (state_poll.broadcast_owner_session_id.read().await.as_deref()
+                        == Some(slot_poll.session_id.as_str())
+                        || state_poll.civ6_owner_session_id.read().await.as_deref()
+                            == Some(slot_poll.session_id.as_str()));
+                if changed || addons_active {
+                    state_poll.broadcast_snapshot().await;
+                }
+
+                ticks = ticks.wrapping_add(1);
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
-        if let Some(old_handle) = self.poller_task.lock().await.replace(handle) {
-            old_handle.abort();
-        }
+        *slot.poller_task.lock().await = Some(poller);
 
         self.broadcast_snapshot().await;
         Ok(())
     }
 
-    async fn apply_peers_update(
+    async fn fail_and_remove_starting_slot(&self, slot: &Arc<SessionSlot>, err_msg: String) {
+        let mut err_info = slot.info.read().await.clone();
+        err_info.status = SessionStatus::Error;
+        err_info.error_message = Some(err_msg.clone());
+        self.remove_slot_from_list(&slot.session_id).await;
+        if self.sessions.read().await.is_empty() {
+            *self.last_error_session.write().await = Some(err_info);
+        }
+        self.append_log("error", "session", &err_msg).await;
+        self.broadcast_snapshot().await;
+    }
+
+    async fn remove_slot_from_list(&self, session_id: &str) -> Option<Arc<SessionSlot>> {
+        // Always lock `sessions` BEFORE `focused_session_id` (consistent with `focused_slot()`
+        // and `find_slot()`) to eliminate any possibility of lock-order inversion deadlock.
+        let (removed, fallback_fid) = {
+            let mut slots = self.sessions.write().await;
+            let rem = slots
+                .iter()
+                .position(|s| s.session_id == session_id)
+                .map(|pos| slots.remove(pos));
+            let next = slots.first().map(|s| s.session_id.clone());
+            (rem, next)
+        };
+        let mut fid = self.focused_session_id.write().await;
+        if fid.as_deref() == Some(session_id) {
+            *fid = fallback_fid;
+        }
+        removed
+    }
+
+    pub(crate) async fn any_active_tun_uses_subnet(
+        &self,
+        subnet_cidr: &str,
+        exclude_session_id: Option<&str>,
+    ) -> bool {
+        let slots = self.sessions.read().await.clone();
+        for s in slots {
+            if exclude_session_id == Some(s.session_id.as_str()) {
+                continue;
+            }
+            if s.fw_subnet_cidr.read().await.as_deref() == Some(subnet_cidr) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Apply fresh EasyTier peer list to a specific session slot.
+    async fn apply_peers_update_for(
         self: &Arc<Self>,
+        slot: &Arc<SessionSlot>,
         peers: Vec<PeerInfo>,
         allow_auto_reload: bool,
     ) -> bool {
-        let (is_tun_mode, my_vip) = {
-            let s = self.session.read().await;
-            (s.mode == NetworkMode::Tun, s.virtual_ip.clone())
+        let (total_rx, total_tx) = slot.traffic_tracker.write().await.update(&peers);
+
+        let remote_vips: Vec<Ipv4Addr> = peers
+            .iter()
+            .filter(|p| !p.is_self && !p.is_public_server)
+            .filter_map(|p| p.virtual_ip.parse::<Ipv4Addr>().ok())
+            .collect();
+        *slot.peer_vips_shared.write().await = remote_vips;
+
+        let pub_srv = peers
+            .iter()
+            .filter(|p| p.is_public_server)
+            .min_by(|a, b| {
+                a.latency_ms
+                    .unwrap_or(9999.0)
+                    .partial_cmp(&b.latency_ms.unwrap_or(9999.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+        let (my_vip, is_tun_mode) = {
+            let s = slot.info.read().await;
+            (s.virtual_ip.clone(), s.mode == NetworkMode::Tun)
         };
 
-        let vips: Vec<Ipv4Addr> = if is_tun_mode {
-            peers
-                .iter()
-                .filter(|p| !p.is_self && !p.is_public_server)
-                .filter_map(|p| p.virtual_ip.parse::<Ipv4Addr>().ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        *self.peer_vips_shared.write().await = vips;
-
-        let pub_srv = peers.iter().find(|p| p.is_public_server);
-        let (total_rx, total_tx) = self.traffic_tracker.write().await.update(&peers);
-
-        // Detect virtual IP collisions:
-        // 1. A remote peer collides with our own virtual_ip (most common: dual hosts on .1)
-        // 2. Any two distinct remote peers share the same non-empty virtual_ip
-        let mut conflict_warning = peers
+        let mut conflict_warning: Option<String> = peers
             .iter()
             .find(|p| {
                 !p.is_self && !p.is_public_server && !my_vip.is_empty() && p.virtual_ip == my_vip
@@ -724,7 +1123,7 @@ impl AppState {
         let mut synced_host_vip: Option<String> = None;
         let mut session_changed = false;
         {
-            let mut s = self.session.write().await;
+            let mut s = slot.info.write().await;
             let next_relay_name = pub_srv.map(|p| p.hostname.clone());
             let next_relay_rtt = pub_srv.and_then(|p| p.latency_ms);
             if s.connected_relay_name != next_relay_name
@@ -744,15 +1143,12 @@ impl AppState {
                 .iter()
                 .any(|p| !p.is_self && !p.is_public_server && p.virtual_ip == s.host_virtual_ip);
             if expected_host_visible {
-                self.seen_expected_host.store(true, Ordering::SeqCst);
+                slot.seen_expected_host.store(true, Ordering::SeqCst);
             }
-            // If Client joined an offline-generated invite whose Host later shifted subnet (e.g. .1 on another /24),
-            // auto-sync `host_virtual_ip` ONLY if the expected host has NEVER been seen in this session
-            // (so a transient drop of the real Host can never hijack traffic to another `.1` peer).
             if allow_auto_reload
                 && s.role == RoomRole::Client
                 && !expected_host_visible
-                && !self.seen_expected_host.load(Ordering::SeqCst)
+                && !slot.seen_expected_host.load(Ordering::SeqCst)
             {
                 let dot1_remotes: Vec<&PeerInfo> = peers
                     .iter()
@@ -767,16 +1163,19 @@ impl AppState {
                     .collect();
                 if dot1_remotes.len() == 1 {
                     let next_vip = dot1_remotes[0].virtual_ip.clone();
-                    s.host_virtual_ip = next_vip.clone();
-                    synced_host_vip = Some(next_vip);
-                    session_changed = true;
+                    if next_vip != s.host_virtual_ip {
+                        s.host_virtual_ip = next_vip.clone();
+                        synced_host_vip = Some(next_vip);
+                        session_changed = true;
+                    }
                 }
             }
         }
+
         if let Some(next_vip) = synced_host_vip {
-            if let Some(ref mut req) = *self.last_session_req.write().await {
-                req.host_virtual_ip_override = Some(next_vip.clone());
-            }
+            slot.last_req.write().await.host_virtual_ip_override = Some(next_vip.clone());
+            if self.civ6_owner_session_id.read().await.as_deref()
+                == Some(slot.session_id.as_str())
             {
                 let mut civ6 = self.civ6.lock().await;
                 if civ6.is_enabled() {
@@ -788,10 +1187,12 @@ impl AppState {
                     || parse_subnet_prefix(&my_vip) != parse_subnet_prefix(&next_vip));
             if !is_tun_mode || need_tun_subnet_align {
                 let state_reload = Arc::clone(self);
+                let sid = slot.session_id.clone();
                 let only_notun = !need_tun_subnet_align;
                 tokio::spawn(async move {
                     state_reload
-                        .hot_reload_session_internal(
+                        .hot_reload_session_slot(
+                            &sid,
                             &format!("自动同步房主避让网段 ({next_vip})"),
                             only_notun,
                         )
@@ -799,9 +1200,10 @@ impl AppState {
                 });
             }
         }
+
         // Emit concise Chinese lifecycle logs ONLY when a remote player joins, leaves, or upgrades to P2P
         let (prev_players, peers_changed): (HashMap<String, (String, String, String)>, bool) = {
-            let prev = self.peers.read().await;
+            let prev = slot.peers.read().await;
             let same_peers = prev.len() == peers.len()
                 && prev.iter().zip(peers.iter()).all(|(a, b)| {
                     a.id == b.id
@@ -850,7 +1252,10 @@ impl AppState {
                     };
                     peer_events.push((
                         "ok",
-                        format!("成员「{}」({}) 已进入房间（{}）", p.hostname, p.virtual_ip, route_label),
+                        format!(
+                            "成员「{}」({}) 已进入「{}」（{}）",
+                            p.hostname, p.virtual_ip, slot.label, route_label
+                        ),
                     ));
                 }
                 Some((_, _, prev_route)) if prev_route != "p2p" && p.route_type == "p2p" => {
@@ -864,12 +1269,15 @@ impl AppState {
         }
         for (key, (name, vip, _)) in &prev_players {
             if !next_players.contains_key(key) {
-                peer_events.push(("info", format!("成员「{}」({}) 已离开房间", name, vip)));
+                peer_events.push((
+                    "info",
+                    format!("成员「{}」({}) 已离开「{}」", name, vip, slot.label),
+                ));
             }
         }
 
         if peers_changed {
-            *self.peers.write().await = peers;
+            *slot.peers.write().await = peers;
         }
         let has_events = !peer_events.is_empty();
         for (lvl, msg) in peer_events {
@@ -879,10 +1287,10 @@ impl AppState {
     }
 
     /// Start an ephemeral (temporary) quick Host room without cluttering Saved Rooms.
-    /// Users can optionally save it later via `save_current_session_as_room`.
     pub async fn start_quick_ephemeral_host(
         self: &Arc<Self>,
         mode: Option<NetworkMode>,
+        concurrent: bool,
     ) -> Result<(), String> {
         let (room_name, room_secret) = generate_random_room_credentials();
         let (nickname, preferred_mode, enable_kcp, peer_uris) = {
@@ -894,21 +1302,37 @@ impl AppState {
                 collect_default_relay_uris(&cfg, true),
             )
         };
+        let mut occupied = detect_occupied_ipv4_networks();
+        for s in self.sessions.read().await.iter() {
+            let info = s.info.read().await;
+            if info.mode == NetworkMode::Tun {
+                let (a, b, c) = parse_subnet_prefix(&info.host_virtual_ip);
+                occupied.push(Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24));
+            }
+        }
+        let suggested_vip = suggest_room_host_vip(&room_name, &occupied);
+
         let _op_guard = self.session_op_lock.lock().await;
         self.start_session_locked(
             StartSessionRequest {
                 role: RoomRole::Host,
                 nickname,
-                room_name,
+                room_name: room_name.clone(),
                 room_secret,
                 mode: preferred_mode,
                 peer_uris,
                 enable_kcp,
                 virtual_ip_override: None,
-                host_virtual_ip_override: None,
+                host_virtual_ip_override: Some(suggested_vip),
+                broadcast_relay: false,
+                concurrent,
+                room_id: None,
+                label: Some(format!("临时房间 ({room_name})")),
+                game_presets: Vec::new(),
             },
             true,
             false,
+            None,
         )
         .await
     }
@@ -917,73 +1341,57 @@ impl AppState {
     pub async fn save_current_session_as_room(
         &self,
         custom_label: Option<String>,
+        session_id: Option<&str>,
     ) -> Result<RoomProfile, String> {
-        let session = self.session.read().await.clone();
+        let Some(slot) = self.find_slot(session_id).await else {
+            return Err("当前没有正在运行的房间".into());
+        };
+        let session = slot.info.read().await.clone();
         if !matches!(
             session.status,
             SessionStatus::Connected | SessionStatus::Starting
         ) || session.room_name.trim().is_empty()
         {
-            return Err("当前没有正在运行的联机房间".into());
+            return Err("当前没有正在运行的房间".into());
         }
-        let secret = self
-            .active_room_secret
+        let Some(secret) = slot
+            .room_secret
             .read()
             .await
             .clone()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "无法读取当前房间密码，请重新加入后再保存".to_string())?;
-
-        // Check if already saved with same room_name
-        {
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("无法获取当前房间密码".into());
+        };
+        let existing = {
             let cfg = self.persisted.read().await;
-            if let Some(existing) = cfg.rooms.iter().find(|r| r.room_name == session.room_name) {
-                let decrypted = self
-                    .store
-                    .decrypt_secret(&existing.encrypted_secret)
-                    .unwrap_or_else(|_| secret.clone());
-                return Ok(RoomProfile {
-                    id: existing.id.clone(),
-                    label: existing.label.clone(),
-                    role: existing.role,
-                    mode: existing.mode,
-                    room_name: existing.room_name.clone(),
-                    room_secret: decrypted,
-                    peer_uris: existing.peer_uris.clone(),
-                    use_public_relays: existing.use_public_relays,
-                    civ6_addon: existing.civ6_addon,
-                    game_presets: existing.game_presets.clone(),
-                    host_virtual_ip: existing.host_virtual_ip.clone(),
-                    updated_at: existing.updated_at,
-                });
+            cfg.rooms
+                .iter()
+                .find(|r| r.room_name == session.room_name)
+                .map(|r| r.id.clone())
+        };
+        if let Some(existing_id) = existing {
+            let cfg = self.persisted.read().await;
+            let decrypted = self.store.decrypt_rooms(&cfg.rooms);
+            if let Some(found) = decrypted.into_iter().find(|r| r.id == existing_id) {
+                return Ok(found);
             }
         }
-
-        let active_presets = {
-            let cfg = self.persisted.read().await;
-            let mut ids = Vec::new();
-            for r in &cfg.port_forwards {
-                if r.enabled {
-                    if let Some(pid) = &r.preset_id {
-                        if !ids.contains(pid) {
-                            ids.push(pid.clone());
-                        }
-                    }
-                }
-            }
-            ids
-        };
-        let civ6_on = self.civ6.lock().await.is_enabled();
-        let default_label = match session.role {
-            RoomRole::Host => format!("开黑房 · {}", session.room_name),
-            RoomRole::Client => format!("好友房 · {}", session.room_name),
-        };
         let label = custom_label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_label);
-
-        let room = self
+            .unwrap_or_else(|| {
+                let suffix = session
+                    .room_name
+                    .strip_prefix("lan-")
+                    .unwrap_or(&session.room_name);
+                format!("开黑房 · {suffix}")
+            });
+        let (saved_presets, saved_peers) = {
+            let lr = slot.last_req.read().await;
+            (lr.game_presets.clone(), lr.peer_uris.clone())
+        };
+        let saved = self
             .upsert_room(
                 None,
                 RoomProfileInput {
@@ -992,202 +1400,284 @@ impl AppState {
                     mode: session.mode,
                     room_name: session.room_name.clone(),
                     room_secret: secret,
-                    peer_uris: session.peer_uris.clone(),
-                    use_public_relays: session.peer_uris.is_empty(),
-                    civ6_addon: civ6_on,
-                    game_presets: active_presets,
-                    host_virtual_ip: if session.host_virtual_ip.is_empty() {
-                        None
-                    } else {
-                        Some(session.host_virtual_ip.clone())
-                    },
+                    peer_uris: saved_peers,
+                    use_public_relays: true,
+                    civ6_addon: self.civ6_owner_session_id.read().await.as_deref()
+                        == Some(slot.session_id.as_str())
+                        && self.civ6.lock().await.is_enabled(),
+                    broadcast_relay: session.broadcast_relay,
+                    game_presets: saved_presets,
+                    host_virtual_ip: (!session.host_virtual_ip.is_empty())
+                        .then_some(session.host_virtual_ip.clone()),
                 },
             )
             .await?;
-        self.session_is_ephemeral.store(false, Ordering::SeqCst);
         self.append_log(
             "ok",
-            "rooms",
-            format!("已将临时房间收藏为常用房间「{}」", room.label),
+            "room",
+            format!("已将当前临时房间保存为常用房间「{}」", saved.label),
         )
         .await;
-        Ok(room)
+        Ok(saved)
     }
 
-    /// One-click fix for dual-host IP collisions: switches active session role to Client and reconnects.
-    pub async fn switch_active_role_to_client(self: &Arc<Self>) -> Result<(), String> {
-        let running_room_name = self.session.read().await.room_name.clone();
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
-            if let Some(active_id) = cfg.active_room_id.clone() {
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| {
-                    r.id == active_id
-                        && (running_room_name.is_empty() || r.room_name == running_room_name)
-                }) {
+    /// One-click fix for dual-host virtual IP conflict: switch focused active session from Host -> Client.
+    pub async fn switch_active_role_to_client(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        let Some(slot) = self.find_slot(session_id).await else {
+            return Err("当前未在联机中，无法切换角色".into());
+        };
+        let mut req = slot.last_req.read().await.clone();
+        if req.role == RoomRole::Client {
+            return Ok(());
+        }
+        req.role = RoomRole::Client;
+        req.virtual_ip_override = None;
+
+        if let Some(ref rid) = slot.room_id {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
                     room.role = RoomRole::Client;
                     room.updated_at = Utc::now();
                 }
-            }
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+                cfg.clone()
+            };
+            let _ = self.save_config_snapshot(cfg_clone).await;
+        }
         self.append_log(
             "info",
             "session",
-            "已将本机身份切换为「加入者」并重连以消除 IP 冲突",
+            format!(
+                "已将房间「{}」切换为「加入者」角色，正在自动重连以消除虚拟 IP 冲突...",
+                slot.label
+            ),
         )
         .await;
-        let _op_guard = self.session_op_lock.lock().await;
-        // Clone & drop the RwLockReadGuard BEFORE entering `if let`, because in Rust 2021
-        // a guard temporary in an `if let` scrutinee stays alive until the end of the block,
-        // which would self-deadlock on `self.last_session_req.write().await` inside `stop_session_locked`.
-        let existing_req = self.last_session_req.read().await.clone();
-        if let Some(mut req) = existing_req {
-            let was_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
-            req.role = RoomRole::Client;
-            self.start_session_locked(req, was_ephemeral, false).await
-        } else {
-            drop(_op_guard);
-            self.start_active_room(None).await
-        }
-    }
-
-    pub async fn stop_session(&self) {
-        let _op_guard = self.session_op_lock.lock().await;
-        self.stop_session_locked().await;
-    }
-
-    async fn stop_session_locked(&self) {
-        self.session_gen.fetch_add(1, Ordering::SeqCst);
-        let had_poller = self.poller_task.lock().await.take();
-        if let Some(handle) = had_poller {
-            handle.abort();
-        }
-        let had_runner = self.runner.lock().await.take();
-        let (was_running, was_tun) = {
-            let s = self.session.read().await;
-            (
-                had_runner.is_some() || s.status != SessionStatus::Disconnected,
-                s.mode == NetworkMode::Tun,
-            )
-        };
-        if let Some(mut runner) = had_runner {
-            runner.stop().await;
-        }
-        if (was_running && was_tun) || self.virtual_lan_fw_rule_added.load(Ordering::SeqCst) {
-            // Bound wait on firewall_op_lock so disconnect can NEVER deadlock even if a manual
-            // firewall fix is still in progress; if we acquire it, clean up immediately.
-            if let Ok(_fw_guard) = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.firewall_op_lock.lock(),
-            )
+        self.start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
             .await
-            {
-                cleanup_windows_virtual_lan_firewall_rule().await;
-                self.virtual_lan_fw_rule_added
-                    .store(false, Ordering::SeqCst);
-            }
-        }
-        self.civ6.lock().await.disable();
-        if let Some(mut relay) = self.broadcast_relay.lock().await.take() {
-            relay.stop();
-        }
-        *self.peers.write().await = Vec::new();
-        *self.peer_vips_shared.write().await = Vec::new();
-        *self.civ6_notun_tunnel_port.write().await = None;
-        *self.active_room_secret.write().await = None;
-        *self.last_session_req.write().await = None;
-        self.session_is_ephemeral.store(false, Ordering::SeqCst);
-        self.seen_expected_host.store(false, Ordering::SeqCst);
-        self.traffic_tracker.write().await.reset();
+    }
 
-        {
-            let mut s = self.session.write().await;
-            s.status = SessionStatus::Disconnected;
-            s.error_message = None;
-            s.connected_relay_name = None;
-            s.connected_relay_rtt_ms = None;
-            s.total_rx_bytes = 0;
-            s.total_tx_bytes = 0;
-            s.subnet_avoided_conflict = false;
-            s.config_dirty_reason = None;
-            s.ip_conflict_warning = None;
+    /// Stop the focused session (single-session backwards-compatible entry point).
+    pub async fn stop_session(&self) {
+        self.stop_session_by_id(None, false).await;
+    }
+
+    /// Stop all active sessions cleanly (used on daemon shutdown, tray disconnect-all, Android stop).
+    pub async fn stop_all_sessions(&self) {
+        self.stop_session_by_id(None, true).await;
+    }
+
+    /// Stop either a specific session (`session_id`), the focused session (`None, false`), or all sessions (`stop_all = true`).
+    pub async fn stop_session_by_id(&self, session_id: Option<&str>, stop_all: bool) {
+        let _op_guard = self.session_op_lock.lock().await;
+        *self.last_error_session.write().await = None;
+        if stop_all {
+            self.stop_all_sessions_locked(true).await;
+        } else if let Some(slot) = self.find_slot(session_id).await {
+            self.stop_single_slot_locked(&slot.session_id, true).await;
+        } else {
+            self.broadcast_snapshot().await;
         }
-        if was_running {
-            self.append_log("info", "session", "已断开当前联机并清理后台进程")
+    }
+
+    async fn stop_all_sessions_locked(&self, emit_log_and_snapshot: bool) {
+        let ids: Vec<String> = self
+            .sessions
+            .read()
+            .await
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        let had_any = !ids.is_empty();
+        for id in ids {
+            self.stop_single_slot_locked(&id, false).await;
+        }
+        // Clean up legacy unscoped rule as well when 0 sessions remain
+        if let Ok(_fw_guard) =
+            tokio::time::timeout(Duration::from_secs(2), self.firewall_op_lock.lock()).await
+        {
+            cleanup_windows_virtual_lan_firewall_rule_for(None).await;
+        }
+        if emit_log_and_snapshot && had_any {
+            self.append_log("info", "session", "已断开所有联机并清理后台进程")
                 .await;
             self.broadcast_snapshot().await;
         }
     }
 
-    /// Switch network mode (`tun` <-> `no_tun`).
-    /// Preserves ephemeral (temporary) sessions instead of hijacking back to a saved room.
-    pub async fn switch_network_mode(self: &Arc<Self>, mode: NetworkMode) -> Result<bool, String> {
-        let _op_guard = self.session_op_lock.lock().await;
-        let (is_running, running_room_name) = {
-            let s = self.session.read().await;
-            (
-                matches!(s.status, SessionStatus::Connected | SessionStatus::Starting),
-                s.room_name.clone(),
-            )
+    async fn stop_single_slot_locked(&self, session_id: &str, emit_log_and_snapshot: bool) {
+        let Some(slot) = self.remove_slot_from_list(session_id).await else {
+            return;
         };
 
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
-            cfg.settings.preferred_mode = mode;
-            if is_running {
-                if let Some(room) = cfg
-                    .rooms
-                    .iter_mut()
-                    .find(|r| r.room_name == running_room_name)
+        if let Some(handle) = slot.poller_task.lock().await.take() {
+            handle.abort();
+        }
+        if let Some(mut r) = slot.runner.lock().await.take() {
+            r.stop().await;
+        }
+
+        // Remove this slot's scoped firewall rule if no other active TUN slot shares the same subnet
+        if let Some(cidr) = slot.fw_subnet_cidr.write().await.take() {
+            let still_used = self.any_active_tun_uses_subnet(&cidr, None).await;
+            if !still_used {
+                if let Ok(_fw_guard) =
+                    tokio::time::timeout(Duration::from_secs(2), self.firewall_op_lock.lock()).await
                 {
-                    room.mode = mode;
-                    room.updated_at = Utc::now();
+                    if !self.any_active_tun_uses_subnet(&cidr, None).await {
+                        cleanup_windows_virtual_lan_firewall_rule_for(Some(&cidr)).await;
+                    }
+                } else {
+                    // Fallback: another firewall op is currently running; schedule deferred cleanup so no rule leaks
+                    let cidr_bg = cidr.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        cleanup_windows_virtual_lan_firewall_rule_for(Some(&cidr_bg)).await;
+                    });
                 }
-            } else if let Some(active_id) = cfg.active_room_id.clone() {
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
-                    room.mode = mode;
-                    room.updated_at = Utc::now();
-                }
-            } else if let Some(first) = cfg.rooms.first_mut() {
-                first.mode = mode;
-                first.updated_at = Utc::now();
             }
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+        }
+
+        if self.civ6_owner_session_id.read().await.as_deref() == Some(session_id) {
+            self.civ6.lock().await.disable();
+            *self.civ6_owner_session_id.write().await = None;
+        }
+
+        if self.broadcast_owner_session_id.read().await.as_deref() == Some(session_id) {
+            if let Some(mut relay) = self.broadcast_relay.lock().await.take() {
+                relay.stop();
+            }
+            *self.broadcast_owner_session_id.write().await = None;
+            // Hand off broadcast relay cleanly to another connected TUN room that wants it
+            #[cfg(not(target_os = "android"))]
+            {
+                let remaining = self.sessions.read().await.clone();
+                for cand in remaining {
+                    let wants = cand.last_req.read().await.broadcast_relay;
+                    let (is_conn_tun, vip_str, host_vip_str) = {
+                        let s = cand.info.read().await;
+                        (
+                            s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
+                            s.virtual_ip.clone(),
+                            s.host_virtual_ip.clone(),
+                        )
+                    };
+                    if wants && is_conn_tun {
+                        let pfx = parse_subnet_prefix(if host_vip_str.is_empty() {
+                            HOST_DEFAULT_VIP
+                        } else {
+                            &host_vip_str
+                        });
+                        let local_v4 = vip_str
+                            .parse::<Ipv4Addr>()
+                            .unwrap_or(Ipv4Addr::new(pfx.0, pfx.1, pfx.2, 1));
+                        let mut guard = self.broadcast_relay.lock().await;
+                        if let Ok(relay) = LanBroadcastRelay::start(
+                            crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec(),
+                            cand.peer_vips_shared.clone(),
+                            local_v4,
+                            pfx,
+                        ) {
+                            *guard = Some(relay);
+                            drop(guard);
+                            *self.broadcast_owner_session_id.write().await =
+                                Some(cand.session_id.clone());
+                            cand.info.write().await.broadcast_relay = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        slot.peers.write().await.clear();
+        slot.peer_vips_shared.write().await.clear();
+        slot.bound_notun_ports.write().await.clear();
+        slot.traffic_tracker.write().await.reset();
+
+        if emit_log_and_snapshot {
+            self.append_log(
+                "info",
+                "session",
+                format!("已断开房间「{}」并清理后台进程", slot.label),
+            )
+            .await;
+            self.broadcast_snapshot().await;
+        }
+    }
+
+    /// Switch network mode (`tun` <-> `no_tun`) for the focused (or specified) session.
+    /// In multi-connect mode, restarts ONLY that session while keeping sibling rooms connected!
+    pub async fn switch_network_mode(
+        self: &Arc<Self>,
+        mode: NetworkMode,
+        session_id: Option<&str>,
+    ) -> Result<bool, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        let target_slot = self.find_slot(session_id).await;
 
         let mode_label = match mode {
             NetworkMode::Tun => "虚拟局域网 (TUN)",
             NetworkMode::NoTun => "免权限端口隧道 (No-TUN)",
         };
 
-        if is_running {
+        if let Some(slot) = target_slot {
             self.append_log(
                 "info",
                 "session",
-                format!("已切换为 {mode_label}，正在自动重启联机引擎使其生效..."),
+                format!(
+                    "房间「{}」已切换为 {mode_label}，正在自动重启联机引擎使其生效...",
+                    slot.label
+                ),
             )
             .await;
-            let existing_req = self.last_session_req.read().await.clone();
-            if let Some(mut req) = existing_req {
-                let was_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
-                let (nick, kcp) = {
-                    let cfg = self.persisted.read().await;
-                    (cfg.settings.nickname.clone(), cfg.settings.enable_kcp)
-                };
-                if !nick.trim().is_empty() {
-                    req.nickname = nick;
-                }
-                req.enable_kcp = kcp;
-                req.mode = mode;
-                self.start_session_locked(req, was_ephemeral, false).await?;
-            } else {
-                drop(_op_guard);
-                self.start_active_room(None).await?;
+            let mut req = slot.last_req.read().await.clone();
+            let (nick, kcp) = {
+                let cfg = self.persisted.read().await;
+                (cfg.settings.nickname.clone(), cfg.settings.enable_kcp)
+            };
+            if !nick.trim().is_empty() {
+                req.nickname = nick;
             }
+            req.enable_kcp = kcp;
+            req.mode = mode;
+            // Restart / validate FIRST so a TUN subnet collision never mutates saved room mode or drops the live slot!
+            self.start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
+                .await?;
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                cfg.settings.preferred_mode = mode;
+                if let Some(ref rid) = slot.room_id {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                        room.mode = mode;
+                        room.updated_at = Utc::now();
+                    }
+                }
+                cfg.clone()
+            };
+            let _ = self.save_config_snapshot(cfg_clone).await;
+            self.broadcast_snapshot().await;
             Ok(true)
         } else {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                cfg.settings.preferred_mode = mode;
+                if let Some(active_id) = cfg.active_room_id.clone() {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                        room.mode = mode;
+                        room.updated_at = Utc::now();
+                    }
+                } else if let Some(first) = cfg.rooms.first_mut() {
+                    first.mode = mode;
+                    first.updated_at = Utc::now();
+                }
+                cfg.clone()
+            };
+            self.save_config_snapshot(cfg_clone).await?;
             self.append_log("info", "session", format!("已切换联机模式为 {mode_label}"))
                 .await;
             self.broadcast_snapshot().await;
@@ -1195,58 +1685,50 @@ impl AppState {
         }
     }
 
-    /// Seamlessly reload EasyTier when No-TUN port forwards or add-on tunnels change mid-session.
+    /// Seamlessly reload EasyTier for the focused No-TUN session when port forwards or add-on tunnels change.
     pub(crate) fn hot_reload_if_notun<'a>(
         self: &'a Arc<Self>,
         reason: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        self.hot_reload_session_internal(reason, true)
+        Box::pin(async move {
+            if let Some(slot) = self.focused_slot().await {
+                self.hot_reload_session_slot(&slot.session_id, reason, true)
+                    .await;
+            }
+        })
     }
 
-    /// Internal boxed session reload helper (also supports TUN subnet-alignment reloads).
-    /// Acquires `session_op_lock` BEFORE checking session status so a concurrent `stop_session`
-    /// can never be resurrected by a stale reload request.
-    fn hot_reload_session_internal<'a>(
+    pub(crate) fn hot_reload_session_slot<'a>(
         self: &'a Arc<Self>,
+        session_id: &'a str,
         reason: &'a str,
-        only_notun: bool,
+        only_if_notun: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let _op_guard = self.session_op_lock.lock().await;
+            let Some(slot) = self.find_slot(Some(session_id)).await else {
+                return;
+            };
             let should_reload = {
-                let s = self.session.read().await;
+                let s = slot.info.read().await;
                 s.status == SessionStatus::Connected
-                    && (!only_notun || s.mode == NetworkMode::NoTun)
+                    && (!only_if_notun || (s.mode == NetworkMode::NoTun && s.role == RoomRole::Client))
             };
             if !should_reload {
                 return;
             }
-            let existing_req = self.last_session_req.read().await.clone();
-            let Some(mut req) = existing_req else {
-                return;
-            };
-            // Refresh latest nickname & KCP preference so mid-session settings edits are never rolled back
-            {
-                let cfg = self.persisted.read().await;
-                if !cfg.settings.nickname.trim().is_empty() {
-                    req.nickname = cfg.settings.nickname.clone();
-                }
-                req.enable_kcp = cfg.settings.enable_kcp;
-            }
-            let is_ephemeral = self.session_is_ephemeral.load(Ordering::SeqCst);
-            let mode_desc = if only_notun {
-                "免权限端口隧道"
-            } else {
-                "联机虚拟网段"
-            };
+            let req = slot.last_req.read().await.clone();
             self.append_log(
                 "info",
                 "session",
-                format!("检测到{reason}，正在自动热重载{mode_desc}..."),
+                format!("检测到{reason}，正在热重载房间「{}」使其立即生效...", slot.label),
             )
             .await;
-            if let Err(e) = self.start_session_locked(req, is_ephemeral, false).await {
-                self.append_log("error", "session", format!("{mode_desc}热重载失败: {e}"))
+            if let Err(e) = self
+                .start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
+                .await
+            {
+                self.append_log("warn", "session", format!("热重载失败: {e}"))
                     .await;
             }
         })

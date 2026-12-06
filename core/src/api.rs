@@ -148,7 +148,7 @@ async fn local_security_middleware(
     // 3. Enforce per-session auth token when configured.
     //    Query-string `?token=` is accepted ONLY for WebSocket upgrade (`/api/v1/ws`) because
     //    browser/client WS handshakes may pass it in URL; all HTTP routes require `X-LanLink-Token`.
-    if let Some(ref expected) = state.auth_token {
+    if let Some(expected) = state.current_auth_token() {
         let header_token = req
             .headers()
             .get("x-lanlink-token")
@@ -176,7 +176,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             origin.to_str().is_ok_and(is_allowed_local_origin)
         }))
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderName::from_static("x-lanlink-token"),
+        ]);
 
     Router::new()
         .route("/api/v1/health", get(health))
@@ -192,6 +195,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/session/quick-host", post(start_quick_ephemeral_host))
         .route("/api/v1/session/save-current", post(save_current_session))
         .route("/api/v1/session/stop", post(stop_session))
+        .route("/api/v1/session/focus", post(focus_session))
         .route("/api/v1/session/mode", post(switch_session_mode))
         .route("/api/v1/session/switch-to-client", post(switch_to_client))
         .route("/api/v1/invite/generate", post(generate_invite))
@@ -235,16 +239,31 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "ok",
-        "service": "lanlink-core",
-        "version": env!("CARGO_PKG_VERSION"),
-        "is_elevated_admin": crate::network::is_elevated_admin(),
-        "boot_nonce": state.boot_nonce,
-        "pid": std::process::id(),
-        "parent_pid": state.parent_pid,
-        "auth_required": state.auth_token.is_some(),
-    }))
+    let auth_required = state.current_auth_token().is_some();
+    // On Android loopback is shared across apps; omit process metadata from the unauthenticated health probe.
+    #[cfg(target_os = "android")]
+    {
+        Json(serde_json::json!({
+            "status": "ok",
+            "service": "lanlink-core",
+            "version": env!("CARGO_PKG_VERSION"),
+            "is_elevated_admin": false,
+            "auth_required": auth_required,
+        }))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Json(serde_json::json!({
+            "status": "ok",
+            "service": "lanlink-core",
+            "version": env!("CARGO_PKG_VERSION"),
+            "is_elevated_admin": crate::network::is_elevated_admin(),
+            "boot_nonce": state.boot_nonce,
+            "pid": std::process::id(),
+            "parent_pid": state.parent_pid,
+            "auth_required": auth_required,
+        }))
+    }
 }
 
 async fn shutdown_daemon(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -326,6 +345,8 @@ async fn select_room(
 #[derive(Deserialize, Default)]
 struct StartActiveRoomRequest {
     room_id: Option<String>,
+    #[serde(default)]
+    concurrent: bool,
 }
 
 async fn start_active_room(
@@ -337,10 +358,15 @@ async fn start_active_room(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     };
     let room_id = req.room_id;
+    let concurrent = req.concurrent;
     // Run inside a detached task so an HTTP client disconnect can never cancel EasyTier start/cleanup mid-await.
-    let res = tokio::spawn(async move { state.start_active_room(room_id.as_deref()).await })
-        .await
-        .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
+    let res = tokio::spawn(async move {
+        state
+            .start_active_room(room_id.as_deref(), concurrent)
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
     match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
@@ -363,6 +389,8 @@ async fn start_session(
 #[derive(Deserialize, Default)]
 struct QuickHostSessionRequest {
     mode: Option<NetworkMode>,
+    #[serde(default)]
+    concurrent: bool,
 }
 
 async fn start_quick_ephemeral_host(
@@ -374,7 +402,8 @@ async fn start_quick_ephemeral_host(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     };
     let mode = req.mode;
-    let res = tokio::spawn(async move { state.start_quick_ephemeral_host(mode).await })
+    let concurrent = req.concurrent;
+    let res = tokio::spawn(async move { state.start_quick_ephemeral_host(mode, concurrent).await })
         .await
         .unwrap_or_else(|e| Err(format!("启动任务异常: {e}")));
     match res {
@@ -386,6 +415,7 @@ async fn start_quick_ephemeral_host(
 #[derive(Deserialize, Default)]
 struct SaveCurrentSessionRequest {
     label: Option<String>,
+    session_id: Option<String>,
 }
 
 async fn save_current_session(
@@ -396,20 +426,50 @@ async fn save_current_session(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     };
-    let label = req.label;
-    match state.save_current_session_as_room(label).await {
+    match state
+        .save_current_session_as_room(req.label, req.session_id.as_deref())
+        .await
+    {
         Ok(room) => (StatusCode::OK, Json(room)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
 
-async fn stop_session(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct StopSessionRequest {
+    session_id: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn stop_session(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
+    let req = match parse_optional_json::<StopSessionRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let session_id = req.session_id;
+    let all = req.all;
     // Shield stop_session() from HTTP client cancellation so Wintun & firewall cleanup always completes.
     let _ = tokio::spawn(async move {
-        state.stop_session().await;
+        state.stop_session_by_id(session_id.as_deref(), all).await;
     })
     .await;
-    Json(serde_json::json!({"ok": true}))
+    (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+}
+
+#[derive(Deserialize)]
+struct FocusSessionRequest {
+    session_id: String,
+}
+
+async fn focus_session(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FocusSessionRequest>,
+) -> impl IntoResponse {
+    match state.focus_session(&req.session_id).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 async fn generate_invite(
@@ -481,7 +541,7 @@ async fn get_plugins_dir(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 async fn switch_to_client(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let res = tokio::spawn(async move { state.switch_active_role_to_client().await })
+    let res = tokio::spawn(async move { state.switch_active_role_to_client(None).await })
         .await
         .unwrap_or_else(|e| Err(format!("切换角色任务异常: {e}")));
     match res {
@@ -503,6 +563,7 @@ async fn add_port_forward(
 #[derive(Deserialize)]
 struct SwitchModeRequest {
     mode: NetworkMode,
+    session_id: Option<String>,
 }
 
 async fn switch_session_mode(
@@ -510,9 +571,14 @@ async fn switch_session_mode(
     Json(req): Json<SwitchModeRequest>,
 ) -> impl IntoResponse {
     let mode = req.mode;
-    let res = tokio::spawn(async move { state.switch_network_mode(mode).await })
-        .await
-        .unwrap_or_else(|e| Err(format!("切换模式任务异常: {e}")));
+    let session_id = req.session_id;
+    let res = tokio::spawn(async move {
+        state
+            .switch_network_mode(mode, session_id.as_deref())
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换模式任务异常: {e}")));
     match res {
         Ok(restarted) => (
             StatusCode::OK,
@@ -573,13 +639,17 @@ async fn delete_port_forward(
 struct ToggleBroadcastRequest {
     enable: bool,
     ports: Option<Vec<u16>>,
+    session_id: Option<String>,
 }
 
 async fn toggle_broadcast(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToggleBroadcastRequest>,
 ) -> impl IntoResponse {
-    match state.toggle_broadcast_relay(req.enable, req.ports).await {
+    match state
+        .toggle_broadcast_relay(req.enable, req.ports, req.session_id.as_deref())
+        .await
+    {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -715,18 +785,42 @@ async fn update_settings(
     }
 }
 
+const MAX_WS_CONNECTIONS: usize = 16;
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    use std::sync::atomic::Ordering;
+    let prev = state.ws_connections.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_WS_CONNECTIONS {
+        state.ws_connections.fetch_sub(1, Ordering::AcqRel);
+        return err_resp(StatusCode::TOO_MANY_REQUESTS, "本地 WebSocket 连接数已达上限")
+            .into_response();
+    }
     ws.on_upgrade(move |socket| handle_ws(socket, state))
+        .into_response()
+}
+
+struct WsConnGuard(Arc<AppState>);
+impl Drop for WsConnGuard {
+    fn drop(&mut self) {
+        self.0
+            .ws_connections
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
+    let _conn_guard = WsConnGuard(Arc::clone(&state));
+    let send_timeout = std::time::Duration::from_secs(10);
     // Subscribe BEFORE snapshotting so no state broadcast between initial frame and loop is lost
     let mut rx = state.ws_tx.subscribe();
     let initial = WsEvent::Snapshot {
         data: Box::new(state.snapshot().await),
     };
     if let Ok(text) = serde_json::to_string(&initial) {
-        if socket.send(Message::Text(text)).await.is_err() {
+        if tokio::time::timeout(send_timeout, socket.send(Message::Text(text)))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
             return;
         }
     }
@@ -737,17 +831,27 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 match ev {
                     Ok(event) => {
                         if let Ok(text) = serde_json::to_string(&event) {
-                            if socket.send(Message::Text(text)).await.is_err() {
+                            if tokio::time::timeout(send_timeout, socket.send(Message::Text(text)))
+                                .await
+                                .map_or(true, |r| r.is_err())
+                            {
                                 break;
                             }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Drain queued backlog before taking a fresh snapshot so older events are not replayed
+                        while rx.try_recv().is_ok() {}
                         let snap = WsEvent::Snapshot {
                             data: Box::new(state.snapshot().await),
                         };
                         if let Ok(text) = serde_json::to_string(&snap) {
-                            let _ = socket.send(Message::Text(text)).await;
+                            if tokio::time::timeout(send_timeout, socket.send(Message::Text(text)))
+                                .await
+                                .map_or(true, |r| r.is_err())
+                            {
+                                break;
+                            }
                         }
                     }
                     Err(_) => break,
@@ -757,7 +861,12 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(p))) => {
-                        let _ = socket.send(Message::Pong(p)).await;
+                        if tokio::time::timeout(send_timeout, socket.send(Message::Pong(p)))
+                            .await
+                            .map_or(true, |r| r.is_err())
+                        {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -839,7 +948,7 @@ mod tests {
             .any(|r| r.preset_id.as_deref() == Some("terraria")));
 
         // 5. Switch network mode persists to active room
-        let restarted = state.switch_network_mode(NetworkMode::Tun).await.unwrap();
+        let restarted = state.switch_network_mode(NetworkMode::Tun, None).await.unwrap();
         assert!(!restarted);
         assert_eq!(
             state.snapshot().await.settings.preferred_mode,
@@ -879,6 +988,7 @@ mod tests {
                     peer_uris: Vec::new(),
                     use_public_relays: true,
                     civ6_addon: false,
+                    broadcast_relay: false,
                     game_presets: Vec::new(),
                     host_virtual_ip: None,
                 },
@@ -887,9 +997,21 @@ mod tests {
             .unwrap();
         assert_eq!(state.snapshot().await.active_room_id, active_before);
 
-        // 8. Broadcast relay must refuse to enable in No-TUN mode
-        state.switch_network_mode(NetworkMode::NoTun).await.unwrap();
-        assert!(state.toggle_broadcast_relay(true, None).await.is_err());
+        // 8. Broadcast relay defaults to OFF per room and refuses to enable in No-TUN mode
+        assert!(!state.snapshot().await.settings.broadcast_relay_enabled);
+        assert!(!state.snapshot().await.broadcast_relay.enabled);
+        state
+            .switch_network_mode(NetworkMode::NoTun, None)
+            .await
+            .unwrap();
+        assert!(state.toggle_broadcast_relay(true, None, None).await.is_err());
+
+        // 8b. Remote desktop / streaming presets are registered
+        let all_presets = state.all_game_presets();
+        assert!(all_presets.iter().any(|p| p.id == "windows_rdp"));
+        assert!(all_presets.iter().any(|p| p.id == "sunshine_moonlight"));
+        assert!(all_presets.iter().any(|p| p.id == "ssh_remote"));
+        assert!(all_presets.iter().any(|p| p.id == "smb_share"));
 
         // 9. Clean up
         state.remove_relay(&relay.id).await.unwrap();
@@ -935,58 +1057,138 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mode_and_role_switch_never_deadlock_on_last_session_req() {
+    async fn test_mode_role_switch_and_multi_session_conflict_guards() {
         let dir = std::env::temp_dir().join(format!("lanlink-deadlock-{}", uuid::Uuid::new_v4()));
         let notify = Arc::new(Notify::new());
         let state = AppState::new(dir.clone(), None, notify).expect("init AppState");
 
-        // Simulate an active running session with `last_session_req = Some(...)` so both
-        // `switch_network_mode` and `switch_active_role_to_client` enter `start_session_locked`
-        // -> `stop_session_locked` -> `self.last_session_req.write().await = None`.
-        // Previously, Rust 2021 `if let` temporary guard lifetimes caused an immediate self-deadlock!
-        let fake_req = StartSessionRequest {
-            role: crate::models::RoomRole::Host,
-            nickname: "Tester".into(),
-            room_name: "deadlock-room".into(),
-            room_secret: "secret123".into(),
-            mode: NetworkMode::Tun,
-            peer_uris: Vec::new(),
-            enable_kcp: true,
-            virtual_ip_override: None,
-            host_virtual_ip_override: None,
+        let mk_slot = |sid: &str, room: &str, host_vip: &str, mode: NetworkMode| {
+            let req = StartSessionRequest {
+                role: crate::models::RoomRole::Host,
+                nickname: "Tester".into(),
+                room_name: room.into(),
+                room_secret: "secret123".into(),
+                mode,
+                peer_uris: Vec::new(),
+                enable_kcp: true,
+                virtual_ip_override: None,
+                host_virtual_ip_override: Some(host_vip.into()),
+                broadcast_relay: false,
+                concurrent: false,
+                room_id: None,
+                label: Some(room.into()),
+                game_presets: Vec::new(),
+            };
+            Arc::new(crate::state::SessionSlot {
+                session_id: sid.into(),
+                room_id: None,
+                label: room.into(),
+                dev_name: "LanLink".into(),
+                gen: 1,
+                is_ephemeral: true,
+                seen_expected_host: std::sync::atomic::AtomicBool::new(false),
+                fw_subnet_cidr: tokio::sync::RwLock::new(None),
+                traffic_tracker: tokio::sync::RwLock::new(Default::default()),
+                info: tokio::sync::RwLock::new(crate::models::ActiveSessionInfo {
+                    session_id: sid.into(),
+                    label: room.into(),
+                    dev_name: "LanLink".into(),
+                    status: crate::models::SessionStatus::Connected,
+                    mode,
+                    role: crate::models::RoomRole::Host,
+                    room_name: room.into(),
+                    virtual_ip: host_vip.into(),
+                    host_virtual_ip: host_vip.into(),
+                    ..Default::default()
+                }),
+                room_secret: tokio::sync::RwLock::new(Some("secret123".into())),
+                last_req: tokio::sync::RwLock::new(req),
+                peers: tokio::sync::RwLock::new(Vec::new()),
+                peer_vips_shared: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                runner: tokio::sync::Mutex::new(None),
+                poller_task: tokio::sync::Mutex::new(None),
+                civ6_notun_tunnel_port: tokio::sync::RwLock::new(None),
+                bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
+            })
         };
-        *state.last_session_req.write().await = Some(fake_req.clone());
-        {
-            let mut s = state.session.write().await;
-            s.status = crate::models::SessionStatus::Connected;
-            s.mode = NetworkMode::Tun;
-            s.room_name = "deadlock-room".into();
-        }
+
+        // 1. Seed a live TUN slot on 10.144.88.1
+        state
+            .sessions
+            .write()
+            .await
+            .push(mk_slot("s1", "room-alpha", "10.144.88.1", NetworkMode::Tun));
+        *state.focused_session_id.write().await = Some("s1".into());
+
+        // 2. Duplicate concurrent room_name must be rejected cleanly
+        let dup_err = state
+            .start_session(StartSessionRequest {
+                role: crate::models::RoomRole::Client,
+                nickname: "Tester".into(),
+                room_name: "room-alpha".into(),
+                room_secret: "secret123".into(),
+                mode: NetworkMode::Tun,
+                peer_uris: Vec::new(),
+                enable_kcp: true,
+                virtual_ip_override: None,
+                host_virtual_ip_override: Some("10.144.88.1".into()),
+                broadcast_relay: false,
+                concurrent: true,
+                room_id: None,
+                label: Some("dup".into()),
+                game_presets: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(dup_err.contains("已在连接中"), "got: {dup_err}");
+
+        // 3. Concurrent TUN Client on colliding /24 subnet must be rejected cleanly
+        let subnet_err = state
+            .start_session(StartSessionRequest {
+                role: crate::models::RoomRole::Client,
+                nickname: "Tester".into(),
+                room_name: "room-beta".into(),
+                room_secret: "secret123".into(),
+                mode: NetworkMode::Tun,
+                peer_uris: Vec::new(),
+                enable_kcp: true,
+                virtual_ip_override: None,
+                host_virtual_ip_override: Some("10.144.88.1".into()),
+                broadcast_relay: false,
+                concurrent: true,
+                room_id: None,
+                label: Some("beta".into()),
+                game_presets: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(subnet_err.contains("冲突"), "got: {subnet_err}");
+
+        // 4. Mode switch & role switch must never deadlock
         let res_mode = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            state.switch_network_mode(NetworkMode::NoTun),
+            state.switch_network_mode(NetworkMode::NoTun, None),
         )
         .await;
         assert!(
             res_mode.is_ok(),
-            "switch_network_mode must never deadlock on last_session_req"
+            "switch_network_mode must never deadlock"
         );
 
-        *state.last_session_req.write().await = Some(fake_req);
-        {
-            let mut s = state.session.write().await;
-            s.status = crate::models::SessionStatus::Connected;
-            s.mode = NetworkMode::NoTun;
-            s.room_name = "deadlock-room".into();
-        }
+        state
+            .sessions
+            .write()
+            .await
+            .push(mk_slot("s2", "deadlock-room", "10.144.99.1", NetworkMode::NoTun));
+        *state.focused_session_id.write().await = Some("s2".into());
         let res_role = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            state.switch_active_role_to_client(),
+            state.switch_active_role_to_client(None),
         )
         .await;
         assert!(
             res_role.is_ok(),
-            "switch_active_role_to_client must never deadlock on last_session_req"
+            "switch_active_role_to_client must never deadlock"
         );
 
         let _ = std::fs::remove_dir_all(dir);

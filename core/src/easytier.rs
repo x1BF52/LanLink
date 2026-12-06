@@ -245,6 +245,9 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
             }
         }
     }
+    // Only allow CWD discovery in debug/dev builds; release builds must load from explicit/bundled paths
+    // so running LanLink from a writable Downloads folder cannot hijack easytier-core.exe.
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         search_dirs.push(cwd.join("bin"));
         search_dirs.push(cwd.clone());
@@ -258,7 +261,8 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
                 return Some(strip_windows_verbatim_prefix(resolved));
             }
         }
-        // Fallback: check PATH (skip empty PATH entries to avoid bare relative names)
+        // Fallback: check PATH on non-Windows or debug builds (avoid PATH hijack on Windows release)
+        #[cfg(any(not(windows), debug_assertions))]
         if let Ok(path_env) = std::env::var("PATH") {
             let sep = if cfg!(windows) { ';' } else { ':' };
             for p in path_env.split(sep) {
@@ -386,11 +390,24 @@ pub fn build_easytier_toml(
     rpc_port: u16,
     port_forwards: &[PortForwardRule],
     civ6_notun_local_tunnel_port: Option<u16>,
+    dev_name: &str,
 ) -> String {
     let mut lines = Vec::new();
     let esc = sanitize_toml_string;
+    let effective_dev = if dev_name.trim().is_empty() {
+        "LanLink"
+    } else {
+        dev_name.trim()
+    };
+    let effective_instance = if cfg!(target_os = "android") {
+        EASYTIER_INSTANCE_NAME.to_string()
+    } else if effective_dev == "LanLink" {
+        format!("{EASYTIER_INSTANCE_NAME}-{rpc_port}")
+    } else {
+        format!("{}-{rpc_port}", effective_dev.to_ascii_lowercase())
+    };
 
-    lines.push(format!("instance_name = \"{EASYTIER_INSTANCE_NAME}\""));
+    lines.push(format!("instance_name = \"{}\"", esc(&effective_instance)));
     lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
     lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
     lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
@@ -457,7 +474,7 @@ pub fn build_easytier_toml(
     }
 
     lines.push("[flags]".to_string());
-    lines.push("dev_name = \"LanLink\"".to_string());
+    lines.push(format!("dev_name = \"{}\"", esc(effective_dev)));
     lines.push(format!("no_tun = {}", req.mode == NetworkMode::NoTun));
     lines.push(format!("enable_kcp_proxy = {}", req.enable_kcp));
     lines.push("enable_encryption = true".to_string());
@@ -528,6 +545,7 @@ impl EasyTierRunner {
         host_virtual_ip: &str,
         port_forwards: &[PortForwardRule],
         civ6_notun_local_tunnel_port: Option<u16>,
+        dev_name: &str,
         log_tx: mpsc::UnboundedSender<(String, String)>,
     ) -> Result<Self, String> {
         let core_path = bins.core_path.as_ref().ok_or_else(|| {
@@ -542,6 +560,7 @@ impl EasyTierRunner {
             rpc_port,
             port_forwards,
             civ6_notun_local_tunnel_port,
+            dev_name,
         );
 
         let runtime_dir = data_dir.join("runtime");
@@ -712,6 +731,7 @@ impl EasyTierRunner {
         host_virtual_ip: &str,
         port_forwards: &[PortForwardRule],
         civ6_notun_local_tunnel_port: Option<u16>,
+        dev_name: &str,
         log_tx: mpsc::UnboundedSender<(String, String)>,
     ) -> Result<Self, String> {
         let rpc_port = pick_free_local_tcp_port();
@@ -722,6 +742,7 @@ impl EasyTierRunner {
             rpc_port,
             port_forwards,
             civ6_notun_local_tunnel_port,
+            dev_name,
         );
         let toml_for_ffi = toml_content.clone();
         tokio::task::spawn_blocking(move || android_ffi::run_instance(&toml_for_ffi))
@@ -1493,6 +1514,11 @@ mod tests {
             enable_kcp: true,
             virtual_ip_override: None,
             host_virtual_ip_override: None,
+            broadcast_relay: false,
+            concurrent: false,
+            room_id: None,
+            label: None,
+            game_presets: Vec::new(),
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
@@ -1510,6 +1536,7 @@ mod tests {
             15888,
             &rules,
             Some(41000),
+            "LanLink",
         );
         assert!(toml_str.contains("no_tun = true"));
         assert!(toml_str.contains("enable_encryption = true"));
@@ -1517,9 +1544,14 @@ mod tests {
         assert!(toml_str.contains("dst_addr = \"10.144.144.1:38669\""));
         // Verify valid TOML syntax & host-network safety locks
         let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
+        let expected_instance = if cfg!(target_os = "android") {
+            EASYTIER_INSTANCE_NAME.to_string()
+        } else {
+            format!("{EASYTIER_INSTANCE_NAME}-15888")
+        };
         assert_eq!(
             parsed["instance_name"].as_str(),
-            Some(EASYTIER_INSTANCE_NAME)
+            Some(expected_instance.as_str())
         );
         assert_eq!(
             parsed["network_identity"]["network_name"].as_str(),
@@ -1581,9 +1613,21 @@ mod tests {
             enable_kcp: true,
             virtual_ip_override: None,
             host_virtual_ip_override: None,
+            broadcast_relay: false,
+            concurrent: false,
+            room_id: None,
+            label: None,
+            game_presets: Vec::new(),
         };
-        let toml_str =
-            build_easytier_toml(&req, "10.144.144.1", HOST_DEFAULT_VIP, 15888, &[], None);
+        let toml_str = build_easytier_toml(
+            &req,
+            "10.144.144.1",
+            HOST_DEFAULT_VIP,
+            15888,
+            &[],
+            None,
+            "LanLink",
+        );
         let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
         assert_eq!(parsed["flags"]["enable_encryption"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["no_tun"].as_bool(), Some(false));

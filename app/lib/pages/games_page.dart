@@ -7,7 +7,6 @@ import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
-import '../widgets/md3_motion.dart';
 import '../widgets/tun_helper.dart';
 
 /// Unified Games & Add-ons page:
@@ -30,6 +29,7 @@ class _GamesPageState extends State<GamesPage> {
   final _civ6HostIpCtrl = TextEditingController();
   final Set<String> _togglingPresets = {};
   final Set<String> _togglingAdapters = {};
+  String _presetFilter = 'all'; // 'all' | 'game' | 'remote'
   bool _probingCiv6 = false;
 
   @override
@@ -360,13 +360,19 @@ class _GamesPageState extends State<GamesPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
+    final visiblePresets = presets.where((p) {
+      if (_presetFilter == 'remote') return p.category == 'remote';
+      if (_presetFilter == 'game') return p.category != 'remote';
+      return true;
+    }).toList();
+
     return CommonCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           CardHeader(
-            icon: Icons.sports_esports_outlined,
-            title: s.t('常用游戏预设', 'LAN Game Presets'),
+            icon: Icons.widgets_outlined,
+            title: s.t('常用应用预设', 'App & Game Presets'),
             trailing: Wrap(
               spacing: 4,
               runSpacing: 6,
@@ -401,7 +407,7 @@ class _GamesPageState extends State<GamesPage> {
                           await c.reloadGamePresets();
                           if (context.mounted) {
                             context.showToast(
-                              s.t('已刷新游戏预设与外部插件', 'Reloaded game presets'),
+                              s.t('已刷新应用预设与外部插件', 'Reloaded presets'),
                             );
                           }
                         }
@@ -420,12 +426,40 @@ class _GamesPageState extends State<GamesPage> {
           const SizedBox(height: 6),
           Text(
             s.t(
-              '开启后会自动配置对应端口映射与局域网广播，分享邀请链接时也会自动打包给好友。',
-              'Toggling a game links its ports & broadcast relay, and packs them into invite links.',
+              '涵盖局域网游戏与远程桌面 / 串流 / SSH / SMB，开启后自动配置对应端口映射与分享打包。',
+              'Covers LAN games, Remote Desktop, Streaming, SSH & SMB; toggling links ports automatically.',
             ),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              ChoiceChip(
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                label: Text(s.t('全部', 'All')),
+                selected: _presetFilter == 'all',
+                onSelected: (_) => setState(() => _presetFilter = 'all'),
+              ),
+              ChoiceChip(
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                label: Text(s.t('游戏', 'Games')),
+                selected: _presetFilter == 'game',
+                onSelected: (_) => setState(() => _presetFilter = 'game'),
+              ),
+              ChoiceChip(
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                label: Text(s.t('远程工具', 'Remote')),
+                selected: _presetFilter == 'remote',
+                onSelected: (_) => setState(() => _presetFilter = 'remote'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
           if (presets.isEmpty)
             Text(
               s.t('正在从引擎加载预设...', 'Loading presets...'),
@@ -444,7 +478,7 @@ class _GamesPageState extends State<GamesPage> {
                 return Wrap(
                   spacing: spacing,
                   runSpacing: spacing,
-                  children: presets.map((p) {
+                  children: visiblePresets.map((p) {
                     final active = c.isPresetEnabled(p);
                     final busyThis = _togglingPresets.contains(p.id);
                     final portsSummary = p.ports
@@ -520,6 +554,11 @@ class _GamesPageState extends State<GamesPage> {
                                       : cs.onSurfaceVariant,
                                   label: portsSummary,
                                 ),
+                                if (p.category == 'remote')
+                                  TonalBadge(
+                                    icon: Icons.desktop_windows_outlined,
+                                    label: s.t('远程 / 工具', 'Remote'),
+                                  ),
                                 if (p.broadcastPort != null)
                                   TonalBadge(
                                     icon: Icons.campaign_outlined,
@@ -602,7 +641,12 @@ class _GamesPageState extends State<GamesPage> {
                         try {
                           final nextPorts = <int>{...relay.ports, p}.toList()
                             ..sort();
-                          await c.toggleBroadcastRelay(true, ports: nextPorts);
+                          final activeSid = c.snapshot.session.sessionId;
+                          await c.toggleBroadcastRelay(
+                            true,
+                            ports: nextPorts,
+                            sessionId: activeSid.isNotEmpty ? activeSid : null,
+                          );
                           if (ctx.mounted) Navigator.pop(ctx, p);
                         } catch (e) {
                           if (ctx.mounted) {
@@ -637,9 +681,18 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final isSessionActive = c.snapshot.session.isActive;
-    final effectiveEnabled =
-        isSessionActive ? relay.enabled : c.settings.broadcastRelayEnabled;
+    final snap = c.snapshot;
+    final isSessionActive = snap.session.isActive;
+    final targetRoomLabel = isSessionActive
+        ? (snap.session.label.isNotEmpty
+            ? snap.session.label
+            : snap.session.roomName)
+        : (snap.activeRoom?.label ?? '');
+    final effectiveEnabled = isSessionActive
+        ? (relay.enabled &&
+            (relay.ownerSessionId == null ||
+                relay.ownerSessionId == snap.session.sessionId))
+        : (snap.activeRoom?.broadcastRelay ?? false);
     final displayPorts = relay.ports.isEmpty ? const [4445] : relay.ports;
 
     return CommonCard(
@@ -664,9 +717,18 @@ class _GamesPageState extends State<GamesPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      s.t('局域网广播转发', 'LAN Broadcast Relay'),
-                      style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          s.t('当前房间局域网广播转发', 'Room LAN Broadcast Relay'),
+                          style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                        if (targetRoomLabel.isNotEmpty)
+                          TonalBadge(label: targetRoomLabel),
+                      ],
                     ),
                     const SizedBox(height: 2),
                     Text(
@@ -680,21 +742,21 @@ class _GamesPageState extends State<GamesPage> {
                           : isSessionActive
                               ? (effectiveEnabled
                                   ? s.t(
-                                      '运行中 · 监听 UDP 4445（支持 MC 等自动搜房）',
-                                      'Active · listens on UDP 4445 (LAN auto-discovery)',
+                                      '当前房间运行中 · 监听 UDP 4445（支持 MC 等自动搜房）',
+                                      'Active for this room · listens on UDP 4445',
                                     )
                                   : s.t(
-                                      '已关闭 · 开启后支持局域网自动发现房间',
-                                      'Disabled · enable for LAN auto-discovery',
+                                      '默认关闭 · 仅对当前房间按需开启（多连互不抢端口）',
+                                      'Off by default · per-room opt-in (multi-connect safe)',
                                     ))
                               : (effectiveEnabled
                                   ? s.t(
-                                      '已开启 · TUN 联机后自动运行（默认仅监听 4445 供 MC 刷房）。',
-                                      'Enabled · auto-starts with TUN (4445 for MC discovery).',
+                                      '已为当前选中房间启用 · TUN 联机后自动运行。',
+                                      'Enabled for selected room · auto-starts with TUN.',
                                     )
                                   : s.t(
-                                      '已关闭 · 联机时不会自动开启（可随时重新打开）。',
-                                      'Disabled · will stay off when connecting.',
+                                      '默认关闭 · 仅在需要自动搜房的房间单独开启。',
+                                      'Off by default · enable only for rooms needing discovery.',
                                     )),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
@@ -718,7 +780,13 @@ class _GamesPageState extends State<GamesPage> {
                 onChanged: (c.coreConnected && (c.isTunEnabled || effectiveEnabled))
                     ? (v) async {
                         try {
-                          await c.toggleBroadcastRelay(v);
+                          await c.toggleBroadcastRelay(
+                            v,
+                            sessionId: isSessionActive &&
+                                    snap.session.sessionId.isNotEmpty
+                                ? snap.session.sessionId
+                                : null,
+                          );
                         } catch (e) {
                           if (context.mounted) context.showToast(e.toString());
                         }

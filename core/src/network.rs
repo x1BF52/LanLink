@@ -735,11 +735,12 @@ async fn resolve_host_port_ipv4(host_port: &str, phys_if: Option<u32>) -> Option
 }
 
 /// Detect local outbound IPv4 and global IPv6 without transmitting any packets.
-/// Also enumerates UP physical adapters' global IPv6 directly so FlClash/Clash TUN ULA routes
-/// (`fdfe::`) never mask the host's real public IPv6 capability.
+/// Preserves the OS default outbound IPv6 FIRST in `local_ipv6s` (so desktop UI displays a single
+/// canonical primary IPv6), then appends any additional UP physical adapters' global IPv6 addresses
+/// so FlClash/Clash TUN ULA routes (`fdfe::`) never mask the host's real public IPv6 capability.
 pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
     let mut v4 = Vec::new();
-    let mut v6_set: BTreeSet<String> = BTreeSet::new();
+    let mut v6: Vec<String> = Vec::new();
 
     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
         if s.connect("223.5.5.5:53").await.is_ok() {
@@ -756,7 +757,7 @@ pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
             if let Ok(local) = s.local_addr() {
                 if let IpAddr::V6(ip6) = local.ip() {
                     if is_public_global_ipv6(ip6) {
-                        v6_set.insert(ip6.to_string());
+                        v6.push(ip6.to_string());
                     }
                 }
             }
@@ -765,11 +766,13 @@ pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
 
     if let Ok(adapter_v6s) = tokio::task::spawn_blocking(enumerate_global_ipv6_addrs).await {
         for ip6 in adapter_v6s {
-            v6_set.insert(ip6.to_string());
+            let s = ip6.to_string();
+            if !v6.contains(&s) {
+                v6.push(s);
+            }
         }
     }
 
-    let v6: Vec<String> = v6_set.into_iter().collect();
     let has_public_v6 = !v6.is_empty();
     (v4, v6, has_public_v6)
 }
@@ -1206,7 +1209,11 @@ pub fn pick_non_conflicting_host_vip(
 fn is_allowed_port_test_target(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
+            // Explicitly block link-local / cloud metadata (169.254.0.0/16)
+            if v4.is_link_local() {
+                return false;
+            }
+            if v4.is_loopback() || v4.is_private() {
                 return true;
             }
             // CGNAT 100.64.0.0/10 (Tailscale / carrier virtual nets)
@@ -1216,7 +1223,6 @@ fn is_allowed_port_test_target(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
         }
     }
 }
@@ -1358,13 +1364,32 @@ pub fn sanitize_private_virtual_subnet_cidr(raw: Option<&str>) -> String {
     "10.144.144.0/24".to_string()
 }
 
-/// Instantly set `LanLink` Wintun adapter's IPv4 & IPv6 `InterfaceMetric` via Win32 IP Helper API
+/// Deterministically suggest a dedicated `/24` Host virtual IP (`10.144.{10..=249}.1`) from a room name
+/// so newly created rooms naturally live on distinct subnets when multi-connecting on Desktop.
+/// Falls back to `pick_non_conflicting_host_vip_cidr` if the deterministic slot collides with `occupied`.
+pub fn suggest_room_host_vip(room_name: &str, occupied: &[Ipv4Network]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"lanlink-subnet-v1:");
+    hasher.update(room_name.trim().as_bytes());
+    let digest = hasher.finalize();
+    let raw_idx = u16::from_be_bytes([digest[0], digest[1]]);
+    let mut third = 10u8 + (raw_idx % 240) as u8;
+    if third == 144 {
+        third = 145;
+    }
+    let pref = format!("10.144.{third}.1");
+    let (chosen, _) = pick_non_conflicting_host_vip_cidr(Some(&pref), occupied);
+    chosen
+}
+
+/// Instantly set a LanLink Wintun adapter's IPv4 & IPv6 `InterfaceMetric` via Win32 IP Helper API
 /// (<1ms, zero PowerShell/WMI) so Windows & FlClash never treat the 10Gbps Wintun adapter as a
 /// higher-priority interface than the host's physical Ethernet/Wi-Fi NIC.
-pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
+pub fn set_lanlink_adapter_metric_win32_for(dev_name: &str, metric: u32) -> bool {
     #[cfg(not(windows))]
     {
-        let _ = metric;
+        let _ = (dev_name, metric);
         false
     }
     #[cfg(windows)]
@@ -1376,7 +1401,13 @@ pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
         use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
         use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-        let alias_wide: Vec<u16> = "LanLink\0".encode_utf16().collect();
+        let clean_name = if dev_name.trim().is_empty() {
+            "LanLink"
+        } else {
+            dev_name.trim()
+        };
+        let mut alias_wide: Vec<u16> = clean_name.encode_utf16().collect();
+        alias_wide.push(0);
         let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
         if unsafe { ConvertInterfaceAliasToLuid(alias_wide.as_ptr(), &mut luid) } != 0 {
             return false;
@@ -1402,6 +1433,10 @@ pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
         }
         updated
     }
+}
+
+pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
+    set_lanlink_adapter_metric_win32_for("LanLink", metric)
 }
 
 #[cfg(windows)]
@@ -1436,10 +1471,19 @@ pub async fn fix_windows_firewall_for_lanlink(
     easytier_core_path: Option<&Path>,
     virtual_subnet_cidr: Option<&str>,
 ) -> Result<String, String> {
+    fix_windows_firewall_for_lanlink_adapter(easytier_core_path, virtual_subnet_cidr, "LanLink")
+        .await
+}
+
+pub async fn fix_windows_firewall_for_lanlink_adapter(
+    easytier_core_path: Option<&Path>,
+    virtual_subnet_cidr: Option<&str>,
+    dev_name: &str,
+) -> Result<String, String> {
     let subnet_cidr = sanitize_private_virtual_subnet_cidr(virtual_subnet_cidr);
     #[cfg(not(windows))]
     {
-        let _ = (easytier_core_path, subnet_cidr);
+        let _ = (easytier_core_path, subnet_cidr, dev_name);
         Ok("非 Windows 系统无需配置 Windows 防火墙。".to_string())
     }
 
@@ -1455,13 +1499,11 @@ pub async fn fix_windows_firewall_for_lanlink(
         let mut actions = Vec::new();
 
         // 1. Instant Win32 native InterfaceMetric = 200 (both IPv4 & IPv6, <1ms, zero PowerShell)
-        if set_lanlink_adapter_metric_win32(200) {
-            actions.push("已降低虚拟网卡路由优先级 (Metric 200)".to_string());
+        if set_lanlink_adapter_metric_win32_for(dev_name, 200) {
+            actions.push(format!("已降低虚拟网卡 {dev_name} 路由优先级 (Metric 200)"));
         }
 
         // 2. Best-effort set ONLY LanLink/EasyTier virtual adapters to Private network category.
-        //    Strictly bounded by 3.5s timeout + kill_on_drop so a stuck WMI/NLA call can NEVER
-        //    block `firewall_op_lock` or hang session disconnect.
         let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
             Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
             if ($p) { \
@@ -1527,7 +1569,8 @@ pub async fn fix_windows_firewall_for_lanlink(
         }
 
         // 4. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
-        //    ONLY when both localip AND remoteip belong to the encrypted LanLink /24 subnet.
+        //    ONLY when both localip AND remoteip belong to this session's encrypted LanLink /24 subnet.
+        let rule_name_arg = format!("name=LanLink Virtual LAN ({subnet_cidr})");
         let local_ip_arg = format!("localip={subnet_cidr}");
         let remote_ip_arg = format!("remoteip={subnet_cidr}");
         let _ = run_win_cmd_with_timeout(
@@ -1537,7 +1580,7 @@ pub async fn fix_windows_firewall_for_lanlink(
                 "firewall",
                 "delete",
                 "rule",
-                "name=LanLink Virtual LAN",
+                &rule_name_arg,
             ],
             Duration::from_millis(2000),
         )
@@ -1549,7 +1592,7 @@ pub async fn fix_windows_firewall_for_lanlink(
                 "firewall",
                 "add",
                 "rule",
-                "name=LanLink Virtual LAN",
+                &rule_name_arg,
                 "dir=in",
                 "action=allow",
                 "protocol=any",
@@ -1578,27 +1621,48 @@ pub async fn fix_windows_firewall_for_lanlink(
     }
 }
 
-/// Best-effort removal of LanLink's ephemeral virtual-subnet inbound firewall rule when a TUN
-/// session disconnects or the daemon shuts down, leaving zero subnet-wide rules behind on the host.
-pub async fn cleanup_windows_virtual_lan_firewall_rule() {
+/// Best-effort removal of a specific subnet's ephemeral virtual-subnet inbound firewall rule
+/// (or legacy `"LanLink Virtual LAN"` when `subnet_cidr` is `None`).
+pub async fn cleanup_windows_virtual_lan_firewall_rule_for(subnet_cidr: Option<&str>) {
+    #[cfg(not(windows))]
+    {
+        let _ = subnet_cidr;
+    }
     #[cfg(windows)]
     {
         if !is_elevated_admin() {
             return;
         }
-        let _ = run_win_cmd_with_timeout(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                "name=LanLink Virtual LAN",
-            ],
-            Duration::from_millis(1500),
-        )
-        .await;
+        if let Some(cidr) = subnet_cidr {
+            let clean = sanitize_private_virtual_subnet_cidr(Some(cidr));
+            let rule_name_arg = format!("name=LanLink Virtual LAN ({clean})");
+            let _ = run_win_cmd_with_timeout(
+                "netsh",
+                &["advfirewall", "firewall", "delete", "rule", &rule_name_arg],
+                Duration::from_millis(1500),
+            )
+            .await;
+        }
+        if subnet_cidr.is_none() {
+            let _ = run_win_cmd_with_timeout(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    "name=LanLink Virtual LAN",
+                ],
+                Duration::from_millis(1500),
+            )
+            .await;
+        }
     }
+}
+
+/// Best-effort removal of LanLink's legacy ephemeral virtual-subnet inbound firewall rule.
+pub async fn cleanup_windows_virtual_lan_firewall_rule() {
+    cleanup_windows_virtual_lan_firewall_rule_for(None).await;
 }
 
 /// Run a complete network & environment self-check.

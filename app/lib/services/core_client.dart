@@ -50,9 +50,11 @@ class CoreClient {
   WebSocket? _ws;
 
   String get baseUrl => 'http://$host:$port';
-  String get wsUrl => 'ws://$host:$port/api/v1/ws?token=$_authToken';
+  // Auth token is sent strictly via the `X-LanLink-Token` WebSocket upgrade header
+  // (never embedded in the URL query string so error logs/diagnostics can never leak it).
+  String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.9.0';
+  static const String expectedCoreVersion = '0.9.1';
 
   /// Optional client-side log hook so daemon launch failures / early exits are captured
   /// in diagnostic exports even if `lanlink-core.exe` never came online.
@@ -194,7 +196,7 @@ class CoreClient {
     try {
       await Process.run(
         'taskkill',
-        ['/F', '/PID', '$targetPid'],
+        ['/F', '/FI', 'IMAGENAME eq lanlink-core.exe', '/PID', '$targetPid'],
         runInShell: false,
       ).timeout(const Duration(seconds: 3));
     } catch (_) {}
@@ -549,6 +551,7 @@ class CoreClient {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
+    bool broadcastRelay = false,
     List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
@@ -561,6 +564,7 @@ class CoreClient {
       'peer_uris': peerUris,
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
+      'broadcast_relay': broadcastRelay,
       'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
@@ -578,6 +582,7 @@ class CoreClient {
     required List<String> peerUris,
     required bool usePublicRelays,
     required bool civ6Addon,
+    bool broadcastRelay = false,
     List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
@@ -590,6 +595,7 @@ class CoreClient {
       'peer_uris': peerUris,
       'use_public_relays': usePublicRelays,
       'civ6_addon': civ6Addon,
+      'broadcast_relay': broadcastRelay,
       'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
@@ -605,9 +611,10 @@ class CoreClient {
     await _request('DELETE', '/api/v1/rooms/$id');
   }
 
-  Future<void> startActiveRoom({String? roomId}) async {
+  Future<void> startActiveRoom({String? roomId, bool concurrent = false}) async {
     await _request('POST', '/api/v1/rooms/start-active', body: {
       if (roomId != null) 'room_id': roomId,
+      if (concurrent) 'concurrent': true,
     });
   }
 
@@ -622,6 +629,11 @@ class CoreClient {
     List<String> peerUris = const [],
     bool enableKcp = true,
     String? hostVirtualIpOverride,
+    bool broadcastRelay = false,
+    bool concurrent = false,
+    String? roomId,
+    String? label,
+    List<String> gamePresets = const [],
   }) async {
     await _request('POST', '/api/v1/session/start', body: {
       'role': role,
@@ -631,32 +643,57 @@ class CoreClient {
       'mode': mode,
       'peer_uris': peerUris,
       'enable_kcp': enableKcp,
+      'broadcast_relay': broadcastRelay,
+      if (concurrent) 'concurrent': true,
+      if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
+      if (label != null && label.isNotEmpty) 'label': label,
+      if (gamePresets.isNotEmpty) 'game_presets': gamePresets,
       if (hostVirtualIpOverride != null && hostVirtualIpOverride.isNotEmpty)
         'host_virtual_ip_override': hostVirtualIpOverride,
     });
   }
 
-  Future<void> startQuickTemporaryHost({String? mode}) async {
+  Future<void> startQuickTemporaryHost({
+    String? mode,
+    bool concurrent = false,
+  }) async {
     await _request('POST', '/api/v1/session/quick-host', body: {
       if (mode != null && mode.isNotEmpty) 'mode': mode,
+      if (concurrent) 'concurrent': true,
     });
   }
 
-  Future<RoomProfile> saveCurrentSessionAsRoom({String? label}) async {
+  Future<RoomProfile> saveCurrentSessionAsRoom({
+    String? label,
+    String? sessionId,
+  }) async {
     final data = await _request('POST', '/api/v1/session/save-current', body: {
       if (label != null && label.trim().isNotEmpty) 'label': label.trim(),
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
     });
     return RoomProfile.fromJson(_expectMap(data, 'saveCurrentSessionAsRoom'));
   }
 
-  Future<void> stopSession() async {
-    await _request('POST', '/api/v1/session/stop');
+  Future<void> stopSession({String? sessionId, bool stopAll = false}) async {
+    await _request('POST', '/api/v1/session/stop', body: {
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+      if (stopAll) 'all': true,
+    });
+  }
+
+  Future<void> focusSession(String sessionId) async {
+    await _request('POST', '/api/v1/session/focus', body: {
+      'session_id': sessionId,
+    });
   }
 
   /// Switch active room mode (`tun` / `no_tun`), auto-restarting EasyTier if currently connected.
-  Future<bool> switchNetworkMode(String mode) async {
+  Future<bool> switchNetworkMode(String mode, {String? sessionId}) async {
     final data = _expectMap(
-      await _request('POST', '/api/v1/session/mode', body: {'mode': mode}),
+      await _request('POST', '/api/v1/session/mode', body: {
+        'mode': mode,
+        if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+      }),
       'switchNetworkMode',
     );
     return (data['restarted'] as bool?) ?? false;
@@ -811,10 +848,12 @@ class CoreClient {
   Future<void> toggleBroadcastRelay({
     required bool enable,
     List<int>? ports,
+    String? sessionId,
   }) async {
     await _request('POST', '/api/v1/games/broadcast/toggle', body: {
       'enable': enable,
       if (ports != null) 'ports': ports,
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
     });
   }
 

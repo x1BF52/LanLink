@@ -10,13 +10,14 @@ use crate::models::{
 use super::AppState;
 
 impl AppState {
-    /// Returns true if the current active session (or selected room when idle) uses TUN mode.
+    /// Returns true if the focused active session (or selected room when idle) uses TUN mode.
     async fn is_effective_tun_mode(&self) -> bool {
-        let s = self.session.read().await;
-        if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
-            return s.mode == NetworkMode::Tun;
+        if let Some(slot) = self.focused_slot().await {
+            let s = slot.info.read().await;
+            if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+                return s.mode == NetworkMode::Tun;
+            }
         }
-        drop(s);
         let cfg = self.persisted.read().await;
         cfg.active_room_id
             .as_deref()
@@ -122,7 +123,7 @@ impl AppState {
                         if !ports.contains(&bport) {
                             ports.push(bport);
                         }
-                        if let Err(e) = self.toggle_broadcast_relay(true, Some(ports)).await {
+                        if let Err(e) = self.toggle_broadcast_relay(true, Some(ports), None).await {
                             self.append_log(
                                 "warn",
                                 "broadcast",
@@ -235,43 +236,77 @@ impl AppState {
         &self,
         enable: bool,
         custom_ports: Option<Vec<u16>>,
+        session_id: Option<&str>,
     ) -> Result<(), String> {
-        if enable && !self.is_effective_tun_mode().await {
+        let target_slot = self.find_slot(session_id).await;
+        let is_target_tun = if let Some(ref slot) = target_slot {
+            slot.info.read().await.mode == NetworkMode::Tun
+        } else {
+            self.is_effective_tun_mode().await
+        };
+        if enable && !is_target_tun {
             return Err(
-                "通用局域网广播转发仅在虚拟局域网 (TUN) 模式下生效，请先切换为 TUN 模式".into(),
+                "局域网广播转发仅在虚拟局域网 (TUN) 模式下生效，请先切换为 TUN 模式".into(),
             );
         }
 
-        // Persist the user's explicit preference so turning it off (or on) survives restarts,
-        // new rooms, and temporary quick rooms without ever flipping back silently.
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
-            cfg.settings.broadcast_relay_enabled = enable;
-            cfg.clone()
+        // Persist per-room broadcast relay flag on the target room profile (never as a global switch!)
+        let target_room_id = if let Some(ref slot) = target_slot {
+            slot.room_id.clone()
+        } else {
+            self.persisted.read().await.active_room_id.clone()
         };
-        self.save_config_snapshot(cfg_clone).await?;
-
-        let is_session_connected = {
-            let s = self.session.read().await;
-            s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun
-        };
-
-        let mut guard = self.broadcast_relay.lock().await;
-        if enable {
-            if !is_session_connected {
-                if let Some(mut existing) = guard.take() {
-                    existing.stop();
+        if let Some(ref rid) = target_room_id {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                    room.broadcast_relay = enable;
                 }
-                drop(guard);
+                cfg.clone()
+            };
+            self.save_config_snapshot(cfg_clone).await?;
+        }
+        if let Some(ref slot) = target_slot {
+            slot.last_req.write().await.broadcast_relay = enable;
+        }
+
+        let connected_tun_slot = match target_slot {
+            Some(ref slot) => {
+                let s = slot.info.read().await;
+                (s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun)
+                    .then(|| Arc::clone(slot))
+            }
+            None => None,
+        };
+
+        if enable {
+            let Some(slot) = connected_tun_slot else {
+                // Only stop a live relay if THIS target slot owns it (or no sessions exist at all).
+                // Never kill another connected room's live broadcast relay!
+                let active_count = self.sessions.read().await.len();
+                let current_owner = self.broadcast_owner_session_id.read().await.clone();
+                let should_stop = active_count == 0
+                    || target_slot
+                        .as_ref()
+                        .is_some_and(|s| current_owner.as_deref() == Some(s.session_id.as_str()));
+                if should_stop {
+                    let mut guard = self.broadcast_relay.lock().await;
+                    if let Some(mut existing) = guard.take() {
+                        existing.stop();
+                    }
+                    drop(guard);
+                    *self.broadcast_owner_session_id.write().await = None;
+                }
                 self.append_log(
                     "info",
                     "broadcast",
-                    "已开启通用局域网广播转发偏好（TUN 联机启动后自动生效）",
+                    "已为当前房间开启局域网广播转发（TUN 联机启动后自动生效）",
                 )
                 .await;
                 self.broadcast_snapshot().await;
                 return Ok(());
-            }
+            };
+            // Compute ports, presets, and local VIP BEFORE locking broadcast_relay mutex (no file I/O under lock!)
             let mut ports: Vec<u16> = Vec::new();
             let source_ports = custom_ports
                 .filter(|p| !p.is_empty())
@@ -287,7 +322,6 @@ impl AppState {
             if ports.is_empty() {
                 return Err("请至少提供一个有效的 UDP 广播端口（1~65535）".into());
             }
-            // Always merge enabled game presets' broadcast ports so re-enabling relay preserves them
             {
                 let cfg = self.persisted.read().await;
                 let enabled_preset_ids: std::collections::HashSet<&str> = cfg
@@ -310,7 +344,7 @@ impl AppState {
                 }
             }
             let (local_vip, subnet_prefix) = {
-                let s = self.session.read().await;
+                let s = slot.info.read().await;
                 let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
                     HOST_DEFAULT_VIP
                 } else {
@@ -322,26 +356,48 @@ impl AppState {
                     .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
                 (vip, prefix)
             };
+            // Capture previous owner context before stopping so failure restores the REAL previous owner!
+            let prev_owner_id = self.broadcast_owner_session_id.read().await.clone();
+            let prev_owner_restore = if let Some(ref oid) = prev_owner_id {
+                if let Some(prev_slot) = self.find_slot(Some(oid)).await {
+                    let s = prev_slot.info.read().await;
+                    let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
+                        HOST_DEFAULT_VIP
+                    } else {
+                        &s.host_virtual_ip
+                    });
+                    let vip = s
+                        .virtual_ip
+                        .parse::<Ipv4Addr>()
+                        .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
+                    Some((prev_slot.peer_vips_shared.clone(), vip, prefix))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut guard = self.broadcast_relay.lock().await;
             let prev_ports = guard.as_ref().map(|r| r.bound_ports.clone());
             if let Some(mut existing) = guard.take() {
                 existing.stop();
             }
             let relay = match LanBroadcastRelay::start(
                 ports.clone(),
-                self.peer_vips_shared.clone(),
+                slot.peer_vips_shared.clone(),
                 local_vip,
                 subnet_prefix,
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    // Best-effort restore previous working relay so a bad port edit never breaks discovery
-                    if let Some(old_ports) = prev_ports.filter(|p| !p.is_empty()) {
-                        if let Ok(restored) = LanBroadcastRelay::start(
-                            old_ports,
-                            self.peer_vips_shared.clone(),
-                            local_vip,
-                            subnet_prefix,
-                        ) {
+                    if let (Some(old_ports), Some((old_peers, old_vip, old_prefix))) = (
+                        prev_ports.filter(|p| !p.is_empty()),
+                        prev_owner_restore,
+                    ) {
+                        if let Ok(restored) =
+                            LanBroadcastRelay::start(old_ports, old_peers, old_vip, old_prefix)
+                        {
                             *guard = Some(restored);
                         }
                     }
@@ -352,11 +408,27 @@ impl AppState {
             let failed = relay.failed_ports.clone();
             *guard = Some(relay);
             drop(guard);
+
+            // Clear flag on any previous owner slot so only 1 room owns UDP broadcast ports at a time
+            if let Some(prev_owner) = prev_owner_id {
+                if prev_owner != slot.session_id {
+                    if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
+                        prev_slot.info.write().await.broadcast_relay = false;
+                        prev_slot.last_req.write().await.broadcast_relay = false;
+                    }
+                }
+            }
+            *self.broadcast_owner_session_id.write().await = Some(slot.session_id.clone());
+            slot.info.write().await.broadcast_relay = true;
+
             if failed.is_empty() {
                 self.append_log(
                     "ok",
                     "broadcast",
-                    format!("已开启通用局域网广播转发 (绑定端口: {:?})", bound),
+                    format!(
+                        "已为房间「{}」开启局域网广播转发 (绑定端口: {:?})",
+                        slot.label, bound
+                    ),
                 )
                 .await;
             } else {
@@ -364,18 +436,30 @@ impl AppState {
                     "warn",
                     "broadcast",
                     format!(
-                        "已开启局域网广播转发 (正常端口: {:?}，被占用跳过: {:?})",
-                        bound, failed
+                        "已为房间「{}」开启局域网广播转发 (正常端口: {:?}，被占用跳过: {:?})",
+                        slot.label, bound, failed
                     ),
                 )
                 .await;
             }
         } else {
-            if let Some(mut existing) = guard.take() {
-                existing.stop();
+            let mut guard = self.broadcast_relay.lock().await;
+            let should_stop_live = match (&target_slot, self.broadcast_owner_session_id.read().await.as_deref()) {
+                (Some(slot), Some(owner)) => owner == slot.session_id,
+                (None, _) => true,
+                _ => false,
+            };
+            if should_stop_live {
+                if let Some(mut existing) = guard.take() {
+                    existing.stop();
+                }
+                *self.broadcast_owner_session_id.write().await = None;
+            }
+            if let Some(ref slot) = target_slot {
+                slot.info.write().await.broadcast_relay = false;
             }
             drop(guard);
-            self.append_log("info", "broadcast", "已关闭通用局域网广播转发（已记住设置）")
+            self.append_log("info", "broadcast", "已关闭当前房间的局域网广播转发")
                 .await;
         }
         self.broadcast_snapshot().await;
@@ -389,14 +473,22 @@ impl AppState {
     ) -> Result<(), String> {
         if !enable {
             self.civ6.lock().await.disable();
+            *self.civ6_owner_session_id.write().await = None;
             self.append_log("info", "civ6", "已关闭文明 6 可选适配插件")
                 .await;
             self.broadcast_snapshot().await;
             return Ok(());
         }
 
-        let session = self.session.read().await.clone();
-        let notun_port = *self.civ6_notun_tunnel_port.read().await;
+        let focused = self.focused_slot().await;
+        let (session, notun_port) = if let Some(ref slot) = focused {
+            (
+                slot.info.read().await.clone(),
+                *slot.civ6_notun_tunnel_port.read().await,
+            )
+        } else {
+            (crate::models::ActiveSessionInfo::default(), None)
+        };
         let host_ip = target_host_ip
             .map(|s| s.trim().to_string())
             .filter(|s| {
@@ -416,7 +508,6 @@ impl AppState {
                 }
             });
 
-        // Derive fallback local IP on the active host's subnet prefix (never hardcode 10.144.144.2!)
         let local_ip = if session.virtual_ip.is_empty() {
             let prefix = parse_subnet_prefix(&host_ip);
             format!("{}.{}.{}.2", prefix.0, prefix.1, prefix.2)
@@ -424,14 +515,14 @@ impl AppState {
             session.virtual_ip.clone()
         };
 
-        // If already connected in No-TUN Client mode without 38669 mapped yet, hot-reload seamlessly
         if session.status == SessionStatus::Connected
             && session.mode == NetworkMode::NoTun
             && session.role == RoomRole::Client
             && notun_port.is_none()
         {
-            if let Some(ref mut req) = *self.last_session_req.write().await {
-                req.host_virtual_ip_override = Some(host_ip.clone());
+            if let Some(ref slot) = focused {
+                slot.last_req.write().await.host_virtual_ip_override = Some(host_ip.clone());
+                *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
             }
             {
                 let mut civ6 = self.civ6.lock().await;
@@ -449,6 +540,9 @@ impl AppState {
         if session.status == SessionStatus::Connected {
             civ6.enable(session.mode, session.role, &local_ip, &host_ip, notun_port)
                 .await?;
+            if let Some(ref slot) = focused {
+                *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
+            }
         } else {
             civ6.enable(NetworkMode::Tun, RoomRole::Host, &local_ip, &host_ip, None)
                 .await?;
@@ -498,12 +592,16 @@ impl AppState {
         {
             Some(ip) => Some(ip),
             None => {
-                // Always prefer active session's real host IP (supports dynamic subnet avoidance)
-                let host_ip = self.session.read().await.host_virtual_ip.clone();
-                if host_ip.is_empty() {
-                    None
+                // Always prefer focused session's real host IP (supports dynamic subnet avoidance)
+                if let Some(slot) = self.focused_slot().await {
+                    let host_ip = slot.info.read().await.host_virtual_ip.clone();
+                    if host_ip.is_empty() {
+                        None
+                    } else {
+                        Some(host_ip)
+                    }
                 } else {
-                    Some(host_ip)
+                    None
                 }
             }
         };

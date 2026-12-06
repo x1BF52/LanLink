@@ -125,16 +125,62 @@ TextTheme _harmonizeTextTheme(TextTheme base) {
   );
 }
 
+Color _softenDarkTone(Color c, {double satScale = 0.78, double? maxLightness}) {
+  final hsl = HSLColor.fromColor(c);
+  final nextSat = (hsl.saturation * satScale).clamp(0.0, 1.0);
+  final nextLight = maxLightness != null
+      ? hsl.lightness.clamp(0.0, maxLightness)
+      : hsl.lightness;
+  return hsl.withSaturation(nextSat).withLightness(nextLight).toColor();
+}
+
+/// Eye-comfort dark-mode refinement:
+/// Default MD3 `ColorScheme.fromSeed(brightness: dark)` generates blazing Tone-30 blood-red
+/// `errorContainer` (`#93000A`) and high-luminance Tone-80 pastel `primary` blocks that feel
+/// harsh on dark canvases. Softening chroma & lifting deep surfaces makes dark mode calm and refined.
+ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
+  final calmSurface = Color.lerp(raw.surface, const Color(0xFF1A1D24), 0.35)!;
+  final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.78, maxLightness: 0.70);
+  final calmPrimaryContainer =
+      _softenDarkTone(raw.primaryContainer, satScale: 0.72, maxLightness: 0.30);
+  final calmSecondaryContainer =
+      _softenDarkTone(raw.secondaryContainer, satScale: 0.70, maxLightness: 0.28);
+  final calmTertiaryContainer =
+      _softenDarkTone(raw.tertiaryContainer, satScale: 0.70, maxLightness: 0.28);
+  return raw.copyWith(
+    surface: calmSurface,
+    surfaceContainerLowest: Color.lerp(calmSurface, const Color(0xFF1E222B), 0.55),
+    surfaceContainerLow: Color.lerp(calmSurface, const Color(0xFF21252F), 0.65),
+    surfaceContainer: Color.lerp(calmSurface, const Color(0xFF252A35), 0.65),
+    surfaceContainerHigh: Color.lerp(calmSurface, const Color(0xFF2B303C), 0.65),
+    surfaceContainerHighest: Color.lerp(calmSurface, const Color(0xFF323846), 0.65),
+    onSurface: const Color(0xFFDDE1EA),
+    onSurfaceVariant: const Color(0xFFA6AEBE),
+    primary: calmPrimary,
+    primaryContainer: calmPrimaryContainer,
+    onPrimaryContainer: Color.lerp(raw.onPrimaryContainer, const Color(0xFFDCE4F2), 0.25),
+    secondaryContainer: calmSecondaryContainer,
+    tertiaryContainer: calmTertiaryContainer,
+    error: const Color(0xFFE08B85),
+    onError: const Color(0xFF3E1416),
+    errorContainer: const Color(0xFF3D2024),
+    onErrorContainer: const Color(0xFFF2C2BE),
+    outlineVariant: raw.outlineVariant.withValues(alpha: 0.72),
+  );
+}
+
 /// FlClash 0.8.x-inspired Material Design 3 theme:
 /// Full readable desktop typography, crisp tonal surfaces, transparent AppBar tint, and clean outlines.
 ThemeData buildLanLinkTheme({
   required Color seedColor,
   required Brightness brightness,
 }) {
-  final colorScheme = ColorScheme.fromSeed(
+  final rawScheme = ColorScheme.fromSeed(
     seedColor: seedColor,
     brightness: brightness,
   );
+  final colorScheme =
+      brightness == Brightness.dark ? _harmonizeDarkScheme(rawScheme) : rawScheme;
   final baseTheme = ThemeData(
     useMaterial3: true,
     colorScheme: colorScheme,

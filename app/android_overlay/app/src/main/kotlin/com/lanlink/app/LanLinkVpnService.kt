@@ -13,7 +13,9 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
 
 class LanLinkVpnService : VpnService() {
     companion object {
@@ -23,14 +25,53 @@ class LanLinkVpnService : VpnService() {
 
         const val ACTION_START = "com.lanlink.app.action.START_VPN"
         const val ACTION_STOP = "com.lanlink.app.action.STOP_VPN"
-        const val ACTION_UPDATE_NOTIFICATION = "com.lanlink.app.action.UPDATE_NOTIFICATION"
         const val ACTION_DISCONNECT_NOTIFICATION = "com.lanlink.app.action.DISCONNECT_NOTIFICATION"
 
         const val EXTRA_VIRTUAL_IP = "virtual_ip"
         const val EXTRA_ROOM_NAME = "room_name"
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_IS_TUN = "is_tun"
+
+        @Volatile
+        private var activeInstance: LanLinkVpnService? = null
+
+        @Volatile
+        private var foregroundActive: Boolean = false
+
+        fun isServiceActive(): Boolean = activeInstance != null && foregroundActive
+
+        /// Safe in-process notification refresh: never calls `startService` when app is backgrounded
+        /// (avoids Android 12+ `BackgroundServiceStartNotAllowedException`).
+        fun updateNotificationIfRunning(
+            roomName: String,
+            virtualIp: String,
+            subtitle: String,
+            isTun: Boolean,
+        ): Boolean {
+            val svc = activeInstance ?: return false
+            if (!foregroundActive) return false
+            return try {
+                val notif = svc.buildNotification(roomName, virtualIp, subtitle, isTun)
+                val nm = svc.getSystemService(NotificationManager::class.java)
+                nm?.notify(NOTIF_ID, notif)
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "updateNotificationIfRunning skipped: ${t.message}")
+                false
+            }
+        }
+
+        /// Safe in-process stop request (falls back silently if service is not running or shutting down).
+        fun requestStopIfRunning(): Boolean {
+            val svc = activeInstance ?: return false
+            return svc.enqueueStop(notifyCore = false, eventName = null)
+        }
     }
+
+    private val vpnExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lanlink-vpn-worker").apply { isDaemon = true }
+    }
+    private val sessionGen = AtomicInteger(0)
 
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -40,74 +81,139 @@ class LanLinkVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         ensureNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START
+        // Null intent can happen only if Android tried to redeliver; satisfy FGS contract then stop.
+        if (intent == null) {
+            try {
+                startAsForeground(buildNotification("", "", "", true))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
+            } catch (_: Throwable) {
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        val action = intent.action ?: ACTION_START
         when (action) {
             ACTION_STOP -> {
-                teardown(notifyCore = false, eventName = null)
-                stopSelf()
+                if (!enqueueStop(notifyCore = false, eventName = null)) {
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_DISCONNECT_NOTIFICATION -> {
-                thread(name = "lanlink-vpn-stop") {
-                    teardown(notifyCore = true, eventName = "vpn_stopped")
-                    stopSelf()
+                if (!enqueueStop(notifyCore = true, eventName = "vpn_stopped")) {
+                    stopSelf(startId)
                 }
                 return START_NOT_STICKY
             }
-            ACTION_UPDATE_NOTIFICATION -> {
-                val virtualIp = intent?.getStringExtra(EXTRA_VIRTUAL_IP)?.trim().orEmpty()
-                val roomName = intent?.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
-                val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
-                val isTun = intent?.getBooleanExtra(EXTRA_IS_TUN, true) ?: true
-                val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
-                val nm = getSystemService(NotificationManager::class.java)
-                nm?.notify(NOTIF_ID, notif)
-                return START_STICKY
-            }
         }
 
-        val virtualIp = intent?.getStringExtra(EXTRA_VIRTUAL_IP)?.trim().orEmpty()
-        val roomName = intent?.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
-        val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
-        val isTun = intent?.getBooleanExtra(EXTRA_IS_TUN, true) ?: true
+        val virtualIp = intent.getStringExtra(EXTRA_VIRTUAL_IP)?.trim().orEmpty()
+        val roomName = intent.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
+        val subtitle = intent.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
+        val isTun = intent.getBooleanExtra(EXTRA_IS_TUN, true)
 
         val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
-        startAsForeground(notif)
-
-        thread(name = "lanlink-vpn-setup") {
-            acquireMulticastLock()
-            if (isTun) {
-                val ok = establishTunAndBind(virtualIp, roomName)
-                if (!ok) {
-                    MainActivity.emitAndroidEvent("vpn_failed")
-                    teardown(notifyCore = true, eventName = null)
-                    stopSelf()
-                }
-            } else {
-                // No-TUN keep-alive foreground mode: close any previous TUN fd cleanly.
-                closeTunInterface()
-            }
+        try {
+            startAsForeground(notif)
+            foregroundActive = true
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground failed: ${t.message}", t)
+            foregroundActive = false
+            MainActivity.emitAndroidEvent("vpn_failed")
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
-        return START_STICKY
+        val myGen = sessionGen.incrementAndGet()
+        try {
+            vpnExecutor.execute {
+                if (sessionGen.get() != myGen) return@execute
+                acquireMulticastLock(myGen)
+                if (isTun) {
+                    val ok = establishTunAndBind(virtualIp, roomName, myGen)
+                    if (!ok && sessionGen.get() == myGen) {
+                        MainActivity.emitAndroidEvent("vpn_failed")
+                        teardownLocked(notifyCore = true, eventName = null)
+                        stopSelf()
+                    }
+                } else {
+                    // No-TUN keep-alive foreground mode: close any previous TUN fd cleanly.
+                    closeTunInterface()
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "vpnExecutor rejected start task: ${e.message}")
+            foregroundActive = false
+            MainActivity.emitAndroidEvent("vpn_failed")
+            stopSelf(startId)
+        }
+
+        return START_NOT_STICKY
+    }
+
+    private fun enqueueStop(notifyCore: Boolean, eventName: String?): Boolean {
+        sessionGen.incrementAndGet()
+        return try {
+            vpnExecutor.execute {
+                teardownLocked(notifyCore = notifyCore, eventName = eventName)
+                stopSelf()
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
     }
 
     override fun onRevoke() {
         Log.i(TAG, "Android revoked VPN permission")
-        thread(name = "lanlink-vpn-revoke") {
-            teardown(notifyCore = true, eventName = "vpn_revoked")
+        // Do NOT call super.onRevoke() immediately because AOSP's default implementation calls
+        // stopSelf() synchronously -> onDestroy() -> vpnExecutor.shutdownNow(), which would drop
+        // the queued stopSession() JNI teardown and close the TUN fd under a still-running EasyTier.
+        if (!enqueueStop(notifyCore = true, eventName = "vpn_revoked")) {
+            teardownLocked(notifyCore = true, eventName = "vpn_revoked")
             stopSelf()
         }
-        super.onRevoke()
     }
 
     override fun onDestroy() {
-        closeTunInterface()
+        sessionGen.incrementAndGet()
+        foregroundActive = false
+        vpnExecutor.shutdownNow()
+        // If TUN interface is still open (e.g. abrupt system destroy bypassed teardownLocked),
+        // stop EasyTier FIRST before closing the TUN fd so EasyTier never reads a closed/reused fd.
+        var canCloseTun = true
+        if (vpnInterface != null) {
+            try {
+                if (LanLinkCoreJni.ensureLoaded()) {
+                    val rc = LanLinkCoreJni.stopSession()
+                    if (rc == -3) {
+                        Log.w(TAG, "stopSession JNI timed out in onDestroy; skipping TUN fd close to prevent EBADF/reuse race")
+                        canCloseTun = false
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "stopSession JNI warning in onDestroy: ${t.message}")
+            }
+        }
+        if (canCloseTun) {
+            closeTunInterface()
+        } else {
+            vpnInterface = null
+        }
         releaseMulticastLock()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         super.onDestroy()
     }
 
@@ -123,14 +229,21 @@ class LanLinkVpnService : VpnService() {
         }
     }
 
-    private fun establishTunAndBind(virtualIp: String, roomName: String): Boolean {
+    private fun isAllowedPrivateIpv4(octets: List<Int>): Boolean {
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
+    }
+
+    private fun establishTunAndBind(virtualIp: String, roomName: String, myGen: Int): Boolean {
         val cleanIp = virtualIp.substringBefore('/').trim()
-        val octets = cleanIp.split('.')
-        if (octets.size != 4 || octets.any { it.toIntOrNull() !in 0..255 }) {
-            Log.e(TAG, "Invalid virtual IP for TUN: $virtualIp")
+        val parsed = cleanIp.split('.').mapNotNull { it.toIntOrNull() }
+        if (!isAllowedPrivateIpv4(parsed)) {
+            Log.e(TAG, "Invalid or non-private virtual IP for TUN: $virtualIp")
             return false
         }
-        val subnet = "${octets[0]}.${octets[1]}.${octets[2]}.0"
+        val subnet = "${parsed[0]}.${parsed[1]}.${parsed[2]}.0"
 
         closeTunInterface()
 
@@ -153,9 +266,18 @@ class LanLinkVpnService : VpnService() {
                 builder.setMetered(false)
             }
 
+            if (sessionGen.get() != myGen) return false
+
             val pfd = builder.establish()
             if (pfd == null) {
                 Log.e(TAG, "VpnService.Builder.establish() returned null (VPN permission missing?)")
+                return false
+            }
+            if (sessionGen.get() != myGen) {
+                try {
+                    pfd.close()
+                } catch (_: Throwable) {
+                }
                 return false
             }
             vpnInterface = pfd
@@ -165,9 +287,18 @@ class LanLinkVpnService : VpnService() {
             // Retry briefly in case EasyTier's virtual NIC task is still spinning up.
             var rc = -1
             for (attempt in 0 until 10) {
+                if (sessionGen.get() != myGen) {
+                    closeTunInterface()
+                    return false
+                }
                 rc = LanLinkCoreJni.setTunFd(fd)
                 if (rc == 0) break
-                Thread.sleep(150)
+                try {
+                    Thread.sleep(150)
+                } catch (_: InterruptedException) {
+                    closeTunInterface()
+                    return false
+                }
             }
             if (rc != 0) {
                 Log.e(TAG, "LanLinkCoreJni.setTunFd($fd) failed with rc=$rc")
@@ -183,21 +314,28 @@ class LanLinkVpnService : VpnService() {
         }
     }
 
-    private fun teardown(notifyCore: Boolean, eventName: String?) {
+    private fun teardownLocked(notifyCore: Boolean, eventName: String?) {
+        foregroundActive = false
+        var canCloseTun = true
         if (notifyCore) {
             try {
                 if (LanLinkCoreJni.ensureLoaded()) {
-                    LanLinkCoreJni.stopSession()
+                    // JNI blocks up to 2.5s until EasyTier stops so closing TUN fd below never races.
+                    val rc = LanLinkCoreJni.stopSession()
+                    if (rc == -3) {
+                        Log.w(TAG, "stopSession JNI timed out; skipping TUN fd close to prevent EBADF/reuse race")
+                        canCloseTun = false
+                    }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "stopSession JNI warning: ${t.message}")
             }
-            try {
-                Thread.sleep(180)
-            } catch (_: InterruptedException) {
-            }
         }
-        closeTunInterface()
+        if (canCloseTun) {
+            closeTunInterface()
+        } else {
+            vpnInterface = null
+        }
         releaseMulticastLock()
         if (eventName != null) {
             MainActivity.emitAndroidEvent(eventName)
@@ -223,13 +361,21 @@ class LanLinkVpnService : VpnService() {
     }
 
     @Synchronized
-    private fun acquireMulticastLock() {
+    private fun acquireMulticastLock(expectedGen: Int) {
+        if (sessionGen.get() != expectedGen) return
         if (multicastLock?.isHeld == true) return
         try {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val lock = wifi?.createMulticastLock("LanLinkMulticast")
             lock?.setReferenceCounted(false)
             lock?.acquire()
+            if (sessionGen.get() != expectedGen) {
+                try {
+                    if (lock?.isHeld == true) lock.release()
+                } catch (_: Throwable) {
+                }
+                return
+            }
             multicastLock = lock
         } catch (t: Throwable) {
             Log.w(TAG, "MulticastLock unavailable: ${t.message}")
@@ -306,6 +452,7 @@ class LanLinkVpnService : VpnService() {
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
             .setContentIntent(contentPi)
             .addAction(disconnectAction)
             .build()

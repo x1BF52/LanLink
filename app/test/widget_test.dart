@@ -164,7 +164,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     const richSnapshot = AppSnapshot(
-      coreVersion: '0.9.0',
+      coreVersion: '0.9.1',
       session: ActiveSessionInfo(
         status: 'connected',
         role: 'host',
@@ -348,7 +348,7 @@ void main() {
     // 1. Dashboard with 1 room vs 4 rooms (2 rows): top hero card Y must stay identical!
     final ctrlOne = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.9.0',
+        coreVersion: '0.9.1',
         rooms: [makeRoom(1)],
         activeRoomId: 'r1',
       ),
@@ -373,7 +373,7 @@ void main() {
 
     final ctrlFour = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.9.0',
+        coreVersion: '0.9.1',
         rooms: [makeRoom(1), makeRoom(2), makeRoom(3), makeRoom(4)],
         activeRoomId: 'r1',
       ),
@@ -403,7 +403,7 @@ void main() {
     //    and 5-tab NavigationRail must also have maxScrollExtent == 0!
     final ctrlConnected = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.9.0',
+        coreVersion: '0.9.1',
         session: ActiveSessionInfo(
           status: 'connected',
           role: 'host',
@@ -447,9 +447,9 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('房间已就绪，等待好友加入…'), findsOneWidget);
 
-    // Verify left NavigationRail wrapper does not scroll even with 5 tabs active
+    // Verify left sidebar rail wrapper does not scroll even with 5 tabs active
     final railScrollFinder = find.ancestor(
-      of: find.byType(NavigationRail),
+      of: find.byKey(const ValueKey('desktop-sidebar-rail')),
       matching: find.byType(Scrollable),
     );
     expect(railScrollFinder, findsOneWidget);
@@ -549,7 +549,7 @@ void main() {
 
     final controller = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.9.0',
+        coreVersion: '0.9.1',
         session: ActiveSessionInfo(
           status: 'error',
           role: 'host',
@@ -625,7 +625,7 @@ void main() {
 
     final controller = AppController(
       initialSnapshot: const AppSnapshot(
-        coreVersion: '0.9.0',
+        coreVersion: '0.9.1',
         session: ActiveSessionInfo(
           status: 'connected',
           role: 'host',
@@ -701,7 +701,7 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
 
-    for (final tabLabel in ['房间', '游戏', '节点', '设置', '联机']) {
+    for (final tabLabel in ['房间', '应用', '节点', '设置', '联机']) {
       await tester.tap(find.text(tabLabel).last);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 280));
@@ -711,5 +711,51 @@ void main() {
         reason: 'Tab "$tabLabel" overflowed at 280x720',
       );
     }
+  });
+
+  testWidgets('LanLinkShell rebuilds immediately on language setting change',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(920, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final controller = AppController(
+      initialSnapshot: const AppSnapshot(
+        settings: UserSettings(
+          nickname: 'Tester',
+          nicknameCustomized: true,
+          language: 'zh',
+        ),
+      ),
+      initialCoreConnected: false,
+    );
+    addTearDown(controller.dispose);
+
+    final theme = buildLanLinkTheme(
+      seedColor: parseSeedColor('#1A73E8'),
+      brightness: Brightness.dark,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: controller),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('联机'), findsWidgets);
+    expect(find.text('应用'), findsWidgets);
+
+    // Offline optimistic update should immediately rebuild LanLinkShell in English
+    await controller.updateSettings(
+      controller.settings.copyWith(language: 'en'),
+    );
+    await tester.pump();
+    expect(find.text('Connect'), findsWidgets);
+    expect(find.text('Apps'), findsWidgets);
+    expect(tester.takeException(), isNull);
   });
 }

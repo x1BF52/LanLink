@@ -274,12 +274,14 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 "    }\n"
             )
             text = re.sub(r'(android\s*\{)', r'\1' + signing_block, text, count=1)
-            text = re.sub(
+            text, sub_count = re.subn(
                 r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
                 'signingConfig = if (!System.getenv("LANLINK_ANDROID_KEYSTORE").isNullOrBlank()) '
                 'signingConfigs.getByName("release") else signingConfigs.getByName("debug")',
                 text,
             )
+            if sub_count == 0:
+                raise RuntimeError("Failed to patch release signingConfig in build.gradle.kts")
         else:
             signing_block = (
                 "\n    signingConfigs {\n"
@@ -296,11 +298,13 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 "    }\n"
             )
             text = re.sub(r'(android\s*\{)', r'\1' + signing_block, text, count=1)
-            text = re.sub(
+            text, sub_count = re.subn(
                 r'signingConfig\s+signingConfigs\.debug',
                 'signingConfig (System.getenv("LANLINK_ANDROID_KEYSTORE") ? signingConfigs.release : signingConfigs.debug)',
                 text,
             )
+            if sub_count == 0:
+                raise RuntimeError("Failed to patch release signingConfig in build.gradle")
 
     # 6. Compress native .so libraries inside the APK (cuts download size ~40MB -> ~18MB)
     if "useLegacyPackaging" not in text:

@@ -49,15 +49,18 @@ class DashboardPage extends StatelessWidget {
     return LayoutBuilder(
       builder: (ctx, box) {
         final isCompact = box.maxWidth < 600;
-        final needsFabClearance = isCompact ||
-            snap.rooms.length > 2 ||
-            (snap.rooms.length >= 2 && box.maxHeight < 560) ||
-            box.maxWidth < 620 ||
-            box.maxHeight < 480;
         final hPad = isCompact ? 14.0 : 24.0;
+        // Centered maxWidth is 960px; only add FAB clearance when the right edge of the
+        // constrained content could actually intersect the bottom-right capsule (~160px wide).
+        final contentWidth = (box.maxWidth - hPad * 2).clamp(0.0, 960.0);
+        final rightGutter = (box.maxWidth - contentWidth) / 2;
+        final twoCols = contentWidth >= 580;
+        final hasRightSideBottomCard =
+            snap.rooms.isNotEmpty && (!twoCols || snap.rooms.length.isEven);
+        final fabOverlapsContent = rightGutter < 168 && hasRightSideBottomCard;
         final bottomPad = isCompact
-            ? 104.0
-            : (needsFabClearance ? 84.0 : 18.0);
+            ? 92.0
+            : (fabOverlapsContent ? 90.0 : 18.0);
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(hPad, 8, hPad, bottomPad),
           child: Center(
@@ -950,8 +953,8 @@ class DashboardPage extends StatelessWidget {
                   runSpacing: 12,
                   children: rooms.map((r) {
                     final isSelected = r.id == activeId;
-                    final isRunning = snap.session.isConnected &&
-                        snap.session.roomName == r.roomName;
+                    final runningEntry = snap.findRunningSessionForRoom(r);
+                    final isRunning = snap.isRoomRunning(r);
                     return SizedBox(
                       width: cardWidth,
                       child: _buildRoomCard(
@@ -959,6 +962,7 @@ class DashboardPage extends StatelessWidget {
                         r,
                         isSelected: isSelected,
                         isRunning: isRunning,
+                        runningSessionId: runningEntry?.sessionId,
                       ),
                     );
                   }).toList(),
@@ -977,12 +981,15 @@ class DashboardPage extends StatelessWidget {
     RoomProfile r, {
     required bool isSelected,
     required bool isRunning,
+    String? runningSessionId,
   }) {
     final c = controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final anySessionActive = c.snapshot.session.isActive;
+    final anySessionActive =
+        c.snapshot.activeSessionCount > 0 || c.snapshot.session.isActive;
+    final canMultiConnect = c.snapshot.supportsMultiSession;
 
     return CommonCard(
       selected: isSelected,
@@ -990,12 +997,26 @@ class DashboardPage extends StatelessWidget {
       padding: const EdgeInsets.all(14),
       onTap: anySessionActive
           ? (isRunning
-              ? onOpenLiveRoom
+              ? () async {
+                  if (runningSessionId != null &&
+                      runningSessionId.isNotEmpty &&
+                      runningSessionId != c.snapshot.focusedSessionId) {
+                    try {
+                      await c.focusSession(runningSessionId);
+                    } catch (_) {}
+                  }
+                  onOpenLiveRoom();
+                }
               : () => context.showToast(
-                    s.t(
-                      '联机中：点「切换」换到此房间',
-                      'Connected — click Switch to change rooms',
-                    ),
+                    canMultiConnect
+                        ? s.t(
+                            '联机中：点「连接」可同时多连或切换此房间',
+                            'Connected — click Connect to multi-connect or switch',
+                          )
+                        : s.t(
+                            '联机中：点「切换」换到此房间',
+                            'Connected — click Switch to change rooms',
+                          ),
                   ))
           : () => c.selectRoom(r.id),
       child: Column(
@@ -1131,36 +1152,79 @@ class DashboardPage extends StatelessWidget {
                     ? null
                     : () async {
                         if (isRunning) {
+                          if (runningSessionId != null &&
+                              runningSessionId.isNotEmpty &&
+                              runningSessionId != c.snapshot.focusedSessionId) {
+                            try {
+                              await c.focusSession(runningSessionId);
+                            } catch (_) {}
+                          }
                           onOpenLiveRoom();
                           return;
                         }
+                        var concurrent = false;
                         if (anySessionActive) {
-                          final ok = await showMd3Dialog<bool>(
+                          final choice = await showMd3Dialog<String>(
                             context: context,
                             builder: (ctx) => AlertDialog(
-                              icon: const Icon(Icons.swap_horiz_rounded),
+                              icon: Icon(
+                                canMultiConnect
+                                    ? Icons.hub_outlined
+                                    : Icons.swap_horiz_rounded,
+                              ),
                               title: Text(
-                                s.t('切换到「${r.label}」？', 'Switch to "${r.label}"?'),
+                                canMultiConnect
+                                    ? s.t(
+                                        '连接「${r.label}」',
+                                        'Connect "${r.label}"',
+                                      )
+                                    : s.t(
+                                        '切换到「${r.label}」？',
+                                        'Switch to "${r.label}"?',
+                                      ),
                               ),
                               content: Text(
-                                s.t(
-                                  '将断开当前房间并启动「${r.label}」。',
-                                  'Will disconnect current room and start "${r.label}".',
-                                ),
+                                canMultiConnect
+                                    ? s.t(
+                                        '你可以保留当前房间并同时多连「${r.label}」，或断开当前房间再切换。',
+                                        'Keep current room(s) and connect "${r.label}" concurrently, or disconnect and switch.',
+                                      )
+                                    : s.t(
+                                        '将断开当前房间并启动「${r.label}」。',
+                                        'Will disconnect current room and start "${r.label}".',
+                                      ),
                               ),
                               actions: [
                                 TextButton(
-                                  onPressed: () => Navigator.pop(ctx, false),
+                                  onPressed: () => Navigator.pop(ctx, 'cancel'),
                                   child: Text(s.t('取消', 'Cancel')),
                                 ),
+                                if (canMultiConnect)
+                                  OutlinedButton(
+                                    onPressed: () =>
+                                        Navigator.pop(ctx, 'replace'),
+                                    child: Text(s.t('断开并切换', 'Switch')),
+                                  ),
                                 FilledButton(
-                                  onPressed: () => Navigator.pop(ctx, true),
-                                  child: Text(s.t('断开并切换', 'Switch')),
+                                  onPressed: () => Navigator.pop(
+                                    ctx,
+                                    canMultiConnect ? 'concurrent' : 'replace',
+                                  ),
+                                  child: Text(
+                                    canMultiConnect
+                                        ? s.t('同时连接', 'Multi-Connect')
+                                        : s.t('断开并切换', 'Switch'),
+                                  ),
                                 ),
                               ],
                             ),
                           );
-                          if (ok != true || !context.mounted) return;
+                          if (choice == null ||
+                              choice == 'cancel' ||
+                              !context.mounted) {
+                            return;
+                          }
+                          concurrent = choice == 'concurrent';
                         }
                         try {
                           await c.selectRoom(r.id);
@@ -1172,7 +1236,10 @@ class DashboardPage extends StatelessWidget {
                             expectedMode: r.mode,
                           );
                           if (!ready) return;
-                          await c.startActiveRoom(roomId: r.id);
+                          await c.startActiveRoom(
+                            roomId: r.id,
+                            concurrent: concurrent,
+                          );
                         } catch (e) {
                           if (context.mounted) context.showToast(e.toString());
                         }
@@ -1181,7 +1248,9 @@ class DashboardPage extends StatelessWidget {
                   isRunning
                       ? s.t('进入', 'Open')
                       : anySessionActive
-                          ? s.t('切换', 'Switch')
+                          ? (canMultiConnect
+                              ? s.t('连接', 'Join')
+                              : s.t('切换', 'Switch'))
                           : s.t('启动', 'Start'),
                 ),
               ),

@@ -132,11 +132,12 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     canvas.drawRRect(rrect, Paint()..color = bgColor);
 
-    // Plump balanced v3 coordinates (normalized from 256px canonical mark: 84..172)
-    final tl = Offset(w * 0.32, h * 0.32);
-    final br = Offset(w * 0.68, h * 0.68);
-    final tr = Offset(w * 0.68, h * 0.32);
-    final bl = Offset(w * 0.32, h * 0.68);
+    // Balanced v4 coordinates (normalized from 256px canonical mark: 86..170)
+    // Sleeker top-left hollow ring (0.098w) vs solid bottom-right focal node (0.125w)
+    final tl = Offset(w * 0.33, h * 0.33);
+    final br = Offset(w * 0.67, h * 0.67);
+    final tr = Offset(w * 0.67, h * 0.33);
+    final bl = Offset(w * 0.33, h * 0.67);
 
     // 2. Secondary translucent mirrored ⅃-mesh arms + satellite nodes
     canvas.saveLayer(
@@ -145,7 +146,7 @@ class _LanLinkLogoPainter extends CustomPainter {
     );
     final secStroke = Paint()
       ..color = fgColor
-      ..strokeWidth = w * 0.078
+      ..strokeWidth = w * 0.070
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     final secFill = Paint()
@@ -153,25 +154,23 @@ class _LanLinkLogoPainter extends CustomPainter {
       ..style = PaintingStyle.fill;
     canvas.drawLine(br, tr, secStroke);
     canvas.drawLine(br, bl, secStroke);
-    canvas.drawCircle(tr, w * 0.076, secFill);
-    canvas.drawCircle(bl, w * 0.076, secFill);
+    canvas.drawCircle(tr, w * 0.068, secFill);
+    canvas.drawCircle(bl, w * 0.068, secFill);
     canvas.restore();
 
     // 3. Primary diagonal link
     final linkPaint = Paint()
       ..color = fgColor
-      ..strokeWidth = w * 0.110
+      ..strokeWidth = w * 0.096
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
     canvas.drawLine(tl, br, linkPaint);
 
-    // 4. Top-left hollow anchor ring node
-    canvas.drawCircle(tl, w * 0.132, Paint()..color = fgColor);
-    canvas.drawCircle(tl, w * 0.054, Paint()..color = bgColor);
+    // 4. Sleeker top-left hollow anchor ring node
+    canvas.drawCircle(tl, w * 0.098, Paint()..color = fgColor);
+    canvas.drawCircle(tl, w * 0.043, Paint()..color = bgColor);
 
     // 5. Smooth organic radar ripple wave (72% silky ease-out expansion + 28% calm breath)
-    //    Reaches max radius 0.295w (0.68 + 0.295 = 0.975 < 1.0) so it dissolves naturally
-    //    inside the squircle without slamming into a harsh clip border.
     if (connectedT > 0.05 && ripplePhase < 0.72) {
       final rawU = (ripplePhase / 0.72).clamp(0.0, 1.0);
       final u = Curves.easeOutQuart.transform(rawU);
@@ -183,7 +182,7 @@ class _LanLinkLogoPainter extends CustomPainter {
       if (coreAlpha > 0.008) {
         canvas.save();
         canvas.clipRRect(rrect);
-        final rippleRadius = w * (0.132 + 0.163 * u);
+        final rippleRadius = w * (0.125 + 0.165 * u);
         // Soft feathered glow halo behind the wave
         canvas.drawCircle(
           br,
@@ -191,8 +190,8 @@ class _LanLinkLogoPainter extends CustomPainter {
           Paint()
             ..color = activeColor.withValues(alpha: haloAlpha)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = w * (0.052 - 0.020 * u)
-            ..maskFilter = MaskFilter.blur(BlurStyle.normal, w * 0.026),
+            ..strokeWidth = w * (0.050 - 0.018 * u)
+            ..maskFilter = MaskFilter.blur(BlurStyle.normal, w * 0.024),
         );
         // Thin silky inner wave crest
         canvas.drawCircle(
@@ -201,19 +200,17 @@ class _LanLinkLogoPainter extends CustomPainter {
           Paint()
             ..color = activeColor.withValues(alpha: coreAlpha)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = w * (0.032 - 0.018 * u),
+            ..strokeWidth = w * (0.030 - 0.016 * u),
         );
         canvas.restore();
       }
     }
 
     // 6. Bottom-right solid status node (flush on the diagonal — zero white cutout ring!):
-    //    - Standby (t=0): solid theme anchor dot matching top-left outer diameter
-    //    - Connected (t=1): pure crisp solid emerald green circle
     final nodeColor = Color.lerp(fgColor, activeColor, connectedT)!;
     canvas.drawCircle(
       br,
-      w * 0.132,
+      w * 0.125,
       Paint()..color = nodeColor,
     );
   }

@@ -1,20 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+    <linearGradient id="lanlinkBg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#2563EB"/>
       <stop offset="100%" stop-color="#0EA5E9"/>
     </linearGradient>
+    <mask id="tlRingMask">
+      <rect width="256" height="256" fill="#FFFFFF"/>
+      <circle cx="86" cy="86" r="10.5" fill="#000000"/>
+    </mask>
   </defs>
-  <rect x="10" y="10" width="236" height="236" rx="64" fill="url(#bg)"/>
-  <g opacity="0.44">
-    <path d="M172 172 V84 M172 172 H84" fill="none" stroke="#FFFFFF" stroke-width="18.4" stroke-linecap="round"/>
-    <circle cx="172" cy="84" r="18.2" fill="#FFFFFF"/>
-    <circle cx="84" cy="172" r="18.2" fill="#FFFFFF"/>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#lanlinkBg)"/>
+  <g opacity="0.62" fill="#FFFFFF" stroke="#FFFFFF" stroke-linecap="round">
+    <line x1="170" y1="86" x2="170" y2="170" stroke-width="16.5"/>
+    <line x1="86" y1="170" x2="170" y2="170" stroke-width="16.5"/>
+    <circle cx="170" cy="86" r="16.5" stroke="none"/>
+    <circle cx="86" cy="170" r="16.5" stroke="none"/>
   </g>
-  <line x1="84" y1="84" x2="172" y2="172" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round"/>
-  <!-- Top-left hollow anchor ring -->
-  <circle cx="84" cy="84" r="32" fill="#FFFFFF"/>
-  <circle cx="84" cy="84" r="13.2" fill="#1D75EB"/>
-  <!-- Bottom-right solid anchor node -->
-  <circle cx="172" cy="172" r="32" fill="#FFFFFF"/>
+  <g mask="url(#tlRingMask)">
+    <line x1="86" y1="86" x2="170" y2="170" stroke="#FFFFFF" stroke-width="23" stroke-linecap="round"/>
+    <circle cx="86" cy="86" r="24" fill="#FFFFFF"/>
+  </g>
+  <circle cx="170" cy="170" r="30.5" fill="#FFFFFF"/>
 </svg>

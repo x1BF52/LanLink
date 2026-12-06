@@ -82,9 +82,34 @@ class LanLinkApp extends StatefulWidget {
   State<LanLinkApp> createState() => _LanLinkAppState();
 }
 
+/// Immutable theme/scale slice so `MaterialApp` ONLY rebuilds when visual theme preferences
+/// actually change — never on 2s peer traffic ticks or relay/preset switch toggles.
+class _AppThemeSlice {
+  const _AppThemeSlice({
+    required this.seedHex,
+    required this.themeMode,
+    required this.uiScale,
+  });
+
+  final String seedHex;
+  final String themeMode;
+  final double uiScale;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _AppThemeSlice &&
+      other.seedHex == seedHex &&
+      other.themeMode == themeMode &&
+      (other.uiScale - uiScale).abs() < 0.0005;
+
+  @override
+  int get hashCode => Object.hash(seedHex, themeMode, uiScale.toStringAsFixed(3));
+}
+
 class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   late final AppController _controller;
+  late final ValueNotifier<_AppThemeSlice> _themeSlice;
   late final AppLifecycleListener _lifecycleListener;
   bool _exitDialogOpen = false;
   bool _exiting = false;
@@ -99,7 +124,14 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _controller = AppController();
-    _controller.addListener(_syncTrayStatus);
+    _themeSlice = ValueNotifier<_AppThemeSlice>(
+      _AppThemeSlice(
+        seedHex: _controller.settings.seedColorHex,
+        themeMode: _controller.settings.themeMode,
+        uiScale: _controller.settings.uiScale.clamp(0.85, 1.25),
+      ),
+    );
+    _controller.addListener(_onControllerChanged);
     _controller.init();
 
     _lifecycleListener = AppLifecycleListener(
@@ -135,7 +167,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             }
           },
           onStopSessionRequested: () {
-            unawaited(_controller.stopSession());
+            unawaited(_controller.stopSession(stopAll: true));
           },
           onCloseRequested: _handleWindowCloseButton,
           onExitAppRequested: _exitAppCompletely,
@@ -144,13 +176,31 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     }
   }
 
+  void _onControllerChanged() {
+    final nextSlice = _AppThemeSlice(
+      seedHex: _controller.settings.seedColorHex,
+      themeMode: _controller.settings.themeMode,
+      uiScale: _controller.settings.uiScale.clamp(0.85, 1.25),
+    );
+    if (_themeSlice.value != nextSlice) {
+      _themeSlice.value = nextSlice;
+    }
+    _syncTrayStatus();
+  }
+
   void _syncTrayStatus() {
     if (!DesktopWindowService.instance.isTrayReady) return;
     final snap = _controller.snapshot;
+    final activeCount = snap.activeSessionCount;
+    final roomLabel = activeCount > 1
+        ? _controller.strings.t('$activeCount 个房间运行中', '$activeCount rooms live')
+        : (snap.session.label.isNotEmpty
+            ? snap.session.label
+            : (snap.activeRoom?.label ?? snap.session.roomName));
     unawaited(
       DesktopWindowService.instance.updateTrayStatus(
-        isConnected: snap.session.isConnected,
-        roomLabel: snap.activeRoom?.label ?? snap.session.roomName,
+        isConnected: activeCount > 0 || snap.session.isConnected,
+        roomLabel: roomLabel,
         playerCount: snap.playerPeers.length,
         isZh: _controller.strings.isZh,
       ),
@@ -160,7 +210,8 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   /// Handles clicking the window close button (`×`) or Alt+F4 on Windows.
   Future<void> _handleWindowCloseButton() async {
     if (_exiting) return;
-    final sessionActive = _controller.snapshot.session.isActive;
+    final sessionActive = _controller.snapshot.activeSessionCount > 0 ||
+        _controller.snapshot.session.isActive;
 
     // Not connected -> exit cleanly with zero lingering processes or file locks.
     if (!sessionActive) {
@@ -272,7 +323,8 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   void dispose() {
     DesktopWindowService.instance.onFrameThemeResyncRequested = null;
     WidgetsBinding.instance.removeObserver(this);
-    _controller.removeListener(_syncTrayStatus);
+    _controller.removeListener(_onControllerChanged);
+    _themeSlice.dispose();
     _lifecycleListener.dispose();
     _controller.dispose();
     super.dispose();
@@ -304,11 +356,11 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: _controller,
-      builder: (context, _) {
-        final seedHex = _controller.settings.seedColorHex;
-        final mode = parseThemeMode(_controller.settings.themeMode);
+    return ValueListenableBuilder<_AppThemeSlice>(
+      valueListenable: _themeSlice,
+      builder: (context, slice, _) {
+        final seedHex = slice.seedHex;
+        final mode = parseThemeMode(slice.themeMode);
         if (_cachedSeedHex != seedHex ||
             _cachedLightTheme == null ||
             _cachedDarkTheme == null) {
@@ -324,7 +376,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           );
         }
         _syncNativeWindowTheme(mode);
-        final uiScale = _controller.settings.uiScale.clamp(0.85, 1.25);
+        final uiScale = slice.uiScale;
         return MaterialApp(
           navigatorKey: _navKey,
           title: 'LanLink',
@@ -459,7 +511,8 @@ class _LanLinkShellState extends State<LanLinkShell>
       }
     }
 
-    final isNowConnected = c.snapshot.session.isConnected;
+    final isNowConnected =
+        c.snapshot.activeSessionCount > 0 || c.snapshot.session.isConnected;
     final isTransitioning = c.snapshot.session.isStarting || c.busy;
     if (isNowConnected != _wasConnected) {
       _wasConnected = isNowConnected;
@@ -467,18 +520,20 @@ class _LanLinkShellState extends State<LanLinkShell>
         // Allow clipboard re-detection of a previously connected room's invite after disconnecting
         _lastPromptedClipboardCode = null;
       }
-      if (mounted) {
-        if (isNowConnected) {
-          setState(() => _activeTab = NavTab.liveRoom);
-        } else if (!isTransitioning && _activeTab == NavTab.liveRoom) {
-          setState(() => _activeTab = NavTab.connect);
-        }
+      if (isNowConnected) {
+        _activeTab = NavTab.liveRoom;
+      } else if (!isTransitioning && _activeTab == NavTab.liveRoom) {
+        _activeTab = NavTab.connect;
       }
     } else if (!isNowConnected &&
         !isTransitioning &&
-        _activeTab == NavTab.liveRoom &&
-        mounted) {
-      setState(() => _activeTab = NavTab.connect);
+        _activeTab == NavTab.liveRoom) {
+      _activeTab = NavTab.connect;
+    }
+    // Always rebuild LanLinkShell on controller updates (language, snapshots, optimistic toggles,
+    // peers, logs) while keeping MaterialApp & ThemeData isolated inside _AppThemeSlice.
+    if (mounted) {
+      setState(() {});
     }
   }
 
@@ -569,7 +624,8 @@ class _LanLinkShellState extends State<LanLinkShell>
     final s = c.strings;
     final cs = theme.colorScheme;
     final session = c.snapshot.session;
-    final isConnected = session.isConnected;
+    final activeCount = c.snapshot.activeSessionCount;
+    final isConnected = activeCount > 0 || session.isConnected;
     final playerCount = c.snapshot.playerPeers.length;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isCompactWidth = screenWidth < 620;
@@ -598,7 +654,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                       'Temp · ${session.roomName}',
                     )
                   : (c.activeRoom?.label ?? s.navLiveRoom)),
-          NavTab.games => s.navGames,
+          NavTab.games => s.t('应用与端口', 'Apps & Ports'),
           NavTab.relays => s.navRelays,
           NavTab.settings => s.navSettings,
         };
@@ -625,8 +681,8 @@ class _LanLinkShellState extends State<LanLinkShell>
       final iconData = switch (tab) {
         NavTab.connect => selected ? Icons.hub_rounded : Icons.hub_outlined,
         NavTab.games => selected
-            ? Icons.sports_esports_rounded
-            : Icons.sports_esports_outlined,
+            ? Icons.widgets_rounded
+            : Icons.widgets_outlined,
         NavTab.relays => selected ? Icons.dns_rounded : Icons.dns_outlined,
         NavTab.settings =>
           selected ? Icons.settings_rounded : Icons.settings_outlined,
@@ -800,17 +856,30 @@ class _LanLinkShellState extends State<LanLinkShell>
     }
 
     // Persistent FlClash-style bottom-right Start/Stop capsule FAB on Connect & LiveRoom tabs.
-    // Uses high-contrast `primary / onPrimary` when starting so it clearly separates from selected
-    // `secondaryContainer` room cards, and locks label width across all 4 states to avoid jitter.
+    // Dark mode uses calm tonal containers with a subtle rim (no glaring neon red/pastel bricks).
     final showFab =
         effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
-    final fabBg = isConnected ? cs.errorContainer : cs.primary;
-    final fabFg = isConnected ? cs.onErrorContainer : cs.onPrimary;
+    final fabBg = isConnected
+        ? cs.errorContainer
+        : (isDark ? cs.primaryContainer : cs.primary);
+    final fabFg = isConnected
+        ? cs.onErrorContainer
+        : (isDark ? cs.onPrimaryContainer : cs.onPrimary);
+    final fabSide = isDark
+        ? BorderSide(
+            color: (isConnected ? cs.error : cs.primary).withValues(alpha: 0.30),
+            width: 1,
+          )
+        : BorderSide.none;
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
-            elevation: 4,
-            hoverElevation: 6,
-            focusElevation: 6,
+            elevation: isDark ? 2 : 4,
+            hoverElevation: isDark ? 4 : 6,
+            focusElevation: isDark ? 4 : 6,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: fabSide,
+            ),
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
             backgroundColor: fabBg,
             foregroundColor: fabFg,
@@ -854,7 +923,9 @@ class _LanLinkShellState extends State<LanLinkShell>
                   isConnected
                       ? (c.busy
                           ? s.t('正在断开', 'Stopping')
-                          : s.t('停止联机', 'Stop LAN'))
+                          : (activeCount > 1
+                              ? s.t('断开当前', 'Stop Current')
+                              : s.t('停止联机', 'Stop LAN')))
                       : (session.isStarting || c.busy)
                           ? s.t('正在连接', 'Starting')
                           : s.t('启动联机', 'Start LAN'),
@@ -1016,54 +1087,62 @@ class _LanLinkShellState extends State<LanLinkShell>
             bottom: false,
             child: Row(
         children: [
-          // Full-height unified left sidebar: Logo + brand at top, compact destinations that never
-          // overflow or scroll even with 5 tabs (Live Room active) at 125% UI scale.
+          // Full-height unified left sidebar with pixel-accurate symmetric hitboxes (zero lower
+          // hit-box overhang onto the next icon, unlike Flutter's stock MD3 NavigationRail).
           LayoutBuilder(
             builder: (ctx, constraints) {
-              return SingleChildScrollView(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    minHeight: constraints.maxHeight,
-                  ),
-                  child: IntrinsicHeight(
-                    child: NavigationRail(
-                      labelType: NavigationRailLabelType.all,
-                      selectedIndex: selectedIndex,
-                      onDestinationSelected: (i) => _selectTab(visibleTabs[i]),
-                      leading: DesktopDragArea(
-                        enableDoubleTapMaximize: true,
-                        child: Padding(
-                          // NavigationRail applies 8px default top padding; +7px places the 34px
-                          // logo top at y=15, cleanly top-aligned with the 23px page title in the
-                          // 56px header while keeping generous separation above the first nav item.
-                          padding: const EdgeInsets.only(top: 7, bottom: 16),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _buildAppLogo(
-                                context,
-                                size: 34,
-                                isConnected: isConnected,
-                                ringColor: cs.surfaceContainerLow,
+              return Container(
+                width: 74,
+                color: cs.surfaceContainerLow,
+                child: SingleChildScrollView(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
+                    ),
+                    child: IntrinsicHeight(
+                      child: Column(
+                        key: const ValueKey('desktop-sidebar-rail'),
+                        children: [
+                          DesktopDragArea(
+                            enableDoubleTapMaximize: true,
+                            child: Padding(
+                              padding: const EdgeInsets.only(top: 15, bottom: 18),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _buildAppLogo(
+                                    context,
+                                    size: 34,
+                                    isConnected: isConnected,
+                                    ringColor: cs.surfaceContainerLow,
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'LanLink',
+                                    style: theme.textTheme.labelMedium?.copyWith(
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: -0.2,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'LanLink',
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: -0.2,
-                                  color: cs.onSurface,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      ),
-                      trailing: Expanded(
-                        child: Align(
-                          alignment: Alignment.bottomCenter,
-                          child: Padding(
-                            padding: const EdgeInsets.only(top: 4, bottom: 10),
+                          for (var i = 0; i < visibleTabs.length; i++) ...[
+                            if (i > 0) const SizedBox(height: 6),
+                            _SidebarNavItem(
+                              selected: i == selectedIndex,
+                              icon: iconFor(visibleTabs[i], selected: false),
+                              selectedIcon:
+                                  iconFor(visibleTabs[i], selected: true),
+                              label: labelFor(visibleTabs[i]),
+                              onTap: () => _selectTab(visibleTabs[i]),
+                            ),
+                          ],
+                          const Spacer(),
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8, bottom: 10),
                             child: Text(
                               'v${c.snapshot.coreVersion}',
                               style: theme.textTheme.labelSmall?.copyWith(
@@ -1071,18 +1150,8 @@ class _LanLinkShellState extends State<LanLinkShell>
                               ),
                             ),
                           ),
-                        ),
+                        ],
                       ),
-                      destinations: visibleTabs
-                          .map(
-                            (tab) => NavigationRailDestination(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              icon: iconFor(tab, selected: false),
-                              selectedIcon: iconFor(tab, selected: true),
-                              label: Text(labelFor(tab)),
-                            ),
-                          )
-                          .toList(),
                     ),
                   ),
                 ),
@@ -1102,6 +1171,86 @@ class _LanLinkShellState extends State<LanLinkShell>
       ),
         ),
       ),
+      ),
+    );
+  }
+}
+
+/// Pixel-accurate desktop sidebar item: symmetric clickable box (`62px` wide, `vertical: 4`)
+/// with a real dead gap between siblings so hovering slightly above item B never hits item A.
+class _SidebarNavItem extends StatelessWidget {
+  const _SidebarNavItem({
+    required this.selected,
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final bool selected;
+  final Widget icon;
+  final Widget selectedIcon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final labelStyle = selected
+        ? theme.navigationRailTheme.selectedLabelTextStyle
+        : theme.navigationRailTheme.unselectedLabelTextStyle;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: SizedBox(
+            width: 62,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedContainer(
+                    duration: kMd3ShortDuration,
+                    curve: kMd3EmphasizedCurve,
+                    width: 56,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? cs.secondaryContainer
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    alignment: Alignment.center,
+                    child: IconTheme(
+                      data: IconThemeData(
+                        size: 22,
+                        color: selected
+                            ? cs.onSecondaryContainer
+                            : cs.onSurfaceVariant,
+                      ),
+                      child: selected ? selectedIcon : icon,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: labelStyle,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

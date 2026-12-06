@@ -1125,7 +1125,9 @@ fn download_and_apply_blocking(
                 }
                 Ok("（GitHub 官方 SHA-256 校验通过）")
             } else {
-                Ok("（GitHub 官方 HTTPS 直连）")
+                Err(format!(
+                    "{label}: 缺少官方 Ed25519 签名与官方 SHA-256 校验文件，已拒绝安装未校验安装包（可改用浏览器手动下载）"
+                ))
             }
         } else {
             Err(format!(
@@ -1343,6 +1345,7 @@ fn download_and_apply_blocking(
 
     #[cfg(windows)]
     {
+        use std::fs::OpenOptions;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1396,7 +1399,16 @@ fn download_and_apply_blocking(
                  }}\n"
             );
             let script_arg = script_path.to_string_lossy().into_owned();
-            if fs::write(&script_path, script.as_bytes()).is_ok()
+            let wrote_script = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&script_path)
+                .and_then(|mut f| {
+                    f.write_all(script.as_bytes())?;
+                    f.sync_all()
+                })
+                .is_ok();
+            if wrote_script
                 && Command::new("powershell")
                     .args([
                         "-NoProfile",

@@ -48,6 +48,18 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_startCore(
     auth_token: JString,
     port: jint,
 ) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        start_core_impl(&mut env, &data_dir, &auth_token, port)
+    }))
+    .unwrap_or(-99)
+}
+
+fn start_core_impl(
+    env: &mut JNIEnv,
+    data_dir: &JString,
+    auth_token: &JString,
+    port: jint,
+) -> jint {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -60,10 +72,10 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_startCore(
         17890
     };
 
-    let Some(data_dir_str) = jstring_to_string(&mut env, &data_dir) else {
+    let Some(data_dir_str) = jstring_to_string(env, data_dir) else {
         return -1;
     };
-    let auth_token_opt = jstring_to_string(&mut env, &auth_token).filter(|t| !t.trim().is_empty());
+    let auth_token_opt = jstring_to_string(env, auth_token).filter(|t| !t.trim().is_empty());
 
     let mut guard = match core_handle_mutex().lock() {
         Ok(g) => g,
@@ -72,6 +84,9 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_startCore(
 
     if let Some(existing) = guard.as_ref() {
         if existing.port == port_u16 {
+            // Seamlessly rotate in-process auth token when Android recreates MainActivity / FlutterEngine
+            // while keeping any active VpnService / EasyTier session alive without dropping the tunnel!
+            existing.state.update_auth_token(auth_token_opt);
             return 0;
         }
         existing.shutdown.notify_waiters();
@@ -165,45 +180,59 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_setTunFd(
     _class: JClass,
     fd: jint,
 ) -> jint {
-    if fd < 0 {
-        return -1;
-    }
-    let res = crate::easytier::android_ffi::set_tun_fd(crate::easytier::EASYTIER_INSTANCE_NAME, fd);
-    if let Ok(guard) = core_handle_mutex().lock() {
-        if let Some(handle) = guard.as_ref() {
-            let st = handle.state.clone();
-            let msg = match &res {
-                Ok(()) => format!("Android VpnService TUN 网卡已绑定 (fd={fd})"),
-                Err(e) => format!("Android VpnService TUN 绑定失败 (fd={fd}): {e}"),
-            };
-            let lvl = if res.is_ok() { "info" } else { "error" };
-            handle.runtime_handle.spawn(async move {
-                st.append_log(lvl, "android-vpn", msg).await;
-            });
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if fd < 0 {
+            return -1;
         }
-    }
-    if res.is_ok() { 0 } else { -2 }
+        let res =
+            crate::easytier::android_ffi::set_tun_fd(crate::easytier::EASYTIER_INSTANCE_NAME, fd);
+        if let Ok(guard) = core_handle_mutex().lock() {
+            if let Some(handle) = guard.as_ref() {
+                let st = handle.state.clone();
+                let msg = match &res {
+                    Ok(()) => format!("Android VpnService TUN 网卡已绑定 (fd={fd})"),
+                    Err(e) => format!("Android VpnService TUN 绑定失败 (fd={fd}): {e}"),
+                };
+                let lvl = if res.is_ok() { "info" } else { "error" };
+                handle.runtime_handle.spawn(async move {
+                    st.append_log(lvl, "android-vpn", msg).await;
+                });
+            }
+        }
+        if res.is_ok() { 0 } else { -2 }
+    }))
+    .unwrap_or(-99)
 }
 
 /// Trigger a clean EasyTier session stop (called when user taps Disconnect in notification
-/// or Android revokes VpnService permission).
+/// or Android revokes VpnService permission). Waits up to 2.5s for EasyTier FFI to stop
+/// BEFORE returning to Kotlin so `LanLinkVpnService` never closes the TUN fd mid-read.
+/// Returns `0` on clean stop, `-1` if core not running, `-3` if teardown timed out.
 #[no_mangle]
 pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSession(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    let maybe = core_handle_mutex()
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone())));
-    if let Some((st, rt)) = maybe {
-        rt.spawn(async move {
-            st.stop_session().await;
-        });
-        0
-    } else {
-        -1
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let maybe = core_handle_mutex()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone())));
+        if let Some((st, rt)) = maybe {
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            rt.spawn(async move {
+                st.stop_all_sessions().await;
+                let _ = done_tx.send(());
+            });
+            match done_rx.recv_timeout(Duration::from_millis(2500)) {
+                Ok(()) => 0,
+                Err(_) => -3,
+            }
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 /// Request graceful shutdown of the embedded LanLink Core server.
@@ -212,11 +241,14 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    if let Ok(mut guard) = core_handle_mutex().lock() {
-        if let Some(handle) = guard.take() {
-            handle.shutdown.notify_waiters();
-            return 0;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Ok(mut guard) = core_handle_mutex().lock() {
+            if let Some(handle) = guard.take() {
+                handle.shutdown.notify_waiters();
+                return 0;
+            }
         }
-    }
-    0
+        0
+    }))
+    .unwrap_or(-99)
 }

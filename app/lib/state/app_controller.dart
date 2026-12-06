@@ -19,6 +19,7 @@ class AppController extends ChangeNotifier {
     bool initialCoreConnected = false,
   })  : _client = client ?? CoreClient(),
         _snapshot = initialSnapshot ?? const AppSnapshot(),
+        _lastServerSnapshot = initialSnapshot ?? const AppSnapshot(),
         _presets = initialPresets ?? const [],
         _logs = initialSnapshot?.recentLogs ?? const [],
         _coreConnected = initialCoreConnected {
@@ -51,6 +52,7 @@ class AppController extends ChangeNotifier {
   final CoreClient _client;
 
   AppSnapshot _snapshot;
+  AppSnapshot _lastServerSnapshot;
   List<GamePreset> _presets;
   List<LogEntry> _logs = const [];
   final List<LogEntry> _localLogs = <LogEntry>[];
@@ -58,7 +60,23 @@ class AppController extends ChangeNotifier {
   int _cachedGlobalErrorsVersion = -1;
   UserSettings? _pendingOfflineSettings;
   int _settingsRevision = 0;
-  bool _settingsWriteInFlight = false;
+  int _settingsWritesInFlight = 0;
+  Future<void> _settingsWriteChain = Future<void>.value();
+
+  // Optimistic switch state overlays (0ms UI feedback + anti-bounce against stale WS snapshots)
+  final Map<String, bool> _pendingRelayToggles = <String, bool>{};
+  final Map<String, int> _relayToggleRev = <String, int>{};
+  final Map<String, bool> _pendingPresetToggles = <String, bool>{};
+  final Map<String, int> _presetToggleRev = <String, int>{};
+  bool? _pendingBroadcastToggle;
+  String? _pendingBroadcastSessionId;
+  int _broadcastToggleRev = 0;
+  final Map<String, bool> _pendingAdapterToggles = <String, bool>{};
+  final Map<String, int> _adapterToggleRev = <String, int>{};
+  String? _pendingSelectRoomId;
+  int _selectRoomRev = 0;
+  String? _pendingFocusSessionId;
+  int _focusSessionRev = 0;
 
   bool _coreConnected;
   bool _busy = false;
@@ -67,6 +85,7 @@ class AppController extends ChangeNotifier {
   StreamSubscription<String>? _androidEventSub;
   String? _activeAndroidVpnKey;
   String? _activeAndroidNotifKey;
+  String? _androidVpnFailedKey;
   UpdateProgress? _updateProgress;
   String? _connectionBannerError;
   Timer? _reconnectTimer;
@@ -188,6 +207,7 @@ class AppController extends ChangeNotifier {
     return preset.ports.every(
       (p) => _snapshot.portForwards.any(
         (r) =>
+            r.enabled &&
             r.presetId == preset.id &&
             r.remotePort == p.port &&
             r.protocol == p.protocol,
@@ -248,7 +268,14 @@ class AppController extends ChangeNotifier {
     if (event == 'vpn_revoked' ||
         event == 'vpn_stopped' ||
         event == 'vpn_failed') {
+      final failedKey = _activeAndroidVpnKey;
       _activeAndroidVpnKey = null;
+      _activeAndroidNotifKey = null;
+      if (event == 'vpn_failed' && failedKey != null) {
+        // Latch this failed key so snapshots arriving before stopSession() completes
+        // do not re-trigger startVpn() in a tight loop.
+        _androidVpnFailedKey = failedKey;
+      }
       if (event == 'vpn_failed') {
         addLocalClientLog('error', 'Android VpnService 建立虚拟网卡失败，已停止联机');
       } else if (event == 'vpn_revoked') {
@@ -292,6 +319,9 @@ class AppController extends ChangeNotifier {
 
       final vpnKey = '$vip|$roomCode|$isTun';
       final notifKey = '$displayTitle|$subtitle|$isTun';
+      if (_androidVpnFailedKey == vpnKey) {
+        return;
+      }
       if (_activeAndroidVpnKey != vpnKey) {
         _activeAndroidVpnKey = vpnKey;
         _activeAndroidNotifKey = notifKey;
@@ -302,11 +332,19 @@ class AppController extends ChangeNotifier {
             subtitle: subtitle,
             isTun: isTun,
           );
-          if (!ok && isTun && !_disposed) {
+          if (!ok && !_disposed) {
             _activeAndroidVpnKey = null;
             _activeAndroidNotifKey = null;
-            addLocalClientLog('error', 'Android VPN 服务启动失败（可能缺少 VPN 授权）');
-            await stopSession();
+            _androidVpnFailedKey = vpnKey;
+            addLocalClientLog(
+              'error',
+              isTun
+                  ? 'Android VPN 服务启动失败（可能缺少 VPN 授权）'
+                  : 'Android 后台保活服务启动失败，息屏后联机可能中断',
+            );
+            if (isTun) {
+              await stopSession();
+            }
           }
         }());
       } else if (_activeAndroidNotifKey != notifKey) {
@@ -320,10 +358,13 @@ class AppController extends ChangeNotifier {
           ),
         );
       }
-    } else if (!session.isActive && _activeAndroidVpnKey != null) {
-      _activeAndroidVpnKey = null;
-      _activeAndroidNotifKey = null;
-      unawaited(AndroidBridge.instance.stopVpn());
+    } else if (!session.isActive) {
+      _androidVpnFailedKey = null;
+      if (_activeAndroidVpnKey != null) {
+        _activeAndroidVpnKey = null;
+        _activeAndroidNotifKey = null;
+        unawaited(AndroidBridge.instance.stopVpn());
+      }
     }
   }
 
@@ -337,6 +378,9 @@ class AppController extends ChangeNotifier {
     _wsGeneration++;
     _reconnectTimer?.cancel();
     await _wsSub?.cancel();
+    if (AndroidBridge.instance.isAndroid) {
+      await AndroidBridge.instance.stopVpn();
+    }
     await _client.shutdownDaemonCleanly();
   }
 
@@ -375,10 +419,10 @@ class AppController extends ChangeNotifier {
   Future<void> _flushPendingOfflineSettings() async {
     while (!_disposed &&
         _pendingOfflineSettings != null &&
-        !_settingsWriteInFlight) {
+        _settingsWritesInFlight == 0) {
       final pending = _pendingOfflineSettings!;
       final replayRev = _settingsRevision;
-      _settingsWriteInFlight = true;
+      _settingsWritesInFlight++;
       try {
         await _client.updateSettings(pending);
         if (_settingsRevision == replayRev) {
@@ -388,7 +432,8 @@ class AppController extends ChangeNotifier {
         addLocalClientLog('warn', '重连回放离线设置失败: $e');
         break;
       } finally {
-        _settingsWriteInFlight = false;
+        _settingsWritesInFlight =
+            (_settingsWritesInFlight - 1).clamp(0, 1 << 20);
       }
     }
   }
@@ -475,20 +520,154 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  AppSnapshot _overlayOptimisticSwitches(AppSnapshot snap) {
+    var result = snap;
+    if (_pendingRelayToggles.isNotEmpty) {
+      result = result.copyWith(
+        relays: result.relays
+            .map(
+              (r) => _pendingRelayToggles.containsKey(r.id)
+                  ? r.copyWith(enabled: _pendingRelayToggles[r.id])
+                  : r,
+            )
+            .toList(),
+      );
+    }
+    if (_pendingPresetToggles.isNotEmpty) {
+      final nextForwards = [...result.portForwards];
+      for (final entry in _pendingPresetToggles.entries) {
+        final pid = entry.key;
+        final desired = entry.value;
+        if (!desired) {
+          nextForwards.removeWhere((r) => r.presetId == pid);
+        } else if (!nextForwards.any((r) => r.enabled && r.presetId == pid)) {
+          GamePreset? preset;
+          for (final p in _presets) {
+            if (p.id == pid) {
+              preset = p;
+              break;
+            }
+          }
+          if (preset != null) {
+            for (final pp in preset.ports) {
+              nextForwards.add(
+                PortForwardRule(
+                  id: 'opt-$pid-${pp.protocol}-${pp.port}',
+                  name: '${preset.nameZh} (${pp.label})',
+                  protocol: pp.protocol,
+                  localPort: pp.port,
+                  remotePort: pp.port,
+                  enabled: true,
+                  presetId: pid,
+                ),
+              );
+            }
+          }
+        }
+      }
+      result = result.copyWith(portForwards: nextForwards);
+    }
+    if (_pendingBroadcastToggle != null) {
+      final wantEnable = _pendingBroadcastToggle!;
+      final targetSid = _pendingBroadcastSessionId;
+      if (result.session.isActive) {
+        final effectiveTargetSid =
+            (targetSid != null && targetSid.isNotEmpty)
+                ? targetSid
+                : (result.session.sessionId.isNotEmpty
+                    ? result.session.sessionId
+                    : null);
+        if (wantEnable) {
+          result = result.copyWith(
+            broadcastRelay: result.broadcastRelay.copyWith(
+              enabled: true,
+              ownerSessionId: effectiveTargetSid,
+            ),
+          );
+        } else if (effectiveTargetSid == null ||
+            result.broadcastRelay.ownerSessionId == null ||
+            result.broadcastRelay.ownerSessionId == effectiveTargetSid) {
+          result = result.copyWith(
+            broadcastRelay: result.broadcastRelay.copyWith(
+              enabled: false,
+              clearOwnerSessionId: true,
+            ),
+          );
+        }
+      } else {
+        final activeId = result.activeRoom?.id;
+        result = result.copyWith(
+          broadcastRelay: result.broadcastRelay.copyWith(
+            enabled: wantEnable,
+            clearOwnerSessionId: !wantEnable,
+          ),
+          rooms: activeId == null
+              ? result.rooms
+              : result.rooms
+                  .map(
+                    (r) => r.id == activeId
+                        ? r.copyWith(broadcastRelay: wantEnable)
+                        : r,
+                  )
+                  .toList(),
+        );
+      }
+    }
+    if (_pendingAdapterToggles.isNotEmpty) {
+      result = result.copyWith(
+        adapters: result.adapters
+            .map(
+              (a) => _pendingAdapterToggles.containsKey(a.id)
+                  ? a.copyWith(enabled: _pendingAdapterToggles[a.id])
+                  : a,
+            )
+            .toList(),
+        civ6: _pendingAdapterToggles.containsKey('civ6')
+            ? result.civ6.copyWith(enabled: _pendingAdapterToggles['civ6'])
+            : result.civ6,
+      );
+    }
+    if (_pendingSelectRoomId != null &&
+        result.rooms.any((r) => r.id == _pendingSelectRoomId)) {
+      result = result.copyWith(activeRoomId: _pendingSelectRoomId);
+    }
+    if (_pendingFocusSessionId != null) {
+      for (final e in result.sessions) {
+        if (e.sessionId == _pendingFocusSessionId) {
+          result = result.copyWith(
+            focusedSessionId: e.sessionId,
+            session: e.session,
+            peers: e.peers,
+          );
+          break;
+        }
+      }
+    }
+    return result;
+  }
+
+  void _reapplyOptimisticFromServer() {
+    final preservedSettings =
+        (_pendingOfflineSettings != null || _settingsWritesInFlight > 0)
+            ? _snapshot.settings
+            : _lastServerSnapshot.settings;
+    final preservedUpdateInfo =
+        _lastServerSnapshot.updateInfo ?? _snapshot.updateInfo;
+    _snapshot = _overlayOptimisticSwitches(
+      _lastServerSnapshot.copyWith(
+        settings: preservedSettings,
+        updateInfo: preservedUpdateInfo,
+      ),
+    );
+  }
+
   void _applyIncomingSnapshot(
     AppSnapshot snap, {
     required bool allowNotifications,
   }) {
     final wasConnected = _snapshot.session.isConnected;
-    final preservedSettings =
-        (_pendingOfflineSettings != null || _settingsWriteInFlight)
-            ? _snapshot.settings
-            : snap.settings;
-    final preservedUpdateInfo = snap.updateInfo ?? _snapshot.updateInfo;
-    _snapshot = snap.copyWith(
-      settings: preservedSettings,
-      updateInfo: preservedUpdateInfo,
-    );
+    _lastServerSnapshot = snap;
+    _reapplyOptimisticFromServer();
     // Avoid letting an already-in-flight snapshot repopulate logs immediately after clearLogs()
     final recentlyCleared = _logsClearedAtUtc != null &&
         DateTime.now().toUtc().difference(_logsClearedAtUtc!) <
@@ -612,34 +791,55 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> startActiveRoom({String? roomId}) async {
+  Future<void> startActiveRoom({String? roomId, bool concurrent = false}) async {
     _busy = true;
     notifyListeners();
     try {
-      await _client.startActiveRoom(roomId: roomId);
+      await _client.startActiveRoom(roomId: roomId, concurrent: concurrent);
     } finally {
       _busy = false;
       notifyListeners();
     }
   }
 
-  Future<void> stopSession() async {
+  Future<void> stopSession({String? sessionId, bool stopAll = false}) async {
     _busy = true;
     notifyListeners();
     try {
-      await _client.stopSession();
+      await _client.stopSession(sessionId: sessionId, stopAll: stopAll);
     } finally {
       _busy = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> focusSession(String sessionId) async {
+    final myRev = ++_focusSessionRev;
+    _pendingFocusSessionId = sessionId;
+    _reapplyOptimisticFromServer();
+    notifyListeners();
+    try {
+      await _client.focusSession(sessionId);
+    } catch (_) {
+      if (_focusSessionRev == myRev) {
+        _pendingFocusSessionId = null;
+        _reapplyOptimisticFromServer();
+        notifyListeners();
+      }
+      rethrow;
+    } finally {
+      if (_focusSessionRev == myRev) {
+        _pendingFocusSessionId = null;
+      }
     }
   }
 
   /// Switch between `tun` and `no_tun`, automatically restarting EasyTier if running.
-  Future<bool> switchNetworkMode(String mode) async {
+  Future<bool> switchNetworkMode(String mode, {String? sessionId}) async {
     _busy = true;
     notifyListeners();
     try {
-      return await _client.switchNetworkMode(mode);
+      return await _client.switchNetworkMode(mode, sessionId: sessionId);
     } finally {
       _busy = false;
       notifyListeners();
@@ -669,12 +869,31 @@ class AppController extends ChangeNotifier {
     String adapterId,
     bool enable, {
     String? targetHostIp,
-  }) =>
-      _client.toggleAdapter(
+  }) async {
+    final myRev = (_adapterToggleRev[adapterId] ?? 0) + 1;
+    _adapterToggleRev[adapterId] = myRev;
+    _pendingAdapterToggles[adapterId] = enable;
+    _reapplyOptimisticFromServer();
+    notifyListeners();
+    try {
+      await _client.toggleAdapter(
         adapterId: adapterId,
         enable: enable,
         targetHostIp: targetHostIp,
       );
+    } catch (_) {
+      if (_adapterToggleRev[adapterId] == myRev) {
+        _pendingAdapterToggles.remove(adapterId);
+        _reapplyOptimisticFromServer();
+        notifyListeners();
+      }
+      rethrow;
+    } finally {
+      if (_adapterToggleRev[adapterId] == myRev) {
+        _pendingAdapterToggles.remove(adapterId);
+      }
+    }
+  }
 
   Future<String> runAdapterAction(
     String adapterId,
@@ -726,6 +945,7 @@ class AppController extends ChangeNotifier {
     required List<String> peerUris,
     required bool usePublicRelays,
     bool civ6Addon = false,
+    bool broadcastRelay = false,
     List<String> gamePresets = const [],
     String? hostVirtualIp,
   }) async {
@@ -740,6 +960,7 @@ class AppController extends ChangeNotifier {
         peerUris: peerUris,
         usePublicRelays: usePublicRelays,
         civ6Addon: civ6Addon,
+        broadcastRelay: broadcastRelay,
         gamePresets: gamePresets,
         hostVirtualIp: hostVirtualIp,
       );
@@ -753,6 +974,7 @@ class AppController extends ChangeNotifier {
       peerUris: peerUris,
       usePublicRelays: usePublicRelays,
       civ6Addon: civ6Addon,
+      broadcastRelay: broadcastRelay,
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
     );
@@ -783,12 +1005,32 @@ class AppController extends ChangeNotifier {
       peerUris: target.peerUris,
       usePublicRelays: target.usePublicRelays,
       civ6Addon: target.civ6Addon,
+      broadcastRelay: target.broadcastRelay,
       gamePresets: target.gamePresets,
       hostVirtualIp: target.hostVirtualIp,
     );
   }
 
-  Future<void> selectRoom(String id) => _client.selectRoom(id);
+  Future<void> selectRoom(String id) async {
+    final myRev = ++_selectRoomRev;
+    _pendingSelectRoomId = id;
+    _reapplyOptimisticFromServer();
+    notifyListeners();
+    try {
+      await _client.selectRoom(id);
+    } catch (_) {
+      if (_selectRoomRev == myRev) {
+        _pendingSelectRoomId = null;
+        _reapplyOptimisticFromServer();
+        notifyListeners();
+      }
+      rethrow;
+    } finally {
+      if (_selectRoomRev == myRev) {
+        _pendingSelectRoomId = null;
+      }
+    }
+  }
 
   Future<void> deleteRoom(String id) => _client.deleteRoom(id);
 
@@ -862,6 +1104,7 @@ class AppController extends ChangeNotifier {
         peerUris: payload.peerUris,
         usePublicRelays: payload.peerUris.isEmpty,
         civ6Addon: payload.civ6AddonSuggested,
+        broadcastRelay: payload.broadcastRelay,
         gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
@@ -875,6 +1118,7 @@ class AppController extends ChangeNotifier {
         peerUris: payload.peerUris,
         usePublicRelays: payload.peerUris.isEmpty,
         civ6Addon: payload.civ6AddonSuggested,
+        broadcastRelay: payload.broadcastRelay,
         gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
@@ -896,6 +1140,9 @@ class AppController extends ChangeNotifier {
     required String mode,
     List<String> peerUris = const [],
     String? hostVirtualIp,
+    bool broadcastRelay = false,
+    bool concurrent = false,
+    List<String> gamePresets = const [],
   }) async {
     await _client.startSession(
       role: role,
@@ -906,6 +1153,9 @@ class AppController extends ChangeNotifier {
       peerUris: peerUris,
       enableKcp: settings.enableKcp,
       hostVirtualIpOverride: hostVirtualIp,
+      broadcastRelay: broadcastRelay,
+      concurrent: concurrent,
+      gamePresets: gamePresets,
     );
   }
 
@@ -914,6 +1164,7 @@ class AppController extends ChangeNotifier {
     InvitePayload payload, {
     required String secretOverride,
     String? modeOverride,
+    bool concurrent = false,
   }) async {
     final secret = (payload.roomSecret?.isNotEmpty ?? false)
         ? payload.roomSecret!
@@ -929,15 +1180,21 @@ class AppController extends ChangeNotifier {
       mode: effectiveMode,
       peerUris: payload.peerUris,
       hostVirtualIp: payload.hostVirtualIp,
+      broadcastRelay: payload.broadcastRelay,
+      concurrent: concurrent,
+      gamePresets: payload.gamePresets,
     );
   }
 
   /// Starts a throwaway random Host room without saving it to Saved Rooms.
-  Future<void> startQuickTemporaryHost({String? mode}) async {
+  Future<void> startQuickTemporaryHost({
+    String? mode,
+    bool concurrent = false,
+  }) async {
     _busy = true;
     notifyListeners();
     try {
-      await _client.startQuickTemporaryHost(mode: mode);
+      await _client.startQuickTemporaryHost(mode: mode, concurrent: concurrent);
     } finally {
       _busy = false;
       notifyListeners();
@@ -945,8 +1202,54 @@ class AppController extends ChangeNotifier {
   }
 
   /// Bookmarks the currently running temporary session into Saved Rooms.
-  Future<RoomProfile> saveCurrentSessionAsRoom({String? label}) async {
-    return _client.saveCurrentSessionAsRoom(label: label);
+  Future<RoomProfile> saveCurrentSessionAsRoom({
+    String? label,
+    String? sessionId,
+  }) async {
+    return _client.saveCurrentSessionAsRoom(
+      label: label,
+      sessionId: sessionId,
+    );
+  }
+
+  /// Launches Windows built-in Remote Desktop (`mstsc.exe`) strictly to a validated private virtual IPv4
+  /// belonging to the currently active TUN virtual `/24` subnet.
+  Future<bool> launchRemoteDesktopWindows(String virtualIp) async {
+    if (!Platform.isWindows) return false;
+    final ip = virtualIp.trim();
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    final octets = parts.map(int.tryParse).toList();
+    if (octets.any((o) => o == null || o < 0 || o > 255)) return false;
+    final a = octets[0]!;
+    final b = octets[1]!;
+    final isPrivate =
+        a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+    if (!isPrivate) return false;
+    // Enforce that the target belongs to the active TUN session's /24 virtual subnet
+    // (or is an active peer of the focused session) so hostile peers cannot redirect mstsc to corporate LAN hosts.
+    final sess = _snapshot.session;
+    if (!sess.isConnected || sess.mode != 'tun') return false;
+    final baseIp =
+        sess.virtualIp.isNotEmpty ? sess.virtualIp : sess.hostVirtualIp;
+    final baseParts = baseIp.split('.');
+    if (baseParts.length == 4) {
+      if (parts[0] != baseParts[0] ||
+          parts[1] != baseParts[1] ||
+          parts[2] != baseParts[2]) {
+        return false;
+      }
+    }
+    try {
+      await Process.start(
+        'mstsc.exe',
+        ['/v:$ip'],
+        runInShell: false,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ==================== Relays ====================
@@ -960,8 +1263,27 @@ class AppController extends ChangeNotifier {
 
   Future<void> removeRelay(String id) => _client.removeRelay(id);
 
-  Future<RelayNode> toggleRelay(String id, bool enabled) =>
-      _client.toggleRelay(id, enabled);
+  Future<RelayNode> toggleRelay(String id, bool enabled) async {
+    final myRev = (_relayToggleRev[id] ?? 0) + 1;
+    _relayToggleRev[id] = myRev;
+    _pendingRelayToggles[id] = enabled;
+    _reapplyOptimisticFromServer();
+    notifyListeners();
+    try {
+      return await _client.toggleRelay(id, enabled);
+    } catch (_) {
+      if (_relayToggleRev[id] == myRev) {
+        _pendingRelayToggles.remove(id);
+        _reapplyOptimisticFromServer();
+        notifyListeners();
+      }
+      rethrow;
+    } finally {
+      if (_relayToggleRev[id] == myRev) {
+        _pendingRelayToggles.remove(id);
+      }
+    }
+  }
 
   Future<RelayNode> pingRelay(String id) => _client.pingRelay(id);
 
@@ -972,7 +1294,25 @@ class AppController extends ChangeNotifier {
   // ==================== Games & Add-ons ====================
 
   Future<void> toggleGamePreset(GamePreset preset, bool enable) async {
-    await _client.toggleGamePreset(presetId: preset.id, enable: enable);
+    final myRev = (_presetToggleRev[preset.id] ?? 0) + 1;
+    _presetToggleRev[preset.id] = myRev;
+    _pendingPresetToggles[preset.id] = enable;
+    _reapplyOptimisticFromServer();
+    notifyListeners();
+    try {
+      await _client.toggleGamePreset(presetId: preset.id, enable: enable);
+    } catch (_) {
+      if (_presetToggleRev[preset.id] == myRev) {
+        _pendingPresetToggles.remove(preset.id);
+        _reapplyOptimisticFromServer();
+        notifyListeners();
+      }
+      rethrow;
+    } finally {
+      if (_presetToggleRev[preset.id] == myRev) {
+        _pendingPresetToggles.remove(preset.id);
+      }
+    }
   }
 
   Future<void> addPortForward({
@@ -992,11 +1332,43 @@ class AppController extends ChangeNotifier {
 
   Future<void> removePortForward(String id) => _client.removePortForward(id);
 
-  Future<void> toggleBroadcastRelay(bool enable, {List<int>? ports}) =>
-      _client.toggleBroadcastRelay(enable: enable, ports: ports);
+  Future<void> toggleBroadcastRelay(
+    bool enable, {
+    List<int>? ports,
+    String? sessionId,
+  }) async {
+    final myRev = ++_broadcastToggleRev;
+    _pendingBroadcastToggle = enable;
+    _pendingBroadcastSessionId = sessionId ??
+        (_snapshot.session.sessionId.isNotEmpty
+            ? _snapshot.session.sessionId
+            : null);
+    _reapplyOptimisticFromServer();
+    notifyListeners();
+    try {
+      await _client.toggleBroadcastRelay(
+        enable: enable,
+        ports: ports,
+        sessionId: sessionId,
+      );
+    } catch (_) {
+      if (_broadcastToggleRev == myRev) {
+        _pendingBroadcastToggle = null;
+        _pendingBroadcastSessionId = null;
+        _reapplyOptimisticFromServer();
+        notifyListeners();
+      }
+      rethrow;
+    } finally {
+      if (_broadcastToggleRev == myRev) {
+        _pendingBroadcastToggle = null;
+        _pendingBroadcastSessionId = null;
+      }
+    }
+  }
 
   Future<void> toggleCiv6Addon(bool enable, {String? targetHostIp}) =>
-      _client.toggleCiv6Addon(enable: enable, targetHostIp: targetHostIp);
+      toggleAdapter('civ6', enable, targetHostIp: targetHostIp);
 
   Future<String> probeCiv6({String? targetHostIp}) =>
       _client.probeCiv6(targetHostIp: targetHostIp);
@@ -1060,7 +1432,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> openExternalUrl(String url) async {
     final trimmed = url.trim();
-    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+    if (!trimmed.startsWith('https://')) {
       return;
     }
     try {
@@ -1096,35 +1468,50 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> updateSettings(UserSettings next) async {
-    final previous = _snapshot.settings;
     final myRev = ++_settingsRevision;
     _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
     notifyListeners();
-    if (_coreConnected) {
-      _pendingOfflineSettings = null;
-      _settingsWriteInFlight = true;
-      try {
-        await _client.updateSettings(next);
-      } catch (_) {
-        // Only rollback if no newer edit has superseded this write.
-        if (_settingsRevision == myRev) {
-          if (!_coreConnected) {
-            _pendingOfflineSettings = next;
-          } else {
-            _snapshot =
-                _snapshot.copyWith(settings: previous, recentLogs: _logs);
-            notifyListeners();
-          }
-        }
-        rethrow;
-      } finally {
-        if (_settingsRevision == myRev) {
-          _settingsWriteInFlight = false;
-        }
-      }
-    } else {
+    if (!_coreConnected) {
       // Preserve offline edits and replay once core reconnects.
       _pendingOfflineSettings = next;
+      return;
+    }
+    _settingsWritesInFlight++;
+    // Serialize settings writes so older requests never land after newer edits on the core.
+    final op = _settingsWriteChain.then((_) async {
+      if (_disposed || _settingsRevision != myRev) {
+        return;
+      }
+      if (!_coreConnected) {
+        _pendingOfflineSettings = next;
+        return;
+      }
+      await _client.updateSettings(next);
+      _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: next);
+      if (_settingsRevision == myRev) {
+        _pendingOfflineSettings = null;
+      }
+    });
+    _settingsWriteChain = op.catchError((_) {});
+    try {
+      await op;
+    } catch (_) {
+      // Only rollback if no newer edit has superseded this write.
+      if (_settingsRevision == myRev) {
+        if (!_coreConnected) {
+          _pendingOfflineSettings = next;
+        } else {
+          _snapshot = _snapshot.copyWith(
+            settings: _lastServerSnapshot.settings,
+            recentLogs: _logs,
+          );
+          notifyListeners();
+        }
+      }
+      rethrow;
+    } finally {
+      _settingsWritesInFlight =
+          (_settingsWritesInFlight - 1).clamp(0, 1 << 20);
     }
   }
 

@@ -146,6 +146,97 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             is_external_plugin: false,
         },
         GamePreset {
+            id: "windows_rdp".into(),
+            name_zh: "Windows 远程桌面 (RDP)".into(),
+            name_en: "Windows Remote Desktop (RDP)".into(),
+            description_zh: "远程控制家里/公司 Windows 电脑（TCP/UDP 3389）；TUN 模式下可直接在成员卡片一键打开 mstsc。".into(),
+            description_en: "Remote control Windows PCs over TCP/UDP 3389; 1-click mstsc launch on Windows in TUN mode.".into(),
+            category: "remote".into(),
+            ports: vec![PresetPort {
+                protocol: PortProtocol::Both,
+                port: 3389,
+                label: "RDP".into(),
+            }],
+            broadcast_port: None,
+            requires_special_adapter: false,
+            is_external_plugin: false,
+        },
+        GamePreset {
+            id: "sunshine_moonlight".into(),
+            name_zh: "Sunshine / Moonlight 串流".into(),
+            name_en: "Sunshine / Moonlight Streaming".into(),
+            description_zh: "低延迟远程游戏串流与桌面投屏（47984/47989/48010 TCP + 47998~48000 UDP）。".into(),
+            description_en: "Low-latency game & desktop streaming ports for Sunshine / Moonlight.".into(),
+            category: "remote".into(),
+            ports: vec![
+                PresetPort {
+                    protocol: PortProtocol::Tcp,
+                    port: 47984,
+                    label: "HTTPS".into(),
+                },
+                PresetPort {
+                    protocol: PortProtocol::Tcp,
+                    port: 47989,
+                    label: "HTTP".into(),
+                },
+                PresetPort {
+                    protocol: PortProtocol::Tcp,
+                    port: 48010,
+                    label: "RTSP".into(),
+                },
+                PresetPort {
+                    protocol: PortProtocol::Udp,
+                    port: 47998,
+                    label: "Video".into(),
+                },
+                PresetPort {
+                    protocol: PortProtocol::Udp,
+                    port: 47999,
+                    label: "Control".into(),
+                },
+                PresetPort {
+                    protocol: PortProtocol::Udp,
+                    port: 48000,
+                    label: "Audio".into(),
+                },
+            ],
+            broadcast_port: None,
+            requires_special_adapter: false,
+            is_external_plugin: false,
+        },
+        GamePreset {
+            id: "ssh_remote".into(),
+            name_zh: "SSH 远程终端".into(),
+            name_en: "SSH Remote Terminal".into(),
+            description_zh: "跨网段安全登录 Linux / NAS / 服务器（TCP 22）。".into(),
+            description_en: "Secure shell access to Linux, NAS, or servers over TCP 22.".into(),
+            category: "remote".into(),
+            ports: vec![PresetPort {
+                protocol: PortProtocol::Tcp,
+                port: 22,
+                label: "SSH".into(),
+            }],
+            broadcast_port: None,
+            requires_special_adapter: false,
+            is_external_plugin: false,
+        },
+        GamePreset {
+            id: "smb_share".into(),
+            name_zh: "SMB 局域网文件共享".into(),
+            name_en: "SMB File Sharing".into(),
+            description_zh: "访问异地电脑共享文件夹或家庭 NAS（TCP 445，建议 TUN 模式直连）。".into(),
+            description_en: "Access shared folders or home NAS over TCP 445 (TUN recommended).".into(),
+            category: "remote".into(),
+            ports: vec![PresetPort {
+                protocol: PortProtocol::Tcp,
+                port: 445,
+                label: "SMB".into(),
+            }],
+            broadcast_port: None,
+            requires_special_adapter: false,
+            is_external_plugin: false,
+        },
+        GamePreset {
             id: "civ6_addon".into(),
             name_zh: "文明 6 (可选协议插件)".into(),
             name_en: "Civilization VI (Optional Plugin)".into(),
@@ -260,11 +351,14 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
                 );
                 continue;
             }
-            if p.ports.iter().any(|port| port.port == 0)
+            const FORBIDDEN_EXTERNAL_PORTS: &[u16] = &[53, 135, 139, 445, 5985, 5986, 17890];
+            if p.ports
+                .iter()
+                .any(|port| port.port == 0 || FORBIDDEN_EXTERNAL_PORTS.contains(&port.port))
                 || p.broadcast_port == Some(0)
             {
                 tracing::warn!(
-                    "Skipping external plugin `{id}` with invalid port 0 (file: {})",
+                    "Skipping external plugin `{id}` with invalid or reserved system port (file: {})",
                     path.display()
                 );
                 continue;

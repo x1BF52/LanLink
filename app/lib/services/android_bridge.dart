@@ -61,7 +61,9 @@ class AndroidBridge {
   Future<bool> prepareVpn() async {
     if (!isAndroid) return true;
     try {
-      final ok = await _method.invokeMethod<bool>('prepareVpn');
+      final ok = await _method
+          .invokeMethod<bool>('prepareVpn')
+          .timeout(const Duration(seconds: 30), onTimeout: () => false);
       return ok ?? false;
     } catch (_) {
       return false;

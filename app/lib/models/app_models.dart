@@ -2,6 +2,11 @@
 
 class ActiveSessionInfo {
   const ActiveSessionInfo({
+    this.sessionId = '',
+    this.roomId,
+    this.label = '',
+    this.devName = 'LanLink',
+    this.broadcastRelay = false,
     this.status = 'disconnected',
     this.role = 'host',
     this.mode = 'tun',
@@ -22,6 +27,11 @@ class ActiveSessionInfo {
     this.ipConflictWarning,
   });
 
+  final String sessionId;
+  final String? roomId;
+  final String label;
+  final String devName;
+  final bool broadcastRelay;
   final String status;
   final String role;
   final String mode;
@@ -48,6 +58,11 @@ class ActiveSessionInfo {
 
   factory ActiveSessionInfo.fromJson(Map<String, dynamic> json) {
     return ActiveSessionInfo(
+      sessionId: (json['session_id'] as String?) ?? '',
+      roomId: json['room_id'] as String?,
+      label: (json['label'] as String?) ?? '',
+      devName: (json['dev_name'] as String?) ?? 'LanLink',
+      broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
       status: (json['status'] as String?) ?? 'disconnected',
       role: (json['role'] as String?) ?? 'host',
       mode: (json['mode'] as String?) ?? 'tun',
@@ -73,6 +88,43 @@ class ActiveSessionInfo {
   }
 }
 
+class ActiveSessionEntry {
+  const ActiveSessionEntry({
+    required this.sessionId,
+    this.roomId,
+    required this.label,
+    this.isEphemeral = false,
+    this.session = const ActiveSessionInfo(),
+    this.peers = const [],
+  });
+
+  final String sessionId;
+  final String? roomId;
+  final String label;
+  final bool isEphemeral;
+  final ActiveSessionInfo session;
+  final List<PeerInfo> peers;
+
+  List<PeerInfo> get playerPeers =>
+      peers.where((p) => !p.isPublicServer).toList();
+
+  factory ActiveSessionEntry.fromJson(Map<String, dynamic> json) {
+    return ActiveSessionEntry(
+      sessionId: (json['session_id'] as String?) ?? '',
+      roomId: json['room_id'] as String?,
+      label: (json['label'] as String?) ?? '',
+      isEphemeral: (json['is_ephemeral'] as bool?) ?? false,
+      session: json['session'] is Map<String, dynamic>
+          ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
+          : const ActiveSessionInfo(),
+      peers: ((json['peers'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(PeerInfo.fromJson)
+          .toList(),
+    );
+  }
+}
+
 class RoomProfile {
   const RoomProfile({
     required this.id,
@@ -84,6 +136,7 @@ class RoomProfile {
     this.peerUris = const [],
     this.usePublicRelays = true,
     this.civ6Addon = false,
+    this.broadcastRelay = false,
     this.gamePresets = const [],
     this.hostVirtualIp,
     this.updatedAt = '',
@@ -98,9 +151,30 @@ class RoomProfile {
   final List<String> peerUris;
   final bool usePublicRelays;
   final bool civ6Addon;
+  final bool broadcastRelay;
   final List<String> gamePresets;
   final String? hostVirtualIp;
   final String updatedAt;
+
+  RoomProfile copyWith({
+    bool? broadcastRelay,
+  }) {
+    return RoomProfile(
+      id: id,
+      label: label,
+      role: role,
+      mode: mode,
+      roomName: roomName,
+      roomSecret: roomSecret,
+      peerUris: peerUris,
+      usePublicRelays: usePublicRelays,
+      civ6Addon: civ6Addon,
+      broadcastRelay: broadcastRelay ?? this.broadcastRelay,
+      gamePresets: gamePresets,
+      hostVirtualIp: hostVirtualIp,
+      updatedAt: updatedAt,
+    );
+  }
 
   factory RoomProfile.fromJson(Map<String, dynamic> json) {
     return RoomProfile(
@@ -115,6 +189,7 @@ class RoomProfile {
           .toList(),
       usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
       civ6Addon: (json['civ6_addon'] as bool?) ?? false,
+      broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
       gamePresets: ((json['game_presets'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
@@ -199,6 +274,24 @@ class RelayNode {
     return lower.startsWith('udp://') ||
         lower.startsWith('wg://') ||
         lower.startsWith('quic://');
+  }
+
+  RelayNode copyWith({
+    bool? enabled,
+    double? lastRttMs,
+    bool? reachable,
+  }) {
+    return RelayNode(
+      id: id,
+      name: name,
+      uri: uri,
+      notes: notes,
+      isPublic: isPublic,
+      isBuiltin: isBuiltin,
+      enabled: enabled ?? this.enabled,
+      lastRttMs: lastRttMs ?? this.lastRttMs,
+      reachable: reachable ?? this.reachable,
+    );
   }
 
   factory RelayNode.fromJson(Map<String, dynamic> json) {
@@ -356,6 +449,20 @@ class AdapterSummary {
   final String statusText;
   final List<AdapterActionSpec> actions;
 
+  AdapterSummary copyWith({bool? enabled}) {
+    return AdapterSummary(
+      id: id,
+      nameZh: nameZh,
+      nameEn: nameEn,
+      descriptionZh: descriptionZh,
+      descriptionEn: descriptionEn,
+      enabled: enabled ?? this.enabled,
+      activeMode: activeMode,
+      statusText: statusText,
+      actions: actions,
+    );
+  }
+
   factory AdapterSummary.fromJson(Map<String, dynamic> json) {
     return AdapterSummary(
       id: (json['id'] as String?) ?? '',
@@ -432,6 +539,7 @@ class BroadcastRelayStatus {
     this.forwardedPackets = 0,
     this.lastActivity = '未启用',
     this.detectedGames = const [],
+    this.ownerSessionId,
   });
 
   final bool enabled;
@@ -441,6 +549,26 @@ class BroadcastRelayStatus {
   final int forwardedPackets;
   final String lastActivity;
   final List<DetectedLanGame> detectedGames;
+  final String? ownerSessionId;
+
+  BroadcastRelayStatus copyWith({
+    bool? enabled,
+    String? ownerSessionId,
+    bool clearOwnerSessionId = false,
+  }) {
+    return BroadcastRelayStatus(
+      enabled: enabled ?? this.enabled,
+      ports: ports,
+      boundPorts: boundPorts,
+      failedPorts: failedPorts,
+      forwardedPackets: forwardedPackets,
+      lastActivity: lastActivity,
+      detectedGames: detectedGames,
+      ownerSessionId: clearOwnerSessionId
+          ? null
+          : (ownerSessionId ?? this.ownerSessionId),
+    );
+  }
 
   factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
     return BroadcastRelayStatus(
@@ -463,6 +591,7 @@ class BroadcastRelayStatus {
           .whereType<Map<String, dynamic>>()
           .map(DetectedLanGame.fromJson)
           .toList(),
+      ownerSessionId: json['owner_session_id'] as String?,
     );
   }
 }
@@ -501,8 +630,8 @@ class UpdateProgress {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.9.0',
-    this.latestVersion = '0.9.0',
+    this.currentVersion = '0.9.1',
+    this.latestVersion = '0.9.1',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -530,10 +659,10 @@ class UpdateInfo {
     return UpdateInfo(
       currentVersion: json['current_version'] is String
           ? json['current_version'] as String
-          : '0.9.0',
+          : '0.9.1',
       latestVersion: json['latest_version'] is String
           ? json['latest_version'] as String
-          : '0.9.0',
+          : '0.9.1',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes:
           json['release_notes'] is String ? json['release_notes'] as String : '',
@@ -612,6 +741,25 @@ class Civ6AdapterState {
   final int sessionTxPackets;
   final int sessionRxPackets;
   final String lastActivity;
+
+  Civ6AdapterState copyWith({bool? enabled}) {
+    return Civ6AdapterState(
+      enabled: enabled ?? this.enabled,
+      activeMode: activeMode,
+      gameRunning: gameRunning,
+      processes: processes,
+      roomPort62900Ready: roomPort62900Ready,
+      sessionPort62056Ready: sessionPort62056Ready,
+      ephemeralPortCount: ephemeralPortCount,
+      targetHostIp: targetHostIp,
+      fakeHostIp: fakeHostIp,
+      discoveryRequests: discoveryRequests,
+      discoveryResponses: discoveryResponses,
+      sessionTxPackets: sessionTxPackets,
+      sessionRxPackets: sessionRxPackets,
+      lastActivity: lastActivity,
+    );
+  }
 
   factory Civ6AdapterState.fromJson(Map<String, dynamic> json) {
     return Civ6AdapterState(
@@ -709,7 +857,7 @@ class UserSettings {
     this.nicknameCustomized = false,
     this.closeToTray = true,
     this.uiScale = 1.0,
-    this.broadcastRelayEnabled = true,
+    this.broadcastRelayEnabled = false,
   });
 
   final String nickname;
@@ -780,7 +928,7 @@ class UserSettings {
       nicknameCustomized: (json['nickname_customized'] as bool?) ?? false,
       closeToTray: (json['close_to_tray'] as bool?) ?? true,
       uiScale: rawScale.clamp(0.85, 1.25),
-      broadcastRelayEnabled: (json['broadcast_relay_enabled'] as bool?) ?? true,
+      broadcastRelayEnabled: (json['broadcast_relay_enabled'] as bool?) ?? false,
     );
   }
 }
@@ -859,9 +1007,12 @@ class InvitePayload {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.9.0',
+    this.coreVersion = '0.9.1',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
+    this.sessions = const [],
+    this.focusedSessionId,
+    this.supportsMultiSession = false,
     this.relays = const [],
     this.rooms = const [],
     this.activeRoomId,
@@ -878,6 +1029,9 @@ class AppSnapshot {
   final String coreVersion;
   final ActiveSessionInfo session;
   final List<PeerInfo> peers;
+  final List<ActiveSessionEntry> sessions;
+  final String? focusedSessionId;
+  final bool supportsMultiSession;
   final List<RelayNode> relays;
   final List<RoomProfile> rooms;
   final String? activeRoomId;
@@ -890,6 +1044,39 @@ class AppSnapshot {
   final UpdateInfo? updateInfo;
   final List<LogEntry> recentLogs;
 
+  /// Number of currently active (connected or starting) sessions.
+  int get activeSessionCount {
+    if (sessions.isNotEmpty) {
+      return sessions.where((e) => e.session.isActive).length;
+    }
+    return session.isActive ? 1 : 0;
+  }
+
+  /// Find an active session entry matching a saved RoomProfile (prefer exact `roomId`,
+  /// falling back to `roomName` only for legacy/ephemeral sessions without a `roomId`).
+  ActiveSessionEntry? findRunningSessionForRoom(RoomProfile r) {
+    for (final e in sessions) {
+      if (e.session.isActive && e.roomId == r.id) {
+        return e;
+      }
+    }
+    for (final e in sessions) {
+      if (e.session.isActive &&
+          (e.roomId == null || e.roomId!.isEmpty) &&
+          e.session.roomName == r.roomName) {
+        return e;
+      }
+    }
+    return null;
+  }
+
+  bool isRoomRunning(RoomProfile r) {
+    if (sessions.isNotEmpty) {
+      return findRunningSessionForRoom(r) != null;
+    }
+    return session.isConnected && session.roomName == r.roomName;
+  }
+
   RoomProfile? get activeRoom {
     if (rooms.isEmpty) return null;
     if (activeRoomId != null) {
@@ -900,10 +1087,29 @@ class AppSnapshot {
     return rooms.first;
   }
 
-  /// The saved RoomProfile matching the currently running session, or `null` when
+  /// The saved RoomProfile matching the currently focused running session, or `null` when
   /// running a temporary (ephemeral) invite/quick room.
   RoomProfile? get runningSavedRoom {
     if (!session.isActive || session.roomName.isEmpty) return null;
+    ActiveSessionEntry? focusedEntry;
+    if (focusedSessionId != null && focusedSessionId!.isNotEmpty) {
+      for (final e in sessions) {
+        if (e.sessionId == focusedSessionId) {
+          focusedEntry = e;
+          break;
+        }
+      }
+    }
+    final focusedRoomId = focusedEntry?.roomId;
+    if (focusedRoomId != null && focusedRoomId.isNotEmpty) {
+      for (final r in rooms) {
+        if (r.id == focusedRoomId) return r;
+      }
+      return null;
+    }
+    if (focusedEntry != null && focusedEntry.isEphemeral) {
+      return null;
+    }
     for (final r in rooms) {
       if (r.roomName == session.roomName) return r;
     }
@@ -913,7 +1119,7 @@ class AppSnapshot {
   bool get isRunningTemporaryRoom =>
       session.isActive && session.roomName.isNotEmpty && runningSavedRoom == null;
 
-  /// Actual human players in the virtual room (filters out EasyTier PublicServer_* relays).
+  /// Actual human players in the focused virtual room (filters out EasyTier PublicServer_* relays).
   List<PeerInfo> get playerPeers =>
       peers.where((p) => !p.isPublicServer).toList();
 
@@ -921,9 +1127,14 @@ class AppSnapshot {
     String? coreVersion,
     ActiveSessionInfo? session,
     List<PeerInfo>? peers,
+    List<ActiveSessionEntry>? sessions,
+    String? focusedSessionId,
+    bool clearFocusedSessionId = false,
+    bool? supportsMultiSession,
     List<RelayNode>? relays,
     List<RoomProfile>? rooms,
     String? activeRoomId,
+    bool clearActiveRoomId = false,
     List<PortForwardRule>? portForwards,
     BroadcastRelayStatus? broadcastRelay,
     Civ6AdapterState? civ6,
@@ -937,9 +1148,15 @@ class AppSnapshot {
       coreVersion: coreVersion ?? this.coreVersion,
       session: session ?? this.session,
       peers: peers ?? this.peers,
+      sessions: sessions ?? this.sessions,
+      focusedSessionId: clearFocusedSessionId
+          ? null
+          : (focusedSessionId ?? this.focusedSessionId),
+      supportsMultiSession: supportsMultiSession ?? this.supportsMultiSession,
       relays: relays ?? this.relays,
       rooms: rooms ?? this.rooms,
-      activeRoomId: activeRoomId ?? this.activeRoomId,
+      activeRoomId:
+          clearActiveRoomId ? null : (activeRoomId ?? this.activeRoomId),
       portForwards: portForwards ?? this.portForwards,
       broadcastRelay: broadcastRelay ?? this.broadcastRelay,
       civ6: civ6 ?? this.civ6,
@@ -955,7 +1172,7 @@ class AppSnapshot {
     return AppSnapshot(
       coreVersion: json['core_version'] is String
           ? json['core_version'] as String
-          : '0.9.0',
+          : '0.9.1',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),
@@ -963,6 +1180,12 @@ class AppSnapshot {
           .whereType<Map<String, dynamic>>()
           .map(PeerInfo.fromJson)
           .toList(),
+      sessions: ((json['sessions'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ActiveSessionEntry.fromJson)
+          .toList(),
+      focusedSessionId: json['focused_session_id'] as String?,
+      supportsMultiSession: (json['supports_multi_session'] as bool?) ?? false,
       relays: ((json['relays'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(RelayNode.fromJson)

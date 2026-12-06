@@ -35,7 +35,7 @@ pub enum SessionStatus {
 }
 
 /// Transport protocol for a custom port-forwarding rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PortProtocol {
     #[default]
@@ -98,6 +98,9 @@ pub struct RoomProfile {
     pub use_public_relays: bool,
     #[serde(default)]
     pub civ6_addon: bool,
+    /// Per-room LAN broadcast relay switch (default OFF so remote desktop / non-broadcast rooms stay clean).
+    #[serde(default)]
+    pub broadcast_relay: bool,
     #[serde(default)]
     pub game_presets: Vec<String>,
     #[serde(default)]
@@ -121,6 +124,8 @@ pub struct StoredRoomProfile {
     #[serde(default)]
     pub civ6_addon: bool,
     #[serde(default)]
+    pub broadcast_relay: bool,
+    #[serde(default)]
     pub game_presets: Vec<String>,
     #[serde(default)]
     pub host_virtual_ip: Option<String>,
@@ -140,6 +145,8 @@ pub struct RoomProfileInput {
     pub use_public_relays: bool,
     #[serde(default)]
     pub civ6_addon: bool,
+    #[serde(default)]
+    pub broadcast_relay: bool,
     #[serde(default)]
     pub game_presets: Vec<String>,
     #[serde(default)]
@@ -165,6 +172,21 @@ pub struct StartSessionRequest {
     /// Optional host virtual IPv4 override for clients (defaults to 10.144.144.1).
     #[serde(default)]
     pub host_virtual_ip_override: Option<String>,
+    /// Optional per-room LAN broadcast relay toggle (default false).
+    #[serde(default)]
+    pub broadcast_relay: bool,
+    /// Desktop-only: when true, keep existing active room(s) running and connect this room concurrently.
+    #[serde(default)]
+    pub concurrent: bool,
+    /// Optional saved room ID linked to this session.
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Optional display label for this session.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional preset IDs bound to this room (used for per-room No-TUN ports & broadcast hints).
+    #[serde(default)]
+    pub game_presets: Vec<String>,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -303,6 +325,9 @@ pub struct BroadcastRelayStatus {
     pub last_activity: String,
     #[serde(default)]
     pub detected_games: Vec<DetectedLanGame>,
+    /// Session ID currently owning the host-wide UDP broadcast relay (if enabled).
+    #[serde(default)]
+    pub owner_session_id: Option<String>,
 }
 
 /// Latest GitHub Release check result for in-app update notifications and 1-click self-update.
@@ -479,8 +504,8 @@ pub struct UserSettings {
     /// Optional desktop UI zoom factor (0.85..=1.25, default 1.0).
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f64,
-    /// Persistent user preference for auto-starting LAN Broadcast Relay (UDP 4445) in TUN mode.
-    #[serde(default = "default_true")]
+    /// Legacy preference kept for config backward-compatibility; broadcast relay is now per-room and OFF by default.
+    #[serde(default)]
     pub broadcast_relay_enabled: bool,
 }
 
@@ -501,7 +526,7 @@ impl Default for UserSettings {
             nickname_customized: false,
             close_to_tray: true,
             ui_scale: 1.0,
-            broadcast_relay_enabled: true,
+            broadcast_relay_enabled: false,
         }
     }
 }
@@ -555,6 +580,21 @@ fn default_hostname() -> String {
 /// Active session metadata visible in the UI snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ActiveSessionInfo {
+    /// Stable runtime ID for this active session slot (empty when disconnected).
+    #[serde(default)]
+    pub session_id: String,
+    /// Optional saved RoomProfile ID backing this session.
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Friendly display label for this session (saved room label or temporary room label).
+    #[serde(default)]
+    pub label: String,
+    /// Virtual TUN adapter name assigned to this session (e.g. `LanLink`, `LanLink-2`).
+    #[serde(default)]
+    pub dev_name: String,
+    /// Per-room LAN broadcast relay toggle state for this session.
+    #[serde(default)]
+    pub broadcast_relay: bool,
     pub status: SessionStatus,
     pub role: RoomRole,
     pub mode: NetworkMode,
@@ -574,7 +614,7 @@ pub struct ActiveSessionInfo {
     pub total_rx_bytes: u64,
     #[serde(default)]
     pub total_tx_bytes: u64,
-    /// True if LanLink automatically shifted away from 10.144.144.0/24 due to an existing local subnet conflict.
+    /// True if LanLink automatically shifted away from the requested/default subnet due to a conflict.
     #[serde(default)]
     pub subnet_avoided_conflict: bool,
     /// Non-null when settings/nodes changed mid-session and a quick reconnect is needed to apply them.
@@ -585,12 +625,36 @@ pub struct ActiveSessionInfo {
     pub ip_conflict_warning: Option<String>,
 }
 
+/// Summary of an individual live session in multi-connect mode (Desktop supports up to 4 concurrent rooms).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSessionEntry {
+    pub session_id: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub is_ephemeral: bool,
+    pub session: ActiveSessionInfo,
+    pub peers: Vec<PeerInfo>,
+}
+
 /// Complete state snapshot sent on `/api/v1/snapshot` and pushed over `/api/v1/ws`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub core_version: String,
+    /// Mirrors the currently focused session (or disconnected default when no room is active).
     pub session: ActiveSessionInfo,
+    /// Mirrors the currently focused session's peers.
     pub peers: Vec<PeerInfo>,
+    /// All active concurrent sessions (1 on single-connect / Android; up to 4 on Desktop multi-connect).
+    #[serde(default)]
+    pub sessions: Vec<ActiveSessionEntry>,
+    /// Currently focused session ID shown in the Live Room page.
+    #[serde(default)]
+    pub focused_session_id: Option<String>,
+    /// True on desktop platforms where concurrent multi-room connection is supported.
+    #[serde(default)]
+    pub supports_multi_session: bool,
     pub relays: Vec<RelayNode>,
     pub rooms: Vec<RoomProfile>,
     pub active_room_id: Option<String>,

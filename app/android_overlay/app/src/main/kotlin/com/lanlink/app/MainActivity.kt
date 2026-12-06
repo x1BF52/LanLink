@@ -148,35 +148,31 @@ class MainActivity : FlutterActivity() {
                 val roomName = call.argument<String>("roomName") ?: ""
                 val subtitle = call.argument<String>("subtitle") ?: ""
                 val isTun = call.argument<Boolean>("isTun") ?: true
-                val intent = Intent(this, LanLinkVpnService::class.java).apply {
-                    action = LanLinkVpnService.ACTION_UPDATE_NOTIFICATION
-                    putExtra(LanLinkVpnService.EXTRA_VIRTUAL_IP, virtualIp)
-                    putExtra(LanLinkVpnService.EXTRA_ROOM_NAME, roomName)
-                    putExtra(LanLinkVpnService.EXTRA_SUBTITLE, subtitle)
-                    putExtra(LanLinkVpnService.EXTRA_IS_TUN, isTun)
-                }
-                try {
-                    startService(intent)
-                    result.success(true)
-                } catch (_: Exception) {
-                    result.success(false)
-                }
+                val ok = LanLinkVpnService.updateNotificationIfRunning(
+                    roomName = roomName,
+                    virtualIp = virtualIp,
+                    subtitle = subtitle,
+                    isTun = isTun,
+                )
+                result.success(ok)
             }
 
             "stopVpn" -> {
-                val intent = Intent(this, LanLinkVpnService::class.java).apply {
-                    action = LanLinkVpnService.ACTION_STOP
-                }
-                try {
-                    startService(intent)
-                } catch (_: Exception) {
+                if (!LanLinkVpnService.requestStopIfRunning()) {
+                    val intent = Intent(this, LanLinkVpnService::class.java).apply {
+                        action = LanLinkVpnService.ACTION_STOP
+                    }
+                    try {
+                        stopService(intent)
+                    } catch (_: Exception) {
+                    }
                 }
                 result.success(true)
             }
 
             "openUrl" -> {
                 val url = call.argument<String>("url")?.trim().orEmpty()
-                if (!url.startsWith("https://") && !url.startsWith("http://")) {
+                if (!url.startsWith("https://")) {
                     result.success(false)
                     return
                 }
@@ -228,6 +224,21 @@ class MainActivity : FlutterActivity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
             }
         }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        eventSink = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onDestroy() {
+        val pending = pendingVpnResult
+        pendingVpnResult = null
+        try {
+            pending?.success(false)
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")

@@ -101,6 +101,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               // instead of squeezing the members panel below 0px and triggering overflow stripes.
               final compactHeight = box.maxHeight < 420;
               final headerItems = <Widget>[
+                if (snap.sessions.length >= 2) ...[
+                  _buildMultiSessionBar(context, snap),
+                  const SizedBox(height: 10),
+                ],
                 _buildCompactSessionBar(context, snap),
                 Md3FadeSlideReveal(
                   visible: session.ipConflictWarning != null,
@@ -296,6 +300,154 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   }
 
   /// Pinned compact top bar: Room name, Role-aware Game IP copy, inline TUN toggle, Share link.
+  /// Compact multi-room switcher strip — naturally appears ONLY when >= 2 rooms are connected
+  /// concurrently on Desktop (zero clutter in single-room mode or on Android).
+  Widget _buildMultiSessionBar(BuildContext context, AppSnapshot snap) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final focusedId = snap.focusedSessionId ?? snap.session.sessionId;
+
+    return CommonCard(
+      color: cs.surfaceContainerLow,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      radius: 14,
+      child: Row(
+        children: [
+          Icon(Icons.hub_outlined, size: 17, color: cs.primary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (var i = 0; i < snap.sessions.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    Builder(
+                      builder: (ctx) {
+                        final entry = snap.sessions[i];
+                        final isFocused = entry.sessionId == focusedId;
+                        final label = entry.label.isNotEmpty
+                            ? entry.label
+                            : entry.session.roomName;
+                        final vip = entry.session.virtualIp;
+                        return Material(
+                          color: isFocused
+                              ? cs.primaryContainer
+                              : cs.surfaceContainerHigh,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            side: BorderSide(
+                              color: isFocused
+                                  ? cs.primary.withValues(alpha: 0.45)
+                                  : cs.outlineVariant.withValues(alpha: 0.4),
+                            ),
+                          ),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(20),
+                            onTap: isFocused
+                                ? null
+                                : () async {
+                                    try {
+                                      await c.focusSession(entry.sessionId);
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        context.showToast(e.toString());
+                                      }
+                                    }
+                                  },
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: entry.session.isConnected
+                                          ? const Color(0xFF22C55E)
+                                          : cs.tertiary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    vip.isNotEmpty ? '$label ($vip)' : label,
+                                    style: tt.labelMedium?.copyWith(
+                                      fontWeight: isFocused
+                                          ? FontWeight.w700
+                                          : FontWeight.w600,
+                                      color: isFocused
+                                          ? cs.onPrimaryContainer
+                                          : cs.onSurface,
+                                      fontFeatures: kTabularFigures,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: c.busy
+                                        ? null
+                                        : () async {
+                                            try {
+                                              await c.stopSession(
+                                                sessionId: entry.sessionId,
+                                              );
+                                            } catch (e) {
+                                              if (context.mounted) {
+                                                context.showToast(e.toString());
+                                              }
+                                            }
+                                          },
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(2),
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 14,
+                                        color: isFocused
+                                            ? cs.onPrimaryContainer
+                                            : cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              foregroundColor: cs.error,
+            ),
+            onPressed: c.busy
+                ? null
+                : () async {
+                    try {
+                      await c.stopSession(stopAll: true);
+                    } catch (e) {
+                      if (context.mounted) context.showToast(e.toString());
+                    }
+                  },
+            child: Text(s.t('全部断开', 'Stop All')),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCompactSessionBar(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
@@ -1047,9 +1199,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   );
                 }
                 if (allPlayers.length <= 1 && _searchQuery.isEmpty) {
-                  // Ensure mobile viewports and short windows clear the bottom-right Stop FAB.
+                  // Ensure mobile viewports and narrower windows clear the bottom-right Stop FAB.
                   final bottomPad =
-                      (box.maxWidth < 520 || box.maxHeight < 280) ? 92.0 : 12.0;
+                      (box.maxWidth < 680 || box.maxHeight < 280) ? 92.0 : 12.0;
                   return SingleChildScrollView(
                     padding: EdgeInsets.only(bottom: bottomPad),
                     child: Column(
@@ -1223,74 +1375,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
-  /// Calm-when-good, unmistakable-when-degraded signal quality indicator right before peer name:
-  /// - Healthy (<60ms & <2% loss, or self): subtle small 6px dot (stays quiet & unobtrusive)
-  /// - Fair (60..149ms or 2..7.9% loss): visible 2-bar signal icon in tertiary tint
-  /// - Poor (>=150ms or >=8% loss or unreachable): prominent warning signal icon in error red
-  Widget _buildSignalIndicator(BuildContext context, PeerInfo p) {
-    final s = widget.controller.strings;
-    final cs = Theme.of(context).colorScheme;
-    if (p.isSelf) {
-      return Tooltip(
-        message: s.t('本机节点', 'Local device'),
-        child: Container(
-          width: 6,
-          height: 6,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: cs.primary.withValues(alpha: 0.65),
-          ),
-        ),
-      );
-    }
-    final lat = p.latencyMs;
-    final loss = p.lossRate ?? 0.0;
-
-    if (lat == null || lat >= 150.0 || loss >= 8.0) {
-      final tip = lat == null
-          ? s.t('连接质量差（暂无延迟响应）', 'Poor signal (no latency)')
-          : s.t(
-              '信号较差：${lat.toStringAsFixed(0)} ms${loss > 0 ? ' · 丢包 ${loss.toStringAsFixed(0)}%' : ''}',
-              'Poor: ${lat.toStringAsFixed(0)} ms',
-            );
-      return Tooltip(
-        message: tip,
-        child: Icon(
-          Icons.signal_cellular_alt_1_bar_rounded,
-          size: 16,
-          color: cs.error,
-        ),
-      );
-    }
-
-    if (lat >= 60.0 || loss >= 2.0) {
-      return Tooltip(
-        message: s.t(
-          '信号一般：${lat.toStringAsFixed(0)} ms${loss > 0 ? ' · 丢包 ${loss.toStringAsFixed(1)}%' : ''}',
-          'Fair: ${lat.toStringAsFixed(0)} ms',
-        ),
-        child: Icon(
-          Icons.signal_cellular_alt_2_bar_rounded,
-          size: 15,
-          color: cs.tertiary,
-        ),
-      );
-    }
-
-    // Healthy connection: intentionally subtle 6px dot so bad links stand out immediately
-    return Tooltip(
-      message: s.t('信号良好 (${lat.toStringAsFixed(0)} ms)', 'Good (${lat.toStringAsFixed(0)} ms)'),
-      child: Container(
-        width: 6,
-        height: 6,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: cs.primary.withValues(alpha: 0.7),
-        ),
-      ),
-    );
-  }
-
   String _formatNatLabel(String raw, {required bool isZh}) {
     final trimmed = raw.trim();
     if (!isZh) {
@@ -1385,12 +1469,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   children: [
                     Row(
                       children: [
-                        SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: Center(child: _buildSignalIndicator(context, p)),
-                        ),
-                        const SizedBox(width: 6),
                         Flexible(
                           child: Text(
                             p.hostname,
@@ -1467,6 +1545,32 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               ),
             ),
           ],
+          if (Platform.isWindows &&
+              !p.isSelf &&
+              p.virtualIp.isNotEmpty &&
+              widget.controller.snapshot.session.mode == 'tun')
+            IconButton(
+              tooltip: s.t('远程桌面 (mstsc)', 'Remote Desktop (mstsc)'),
+              visualDensity: VisualDensity.compact,
+              onPressed: () async {
+                final ok = await widget.controller
+                    .launchRemoteDesktopWindows(p.virtualIp);
+                if (context.mounted) {
+                  context.showToast(
+                    ok
+                        ? s.t(
+                            '已启动远程桌面连接 ${p.virtualIp}',
+                            'Launched Remote Desktop to ${p.virtualIp}',
+                          )
+                        : s.t(
+                            '无法启动 Windows 远程桌面 (mstsc)',
+                            'Could not launch mstsc.exe',
+                          ),
+                  );
+                }
+              },
+              icon: const Icon(Icons.desktop_windows_outlined, size: 17),
+            ),
           IconButton(
             tooltip: s.t('复制虚拟 IP', 'Copy IP'),
             visualDensity: VisualDensity.compact,

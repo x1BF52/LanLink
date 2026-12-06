@@ -31,11 +31,8 @@ enum _LogFilterMode { all, errors, coreOnly }
 
 class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _nicknameCtrl;
-  late final TextEditingController _feedUrlCtrl;
   late final FocusNode _nickFocus;
-  late final FocusNode _feedFocus;
   String _syncedNickname = '';
-  String _syncedFeedValue = '';
   bool _fixingFirewall = false;
   bool _exportingLog = false;
   _LogFilterMode _logFilter = _LogFilterMode.all;
@@ -44,11 +41,8 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     _syncedNickname = widget.controller.settings.nickname;
-    _syncedFeedValue = widget.controller.settings.relayFeedUrl;
     _nicknameCtrl = TextEditingController(text: _syncedNickname);
-    _feedUrlCtrl = TextEditingController(text: _syncedFeedValue);
     _nickFocus = FocusNode();
-    _feedFocus = FocusNode();
   }
 
   Future<void> _applySettings(UserSettings next) async {
@@ -62,9 +56,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     _nicknameCtrl.dispose();
-    _feedUrlCtrl.dispose();
     _nickFocus.dispose();
-    _feedFocus.dispose();
     super.dispose();
   }
 
@@ -95,10 +87,6 @@ class _SettingsPageState extends State<SettingsPage> {
     if (settings.nickname != _syncedNickname && !_nickFocus.hasFocus) {
       _syncedNickname = settings.nickname;
       _nicknameCtrl.text = _syncedNickname;
-    }
-    if (settings.relayFeedUrl != _syncedFeedValue && !_feedFocus.hasFocus) {
-      _syncedFeedValue = settings.relayFeedUrl;
-      _feedUrlCtrl.text = _syncedFeedValue;
     }
 
     return LayoutBuilder(
@@ -261,72 +249,71 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ),
+                    if (Platform.isWindows) ...[
+                      const Divider(),
+                      _buildSettingControlRow(
+                        context,
+                        label: s.t('窗口大小', 'Window Size'),
+                        minInlineWidth: 260,
+                        control: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 38),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                            ),
+                          ),
+                          onPressed: () async {
+                            final sz = await DesktopWindowService.instance
+                                .resetWindowSize();
+                            if (context.mounted) {
+                              final w = sz.width.round();
+                              final h = sz.height.round();
+                              context.showToast(
+                                s.t(
+                                  '已还原默认窗口大小 ($w×$h)',
+                                  'Window size reset to $w×$h',
+                                ),
+                              );
+                            }
+                          },
+                          icon: const Icon(
+                            Icons.aspect_ratio_rounded,
+                            size: 16,
+                          ),
+                          label: Text(
+                            s.t('重置窗口大小', 'Reset Window'),
+                          ),
+                        ),
+                      ),
+                    ],
                     const Divider(),
                     _buildSettingControlRow(
                       context,
                       label: s.t('界面缩放', 'UI Scale'),
                       minInlineWidth: 325,
-                      control: Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        alignment: WrapAlignment.end,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: SegmentedButton<double>(
-                              showSelectedIcon: false,
-                              style: ButtonStyle(
-                                visualDensity: isCompact
-                                    ? VisualDensity.compact
-                                    : VisualDensity.standard,
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              segments: const [
-                                ButtonSegment(value: 0.9, label: Text('90%')),
-                                ButtonSegment(value: 1.0, label: Text('100%')),
-                                ButtonSegment(value: 1.1, label: Text('110%')),
-                                ButtonSegment(value: 1.25, label: Text('125%')),
-                              ],
-                              selected: {
-                                _nearestUiScaleOption(settings.uiScale),
-                              },
-                              onSelectionChanged: (v) => _applySettings(
-                                settings.copyWith(uiScale: v.first),
-                              ),
-                            ),
+                      control: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SegmentedButton<double>(
+                          showSelectedIcon: false,
+                          style: ButtonStyle(
+                            visualDensity: isCompact
+                                ? VisualDensity.compact
+                                : VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
-                          if (Platform.isWindows)
-                            OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                minimumSize: const Size(0, 40),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                ),
-                              ),
-                              onPressed: () async {
-                                final sz = await DesktopWindowService.instance
-                                    .resetWindowSize();
-                                if (context.mounted) {
-                                  final w = sz.width.round();
-                                  final h = sz.height.round();
-                                  context.showToast(
-                                    s.t(
-                                      '已还原默认窗口大小 ($w×$h)',
-                                      'Window size reset to $w×$h',
-                                    ),
-                                  );
-                                }
-                              },
-                              icon: const Icon(
-                                Icons.aspect_ratio_rounded,
-                                size: 16,
-                              ),
-                              label: Text(
-                                s.t('重置窗口大小', 'Reset Window'),
-                              ),
-                            ),
-                        ],
+                          segments: const [
+                            ButtonSegment(value: 0.9, label: Text('90%')),
+                            ButtonSegment(value: 1.0, label: Text('100%')),
+                            ButtonSegment(value: 1.1, label: Text('110%')),
+                            ButtonSegment(value: 1.25, label: Text('125%')),
+                          ],
+                          selected: {
+                            _nearestUiScaleOption(settings.uiScale),
+                          },
+                          onSelectionChanged: (v) => _applySettings(
+                            settings.copyWith(uiScale: v.first),
+                          ),
+                        ),
                       ),
                     ),
                         ],
@@ -501,57 +488,6 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ],
-                    const SizedBox(height: 4),
-                    const Divider(),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _feedUrlCtrl,
-                            focusNode: _feedFocus,
-                            decoration: InputDecoration(
-                              labelText: s.t(
-                                '自定义节点订阅源',
-                                'Custom Node Feed URL',
-                              ),
-                              hintText: s.t(
-                                '留空使用内置社区节点',
-                                'Leave blank for built-in nodes',
-                              ),
-                              prefixIcon:
-                                  const Icon(Icons.rss_feed_rounded, size: 20),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
-                          onPressed: !controller.coreConnected
-                              ? null
-                              : () async {
-                                  final url = _feedUrlCtrl.text.trim();
-                                  try {
-                                    await controller.updateSettings(
-                                      settings.copyWith(relayFeedUrl: url),
-                                    );
-                                    _syncedFeedValue = url;
-                                    if (context.mounted) {
-                                      context.showToast(
-                                        url.isEmpty
-                                            ? s.t('已恢复内置社区节点源', 'Reset to built-in feed')
-                                            : s.t('已保存自定义节点订阅源', 'Saved custom node feed'),
-                                      );
-                                    }
-                                  } catch (e) {
-                                    if (context.mounted) {
-                                      context.showToast(e.toString());
-                                    }
-                                  }
-                                },
-                          child: Text(s.t('保存', 'Save')),
-                        ),
-                      ],
-                    ),
                         ],
                       ),
                     ),
@@ -704,8 +640,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     _diagRow(
                       context,
                       s.t('公网 IPv6', 'Public IPv6'),
-                      diag.hasPublicIpv6
-                          ? diag.localIpv6s.take(2).join('\n')
+                      diag.hasPublicIpv6 && diag.localIpv6s.isNotEmpty
+                          ? diag.localIpv6s.first
                           : s.t('未检测到（自动走 IPv4 联机）', 'Not detected (using IPv4)'),
                       ok: diag.hasPublicIpv6,
                       indent: subIndent,
@@ -713,7 +649,12 @@ class _SettingsPageState extends State<SettingsPage> {
                           ? TonalBadge(
                               backgroundColor: cs.primaryContainer,
                               foregroundColor: cs.onPrimaryContainer,
-                              label: s.t('可用', 'Available'),
+                              label: diag.localIpv6s.length > 1
+                                  ? s.t(
+                                      '可用 (+${diag.localIpv6s.length - 1})',
+                                      'Available (+${diag.localIpv6s.length - 1})',
+                                    )
+                                  : s.t('可用', 'Available'),
                             )
                           : null,
                     ),

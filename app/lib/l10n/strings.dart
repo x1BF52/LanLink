@@ -9,12 +9,12 @@ class S {
 
   String get appTitle => 'LanLink';
   String get appSubtitle =>
-      t('通用局域网游戏联机工具 · EasyTier', 'Universal LAN Gaming · EasyTier');
+      t('通用局域网互联与联机工具 · EasyTier', 'Universal LAN & Multiplayer · EasyTier');
 
   // Streamlined navigation destinations (+ dynamic live Room tab when connected)
   String get navConnect => t('联机', 'Connect');
   String get navLiveRoom => t('房间', 'Room');
-  String get navGames => t('游戏', 'Games');
+  String get navGames => t('应用', 'Apps');
   String get navRelays => t('节点', 'Nodes');
   String get navSettings => t('设置', 'Settings');
 

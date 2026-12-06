@@ -121,11 +121,14 @@ pub async fn run_core_server(
         }
     };
 
-    // Run initial non-blocking environment check, public relay latency probe & silent update check in background
+    // Run initial non-blocking environment check, auto-sync GitHub relays.json + ping, & silent update check in background
     let init_state = state.clone();
     tokio::spawn(async move {
         init_state.refresh_diagnostics().await;
-        init_state.ping_all_relays().await;
+        if let Err(e) = init_state.sync_public_relays().await {
+            tracing::warn!("initial relay sync skipped: {e}");
+            init_state.ping_all_relays().await;
+        }
         let _ = init_state.check_update().await;
     });
 
@@ -170,7 +173,7 @@ pub async fn run_core_server(
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 std::process::exit(0);
             });
-            shutdown_state.stop_session().await;
+            shutdown_state.stop_all_sessions().await;
             #[cfg(not(target_os = "android"))]
             watchdog.abort();
         })

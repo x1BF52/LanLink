@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -18,7 +18,16 @@ use crate::models::{
 };
 
 pub const INVITE_PREFIX: &str = "lanlink://v1/";
-pub const DYNAMIC_PUBLIC_NODE_ENDPOINT: &str = "https://etnode.zkitefly.eu.org/node1";
+pub const DYNAMIC_PUBLIC_NODE_ENDPOINT: &str =
+    "https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json";
+/// Parallel domestic mirrors + direct GitHub raw URLs for auto-syncing `relays.json`.
+pub const GITHUB_PUBLIC_RELAYS_URLS: &[&str] = &[
+    "https://ghfast.top/https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
+    "https://jsd.onmicrosoft.cn/gh/x1BF52/LanLink@main/relays.json",
+    "https://cdn.jsdelivr.net/gh/x1BF52/LanLink@main/relays.json",
+    "https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
+];
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -204,7 +213,14 @@ impl ConfigStore {
             .data_dir
             .join(format!(".secret.key.{}.tmp", uuid::Uuid::new_v4()));
         {
-            let mut f = File::create(&tmp_path)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
             f.write_all(&key)?;
             let _ = f.sync_all();
         }
@@ -324,6 +340,7 @@ impl ConfigStore {
                 peer_uris: Vec::new(),
                 use_public_relays: true,
                 civ6_addon: false,
+                broadcast_relay: false,
                 game_presets: Vec::new(),
                 host_virtual_ip: None,
                 updated_at: Utc::now(),
@@ -365,6 +382,7 @@ impl ConfigStore {
                 peer_uris: r.peer_uris.clone(),
                 use_public_relays: r.use_public_relays,
                 civ6_addon: r.civ6_addon,
+                broadcast_relay: r.broadcast_relay,
                 game_presets: r.game_presets.clone(),
                 host_virtual_ip: r.host_virtual_ip.clone(),
                 updated_at: r.updated_at,
@@ -382,7 +400,10 @@ impl ConfigStore {
             .data_dir
             .join(format!("config.{}.tmp", uuid::Uuid::new_v4()));
         {
-            let mut f = File::create(&tmp_path)?;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
             let _ = f.sync_all();
         }
@@ -567,11 +588,15 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
 }
 
 /// Reject loopback (`127.0.0.0/8`, `::1`, `localhost`), link-local / cloud metadata (`169.254.0.0/16`,
-/// `fe80::/10`), and unspecified (`0.0.0.0`, `::`) relay endpoints embedded inside untrusted invite codes.
-fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
-    let Some((_, rest)) = norm_uri.split_once("://") else {
+/// `fe80::/10`), and unspecified (`0.0.0.0`, `::`) relay endpoints embedded inside untrusted invite codes or relay feeds.
+pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
+    let Some((scheme, rest)) = norm_uri.split_once("://") else {
         return false;
     };
+    if scheme.eq_ignore_ascii_case("ws") {
+        // Reject cleartext WebSocket relays from untrusted invites/feeds; prefer tcp/udp/quic/wg/wss.
+        return false;
+    }
     let authority = rest.split('/').next().unwrap_or("");
     let host = if let Some(after) = authority.strip_prefix('[') {
         after.split(']').next().unwrap_or("")

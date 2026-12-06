@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -23,15 +23,41 @@ use crate::easytier::{
 };
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
-    ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot, BroadcastRelayStatus,
-    DiagnosticReport, GamePreset, LogEntry, PeerInfo, SessionStatus, StartSessionRequest,
-    UpdateInfo, UserSettings, WsEvent,
+    ActiveSessionEntry, ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot,
+    BroadcastRelayStatus, DiagnosticReport, GamePreset, LogEntry, PeerInfo, PortProtocol,
+    SessionStatus, StartSessionRequest, UpdateInfo, UserSettings, WsEvent,
 };
-use crate::network::{fix_windows_firewall_for_lanlink, is_elevated_admin, run_diagnostics};
+use crate::network::{
+    fix_windows_firewall_for_lanlink_adapter, is_elevated_admin, run_diagnostics,
+};
 use crate::updater::{check_for_update, download_and_apply_update, ApplyUpdateResponse};
 
 const MAX_RECENT_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
+pub const MAX_CONCURRENT_SESSIONS: usize = if cfg!(target_os = "android") { 1 } else { 4 };
+
+/// Runtime state for a single live room session (Desktop supports up to 4 concurrent slots;
+/// Android is strictly single-session due to OS single-VpnService constraint).
+pub(crate) struct SessionSlot {
+    pub session_id: String,
+    pub room_id: Option<String>,
+    pub label: String,
+    pub dev_name: String,
+    pub gen: u64,
+    pub is_ephemeral: bool,
+    pub seen_expected_host: AtomicBool,
+    pub fw_subnet_cidr: RwLock<Option<String>>,
+    pub traffic_tracker: RwLock<SessionTrafficTracker>,
+    pub info: RwLock<ActiveSessionInfo>,
+    pub room_secret: RwLock<Option<String>>,
+    pub last_req: RwLock<StartSessionRequest>,
+    pub peers: RwLock<Vec<PeerInfo>>,
+    pub peer_vips_shared: Arc<RwLock<Vec<Ipv4Addr>>>,
+    pub runner: Mutex<Option<EasyTierRunner>>,
+    pub poller_task: Mutex<Option<JoinHandle<()>>>,
+    pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
+    pub bound_notun_ports: RwLock<Vec<(PortProtocol, u16)>>,
+}
 
 /// Monotonic per-session traffic accumulator: keeps session totals monotonically increasing
 /// even when transient route changes (e.g. toggling FlClash/VPN) cause EasyTier to reconnect
@@ -108,7 +134,7 @@ pub struct AppState {
     pub easytier_dir: Option<PathBuf>,
     pub listen_port: u16,
     pub boot_nonce: String,
-    pub auth_token: Option<String>,
+    pub auth_token: std::sync::RwLock<Option<String>>,
     pub parent_pid: Option<u32>,
     pub launcher_exe: Option<PathBuf>,
     pub log_file_path: PathBuf,
@@ -118,23 +144,23 @@ pub struct AppState {
     pub(crate) session_op_lock: Mutex<()>,
     pub(crate) firewall_op_lock: Mutex<()>,
     pub(crate) update_op_lock: Mutex<()>,
+    pub(crate) relay_sync_lock: Mutex<()>,
+    pub(crate) ws_connections: AtomicUsize,
     pub(crate) session_gen: AtomicU64,
-    pub(crate) session_is_ephemeral: AtomicBool,
-    pub(crate) seen_expected_host: AtomicBool,
-    pub(crate) virtual_lan_fw_rule_added: AtomicBool,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) traffic_tracker: RwLock<SessionTrafficTracker>,
-    pub session: RwLock<ActiveSessionInfo>,
-    pub active_room_secret: RwLock<Option<String>>,
-    pub last_session_req: RwLock<Option<StartSessionRequest>>,
-    pub peers: RwLock<Vec<PeerInfo>>,
-    pub peer_vips_shared: Arc<RwLock<Vec<Ipv4Addr>>>,
+    /// Ordered list of active live session slots (up to `MAX_CONCURRENT_SESSIONS`).
+    pub(crate) sessions: RwLock<Vec<Arc<SessionSlot>>>,
+    /// Currently focused session ID shown in `snapshot.session` / `snapshot.peers`.
+    pub(crate) focused_session_id: RwLock<Option<String>>,
+    /// Preserves last error state when 0 sessions are active so the error banner stays visible.
+    pub(crate) last_error_session: RwLock<Option<ActiveSessionInfo>>,
+    /// Session ID currently owning the host-wide UDP broadcast relay (at most 1 room at a time).
+    pub(crate) broadcast_owner_session_id: RwLock<Option<String>>,
+    /// Session ID currently owning the optional Civ VI adapter (at most 1 room at a time).
+    pub(crate) civ6_owner_session_id: RwLock<Option<String>>,
     pub diagnostics: RwLock<DiagnosticReport>,
-    pub runner: Mutex<Option<EasyTierRunner>>,
-    pub poller_task: Mutex<Option<JoinHandle<()>>>,
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
     pub civ6: Mutex<Civ6AddonManager>,
-    pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
     pub update_info: RwLock<Option<UpdateInfo>>,
     pub logs: RwLock<VecDeque<LogEntry>>,
     log_seq: AtomicU64,
@@ -278,7 +304,7 @@ impl AppState {
             easytier_dir,
             listen_port,
             boot_nonce: uuid::Uuid::new_v4().to_string(),
-            auth_token: normalized_token,
+            auth_token: std::sync::RwLock::new(normalized_token),
             parent_pid,
             launcher_exe,
             log_file_path,
@@ -288,29 +314,50 @@ impl AppState {
             session_op_lock: Mutex::new(()),
             firewall_op_lock: Mutex::new(()),
             update_op_lock: Mutex::new(()),
+            relay_sync_lock: Mutex::new(()),
+            ws_connections: AtomicUsize::new(0),
             session_gen: AtomicU64::new(0),
-            session_is_ephemeral: AtomicBool::new(false),
-            seen_expected_host: AtomicBool::new(false),
-            virtual_lan_fw_rule_added: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            traffic_tracker: RwLock::new(SessionTrafficTracker::default()),
-            session: RwLock::new(ActiveSessionInfo::default()),
-            active_room_secret: RwLock::new(None),
-            last_session_req: RwLock::new(None),
-            peers: RwLock::new(Vec::new()),
-            peer_vips_shared: Arc::new(RwLock::new(Vec::new())),
+            sessions: RwLock::new(Vec::new()),
+            focused_session_id: RwLock::new(None),
+            last_error_session: RwLock::new(None),
+            broadcast_owner_session_id: RwLock::new(None),
+            civ6_owner_session_id: RwLock::new(None),
             diagnostics: RwLock::new(init_diag),
-            runner: Mutex::new(None),
-            poller_task: Mutex::new(None),
             broadcast_relay: Mutex::new(None),
             civ6: Mutex::new(Civ6AddonManager::default()),
-            civ6_notun_tunnel_port: RwLock::new(None),
             update_info: RwLock::new(None),
             logs: RwLock::new(initial_logs),
             log_seq: AtomicU64::new(next_log_seq),
             ws_tx,
             shutdown_notify,
         }))
+    }
+
+    /// Returns the currently focused active session slot (falling back to the first active slot).
+    pub(crate) async fn focused_slot(&self) -> Option<Arc<SessionSlot>> {
+        let slots = self.sessions.read().await;
+        if slots.is_empty() {
+            return None;
+        }
+        let focused_id = self.focused_session_id.read().await.clone();
+        if let Some(ref fid) = focused_id {
+            if let Some(slot) = slots.iter().find(|s| &s.session_id == fid) {
+                return Some(Arc::clone(slot));
+            }
+        }
+        slots.first().cloned()
+    }
+
+    /// Find an active session slot by `session_id` (or fall back to the focused slot when `None`).
+    pub(crate) async fn find_slot(&self, session_id: Option<&str>) -> Option<Arc<SessionSlot>> {
+        match session_id.filter(|s| !s.trim().is_empty()) {
+            Some(id) => {
+                let slots = self.sessions.read().await;
+                slots.iter().find(|s| s.session_id == id).cloned()
+            }
+            None => self.focused_slot().await,
+        }
     }
 
     /// Persist the latest config snapshot off the async worker thread while strictly serializing
@@ -418,12 +465,52 @@ impl AppState {
     pub async fn snapshot(&self) -> AppSnapshot {
         let persisted = self.persisted.read().await.clone();
         let rooms = self.store.decrypt_rooms(&persisted.rooms);
-        let session = self.session.read().await.clone();
-        let peers = self.peers.read().await.clone();
+
+        let slots = self.sessions.read().await.clone();
+        let mut session_entries: Vec<ActiveSessionEntry> = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            let info = slot.info.read().await.clone();
+            let peers = slot.peers.read().await.clone();
+            session_entries.push(ActiveSessionEntry {
+                session_id: slot.session_id.clone(),
+                room_id: slot.room_id.clone(),
+                label: slot.label.clone(),
+                is_ephemeral: slot.is_ephemeral,
+                session: info,
+                peers,
+            });
+        }
+
+        let focused_id = {
+            let stored_fid = self.focused_session_id.read().await.clone();
+            if let Some(ref fid) = stored_fid {
+                if session_entries.iter().any(|e| &e.session_id == fid) {
+                    Some(fid.clone())
+                } else {
+                    session_entries.first().map(|e| e.session_id.clone())
+                }
+            } else {
+                session_entries.first().map(|e| e.session_id.clone())
+            }
+        };
+
+        let (session, peers) = if let Some(ref fid) = focused_id {
+            if let Some(entry) = session_entries.iter().find(|e| &e.session_id == fid) {
+                (entry.session.clone(), entry.peers.clone())
+            } else {
+                (ActiveSessionInfo::default(), Vec::new())
+            }
+        } else if let Some(err_sess) = self.last_error_session.read().await.clone() {
+            (err_sess, Vec::new())
+        } else {
+            (ActiveSessionInfo::default(), Vec::new())
+        };
+
         let diagnostics = self.diagnostics.read().await.clone();
         let recent_logs = self.logs.read().await.iter().cloned().collect();
         let civ6 = self.civ6.lock().await.snapshot().await;
         let update_info = self.update_info.read().await.clone();
+        let broadcast_owner_id = self.broadcast_owner_session_id.read().await.clone();
         let broadcast_relay = {
             let guard = self.broadcast_relay.lock().await;
             if let Some(ref relay) = *guard {
@@ -454,6 +541,7 @@ impl AppState {
                     forwarded_packets: count,
                     last_activity: activity,
                     detected_games,
+                    owner_session_id: broadcast_owner_id,
                 }
             } else {
                 BroadcastRelayStatus {
@@ -464,6 +552,7 @@ impl AppState {
                     forwarded_packets: 0,
                     last_activity: "未启用".to_string(),
                     detected_games: Vec::new(),
+                    owner_session_id: None,
                 }
             }
         };
@@ -488,6 +577,9 @@ impl AppState {
             core_version: env!("CARGO_PKG_VERSION").to_string(),
             session,
             peers,
+            sessions: session_entries,
+            focused_session_id: focused_id,
+            supports_multi_session: cfg!(not(target_os = "android")),
             relays: persisted.relays,
             rooms,
             active_room_id: persisted.active_room_id,
@@ -528,43 +620,96 @@ impl AppState {
     }
 
     pub(crate) async fn mark_config_dirty_if_connected(&self, reason: &str) {
-        let mut s = self.session.write().await;
-        if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
-            s.config_dirty_reason = Some(reason.to_string());
+        let slots = self.sessions.read().await.clone();
+        for slot in slots {
+            let mut s = slot.info.write().await;
+            if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+                s.config_dirty_reason = Some(reason.to_string());
+            }
         }
     }
 
     pub async fn fix_firewall(&self) -> Result<String, String> {
         let _fw_guard = self.firewall_op_lock.lock().await;
-        let gen_before = self.session_gen.load(Ordering::SeqCst);
         let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
-        let subnet_cidr = {
-            let s = self.session.read().await;
-            let ip_str = if !s.host_virtual_ip.is_empty() {
-                s.host_virtual_ip.as_str()
-            } else {
-                crate::easytier::HOST_DEFAULT_VIP
-            };
-            let (a, b, c) = crate::easytier::parse_subnet_prefix(ip_str);
-            format!("{a}.{b}.{c}.0/24")
+        let active_tun_targets: Vec<(String, String, Arc<SessionSlot>)> = {
+            let slots = self.sessions.read().await.clone();
+            let mut out = Vec::new();
+            for slot in slots {
+                let s = slot.info.read().await;
+                if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting)
+                    && s.mode == crate::models::NetworkMode::Tun
+                {
+                    let ip_str = if !s.host_virtual_ip.is_empty() {
+                        s.host_virtual_ip.as_str()
+                    } else {
+                        crate::easytier::HOST_DEFAULT_VIP
+                    };
+                    let (a, b, c) = crate::easytier::parse_subnet_prefix(ip_str);
+                    out.push((format!("{a}.{b}.{c}.0/24"), slot.dev_name.clone(), Arc::clone(&slot)));
+                }
+            }
+            out
         };
-        let res =
-            fix_windows_firewall_for_lanlink(bins.core_path.as_deref(), Some(&subnet_cidr)).await;
-        if res.is_ok() {
-            self.virtual_lan_fw_rule_added.store(true, Ordering::SeqCst);
+
+        let mut msgs = Vec::new();
+        if active_tun_targets.is_empty() {
+            let msg = fix_windows_firewall_for_lanlink_adapter(
+                bins.core_path.as_deref(),
+                Some("10.144.144.0/24"),
+                "LanLink",
+            )
+            .await?;
+            // Since no TUN session is currently running, clean up the ephemeral subnet rule
+            // immediately if the user ran a dry check, OR keep it only while active? Keep standard behavior.
+            msgs.push(msg);
+        } else {
+            for (cidr, dev, slot) in active_tun_targets {
+                let msg = fix_windows_firewall_for_lanlink_adapter(
+                    bins.core_path.as_deref(),
+                    Some(&cidr),
+                    &dev,
+                )
+                .await?;
+                *slot.fw_subnet_cidr.write().await = Some(cidr.clone());
+                // If this slot disconnected while we were applying firewall rules, clean up immediately
+                let still_exists = self
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|x| x.session_id == slot.session_id);
+                if !still_exists {
+                    let used_elsewhere = self
+                        .any_active_tun_uses_subnet(&cidr, Some(&slot.session_id))
+                        .await;
+                    if !used_elsewhere {
+                        crate::network::cleanup_windows_virtual_lan_firewall_rule_for(Some(&cidr))
+                            .await;
+                    }
+                }
+                msgs.push(msg);
+            }
         }
-        // If a session stopped while this manual fix held `firewall_op_lock` (and stop_session's
-        // 2s lock wait timed out), remove the ephemeral virtual-LAN rule immediately so nothing leaks.
-        if self.session_gen.load(Ordering::SeqCst) != gen_before
-            && self.session.read().await.status == SessionStatus::Disconnected
-        {
-            crate::network::cleanup_windows_virtual_lan_firewall_rule().await;
-            self.virtual_lan_fw_rule_added.store(false, Ordering::SeqCst);
-        }
-        let msg = res?;
-        self.append_log("ok", "firewall", &msg).await;
+        drop(_fw_guard);
+
+        let joined = msgs.join("；");
+        self.append_log("ok", "firewall", &joined).await;
         self.broadcast_snapshot().await;
-        Ok(msg)
+        Ok(joined)
+    }
+
+    pub fn current_auth_token(&self) -> Option<String> {
+        self.auth_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn update_auth_token(&self, token: Option<String>) {
+        let normalized = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        *self.auth_token.write().unwrap_or_else(|e| e.into_inner()) = normalized;
     }
 
     pub async fn update_settings(&self, mut new_settings: UserSettings) -> Result<(), String> {

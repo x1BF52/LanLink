@@ -150,11 +150,11 @@ void main() {
     expect(ActiveSessionInfo.fromJson(const {}).mode, 'tun');
     expect(RoomProfile.fromJson(const {}).mode, 'tun');
     expect(UserSettings.fromJson(const {}).preferredMode, 'tun');
-    expect(UserSettings.fromJson(const {}).broadcastRelayEnabled, isTrue);
+    expect(UserSettings.fromJson(const {}).broadcastRelayEnabled, isFalse);
     expect(
-      UserSettings.fromJson(const {'broadcast_relay_enabled': false})
+      UserSettings.fromJson(const {'broadcast_relay_enabled': true})
           .broadcastRelayEnabled,
-      isFalse,
+      isTrue,
     );
     expect(const InvitePayload(roomName: 'r').recommendedMode, 'tun');
     expect(InvitePayload.fromJson(const {'room_name': 'r'}).recommendedMode, 'tun');
@@ -249,7 +249,7 @@ void main() {
 
     final controller = AppController(
       initialSnapshot: AppSnapshot(
-        coreVersion: '0.9.0',
+        coreVersion: '0.9.1',
         session: const ActiveSessionInfo(
           status: 'error',
           roomName: 'MySecretRoom',
