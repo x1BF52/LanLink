@@ -1664,7 +1664,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           // On compact tiles (< 360px inner width), badges + latency share a dedicated line
           // so the subtitle row (`IP · UDP · NAT`) keeps full width and never clips into `...`.
           final compactCard = cardBox.maxWidth < 360;
-          final showTrailingLat = latText != null && !compactCard;
           final leftIdentity = buildLeftIdentity(compactCard: compactCard);
           return Row(
             children: [
@@ -1680,7 +1679,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       ),
               ),
               const SizedBox(width: 6),
-              if (showTrailingLat) ...[
+              if (latText != null && !compactCard) ...[
                 const SizedBox(width: 4),
                 Text(
                   latText,
