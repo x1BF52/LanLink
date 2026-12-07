@@ -200,10 +200,11 @@ int _findOwnFlutterHwndWindows(DynamicLibrary user32, String windowTitle) {
 
 /// Syncs the native Windows 10/11 title bar & DWM outer frame with Flutter's active MD3 theme.
 // Cache Windows system DLL handles per-isolate so repeated theme/window calls never leak LoadLibrary refcounts.
-late final DynamicLibrary _user32Dll = DynamicLibrary.open('user32.dll');
-late final DynamicLibrary _dwmapiDll = DynamicLibrary.open('dwmapi.dll');
-late final DynamicLibrary _shell32Dll = DynamicLibrary.open('shell32.dll');
-late final DynamicLibrary _kernel32Dll = DynamicLibrary.open('kernel32.dll');
+// Top-level final variables in Dart are lazily initialized on first access automatically.
+final DynamicLibrary _user32Dll = DynamicLibrary.open('user32.dll');
+final DynamicLibrary _dwmapiDll = DynamicLibrary.open('dwmapi.dll');
+final DynamicLibrary _shell32Dll = DynamicLibrary.open('shell32.dll');
+final DynamicLibrary _kernel32Dll = DynamicLibrary.open('kernel32.dll');
 
 /// Cloaks or uncloaks this Flutter HWND via `DWMWA_CLOAK` (attr 13, Win8/10/11).
 /// Cloaking lets `ShowWindow` make the window logically visible so Flutter's GPU compositor

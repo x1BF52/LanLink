@@ -922,6 +922,7 @@ void main() {
       hostname: '房主大哥',
       virtualIp: '10.144.144.1',
       routeType: 'p2p',
+      tunnelProto: 'udp',
       latencyMs: 18.0,
       isSelf: false,
     );
@@ -930,6 +931,7 @@ void main() {
       hostname: '我的客户端',
       virtualIp: '10.144.144.23',
       routeType: 'local',
+      tunnelProto: 'local',
       isSelf: true,
     );
     const liveSess = ActiveSessionInfo(
