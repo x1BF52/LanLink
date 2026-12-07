@@ -1798,7 +1798,7 @@ fn do_update_command(version: Option<String>, pal: Palette) -> Result<(), String
     #[cfg(not(unix))]
     {
         let _ = (version, pal);
-        return Err("命令行一键更新仅支持 Linux/Unix，Windows 请使用桌面客户端内热更新".to_string());
+        Err("命令行一键更新仅支持 Linux/Unix，Windows 请使用桌面客户端内热更新".to_string())
     }
     #[cfg(unix)]
     {
@@ -1825,7 +1825,7 @@ fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         let _ = (keep_data, pal);
-        return Err("命令行一键卸载仅支持 Linux/Unix".to_string());
+        Err("命令行一键卸载仅支持 Linux/Unix".to_string())
     }
     #[cfg(unix)]
     {
