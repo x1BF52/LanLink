@@ -57,133 +57,97 @@
 
 ## Linux CLI 使用指南（x86_64 / arm64）
 
-`lanlink-cli` 是为 **Linux 桌面、云服务器、家庭 NAS、树莓派与软路由** 设计的轻量命令行客户端，与 Windows / Android 端共享完全一致的 `lanlink://v1/...` 邀请口令、加密配置与公共节点体系，且为 **静态 `musl` 编译、零动态库依赖**（Debian / Ubuntu / Arch / Fedora / Rocky / openSUSE / Alpine 均可直接运行）。
+`lanlink`（兼容命令 `lanlink-cli`）是为 **Linux 桌面、云服务器、家庭 NAS、树莓派与软路由** 设计的 **233boy 风格管理脚本 + 后台常驻守护进程**，与 Windows / Android 端共享完全一致的 `lanlink://v1/...` 邀请口令、加密配置与公共节点体系，且为 **静态 `musl` 编译、零动态库依赖**（Debian / Ubuntu / Arch / Fedora / Rocky / openSUSE / Alpine 均可直接运行）。
 
-### 1. 下载与解压
+- **关闭 SSH 不断线**：内置 `systemd`（或无 systemd 时的 `setsid` 脱离终端后台进程），退出交互面板或断开 SSH 连接，虚拟局域网保持 24 小时在线。
+- **服务器重启自动重连**：自动记录重启前在线的已保存房间，开机后 `lanlink.service` 自动拉起并恢复联机。
+- **纯 Rust 零依赖 & 严格本机鉴权**：后台守护进程仅监听 `127.0.0.1`，使用随机 256-bit `X-LanLink-Token`（`0600` 权限 `daemon.json`）通信。
+
+### 1. 一键安装（推荐，233boy 风格）
+
+自动识别 `x86_64` / `arm64`、自动尝试国内加速镜像并严格校验 `SHA-256`，安装全局 `lanlink` 命令并自动配置 `systemd` 开机自启服务：
 
 ```bash
-# 查看本机架构（x86_64 或 aarch64）
-uname -m
+# 官方源一键安装（root 自动配置 systemd；普通用户自动安装到 ~/.local/bin）
+bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
 
-# 以 x86_64 为例（ARM64 请将 x86_64 替换为 arm64）
-tar -xzf LanLink-cli-linux-x86_64.tar.gz
-cd lanlink-cli-linux-x86_64
+# 国内服务器 / VPS 加速一键安装
+bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
 ```
 
-解压目录结构：
-```text
-lanlink-cli-linux-x86_64/
-├── lanlink-cli            # LanLink 命令行主程序（静态链接）
-├── README-LINUX.txt       # 简要速查说明
-└── bin/
-    ├── easytier-core      # 配套 EasyTier 核心引擎
-    └── easytier-cli       # 配套 EasyTier RPC 查询工具
-```
-
-> 可选：安装到系统路径以便在任意目录直接执行 `lanlink-cli`：
+> 指定版本安装（例如测试版 `v0.9.1-rc3`）：
 > ```bash
-> sudo install -Dm755 lanlink-cli /usr/local/bin/lanlink-cli
-> sudo install -Dm755 bin/easytier-core /usr/local/bin/easytier-core
-> sudo install -Dm755 bin/easytier-cli /usr/local/bin/easytier-cli
+> bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh) --version v0.9.1-rc3
 > ```
 
-### 2. 交互式菜单模式（推荐日常使用）
+安装完成后，任意目录直接输入 **`lanlink`**（系统级服务请用 `sudo lanlink`）即可打开管理面板！
 
-直接运行程序即可进入 1~7 数字交互菜单：
+### 2. 常用快捷命令（类 `sb` / `xray` 风格）
 
-```bash
-# 虚拟局域网 (TUN) 模式需要 root 或 CAP_NET_ADMIN 权限：
-sudo ./lanlink-cli
+| 命令 | 别名 | 说明 |
+|---|---|---|
+| `lanlink` | `lanlink menu` | 打开彩色 1~9 交互管理面板（按 `0` 退出面板**不断开后台联机**） |
+| `lanlink host` | `add`, `h` | 后台一键开房并直接输出邀请口令与微信/QQ 分享文案（支持 `--mode no-tun` / `--name` / `--new` / `--temp` / `-c` 多连） |
+| `lanlink join "<口令>"` | `j` | 粘贴邀请口令或整条微信/QQ 邀请消息加入，自动保存并开机自连（支持 `--mode` / `--secret` / `-c`） |
+| `lanlink url` | `u`, `invite` | 立即打印当前房间的邀请口令与分享文案 |
+| `lanlink status` | `s`, `info` | 彩色状态卡片：后台服务状态、活跃房间、本机/房主虚拟 IP、NAT 与人数 |
+| `lanlink peers` | `p` | 表格查看在线成员（昵称、虚拟 IP、P2P 直连/中继、协议、延迟、流量） |
+| `lanlink rooms` | `ls`, `list` | 列出已保存的常用房间与运行状态 |
+| `lanlink start [序号]` | | 启动默认房间或指定序号/名称的已保存房间（加 `-c` 并发多连） |
+| `lanlink stop` | | 断开全部房间（加 `--current` 仅断当前房；加 `--daemon` 连同后台服务一起停止） |
+| `lanlink restart` | `r` | 重启当前活跃房间（加 `--daemon` 重启后台守护进程） |
+| `lanlink relays [ping\|sync]` | `node` | 查看公共节点 / 全节点并发测速 / 从 GitHub 同步最新社区节点 |
+| `lanlink log [-n 30] [-f]` | `logs` | 查看最近运行日志，加 `-f` 实时跟踪（`Ctrl+C` 仅退出查看，不断线） |
+| `lanlink update [TAG]` | `up` | 一键在线平滑升级（自动 SHA-256 校验，保留全部房间配置） |
+| `lanlink uninstall` | | 一键卸载（自动停止并清理服务，可选 `--keep-data` 保留配置） |
 
-# 如果只想用免权限端口隧道 (No-TUN)，普通用户即可直接启动：
-./lanlink-cli
-```
-
-主菜单功能一览：
-- **`1. 快速开房 / 启动默认房间`**：一键启动默认房间或新建临时房间（支持多连或替换当前房间）
-- **`2. 粘贴邀请口令加入`**：直接整条粘贴 Windows/Android 好友发来的微信/QQ 邀请消息，自动提取口令并加入
-- **`3. 常用房间管理`**：查看已保存房间、新建房间、按序号启动（支持并发多连）或删除
-- **`4. 当前房间与成员`**：查看在线成员 IP/路由方式/延迟、生成并打印邀请口令、多连切换焦点房间、断开当前或全部房间
-- **`5. 连接模式与端口转发`**：切换 TUN / 免权限模式、开关常用应用预设、添加/删除自定义端口转发规则、开关当前房间广播转发
-- **`6. 公共节点与测速同步`**：全节点测速、从 GitHub `relays.json` 同步社区公共节点、启停指定节点
-- **`7. 修改昵称 & 最近日志`**：自定义联机昵称、查看最近 20 条运行日志
-- **`0. 断开全部并退出`**（或按 `Ctrl+C`，会自动优雅清理全部 EasyTier 子进程与虚拟网卡）
-
-### 3. 非交互 / 无头快捷模式（服务器 / NAS / 脚本挂机）
-
-适合在无交互终端、SSH 后台或 `systemd` 中一键建房或加入房间：
+常用示例：
 
 ```bash
-# 1) 以 TUN 模式一键开临时房并打印邀请口令（Ctrl+C 安全退出）
-sudo ./lanlink-cli --host
+# 1) 后台一键开房并打印邀请口令（关闭 SSH 不断线，开机自动恢复）
+sudo lanlink host
 
-# 2) 无 root 权限时，以免权限端口隧道模式开房
-./lanlink-cli --host --mode no-tun
+# 2) 让家里的 NAS / 服务器直接加入你从 Windows/Android 生成的固定房间口令
+sudo lanlink join "lanlink://v1/你的邀请口令"
 
-# 3) 粘贴邀请口令直接加入（整条带中文的聊天邀请文本也可以）
-sudo ./lanlink-cli --join "lanlink://v1/..."
+# 3) 随时查看虚拟 IP 与在线成员延迟
+sudo lanlink status
+sudo lanlink peers
 
-# 4) 覆盖邀请推荐模式，强制以无 root 的免权限模式加入
-./lanlink-cli --join "lanlink://v1/..." --mode no-tun
+# 4) 无 root 权限运行免权限端口隧道 (No-TUN)
+lanlink host --mode no-tun
 
-# 5) 加入不含密码的邀请口令时，通过 --secret 手动传入房间密码
-sudo ./lanlink-cli --join "lanlink://v1/..." --secret "my-room-password"
-
-# 6) 指定独立配置目录（方便单机跑多套隔离配置）
-sudo ./lanlink-cli --data-dir /var/lib/lanlink --host
+# 5) 实时看后台日志 / 在线更新 / 卸载
+sudo lanlink log -f
+sudo lanlink update
+sudo lanlink uninstall
 ```
 
-全部命令行参数：
-
-| 参数 | 说明 |
-|---|---|
-| `--host` | 非交互模式：启动临时房主并打印房间号、本机虚拟 IP 与邀请口令（与 `--join` 互斥） |
-| `--join <INVITE>` | 非交互模式：解析并加入指定邀请口令或整条邀请文本（与 `--host` 互斥） |
-| `--mode <tun\|no-tun>` | 指定网络模式（`--host` 默认 `tun`；`--join` 指定时可覆盖邀请口令的推荐模式） |
-| `--secret <PASSWORD>` | `--join` 加入不含密码的口令时，手动提供房间密码 |
-| `--data-dir <PATH>` | 自定义配置与加密存储目录（默认 `$XDG_CONFIG_HOME/lanlink` 或 `~/.config/lanlink`） |
-| `--easytier-dir <PATH>` | 自定义 `easytier-core` / `easytier-cli` 所在目录（默认自动探测程序同目录、`bin/` 与 `PATH`） |
-
-### 4. 免 `sudo` 使用 TUN 模式（可选）
+### 3. 免 `sudo` 使用 TUN 模式（可选）
 
 如果不想每次执行 `sudo`，可仅给 `easytier-core` 授予创建 TUN 网卡所需的最小能力 `CAP_NET_ADMIN`：
 
 ```bash
-sudo setcap cap_net_admin+eip /usr/local/bin/easytier-core
+sudo setcap cap_net_admin+eip /usr/local/lib/lanlink/bin/easytier-core
 # 之后普通用户即可直接跑 TUN 模式：
-lanlink-cli --host
+lanlink host
 ```
 
-> 请确保内核已加载 TUN 模块（`/dev/net/tun` 存在；部分精简容器需挂载 `--device /dev/net/tun --cap-add NET_ADMIN`）。
+> 请确保内核已加载 TUN 模块（`/dev/net/tun` 存在；Docker 容器需挂载 `--device /dev/net/tun --cap-add NET_ADMIN`）。
 
-### 5. 配置为 `systemd` 后台常驻服务（NAS / 家庭服务器示例）
+### 4. 手动离线解压运行（无需安装脚本）
 
-例如让家里的 Linux NAS / 服务器开机自动连入你的专属房间（把邀请口令替换为你从 Windows/Android 生成的固定房间口令）：
-
-```ini
-# /etc/systemd/system/lanlink.service
-[Unit]
-Description=LanLink Virtual LAN Client
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/lanlink-cli --data-dir /var/lib/lanlink --join "lanlink://v1/你的邀请口令"
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-启用并查看状态：
+如果离线环境需要手动部署，直接从 **[Releases](https://github.com/x1BF52/LanLink/releases)** 下载对应架构的 `LanLink-cli-linux-<x86_64|arm64>.tar.gz`：
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now lanlink
-sudo journalctl -u lanlink -f
+tar -xzf LanLink-cli-linux-x86_64.tar.gz
+cd lanlink-cli-linux-x86_64
+sudo ./lanlink                 # 直接打开交互面板（自动拉起后台常驻进程）
+# 或直接用包内自带的安装脚本注册 systemd：
+sudo bash ./install-linux.sh
 ```
+
+> 兼容提示：旧版前台挂机参数 `sudo lanlink --host` / `sudo lanlink --join "<口令>"` 仍完整保留（按 `Ctrl+C` 断开退出）。
 
 ---
 

@@ -1,79 +1,276 @@
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use clap::Parser;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use clap::{Parser, Subcommand};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use lanlink_core::config::decode_invite;
 use lanlink_core::models::{
-    has_forbidden_control_or_format_chars, AddPortForwardRequest, GenerateInviteRequest,
-    NetworkMode, PokePeerRequest, PortProtocol, RoomProfileInput, RoomRole, SessionStatus,
-    StartSessionRequest, WsEvent,
+    has_forbidden_control_or_format_chars, AddPortForwardRequest, AppSnapshot, GamePreset,
+    GenerateInviteRequest, GenerateInviteResponse, NetworkMode, PokePeerRequest, PortProtocol,
+    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest, UserSettings,
+    WsEvent,
 };
 #[cfg(all(unix, not(target_os = "android")))]
 use lanlink_core::network::is_elevated_admin;
 use lanlink_core::state::AppState;
 
+const DEFAULT_DAEMON_PORT: u16 = 17890;
+#[cfg(unix)]
+const INSTALL_SCRIPT_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
+    "https://hk.gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
+    "https://ghfast.top/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
+];
+
+// ============================================================================
+// CLI Arguments & Subcommands (233boy-style short commands + interactive panel)
+// ============================================================================
+
 #[derive(Debug, Parser)]
 #[command(
-    name = "lanlink-cli",
+    name = "lanlink",
     version,
-    about = "LanLink 轻量级命令行版（Linux / 跨平台交互菜单，支持建房、口令加房、多连、端口转发与节点测速）"
+    about = "LanLink 轻量级命令行管理脚本（后台常驻不断线 · 支持一键开房/加房/多连/测速/热更新）",
+    after_help = "常用快捷命令:\n  lanlink                 打开交互管理面板（退出不断线）\n  lanlink host            后台一键开房并打印邀请口令\n  lanlink join <口令>      粘贴微信/QQ 邀请口令后台加入（自动开机自连）\n  lanlink url             打印当前房间邀请口令\n  lanlink status          查看运行状态、虚拟 IP 与在线人数\n  lanlink peers           查看在线成员直连/中继与延迟\n  lanlink stop            断开当前联机（加 --daemon 同时停止后台服务）\n  lanlink log [-f]        查看/实时跟踪后台日志\n  lanlink update          一键在线更新\n  lanlink uninstall       一键卸载"
 )]
 struct CliArgs {
     /// 自定义配置与数据存储目录
-    #[arg(long)]
+    #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
     /// 自定义 easytier-core / easytier-cli 所在目录
-    #[arg(long)]
+    #[arg(long, global = true)]
     easytier_dir: Option<PathBuf>,
 
-    /// 非交互快捷模式：直接启动临时房主并打印邀请口令（Ctrl+C 断开退出）
+    /// [兼容旧版] 前台临时房主模式（Ctrl+C 断开退出；推荐改用 `lanlink host` 后台常驻）
     #[arg(long, conflicts_with = "join")]
     host: bool,
 
-    /// 非交互快捷模式：直接粘贴邀请口令加入房间（Ctrl+C 断开退出）
+    /// [兼容旧版] 前台口令加房模式（Ctrl+C 断开退出；推荐改用 `lanlink join <口令>` 后台常驻）
     #[arg(long, value_name = "INVITE", conflicts_with = "host")]
     join: Option<String>,
 
-    /// 非交互快捷模式加入不含密码的邀请口令时，可手动指定房间密码
+    /// [兼容旧版] 配合 `--join` 手动指定房间密码
     #[arg(long, value_name = "PASSWORD")]
     secret: Option<String>,
 
-    /// 非交互快捷模式指定网络模式（tun 或 no-tun；--join 时可覆盖邀请推荐模式）
+    /// [兼容旧版] 配合 `--host` / `--join` 指定网络模式（tun 或 no-tun）
     #[arg(long, value_parser = ["tun", "no-tun", "no_tun"])]
     mode: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
 }
 
-fn default_cli_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("lanlink");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".config").join("lanlink");
-        }
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let trimmed = appdata.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("LanLink");
-        }
-    }
-    PathBuf::from(".lanlink-data")
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// 打开彩色交互管理面板（直接输入 `lanlink` 即可）
+    Menu,
+
+    /// 后台一键开房并打印邀请口令（关闭 SSH 不断线）
+    #[command(visible_aliases = ["add", "h"])]
+    Host {
+        /// 网络模式（tun 虚拟局域网 / no-tun 免权限端口隧道）
+        #[arg(long, short = 'm', value_parser = ["tun", "no-tun", "no_tun"])]
+        mode: Option<String>,
+        /// 自定义房间名称（指定时自动新建并保存为常用房间）
+        #[arg(long, short = 'n')]
+        name: Option<String>,
+        /// 强制新建一个常用房间，不复用现有默认房主房间
+        #[arg(long)]
+        new: bool,
+        /// 临时房间（不保存到常用列表）
+        #[arg(long)]
+        temp: bool,
+        /// 与当前已连接房间同时并发多连（最多 4 房）
+        #[arg(long, short = 'c')]
+        concurrent: bool,
+    },
+
+    /// 解析并加入邀请口令（自动保存，支持开机自连）
+    #[command(visible_alias = "j")]
+    Join {
+        /// 邀请口令（lanlink://v1/...）或整条微信/QQ 聊天分享消息
+        invite: String,
+        /// 覆盖邀请推荐网络模式（tun / no-tun）
+        #[arg(long, short = 'm', value_parser = ["tun", "no-tun", "no_tun"])]
+        mode: Option<String>,
+        /// 加入不含密码的口令时，手动传入房间密码
+        #[arg(long, short = 's')]
+        secret: Option<String>,
+        /// 自定义本地保存的房间名称
+        #[arg(long, short = 'n')]
+        name: Option<String>,
+        /// 仅临时加入，不保存到常用房间列表
+        #[arg(long)]
+        temp: bool,
+        /// 与当前已连接房间同时并发多连
+        #[arg(long, short = 'c')]
+        concurrent: bool,
+    },
+
+    /// 打印当前房间的邀请口令与一键分享文案
+    #[command(visible_aliases = ["u", "invite"])]
+    Url {
+        /// 指定房间 ID（不填则为当前活跃或默认房间）
+        #[arg(long)]
+        room_id: Option<String>,
+        /// 仅生成不含密码的公开口令
+        #[arg(long)]
+        no_secret: bool,
+    },
+
+    /// 查看后台服务、活跃房间、虚拟 IP 与网络诊断概览
+    #[command(visible_aliases = ["s", "info"])]
+    Status,
+
+    /// 查看当前活跃房间的在线成员（IP / 直连或中继 / 延迟 / 流量）
+    #[command(visible_alias = "p")]
+    Peers,
+
+    /// 列出已保存的常用房间
+    #[command(visible_aliases = ["ls", "list"])]
+    Rooms,
+
+    /// 启动默认房间或指定序号/ID 的已保存房间
+    Start {
+        /// 可选：房间序号（从 1 开始）、房间 ID 或房间名称
+        target: Option<String>,
+        /// 与当前房间并发多连
+        #[arg(long, short = 'c')]
+        concurrent: bool,
+    },
+
+    /// 断开联机（默认断开全部房间；加 --daemon 同时停止后台服务）
+    Stop {
+        /// 仅断开当前焦点房间（多连时保留其他房间）
+        #[arg(long)]
+        current: bool,
+        /// 同时关闭后台守护进程（systemd 或后台常驻进程）
+        #[arg(long)]
+        daemon: bool,
+    },
+
+    /// 重启当前活跃房间（加 --daemon 重启整个后台服务并自动重连）
+    #[command(visible_alias = "r")]
+    Restart {
+        /// 重启后台守护进程本身
+        #[arg(long)]
+        daemon: bool,
+    },
+
+    /// 公共节点查看、测速与一键同步（lanlink relays [list|ping|sync]）
+    #[command(visible_aliases = ["node", "nodes"])]
+    Relays {
+        /// 子动作: list（默认）/ ping（全节点测速）/ sync（同步最新社区节点）
+        #[arg(default_value = "list")]
+        action: String,
+    },
+
+    /// 查看或实时跟踪后台运行日志
+    #[command(visible_alias = "logs")]
+    Log {
+        /// 显示最近多少条日志
+        #[arg(short = 'n', long, default_value_t = 30)]
+        lines: usize,
+        /// 实时持续跟踪日志输出（Ctrl+C 退出查看，不影响后台联机）
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+
+    /// 一键在线升级 LanLink（保留全部房间配置）
+    #[command(visible_alias = "up")]
+    Update {
+        /// 可选：升级到指定 Release 标签（如 v0.9.1）
+        version: Option<String>,
+    },
+
+    /// 一键卸载 LanLink
+    Uninstall {
+        /// 卸载时保留配置与房间数据目录
+        #[arg(long)]
+        keep_data: bool,
+    },
+
+    /// 运行本地后台守护进程（由 systemd 或 lanlink 自动拉起）
+    Daemon {
+        /// 监听本机端口（仅绑定 127.0.0.1）
+        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        port: u16,
+        /// 启动后自动重连上次关机/重启前处于运行状态的已保存房间
+        #[arg(long)]
+        auto_reconnect: bool,
+    },
 }
 
-fn parse_mode_flag(raw: &str) -> NetworkMode {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "no-tun" | "no_tun" | "notun" => NetworkMode::NoTun,
-        _ => NetworkMode::Tun,
+// ============================================================================
+// Terminal Styling & Formatting Helpers
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct Palette {
+    reset: &'static str,
+    bold: &'static str,
+    dim: &'static str,
+    green: &'static str,
+    cyan: &'static str,
+    yellow: &'static str,
+    red: &'static str,
+    magenta: &'static str,
+}
+
+impl Palette {
+    fn detect() -> Self {
+        let color_ok = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        if color_ok {
+            Self {
+                reset: "\x1b[0m",
+                bold: "\x1b[1m",
+                dim: "\x1b[90m",
+                green: "\x1b[32m",
+                cyan: "\x1b[36m",
+                yellow: "\x1b[33m",
+                red: "\x1b[31m",
+                magenta: "\x1b[35m",
+            }
+        } else {
+            Self {
+                reset: "",
+                bold: "",
+                dim: "",
+                green: "",
+                cyan: "",
+                yellow: "",
+                red: "",
+                magenta: "",
+            }
+        }
+    }
+
+    fn ok(&self, msg: &str) {
+        println!("{}[OK]{} {}", self.green, self.reset, msg);
+    }
+
+    fn info(&self, msg: &str) {
+        println!("{}[INFO]{} {}", self.cyan, self.reset, msg);
+    }
+
+    fn warn(&self, msg: &str) {
+        println!("{}[WARN]{} {}", self.yellow, self.reset, msg);
+    }
+
+    fn err(&self, msg: &str) {
+        eprintln!("{}[ERR]{} {}", self.red, self.reset, msg);
     }
 }
 
@@ -84,7 +281,6 @@ fn sanitize_for_terminal(raw: &str) -> String {
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            // Skip CSI (`ESC [ ... <final>`) or OSC (`ESC ] ... BEL/ST`) sequences cleanly
             if matches!(chars.peek(), Some('[')) {
                 chars.next();
                 for next in chars.by_ref() {
@@ -113,35 +309,24 @@ fn sanitize_for_terminal(raw: &str) -> String {
     out
 }
 
-fn check_linux_tun_hint(mode: NetworkMode) {
-    #[cfg(all(unix, not(target_os = "android")))]
-    if mode == NetworkMode::Tun && !is_elevated_admin() {
-        println!(
-            "[提示] 当前非 root 用户：Linux TUN 模式通常需要 root 或 CAP_NET_ADMIN 权限（如遇失败请使用 `sudo ./lanlink-cli` 或加 `--mode no-tun`）。"
-        );
+fn parse_mode_flag(raw: &str) -> NetworkMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "no-tun" | "no_tun" | "notun" => NetworkMode::NoTun,
+        _ => NetworkMode::Tun,
     }
-    #[cfg(not(all(unix, not(target_os = "android"))))]
-    let _ = mode;
-}
-
-fn format_cli_error(err: &str) -> String {
-    let clean = sanitize_for_terminal(err);
-    #[cfg(all(unix, not(target_os = "android")))]
-    if clean.contains("Operation not permitted")
-        || clean.contains("Permission denied")
-        || clean.contains("TUN")
-    {
-        return format!(
-            "{clean}\n[Linux 提示] 请尝试使用 `sudo ./lanlink-cli`（或授予 CAP_NET_ADMIN），或切换免权限模式 `--mode no-tun`。"
-        );
-    }
-    clean
 }
 
 fn mode_label(mode: NetworkMode) -> &'static str {
     match mode {
         NetworkMode::Tun => "虚拟局域网 (TUN)",
         NetworkMode::NoTun => "免权限端口隧道 (No-TUN)",
+    }
+}
+
+fn mode_short(mode: NetworkMode) -> &'static str {
+    match mode {
+        NetworkMode::Tun => "TUN",
+        NetworkMode::NoTun => "No-TUN",
     }
 }
 
@@ -161,12 +346,30 @@ fn status_label(status: SessionStatus) -> &'static str {
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Extract `lanlink://v1/...` token from pasted share text or raw code.
 fn extract_invite_token(raw: &str) -> Option<String> {
     let idx = raw.find("lanlink://v1/")?;
     let rest = &raw[idx..];
     let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '）' | '】'))
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '）' | '】')
+        })
         .unwrap_or(rest.len());
     let token = rest[..end].trim();
     if token.len() > "lanlink://v1/".len() {
@@ -176,21 +379,626 @@ fn extract_invite_token(raw: &str) -> Option<String> {
     }
 }
 
-async fn prompt_line(
-    stdin: &mut BufReader<tokio::io::Stdin>,
-    prompt: &str,
-) -> io::Result<Option<String>> {
+fn format_cli_error(err: &str) -> String {
+    let clean = sanitize_for_terminal(err);
+    #[cfg(all(unix, not(target_os = "android")))]
+    if clean.contains("Operation not permitted")
+        || clean.contains("Permission denied")
+        || clean.contains("TUN")
+    {
+        return format!(
+            "{clean}\n[Linux 提示] TUN 模式需要 root 或 CAP_NET_ADMIN 权限：请使用 `sudo lanlink`，或改用免权限模式 `--mode no-tun`。"
+        );
+    }
+    clean
+}
+
+fn check_linux_tun_hint(mode: NetworkMode, pal: Palette) {
+    #[cfg(all(unix, not(target_os = "android")))]
+    if mode == NetworkMode::Tun && !is_elevated_admin() {
+        pal.warn("当前为非 root 用户：TUN 模式需要 root 或 CAP_NET_ADMIN 权限（如失败可用 `sudo lanlink` 或 `--mode no-tun`）。");
+    }
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let _ = (mode, pal);
+}
+
+fn prompt_sync(prompt: &str) -> io::Result<Option<String>> {
     print!("{prompt}");
     let _ = io::stdout().flush();
     let mut line = String::new();
-    let n = stdin.read_line(&mut line).await?;
+    let n = io::stdin().read_line(&mut line)?;
     if n == 0 {
         return Ok(None);
     }
     Ok(Some(line.trim().to_string()))
 }
 
-async fn wait_shutdown_signal() {
+fn press_enter_to_continue(pal: Palette) {
+    if io::stdin().is_terminal() {
+        print!("\n{}按 Enter 键返回主菜单...{}", pal.dim, pal.reset);
+        let _ = io::stdout().flush();
+        let mut buf = String::new();
+        let _ = io::stdin().read_line(&mut buf);
+    }
+}
+
+// ============================================================================
+// Data Directory, Daemon Metadata & Auto-Reconnect Persistence
+// ============================================================================
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn is_unix_root() -> bool {
+    is_elevated_admin()
+}
+
+fn default_cli_data_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("LANLINK_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    if is_unix_root() {
+        return PathBuf::from("/etc/lanlink");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("lanlink");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".config").join("lanlink");
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("LanLink");
+        }
+    }
+    PathBuf::from(".lanlink-data")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DaemonMeta {
+    pid: u32,
+    port: u16,
+    token: String,
+    version: String,
+    started_at: String,
+}
+
+fn daemon_meta_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.json")
+}
+
+fn daemon_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.log")
+}
+
+fn autostart_rooms_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("autostart_rooms.json")
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建目录 {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+        file.write_all(content)
+            .map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+        let _ = file.sync_all();
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败: {e}", path.display()))
+}
+
+fn read_daemon_meta(data_dir: &Path) -> Option<DaemonMeta> {
+    let raw = fs::read_to_string(daemon_meta_path(data_dir)).ok()?;
+    serde_json::from_str::<DaemonMeta>(&raw).ok()
+}
+
+fn read_autostart_rooms(data_dir: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(autostart_rooms_path(data_dir)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+}
+
+fn write_autostart_rooms(data_dir: &Path, room_ids: &[String]) {
+    if let Ok(json) = serde_json::to_vec_pretty(room_ids) {
+        let _ = write_private_file_atomic(&autostart_rooms_path(data_dir), &json);
+    }
+}
+
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn has_systemd_unit() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+        && Path::new("/etc/systemd/system/lanlink.service").is_file()
+}
+
+fn is_systemd_active() -> bool {
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if !has_systemd_unit() {
+            return false;
+        }
+        Command::new("systemctl")
+            .args(["is-active", "--quiet", "lanlink"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    {
+        false
+    }
+}
+
+// ============================================================================
+// Daemon HTTP Client (talks to background `lanlink daemon` on 127.0.0.1)
+// ============================================================================
+
+struct DaemonClient {
+    base_url: String,
+    token: String,
+    pid: u32,
+    agent: ureq::Agent,
+}
+
+impl DaemonClient {
+    fn from_meta(meta: &DaemonMeta) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(45))
+            .timeout_write(Duration::from_secs(10))
+            .build();
+        Self {
+            base_url: format!("http://127.0.0.1:{}", meta.port),
+            token: meta.token.clone(),
+            pid: meta.pid,
+            agent,
+        }
+    }
+
+    fn try_connect(data_dir: &Path) -> Option<Self> {
+        let meta = read_daemon_meta(data_dir)?;
+        let quick_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(800))
+            .timeout_read(Duration::from_millis(1500))
+            .build();
+        let url = format!("http://127.0.0.1:{}/api/v1/snapshot", meta.port);
+        let ok = quick_agent
+            .get(&url)
+            .set("X-LanLink-Token", &meta.token)
+            .call()
+            .is_ok();
+        if ok {
+            Some(Self::from_meta(&meta))
+        } else {
+            None
+        }
+    }
+
+    fn ensure_running(
+        data_dir: &Path,
+        easytier_dir: Option<&Path>,
+        pal: Palette,
+    ) -> Result<Self, String> {
+        if let Some(client) = Self::try_connect(data_dir) {
+            return Ok(client);
+        }
+
+        // Friendly guidance if a non-root user runs `lanlink` while root's systemd service is installed
+        #[cfg(all(unix, not(target_os = "android")))]
+        if !is_unix_root() && has_systemd_unit() && data_dir != Path::new("/etc/lanlink") {
+            pal.warn("检测到系统级服务 lanlink.service 已安装；若需管理该系统服务请使用 `sudo lanlink`（当前将以普通用户独立后台运行）。");
+        }
+        #[cfg(not(all(unix, not(target_os = "android"))))]
+        let _ = pal;
+
+        // If root + systemd service is installed and managing /etc/lanlink, start via systemd
+        #[cfg(all(unix, not(target_os = "android")))]
+        if is_unix_root() && has_systemd_unit() && data_dir == Path::new("/etc/lanlink") {
+            let _ = Command::new("systemctl")
+                .args(["start", "lanlink"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                if let Some(client) = Self::try_connect(data_dir) {
+                    return Ok(client);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+
+        // Otherwise spawn a detached background daemon process (survives SSH disconnect!)
+        ensure_private_dir(data_dir)?;
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(daemon_log_path(data_dir))
+            .map_err(|e| format!("无法打开后台日志文件: {e}"))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| format!("无法复制日志句柄: {e}"))?;
+
+        let mut cmd = Command::new(&exe);
+        cmd.arg("daemon")
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--auto-reconnect")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        if let Some(et) = easytier_dir {
+            cmd.arg("--easytier-dir").arg(et);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid() is async-signal-safe and detaches the daemon into its own session
+            // so closing SSH / terminal SIGHUP will never kill the running VPN/EasyTier sessions.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+
+        cmd.spawn()
+            .map_err(|e| format!("启动后台守护进程失败: {e}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Some(client) = Self::try_connect(data_dir) {
+                return Ok(client);
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+
+        Err(format!(
+            "后台守护进程启动超时，请检查日志: {}",
+            daemon_log_path(data_dir).display()
+        ))
+    }
+
+    fn parse_response<T: for<'de> Deserialize<'de>>(
+        res: Result<ureq::Response, ureq::Error>,
+    ) -> Result<T, String> {
+        match res {
+            Ok(resp) => {
+                let text = resp
+                    .into_string()
+                    .map_err(|e| format!("读取响应失败: {e}"))?;
+                serde_json::from_str::<T>(&text).map_err(|e| format!("解析响应 JSON 失败: {e}"))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+                        return Err(msg.to_string());
+                    }
+                }
+                Err(format!("服务返回错误 (HTTP {code}): {text}"))
+            }
+            Err(e) => Err(format!("连接后台守护进程失败: {e}")),
+        }
+    }
+
+    fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let res = self
+            .agent
+            .get(&url)
+            .set("X-LanLink-Token", &self.token)
+            .call();
+        Self::parse_response(res)
+    }
+
+    fn post_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let payload = serde_json::to_string(body).map_err(|e| format!("序列化请求失败: {e}"))?;
+        let res = self
+            .agent
+            .post(&url)
+            .set("X-LanLink-Token", &self.token)
+            .set("Content-Type", "application/json")
+            .send_string(&payload);
+        Self::parse_response(res)
+    }
+
+    fn post_empty<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let res = self
+            .agent
+            .post(&url)
+            .set("X-LanLink-Token", &self.token)
+            .set("Content-Type", "application/json")
+            .send_string("{}");
+        Self::parse_response(res)
+    }
+
+    fn put_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let payload = serde_json::to_string(body).map_err(|e| format!("序列化请求失败: {e}"))?;
+        let res = self
+            .agent
+            .put(&url)
+            .set("X-LanLink-Token", &self.token)
+            .set("Content-Type", "application/json")
+            .send_string(&payload);
+        Self::parse_response(res)
+    }
+
+    fn delete<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let res = self
+            .agent
+            .delete(&url)
+            .set("X-LanLink-Token", &self.token)
+            .call();
+        Self::parse_response(res)
+    }
+
+    fn snapshot(&self) -> Result<AppSnapshot, String> {
+        self.get("/api/v1/snapshot")
+    }
+
+    fn create_room(&self, input: &RoomProfileInput) -> Result<RoomProfile, String> {
+        self.post_json("/api/v1/rooms", input)
+    }
+
+    fn create_quick_room(
+        &self,
+        label: Option<String>,
+        mode: Option<NetworkMode>,
+    ) -> Result<RoomProfile, String> {
+        self.post_json(
+            "/api/v1/rooms/quick",
+            &serde_json::json!({
+                "label": label,
+                "mode": mode,
+            }),
+        )
+    }
+
+    fn get_game_presets(&self) -> Result<Vec<GamePreset>, String> {
+        self.get("/api/v1/games/presets")
+    }
+
+    fn delete_room(&self, id: &str) -> Result<(), String> {
+        let _: serde_json::Value = self.delete(&format!("/api/v1/rooms/{id}"))?;
+        Ok(())
+    }
+
+    fn select_room(&self, id: &str) -> Result<(), String> {
+        let _: serde_json::Value = self.post_empty(&format!("/api/v1/rooms/{id}/select"))?;
+        Ok(())
+    }
+
+    fn start_active_room(&self, room_id: Option<&str>, concurrent: bool) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/rooms/start-active",
+            &serde_json::json!({
+                "room_id": room_id,
+                "concurrent": concurrent,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn start_quick_host(
+        &self,
+        mode: Option<NetworkMode>,
+        concurrent: bool,
+    ) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/session/quick-host",
+            &serde_json::json!({
+                "mode": mode,
+                "concurrent": concurrent,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn start_session(&self, req: &StartSessionRequest) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json("/api/v1/session/start", req)?;
+        Ok(())
+    }
+
+    fn save_current_session(
+        &self,
+        label: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<RoomProfile, String> {
+        self.post_json(
+            "/api/v1/session/save-current",
+            &serde_json::json!({
+                "label": label,
+                "session_id": session_id,
+            }),
+        )
+    }
+
+    fn stop_session(&self, session_id: Option<&str>, all: bool) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/session/stop",
+            &serde_json::json!({
+                "session_id": session_id,
+                "all": all,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn focus_session(&self, session_id: &str) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/session/focus",
+            &serde_json::json!({ "session_id": session_id }),
+        )?;
+        Ok(())
+    }
+
+    fn poke_peer(&self, req: &PokePeerRequest) -> Result<String, String> {
+        let val: serde_json::Value = self.post_json("/api/v1/session/poke", req)?;
+        Ok(val
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("成员")
+            .to_string())
+    }
+
+    fn switch_mode(&self, mode: NetworkMode, session_id: Option<&str>) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/session/mode",
+            &serde_json::json!({
+                "mode": mode,
+                "session_id": session_id,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn generate_invite(
+        &self,
+        req: &GenerateInviteRequest,
+    ) -> Result<GenerateInviteResponse, String> {
+        self.post_json("/api/v1/invite/generate", req)
+    }
+
+    fn ping_all_relays(&self) -> Result<(), String> {
+        let _: serde_json::Value = self.post_empty("/api/v1/relays/ping-all")?;
+        Ok(())
+    }
+
+    fn sync_public_relays(&self) -> Result<(), String> {
+        let _: serde_json::Value = self.post_empty("/api/v1/relays/sync-public")?;
+        Ok(())
+    }
+
+    fn toggle_relay(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            &format!("/api/v1/relays/{id}/toggle"),
+            &serde_json::json!({ "enabled": enabled }),
+        )?;
+        Ok(())
+    }
+
+    fn toggle_game_preset(&self, preset_id: &str, enable: bool) -> Result<usize, String> {
+        let val: serde_json::Value = self.post_json(
+            "/api/v1/games/presets/toggle",
+            &serde_json::json!({
+                "preset_id": preset_id,
+                "enable": enable,
+            }),
+        )?;
+        Ok(val.get("changed").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
+    fn add_port_forward(&self, req: &AddPortForwardRequest) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json("/api/v1/games/forwards", req)?;
+        Ok(())
+    }
+
+    fn delete_port_forward(&self, id: &str) -> Result<(), String> {
+        let _: serde_json::Value = self.delete(&format!("/api/v1/games/forwards/{id}"))?;
+        Ok(())
+    }
+
+    fn toggle_broadcast(
+        &self,
+        enable: bool,
+        ports: Option<Vec<u16>>,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/games/broadcast/toggle",
+            &serde_json::json!({
+                "enable": enable,
+                "ports": ports,
+                "session_id": session_id,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn update_settings(&self, settings: &UserSettings) -> Result<(), String> {
+        let _: serde_json::Value = self.put_json("/api/v1/settings", settings)?;
+        Ok(())
+    }
+
+    fn run_diagnostics(&self) -> Result<(), String> {
+        let _: serde_json::Value = self.post_empty("/api/v1/diagnostics/run")?;
+        Ok(())
+    }
+
+    fn shutdown_daemon(&self) -> Result<(), String> {
+        let _: serde_json::Value = self.post_empty("/api/v1/shutdown")?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Daemon Server Mode (`lanlink daemon`)
+// ============================================================================
+
+fn pick_available_port(preferred: u16) -> Result<u16, String> {
+    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        return Ok(preferred);
+    }
+    if preferred == DEFAULT_DAEMON_PORT {
+        for p in (DEFAULT_DAEMON_PORT + 1)..=(DEFAULT_DAEMON_PORT + 40) {
+            if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!("本地端口 127.0.0.1:{preferred} 已被占用"))
+}
+
+async fn wait_daemon_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -212,19 +1020,127 @@ async fn wait_shutdown_signal() {
     }
 }
 
-fn spawn_poke_printer(state: &Arc<AppState>) {
-    let mut rx = state.ws_tx.subscribe();
+async fn run_daemon_mode(
+    data_dir: PathBuf,
+    easytier_dir: Option<PathBuf>,
+    preferred_port: u16,
+    auto_reconnect: bool,
+) -> Result<(), String> {
+    ensure_private_dir(&data_dir)?;
+
+    // Avoid launching a duplicate daemon for the same data_dir
+    if DaemonClient::try_connect(&data_dir).is_some() {
+        tracing::info!(
+            "LanLink daemon already running for data_dir={}",
+            data_dir.display()
+        );
+        return Ok(());
+    }
+
+    // Ignore SIGHUP so SSH closure never tears down detached background daemons
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sighup) = signal(SignalKind::hangup()) {
+            tokio::spawn(async move {
+                while sighup.recv().await.is_some() {}
+            });
+        }
+    }
+
+    let port = pick_available_port(preferred_port)?;
+    let token = generate_random_token();
+    let my_pid = std::process::id();
+    let meta = DaemonMeta {
+        pid: my_pid,
+        port,
+        token: token.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let meta_json =
+        serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化 daemon.json 失败: {e}"))?;
+    write_private_file_atomic(&daemon_meta_path(&data_dir), &meta_json)?;
+
+    let shutdown_notify = Arc::new(Notify::new());
+    let daemon_shutting_down = Arc::new(AtomicBool::new(false));
+
+    // Handle SIGTERM / SIGINT cleanly without erasing autostart_rooms.json on reboot
+    {
+        let sn = shutdown_notify.clone();
+        let flag = daemon_shutting_down.clone();
+        tokio::spawn(async move {
+            wait_daemon_shutdown_signal().await;
+            flag.store(true, Ordering::SeqCst);
+            sn.notify_one();
+        });
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Arc<AppState>, String>>();
+    let data_dir_watch = data_dir.clone();
+    let flag_watch = daemon_shutting_down.clone();
+
     tokio::spawn(async move {
+        let Ok(Ok(Ok(state))) = tokio::task::spawn_blocking(move || ready_rx.recv()).await else {
+            return;
+        };
+
+        // 1. Auto-reconnect saved rooms that were running before reboot/restart
+        if auto_reconnect {
+            let saved_ids = read_autostart_rooms(&data_dir_watch);
+            if !saved_ids.is_empty() {
+                let snap = state.snapshot().await;
+                let valid_ids: Vec<String> = saved_ids
+                    .into_iter()
+                    .filter(|id| snap.rooms.iter().any(|r| &r.id == id))
+                    .collect();
+                for (idx, room_id) in valid_ids.iter().enumerate() {
+                    if flag_watch.load(Ordering::SeqCst) || state.is_shutting_down() {
+                        break;
+                    }
+                    tracing::info!(
+                        "Auto-reconnecting saved room {} ({}/{})",
+                        room_id,
+                        idx + 1,
+                        valid_ids.len()
+                    );
+                    if let Err(e) = state.start_active_room(Some(room_id), idx > 0).await {
+                        tracing::warn!("Auto-reconnect room {} failed: {}", room_id, e);
+                    }
+                }
+            }
+        }
+
+        // 2. Continuously sync active saved rooms -> autostart_rooms.json (unless shutting down)
+        let mut rx = state.ws_tx.subscribe();
+        let mut last_written: Option<Vec<String>> = None;
         loop {
             match rx.recv().await {
-                Ok(WsEvent::Poke { event }) => {
-                    println!(
-                        "\x07\n[LanLink 通知] 👆 「{}」({}) 在房间「{}」戳了你一下！",
-                        sanitize_for_terminal(&event.from_nickname),
-                        sanitize_for_terminal(&event.from_ip),
-                        sanitize_for_terminal(&event.room_label),
-                    );
-                    let _ = io::stdout().flush();
+                Ok(WsEvent::Snapshot { data }) => {
+                    if flag_watch.load(Ordering::SeqCst) || state.is_shutting_down() {
+                        break;
+                    }
+                    // Preserve autostart list on transient startup error when 0 sessions are active
+                    if data.sessions.is_empty() && data.session.status == SessionStatus::Error {
+                        continue;
+                    }
+                    let mut active_saved: Vec<String> = Vec::new();
+                    for entry in &data.sessions {
+                        if matches!(
+                            entry.session.status,
+                            SessionStatus::Connected | SessionStatus::Starting
+                        ) {
+                            if let Some(rid) = &entry.room_id {
+                                if !active_saved.contains(rid) {
+                                    active_saved.push(rid.clone());
+                                }
+                            }
+                        }
+                    }
+                    if last_written.as_ref() != Some(&active_saved) {
+                        write_autostart_rooms(&data_dir_watch, &active_saved);
+                        last_written = Some(active_saved);
+                    }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -232,9 +1148,1674 @@ fn spawn_poke_printer(state: &Arc<AppState>) {
             }
         }
     });
+
+    let res = lanlink_core::run_core_server(
+        port,
+        data_dir.clone(),
+        easytier_dir,
+        None,
+        Some(token),
+        None,
+        shutdown_notify,
+        Some(ready_tx),
+        false,
+    )
+    .await;
+
+    // Clean up daemon.json if it still belongs to us
+    if let Some(cur) = read_daemon_meta(&data_dir) {
+        if cur.pid == my_pid {
+            let _ = fs::remove_file(daemon_meta_path(&data_dir));
+        }
+    }
+
+    res
 }
 
-async fn wait_headless_until_stop_or_error(state: &Arc<AppState>) -> Result<(), String> {
+// ============================================================================
+// High-Level Display Printers (233boy style)
+// ============================================================================
+
+fn print_invite_card(snap: &AppSnapshot, inv: &GenerateInviteResponse, pal: Palette) {
+    let matched_room = snap
+        .rooms
+        .iter()
+        .find(|r| r.room_name == inv.payload.room_name);
+    let label = if !snap.session.label.is_empty() && snap.session.room_name == inv.payload.room_name
+    {
+        snap.session.label.as_str()
+    } else if let Some(r) = matched_room {
+        r.label.as_str()
+    } else {
+        inv.payload.room_name.as_str()
+    };
+    let vip = if !snap.session.virtual_ip.is_empty()
+        && snap.session.room_name == inv.payload.room_name
+    {
+        snap.session.virtual_ip.as_str()
+    } else if !inv.payload.host_virtual_ip.is_empty() {
+        inv.payload.host_virtual_ip.as_str()
+    } else {
+        "-"
+    };
+    let mode = if !snap.sessions.is_empty() && snap.session.room_name == inv.payload.room_name {
+        snap.session.mode
+    } else {
+        inv.payload.recommended_mode
+    };
+    println!(
+        "\n{}============================================================{}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "{}  房间邀请口令 · {}{}",
+        pal.bold,
+        sanitize_for_terminal(label),
+        pal.reset
+    );
+    println!(
+        "{}============================================================{}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  房 间 号 : {}{}{}",
+        pal.bold,
+        sanitize_for_terminal(&inv.payload.room_name),
+        pal.reset
+    );
+    println!(
+        "  虚拟 IP  : {}{}{}  ({})",
+        pal.green,
+        sanitize_for_terminal(vip),
+        pal.reset,
+        mode_label(mode)
+    );
+    println!(
+        "  邀请口令 : {}{}{}",
+        pal.cyan,
+        sanitize_for_terminal(&inv.invite_code),
+        pal.reset
+    );
+    println!(
+        "{}------------------------------------------------------------{}",
+        pal.dim, pal.reset
+    );
+    println!(
+        "  {}一键复制发给微信/QQ 好友（Windows/Android/Linux 三端通用）:{}",
+        pal.dim, pal.reset
+    );
+    println!(
+        "  快来 LanLink 联机「{}」！复制整条消息打开软件自动进房：{}",
+        sanitize_for_terminal(label),
+        sanitize_for_terminal(&inv.invite_code)
+    );
+    println!(
+        "{}============================================================{}\n",
+        pal.cyan, pal.reset
+    );
+}
+
+fn print_status_card(snap: &AppSnapshot, daemon_pid: Option<u32>, pal: Palette) {
+    let service_desc = if let Some(pid) = daemon_pid {
+        if is_systemd_active() {
+            format!("{}运行中{} (systemd · PID {pid})", pal.green, pal.reset)
+        } else {
+            format!("{}运行中{} (后台常驻 · PID {pid})", pal.green, pal.reset)
+        }
+    } else {
+        format!("{}未运行{}", pal.yellow, pal.reset)
+    };
+
+    println!(
+        "\n{}============================================================{}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "{}  LanLink v{}  ·  状态概览{}",
+        pal.bold, snap.core_version, pal.reset
+    );
+    println!(
+        "{}============================================================{}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  后台服务 : {service_desc}   |   昵称: {}{}{}",
+        pal.bold,
+        sanitize_for_terminal(&snap.settings.nickname),
+        pal.reset
+    );
+    println!(
+        "  网络诊断 : NAT {} | IPv6 {} | EasyTier {}",
+        sanitize_for_terminal(if snap.diagnostics.nat_hint.is_empty() {
+            "检测中"
+        } else {
+            &snap.diagnostics.nat_hint
+        }),
+        if snap.diagnostics.has_public_ipv6 {
+            "有公网"
+        } else {
+            "无"
+        },
+        if snap.diagnostics.easytier_found {
+            format!("{}就绪{}", pal.green, pal.reset)
+        } else {
+            format!("{}未找到{}", pal.red, pal.reset)
+        }
+    );
+    println!(
+        "{}------------------------------------------------------------{}",
+        pal.dim, pal.reset
+    );
+
+    if snap.sessions.is_empty() {
+        if snap.session.status == SessionStatus::Error {
+            println!(
+                "  联机状态 : {}异常{} — {}",
+                pal.red,
+                pal.reset,
+                sanitize_for_terminal(snap.session.error_message.as_deref().unwrap_or("未知错误"))
+            );
+        } else {
+            println!("  联机状态 : {}未连接{}", pal.yellow, pal.reset);
+            println!(
+                "  快捷操作 : {}lanlink host{} 一键开房  |  {}lanlink join <口令>{} 加入房间",
+                pal.cyan, pal.reset, pal.cyan, pal.reset
+            );
+        }
+    } else {
+        println!(
+            "  联机状态 : {}已连接{} ({} 个活跃房间)",
+            pal.green,
+            pal.reset,
+            snap.sessions.len()
+        );
+        for (idx, sess) in snap.sessions.iter().enumerate() {
+            let focus = if snap.focused_session_id.as_deref() == Some(sess.session_id.as_str()) {
+                format!("{}[当前]{}", pal.cyan, pal.reset)
+            } else {
+                String::new()
+            };
+            let title = if sess.label.is_empty() {
+                &sess.session.room_name
+            } else {
+                &sess.label
+            };
+            let st_color = match sess.session.status {
+                SessionStatus::Connected => pal.green,
+                SessionStatus::Starting => pal.yellow,
+                SessionStatus::Error => pal.red,
+                SessionStatus::Disconnected => pal.dim,
+            };
+            println!(
+                "  [{}] {} {} [{}] · {}{}{} · {}",
+                idx + 1,
+                focus,
+                sanitize_for_terminal(title),
+                role_label(sess.session.role),
+                st_color,
+                status_label(sess.session.status),
+                pal.reset,
+                mode_short(sess.session.mode)
+            );
+            println!(
+                "      本机 IP: {}{}{}  |  房主 IP: {}  |  成员: {} 人  |  广播: {}",
+                pal.green,
+                sanitize_for_terminal(if sess.session.virtual_ip.is_empty() {
+                    "-"
+                } else {
+                    &sess.session.virtual_ip
+                }),
+                pal.reset,
+                sanitize_for_terminal(if sess.session.host_virtual_ip.is_empty() {
+                    "-"
+                } else {
+                    &sess.session.host_virtual_ip
+                }),
+                sess.peers.len(),
+                if sess.session.broadcast_relay {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            );
+        }
+    }
+    println!(
+        "{}============================================================{}\n",
+        pal.cyan, pal.reset
+    );
+}
+
+fn print_peers_table(snap: &AppSnapshot, pal: Palette) {
+    if snap.sessions.is_empty() {
+        pal.warn("当前未连接到任何房间。可运行 `lanlink host` 或 `lanlink join <口令>`。");
+        return;
+    }
+    let title = if snap.session.label.is_empty() {
+        &snap.session.room_name
+    } else {
+        &snap.session.label
+    };
+    println!(
+        "\n{}[在线成员]{} 房间: {} ({})  ·  共 {} 人",
+        pal.cyan,
+        pal.reset,
+        sanitize_for_terminal(title),
+        mode_short(snap.session.mode),
+        snap.peers.len()
+    );
+    println!(
+        "{}------------------------------------------------------------------------{}",
+        pal.dim, pal.reset
+    );
+    if snap.peers.is_empty() {
+        println!("  暂无成员信息（正在同步 EasyTier 节点拓扑...）");
+    } else {
+        for (idx, p) in snap.peers.iter().enumerate() {
+            let role_tag = if p.is_self {
+                format!("{}[本机]{}", pal.cyan, pal.reset)
+            } else if p.virtual_ip == snap.session.host_virtual_ip {
+                format!("{}[房主]{}", pal.magenta, pal.reset)
+            } else {
+                "      ".to_string()
+            };
+            let route_str = match p.route_type.as_str() {
+                "local" => format!("{}本机{}", pal.cyan, pal.reset),
+                "p2p" => format!("{}P2P直连{}", pal.green, pal.reset),
+                "relay" => format!("{}中继{}", pal.yellow, pal.reset),
+                other => sanitize_for_terminal(other),
+            };
+            let lat_str = match p.latency_ms {
+                Some(ms) if ms < 50.0 => format!("{}{:.1}ms{}", pal.green, ms, pal.reset),
+                Some(ms) if ms < 120.0 => format!("{}{:.1}ms{}", pal.yellow, ms, pal.reset),
+                Some(ms) => format!("{}{:.1}ms{}", pal.red, ms, pal.reset),
+                None => "-".to_string(),
+            };
+            println!(
+                "  {:>2}. {} {:<16} {:<15} {:<10} {:<6} {:<9} ↓{} / ↑{}",
+                idx + 1,
+                role_tag,
+                sanitize_for_terminal(&p.hostname),
+                sanitize_for_terminal(&p.virtual_ip),
+                route_str,
+                sanitize_for_terminal(&p.tunnel_proto),
+                lat_str,
+                format_bytes(p.rx_bytes),
+                format_bytes(p.tx_bytes),
+            );
+        }
+    }
+    println!(
+        "{}------------------------------------------------------------------------{}\n",
+        pal.dim, pal.reset
+    );
+}
+
+fn print_rooms_list(snap: &AppSnapshot, pal: Palette) {
+    println!("\n{}[已保存房间]{}", pal.cyan, pal.reset);
+    if snap.rooms.is_empty() {
+        println!("  (暂无已保存房间，运行 `lanlink host` 或 `lanlink join <口令>` 将自动保存)");
+        return;
+    }
+    for (idx, r) in snap.rooms.iter().enumerate() {
+        let is_running = snap
+            .sessions
+            .iter()
+            .any(|s| s.room_id.as_deref() == Some(r.id.as_str()));
+        let is_default = snap.active_room_id.as_deref() == Some(r.id.as_str());
+        let badge = if is_running {
+            format!("{}[运行中]{}", pal.green, pal.reset)
+        } else if is_default {
+            format!("{}[默认]  {}", pal.cyan, pal.reset)
+        } else {
+            "        ".to_string()
+        };
+        println!(
+            "  {:>2}. {} {} [{}]  房间号:{}  {}  广播:{}",
+            idx + 1,
+            badge,
+            sanitize_for_terminal(&r.label),
+            role_label(r.role),
+            sanitize_for_terminal(&r.room_name),
+            mode_short(r.mode),
+            if r.broadcast_relay { "开" } else { "关" }
+        );
+    }
+    println!();
+}
+
+// ============================================================================
+// Core CLI Operations (backed by background daemon)
+// ============================================================================
+
+fn do_host_command(
+    client: &DaemonClient,
+    mode_arg: Option<&str>,
+    name: Option<String>,
+    force_new: bool,
+    ephemeral: bool,
+    concurrent: bool,
+    pal: Palette,
+) -> Result<(), String> {
+    let mode = mode_arg.map(parse_mode_flag);
+    if let Some(m) = mode {
+        check_linux_tun_hint(m, pal);
+    } else {
+        check_linux_tun_hint(NetworkMode::Tun, pal);
+    }
+
+    let snap = client.snapshot()?;
+
+    if ephemeral {
+        pal.info("正在后台启动临时房主...");
+        client.start_quick_host(mode, concurrent)?;
+    } else if force_new || name.is_some() {
+        let next_num = snap.rooms.len() + 1;
+        let label = name.unwrap_or_else(|| format!("房间 {next_num}"));
+        pal.info(&format!(
+            "正在创建并启动房主房间「{}」...",
+            sanitize_for_terminal(&label)
+        ));
+        let created = client.create_quick_room(Some(label), mode)?;
+        client.start_active_room(Some(&created.id), concurrent)?;
+    } else if !concurrent && !snap.sessions.is_empty() && snap.session.role == RoomRole::Host {
+        pal.ok("已有房主房间在后台运行，直接显示当前邀请口令（如需同时多开请加 `-c --new`）：");
+    } else if let Some(existing_host) = snap
+        .rooms
+        .iter()
+        .find(|r| snap.active_room_id.as_deref() == Some(r.id.as_str()) && r.role == RoomRole::Host)
+        .or_else(|| snap.rooms.iter().find(|r| r.role == RoomRole::Host))
+    {
+        if let Some(m) = mode {
+            if existing_host.mode != m {
+                pal.info(&format!(
+                    "正在以 {} 启动房间「{}」...",
+                    mode_label(m),
+                    sanitize_for_terminal(&existing_host.label)
+                ));
+                client.start_active_room(Some(&existing_host.id), concurrent)?;
+                client.switch_mode(m, None)?;
+            } else {
+                pal.info(&format!(
+                    "正在后台启动房主房间「{}」...",
+                    sanitize_for_terminal(&existing_host.label)
+                ));
+                client.start_active_room(Some(&existing_host.id), concurrent)?;
+            }
+        } else {
+            pal.info(&format!(
+                "正在后台启动房主房间「{}」...",
+                sanitize_for_terminal(&existing_host.label)
+            ));
+            client.start_active_room(Some(&existing_host.id), concurrent)?;
+        }
+    } else {
+        let label = format!("房间 {}", snap.rooms.len() + 1);
+        pal.info(&format!("首次开房：正在创建并启动「{label}」..."));
+        let created = client.create_quick_room(Some(label), mode)?;
+        client.start_active_room(Some(&created.id), concurrent)?;
+    }
+
+    let after = client.snapshot()?;
+    let inv = client.generate_invite(&GenerateInviteRequest {
+        include_secret: true,
+        include_relays: true,
+        room_id: None,
+    })?;
+    print_invite_card(&after, &inv, pal);
+    pal.ok("已在后台常驻运行，关闭 SSH 不断线！（查看状态: `lanlink status` · 断开: `lanlink stop`）");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn do_join_command(
+    client: &DaemonClient,
+    raw_invite: &str,
+    mode_arg: Option<&str>,
+    secret_override: Option<&str>,
+    name_override: Option<String>,
+    ephemeral: bool,
+    concurrent: bool,
+    pal: Palette,
+) -> Result<(), String> {
+    let token = extract_invite_token(raw_invite).unwrap_or_else(|| raw_invite.trim().to_string());
+    let payload = decode_invite(&token).map_err(|e| e.to_string())?;
+    let secret = payload
+        .room_secret
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| secret_override.map(|s| s.to_string()))
+        .ok_or_else(|| "该邀请口令不含房间密码，请通过 `--secret <密码>` 指定".to_string())?;
+
+    let mode = mode_arg
+        .map(parse_mode_flag)
+        .unwrap_or(payload.recommended_mode);
+    check_linux_tun_hint(mode, pal);
+
+    let snap = client.snapshot()?;
+    let label = name_override.unwrap_or_else(|| payload.room_name.clone());
+
+    pal.info(&format!(
+        "正在以 {} 加入房间「{}」({})...",
+        mode_label(mode),
+        sanitize_for_terminal(&label),
+        sanitize_for_terminal(&payload.room_name)
+    ));
+
+    if !ephemeral {
+        let room_id = if let Some(existing) = snap
+            .rooms
+            .iter()
+            .find(|r| r.room_name == payload.room_name && r.role == RoomRole::Client)
+        {
+            existing.id.clone()
+        } else {
+            let saved = client.create_room(&RoomProfileInput {
+                label: label.clone(),
+                role: RoomRole::Client,
+                mode,
+                room_name: payload.room_name.clone(),
+                room_secret: secret.clone(),
+                peer_uris: payload.peer_uris.clone(),
+                use_public_relays: true,
+                civ6_addon: false,
+                broadcast_relay: payload.broadcast_relay,
+                broadcast_ports: payload.broadcast_ports.clone(),
+                game_presets: payload.game_presets.clone(),
+                host_virtual_ip: Some(payload.host_virtual_ip.clone()),
+            })?;
+            saved.id
+        };
+        client.start_active_room(Some(&room_id), concurrent)?;
+        let after = client.snapshot()?;
+        if after.session.mode != mode {
+            let _ = client.switch_mode(mode, None);
+        }
+    } else {
+        client.start_session(&StartSessionRequest {
+            role: RoomRole::Client,
+            nickname: snap.settings.nickname.clone(),
+            room_name: payload.room_name.clone(),
+            room_secret: secret,
+            mode,
+            peer_uris: payload.peer_uris.clone(),
+            enable_kcp: snap.settings.enable_kcp,
+            virtual_ip_override: None,
+            host_virtual_ip_override: Some(payload.host_virtual_ip.clone()),
+            broadcast_relay: payload.broadcast_relay,
+            broadcast_ports: payload.broadcast_ports.clone(),
+            civ6_addon: false,
+            concurrent,
+            room_id: None,
+            label: Some(label.clone()),
+            game_presets: payload.game_presets.clone(),
+        })?;
+    }
+
+    let after = client.snapshot()?;
+    pal.ok(&format!(
+        "已加入房间「{}」！本机 IP: {} | 房主 IP: {}",
+        sanitize_for_terminal(&after.session.label),
+        sanitize_for_terminal(&after.session.virtual_ip),
+        sanitize_for_terminal(&after.session.host_virtual_ip)
+    ));
+    pal.info("后台常驻运行中（关闭 SSH 不断线，开机自动重连）。查看成员: `lanlink peers`");
+    Ok(())
+}
+
+fn do_log_command(data_dir: &Path, lines: usize, follow: bool, pal: Palette) -> Result<(), String> {
+    if follow {
+        #[cfg(all(unix, not(target_os = "android")))]
+        if is_systemd_active() && data_dir == Path::new("/etc/lanlink") {
+            pal.info("正在实时跟踪 systemd 日志（按 Ctrl+C 退出查看，后台服务不受影响）...");
+            let _ = Command::new("journalctl")
+                .args(["-u", "lanlink", "-n", &lines.to_string(), "-f"])
+                .status();
+            return Ok(());
+        }
+
+        let log_file = if data_dir.join("lanlink-core.log").is_file() {
+            data_dir.join("lanlink-core.log")
+        } else {
+            daemon_log_path(data_dir)
+        };
+        if !log_file.is_file() {
+            pal.warn("暂无日志文件可跟踪。");
+            return Ok(());
+        }
+        pal.info(&format!(
+            "正在实时跟踪 {}（按 Ctrl+C 退出查看，不影响后台联机）...",
+            log_file.display()
+        ));
+        let _ = Command::new("tail")
+            .args(["-n", &lines.to_string(), "-f"])
+            .arg(&log_file)
+            .status();
+        return Ok(());
+    }
+
+    // Prefer structured logs from live daemon snapshot if running
+    if let Some(client) = DaemonClient::try_connect(data_dir) {
+        if let Ok(snap) = client.snapshot() {
+            println!(
+                "\n{}[最近运行日志 ({} 条)]{}",
+                pal.cyan,
+                snap.recent_logs.len().min(lines),
+                pal.reset
+            );
+            let skip = snap.recent_logs.len().saturating_sub(lines);
+            for l in snap.recent_logs.iter().skip(skip) {
+                let lv_color = match l.level.as_str() {
+                    "ok" => pal.green,
+                    "warn" => pal.yellow,
+                    "error" => pal.red,
+                    _ => pal.dim,
+                };
+                println!(
+                    "  {}[{}]{} [{}] {}",
+                    lv_color,
+                    l.level.to_uppercase(),
+                    pal.reset,
+                    sanitize_for_terminal(&l.source),
+                    sanitize_for_terminal(&l.message)
+                );
+            }
+            println!();
+            return Ok(());
+        }
+    }
+
+    // Fallback to on-disk log file
+    let log_file = if data_dir.join("lanlink-core.log").is_file() {
+        data_dir.join("lanlink-core.log")
+    } else {
+        daemon_log_path(data_dir)
+    };
+    if let Ok(file) = fs::File::open(&log_file) {
+        let all: Vec<String> = io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .collect();
+        let skip = all.len().saturating_sub(lines);
+        for line in all.into_iter().skip(skip) {
+            println!("  {}", sanitize_for_terminal(&line));
+        }
+        Ok(())
+    } else {
+        pal.warn("暂无运行日志。");
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn find_cached_install_script() -> Option<PathBuf> {
+    let candidates = [
+        Some(PathBuf::from("/usr/local/lib/lanlink/install-linux.sh")),
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".local/lib/lanlink/install-linux.sh")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.join("install-linux.sh"))),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+#[cfg(unix)]
+fn fetch_install_script_to_temp() -> Result<PathBuf, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(20))
+        .build();
+
+    let mut urls: Vec<String> = Vec::new();
+    if let Ok(mirror) = std::env::var("LANLINK_MIRROR") {
+        let m = mirror.trim().trim_end_matches('/');
+        if !m.is_empty() {
+            urls.push(format!("{m}/{}", INSTALL_SCRIPT_URLS[0]));
+        }
+    }
+    for u in INSTALL_SCRIPT_URLS {
+        urls.push((*u).to_string());
+    }
+
+    for url in &urls {
+        if let Ok(resp) = agent.get(url).set("User-Agent", "LanLink-CLI").call() {
+            if let Ok(body) = resp.into_string() {
+                if body.starts_with("#!/usr/bin/env bash") && body.contains("LanLink") {
+                    let out = std::env::temp_dir()
+                        .join(format!("lanlink-install-{}.sh", std::process::id()));
+                    write_private_file_atomic(&out, body.as_bytes())?;
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Err("下载在线安装/更新脚本失败，请检查网络或设置 LANLINK_MIRROR 环境变量".to_string())
+}
+
+fn do_update_command(version: Option<String>, pal: Palette) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (version, pal);
+        return Err("命令行一键更新仅支持 Linux/Unix，Windows 请使用桌面客户端内热更新".to_string());
+    }
+    #[cfg(unix)]
+    {
+        pal.info("正在拉取最新安装脚本并执行平滑升级（自动校验 SHA-256，保留全部房间配置）...");
+        let script = fetch_install_script_to_temp()?;
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script).arg("--update");
+        if let Some(v) = version {
+            cmd.arg("--version").arg(v);
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("执行更新脚本失败: {e}"))?;
+        let _ = fs::remove_file(&script);
+        if status.success() {
+            Ok(())
+        } else {
+            Err("更新流程未完成，请查看上方输出信息".to_string())
+        }
+    }
+}
+
+fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (keep_data, pal);
+        return Err("命令行一键卸载仅支持 Linux/Unix".to_string());
+    }
+    #[cfg(unix)]
+    {
+        let (script, is_temp) = if let Some(cached) = find_cached_install_script() {
+            (cached, false)
+        } else {
+            pal.info("本地未找到卸载脚本缓存，正在拉取卸载脚本...");
+            (fetch_install_script_to_temp()?, true)
+        };
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script).arg("--uninstall");
+        if keep_data {
+            cmd.arg("--keep-data");
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("执行卸载脚本失败: {e}"))?;
+        if is_temp {
+            let _ = fs::remove_file(&script);
+        }
+        if status.success() {
+            Ok(())
+        } else {
+            Err("卸载流程未完成".to_string())
+        }
+    }
+}
+
+// ============================================================================
+// 233boy-Style Interactive Management Panel (`lanlink`)
+// ============================================================================
+
+fn print_panel_header(snap: &AppSnapshot, client: &DaemonClient, pal: Palette) {
+    let svc = if is_systemd_active() {
+        format!("{}运行中{} (systemd · PID {})", pal.green, pal.reset, client.pid)
+    } else {
+        format!("{}运行中{} (后台常驻 · PID {})", pal.green, pal.reset, client.pid)
+    };
+    println!(
+        "\n{}=========================================================={}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "{}  LanLink v{}  ·  虚拟局域网联机管理面板 (Linux){}",
+        pal.bold, snap.core_version, pal.reset
+    );
+    println!(
+        "{}=========================================================={}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  服务状态: {svc}   昵称: {}{}{}",
+        pal.bold,
+        sanitize_for_terminal(&snap.settings.nickname),
+        pal.reset
+    );
+    if !snap.sessions.is_empty() {
+        let s = &snap.session;
+        let title = if s.label.is_empty() {
+            &s.room_name
+        } else {
+            &s.label
+        };
+        let st_color = match s.status {
+            SessionStatus::Connected => pal.green,
+            SessionStatus::Starting => pal.yellow,
+            _ => pal.red,
+        };
+        println!(
+            "  联机状态: {}{}{} ({} 房活跃) · {}",
+            st_color,
+            status_label(s.status),
+            pal.reset,
+            snap.sessions.len(),
+            mode_short(s.mode)
+        );
+        println!(
+            "  当前房间: {}{}{} [{}] | 本机 {}{}{} | 成员 {} 人",
+            pal.bold,
+            sanitize_for_terminal(title),
+            pal.reset,
+            role_label(s.role),
+            pal.green,
+            sanitize_for_terminal(if s.virtual_ip.is_empty() {
+                "-"
+            } else {
+                &s.virtual_ip
+            }),
+            pal.reset,
+            snap.peers.len()
+        );
+    } else {
+        println!(
+            "  联机状态: {}未连接{}  |  已保存房间: {} 个",
+            pal.yellow,
+            pal.reset,
+            snap.rooms.len()
+        );
+    }
+    println!(
+        "{}----------------------------------------------------------{}",
+        pal.dim, pal.reset
+    );
+    println!(
+        "  {}1.{} 一键开房 (创建/启动房主并输出邀请口令)",
+        pal.green, pal.reset
+    );
+    println!(
+        "  {}2.{} 加入房间 (粘贴微信/QQ 邀请口令)",
+        pal.green, pal.reset
+    );
+    println!(
+        "  {}3.{} 邀请口令 & 成员列表 (查看 IP / 延迟 / 戳一戳)",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  {}4.{} 房间管理 (多连启动 / 切换焦点 / 新建 / 删除)",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  {}5.{} 断开 / 重启联机",
+        pal.yellow, pal.reset
+    );
+    println!(
+        "{}----------------------------------------------------------{}",
+        pal.dim, pal.reset
+    );
+    println!(
+        "  {}6.{} 模式与端口转发 (TUN / 免权限 / 应用预设 / 广播)",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  {}7.{} 公共节点管理 (测速 / 同步最新社区节点 / 启停)",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  {}8.{} 系统设置 (修改昵称 / 后台日志 / 网络诊断)",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  {}9.{} 更新 LanLink / 卸载管理",
+        pal.magenta, pal.reset
+    );
+    println!(
+        "  {}0.{} 退出面板{}（保持后台联机不断线）{}",
+        pal.dim, pal.reset, pal.dim, pal.reset
+    );
+    println!(
+        "{}=========================================================={}",
+        pal.cyan, pal.reset
+    );
+    println!(
+        "  {}快捷命令: lanlink host | join | url | status | peers | stop | log{}",
+        pal.dim, pal.reset
+    );
+}
+
+fn menu_quick_host(client: &DaemonClient, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    println!("\n{}--- 一键开房 ---{}", pal.cyan, pal.reset);
+    println!("  1. 启动默认房主房间（若无则自动新建保存）");
+    println!("  2. 新建一个常驻房主房间（可自定义名称）");
+    println!("  3. 开一个临时房间（不占常用房间列表）");
+    println!("  0. 返回");
+    let Some(choice) = prompt_sync("请选择 [0-3] (默认 1): ")? else {
+        return Ok(());
+    };
+    let choice = if choice.is_empty() { "1" } else { choice.as_str() };
+    if choice == "0" {
+        return Ok(());
+    }
+
+    let concurrent = if !snap.sessions.is_empty() && matches!(choice, "1" | "2" | "3") {
+        let Some(c) = prompt_sync("当前已有运行中房间：1=同时多连  2=替换当前 [1]: ")? else {
+            return Ok(());
+        };
+        c != "2"
+    } else {
+        false
+    };
+
+    let res = match choice {
+        "1" => do_host_command(client, None, None, false, false, concurrent, pal),
+        "2" => {
+            let Some(name) = prompt_sync("房间名称 (留空自动命名): ")? else {
+                return Ok(());
+            };
+            let Some(m) = prompt_sync("连接模式 (1=TUN虚拟局域网  2=No-TUN免权限) [1]: ")? else {
+                return Ok(());
+            };
+            let mode = if m == "2" { Some("no-tun") } else { Some("tun") };
+            let name_opt = if name.is_empty() { None } else { Some(name) };
+            do_host_command(client, mode, name_opt, true, false, concurrent, pal)
+        }
+        "3" => do_host_command(client, None, None, false, true, concurrent, pal),
+        _ => return Ok(()),
+    };
+    if let Err(e) = res {
+        pal.err(&format_cli_error(&e));
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn menu_join_invite(client: &DaemonClient, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    println!("\n{}--- 加入房间 ---{}", pal.cyan, pal.reset);
+    let Some(raw) = prompt_sync("请粘贴邀请口令或整条微信/QQ 邀请消息 (回车返回): ")? else {
+        return Ok(());
+    };
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let token = extract_invite_token(&raw).unwrap_or_else(|| raw.clone());
+    let payload = match decode_invite(&token) {
+        Ok(p) => p,
+        Err(e) => {
+            pal.err(&format!("邀请口令无效: {e}"));
+            press_enter_to_continue(pal);
+            return Ok(());
+        }
+    };
+    let secret = if payload.room_secret.as_deref().unwrap_or("").is_empty() {
+        let Some(s) = prompt_sync("该口令不含密码，请输入房间密码: ")? else {
+            return Ok(());
+        };
+        if s.is_empty() {
+            pal.warn("未输入密码，已取消。");
+            return Ok(());
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    let concurrent = if !snap.sessions.is_empty() {
+        let Some(c) = prompt_sync("当前已有运行中房间：1=同时多连  2=替换当前 [1]: ")? else {
+            return Ok(());
+        };
+        c != "2"
+    } else {
+        false
+    };
+
+    if let Err(e) = do_join_command(
+        client,
+        &raw,
+        None,
+        secret.as_deref(),
+        None,
+        false,
+        concurrent,
+        pal,
+    ) {
+        pal.err(&format_cli_error(&e));
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn menu_invite_and_peers(client: &DaemonClient, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    if snap.sessions.is_empty() {
+        pal.warn("当前没有活跃房间。");
+        press_enter_to_continue(pal);
+        return Ok(());
+    }
+    let focused_is_ephemeral = snap
+        .sessions
+        .iter()
+        .find(|s| snap.focused_session_id.as_deref() == Some(s.session_id.as_str()))
+        .map(|s| s.is_ephemeral)
+        .unwrap_or(false);
+    print_peers_table(&snap, pal);
+    println!("  1. 打印当前房间邀请口令");
+    println!("  2. 戳一戳在线成员");
+    if focused_is_ephemeral {
+        println!("  3. 收藏当前临时房间为常用房间");
+    }
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择: ")? else {
+        return Ok(());
+    };
+    match c.as_str() {
+        "1" => match client.generate_invite(&GenerateInviteRequest {
+            include_secret: true,
+            include_relays: true,
+            room_id: None,
+        }) {
+            Ok(inv) => print_invite_card(&snap, &inv, pal),
+            Err(e) => pal.err(&format_cli_error(&e)),
+        },
+        "2" => {
+            let remotes: Vec<_> = snap.peers.iter().filter(|p| !p.is_self).collect();
+            if remotes.is_empty() {
+                pal.warn("当前房间没有其他在线成员。");
+            } else {
+                for (i, p) in remotes.iter().enumerate() {
+                    println!(
+                        "  {}. {} ({})",
+                        i + 1,
+                        sanitize_for_terminal(&p.hostname),
+                        sanitize_for_terminal(&p.virtual_ip)
+                    );
+                }
+                if let Some(pick) = prompt_sync("输入要戳的成员序号: ")? {
+                    if let Ok(idx) = pick.parse::<usize>() {
+                        if let Some(p) = remotes.get(idx.saturating_sub(1)) {
+                            match client.poke_peer(&PokePeerRequest {
+                                session_id: snap.focused_session_id.clone(),
+                                target_ip: p.virtual_ip.clone(),
+                            }) {
+                                Ok(t) => pal.ok(&format!(
+                                    "已戳一下「{}」！",
+                                    sanitize_for_terminal(&t)
+                                )),
+                                Err(e) => pal.err(&format_cli_error(&e)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "3" if focused_is_ephemeral => {
+            if let Some(lbl) = prompt_sync("输入收藏名称 (留空使用默认): ")? {
+                let l = if lbl.is_empty() { None } else { Some(lbl) };
+                match client.save_current_session(l, snap.focused_session_id.clone()) {
+                    Ok(r) => pal.ok(&format!(
+                        "已收藏为常用房间「{}」",
+                        sanitize_for_terminal(&r.label)
+                    )),
+                    Err(e) => pal.err(&format_cli_error(&e)),
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    print_rooms_list(&snap, pal);
+    println!("  1. 启动指定房间（支持多连）");
+    println!("  2. 切换多连焦点房间");
+    println!("  3. 新建自定义房主房间");
+    println!("  4. 删除已保存房间");
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择 [0-4]: ")? else {
+        return Ok(());
+    };
+    match c.as_str() {
+        "1" => {
+            if snap.rooms.is_empty() {
+                pal.warn("暂无已保存房间。");
+            } else if let Some(s) = prompt_sync("输入房间序号: ")? {
+                if let Ok(idx) = s.parse::<usize>() {
+                    if let Some(room) = snap.rooms.get(idx.saturating_sub(1)) {
+                        let concurrent = if !snap.sessions.is_empty() {
+                            let c2 = prompt_sync("1=同时多连  2=替换当前 [1]: ")?
+                                .unwrap_or_default();
+                            c2 != "2"
+                        } else {
+                            false
+                        };
+                        match client.start_active_room(Some(&room.id), concurrent) {
+                            Ok(()) => pal.ok(&format!(
+                                "已启动房间「{}」",
+                                sanitize_for_terminal(&room.label)
+                            )),
+                            Err(e) => pal.err(&format_cli_error(&e)),
+                        }
+                    }
+                }
+            }
+        }
+        "2" => {
+            if snap.sessions.len() < 2 {
+                pal.warn("当前少于 2 个活跃房间，无需切换。");
+            } else {
+                for (i, s) in snap.sessions.iter().enumerate() {
+                    println!(
+                        "  {}. {} [{}] {}",
+                        i + 1,
+                        sanitize_for_terminal(&s.label),
+                        role_label(s.session.role),
+                        sanitize_for_terminal(&s.session.virtual_ip)
+                    );
+                }
+                if let Some(s) = prompt_sync("选择要切换为焦点的序号: ")? {
+                    if let Ok(idx) = s.parse::<usize>() {
+                        if let Some(sess) = snap.sessions.get(idx.saturating_sub(1)) {
+                            match client.focus_session(&sess.session_id) {
+                                Ok(()) => pal.ok("已切换焦点房间"),
+                                Err(e) => pal.err(&format_cli_error(&e)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "3" => {
+            let Some(label) = prompt_sync("房间名称: ")? else {
+                return Ok(());
+            };
+            if label.is_empty() {
+                return Ok(());
+            }
+            let rn = prompt_sync("自定义房间号 (留空自动生成): ")?.unwrap_or_default();
+            let rs = prompt_sync("自定义房间密码 (留空自动生成): ")?.unwrap_or_default();
+            let m = prompt_sync("连接模式 (1=TUN  2=No-TUN) [1]: ")?.unwrap_or_default();
+            let br = prompt_sync("开启局域网广播转发 (MC/局域网刷房)? [y/N]: ")?
+                .unwrap_or_default();
+            let mode = if m == "2" {
+                NetworkMode::NoTun
+            } else {
+                NetworkMode::Tun
+            };
+            let created_res = if rn.is_empty() && rs.is_empty() && !br.eq_ignore_ascii_case("y") {
+                client.create_quick_room(Some(label), Some(mode))
+            } else {
+                let gen_suffix = &generate_random_token()[..6];
+                let room_name = if rn.is_empty() {
+                    format!("lanlink-{gen_suffix}")
+                } else {
+                    rn
+                };
+                let room_secret = if rs.is_empty() {
+                    generate_random_token()[..12].to_string()
+                } else {
+                    rs
+                };
+                client.create_room(&RoomProfileInput {
+                    label,
+                    role: RoomRole::Host,
+                    mode,
+                    room_name,
+                    room_secret,
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    broadcast_relay: br.eq_ignore_ascii_case("y"),
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: None,
+                })
+            };
+            match created_res {
+                Ok(r) => {
+                    let _ = client.select_room(&r.id);
+                    pal.ok(&format!(
+                        "已创建房间「{}」(房间号: {})",
+                        sanitize_for_terminal(&r.label),
+                        sanitize_for_terminal(&r.room_name)
+                    ));
+                }
+                Err(e) => pal.err(&format_cli_error(&e)),
+            }
+        }
+        "4" => {
+            if let Some(s) = prompt_sync("输入要删除的房间序号: ")? {
+                if let Ok(idx) = s.parse::<usize>() {
+                    if let Some(room) = snap.rooms.get(idx.saturating_sub(1)) {
+                        match client.delete_room(&room.id) {
+                            Ok(()) => pal.ok(&format!(
+                                "已删除房间「{}」",
+                                sanitize_for_terminal(&room.label)
+                            )),
+                            Err(e) => pal.err(&format_cli_error(&e)),
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn menu_stop_or_restart(
+    client: &DaemonClient,
+    data_dir: &Path,
+    pal: Palette,
+) -> io::Result<bool> {
+    println!("\n{}--- 断开 / 重启 ---{}", pal.yellow, pal.reset);
+    println!("  1. 断开当前焦点房间");
+    println!("  2. 断开全部房间（保留后台守护进程）");
+    println!("  3. 重启当前活跃房间");
+    println!("  4. 彻底停止后台守护进程（systemd/后台常驻）");
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择 [0-4]: ")? else {
+        return Ok(false);
+    };
+    match c.as_str() {
+        "1" => {
+            if let Ok(snap) = client.snapshot() {
+                let _ = client.stop_session(snap.focused_session_id.as_deref(), false);
+                pal.ok("已断开当前焦点房间");
+            }
+        }
+        "2" => {
+            let _ = client.stop_session(None, true);
+            pal.ok("已断开全部房间");
+        }
+        "3" => {
+            if let Ok(snap) = client.snapshot() {
+                let room_ids: Vec<String> = snap
+                    .sessions
+                    .iter()
+                    .filter_map(|s| s.room_id.clone())
+                    .collect();
+                let _ = client.stop_session(None, true);
+                if room_ids.is_empty() {
+                    let _ = client.start_active_room(None, false);
+                } else {
+                    for (i, id) in room_ids.iter().enumerate() {
+                        if let Err(e) = client.start_active_room(Some(id), i > 0) {
+                            pal.err(&format_cli_error(&e));
+                        }
+                    }
+                }
+                pal.ok("已完成重启");
+            }
+        }
+        "4" => {
+            stop_daemon_service(data_dir, Some(client), pal);
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    }
+    press_enter_to_continue(pal);
+    Ok(false)
+}
+
+fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    println!("\n{}--- 连接模式 / 端口转发 / 广播 ---{}", pal.cyan, pal.reset);
+    println!("  默认模式 : {}", mode_label(snap.settings.preferred_mode));
+    println!(
+        "  当前广播 : {} (端口: {:?})",
+        if snap.broadcast_relay.enabled {
+            "运行中"
+        } else {
+            "关闭"
+        },
+        snap.broadcast_relay.ports
+    );
+    println!("  端口规则 : {} 条", snap.port_forwards.len());
+    println!();
+    println!("  1. 切换模式为 TUN (虚拟局域网)");
+    println!("  2. 切换模式为 No-TUN (免权限端口隧道)");
+    println!("  3. 开关常用应用/游戏端口预设 (SSH / RDP / MC / Sunshine...)");
+    println!("  4. 添加自定义端口转发规则");
+    println!("  5. 删除端口转发规则");
+    println!("  6. 开关当前房间的局域网广播转发");
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择 [0-6]: ")? else {
+        return Ok(());
+    };
+    match c.as_str() {
+        "1" | "2" => {
+            let mode = if c == "1" {
+                NetworkMode::Tun
+            } else {
+                NetworkMode::NoTun
+            };
+            check_linux_tun_hint(mode, pal);
+            let mut settings = snap.settings.clone();
+            settings.preferred_mode = mode;
+            if let Err(e) = client.update_settings(&settings) {
+                pal.err(&format_cli_error(&e));
+            } else if !snap.sessions.is_empty() {
+                match client.switch_mode(mode, None) {
+                    Ok(()) => pal.ok(&format!("已切换为 {}", mode_label(mode))),
+                    Err(e) => pal.err(&format_cli_error(&e)),
+                }
+            } else {
+                pal.ok(&format!("默认模式已设为 {}", mode_label(mode)));
+            }
+        }
+        "3" => {
+            let presets = match client.get_game_presets() {
+                Ok(list) => list,
+                Err(e) => {
+                    pal.err(&format_cli_error(&e));
+                    press_enter_to_continue(pal);
+                    return Ok(());
+                }
+            };
+            for (i, p) in presets.iter().enumerate() {
+                let ports: Vec<String> = p
+                    .ports
+                    .iter()
+                    .map(|r| format!("{:?}:{}", r.protocol, r.port))
+                    .collect();
+                println!(
+                    "  {:>2}. {} ({})",
+                    i + 1,
+                    sanitize_for_terminal(&p.name_zh),
+                    ports.join(", ")
+                );
+            }
+            if let Some(pick) = prompt_sync("输入预设序号: ")? {
+                if let Ok(idx) = pick.parse::<usize>() {
+                    if let Some(p) = presets.get(idx.saturating_sub(1)) {
+                        let act = prompt_sync("1=启用  2=关闭 [1]: ")?.unwrap_or_default();
+                        let enable = act != "2";
+                        match client.toggle_game_preset(&p.id, enable) {
+                            Ok(n) => pal.ok(&format!(
+                                "已{}预设「{}」(影响 {n} 条端口规则)",
+                                if enable { "启用" } else { "关闭" },
+                                sanitize_for_terminal(&p.name_zh)
+                            )),
+                            Err(e) => pal.err(&format_cli_error(&e)),
+                        }
+                    }
+                }
+            }
+        }
+        "4" => {
+            let Some(name) = prompt_sync("规则名称 (如 SSH / MC): ")? else {
+                return Ok(());
+            };
+            if name.is_empty() {
+                return Ok(());
+            }
+            let proto_s = prompt_sync("协议 (tcp / udp) [tcp]: ")?.unwrap_or_default();
+            let protocol = if proto_s.eq_ignore_ascii_case("udp") {
+                PortProtocol::Udp
+            } else {
+                PortProtocol::Tcp
+            };
+            let Some(port_s) = prompt_sync("端口号 (1-65535): ")? else {
+                return Ok(());
+            };
+            if let Ok(port) = port_s.parse::<u16>() {
+                match client.add_port_forward(&AddPortForwardRequest {
+                    name,
+                    protocol,
+                    local_port: port,
+                    remote_port: port,
+                    preset_id: None,
+                }) {
+                    Ok(()) => pal.ok("已添加端口转发规则"),
+                    Err(e) => pal.err(&format_cli_error(&e)),
+                }
+            } else {
+                pal.err("端口号无效");
+            }
+        }
+        "5" => {
+            if snap.port_forwards.is_empty() {
+                pal.warn("当前没有端口转发规则。");
+            } else {
+                for (i, pf) in snap.port_forwards.iter().enumerate() {
+                    println!(
+                        "  {:>2}. {} ({:?} {} -> {})",
+                        i + 1,
+                        sanitize_for_terminal(&pf.name),
+                        pf.protocol,
+                        pf.local_port,
+                        pf.remote_port
+                    );
+                }
+                if let Some(pick) = prompt_sync("输入要删除的序号: ")? {
+                    if let Ok(idx) = pick.parse::<usize>() {
+                        if let Some(pf) = snap.port_forwards.get(idx.saturating_sub(1)) {
+                            match client.delete_port_forward(&pf.id) {
+                                Ok(()) => pal.ok("已删除规则"),
+                                Err(e) => pal.err(&format_cli_error(&e)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "6" => {
+            let next = !snap.broadcast_relay.enabled;
+            let ports = if next {
+                let p = prompt_sync("自定义广播 UDP 端口（逗号分隔，留空默认 4445）: ")?
+                    .unwrap_or_default();
+                let parsed: Vec<u16> = p
+                    .split([',', ' ', '，'])
+                    .filter_map(|s| s.trim().parse::<u16>().ok())
+                    .filter(|&v| v > 0)
+                    .collect();
+                if parsed.is_empty() {
+                    None
+                } else {
+                    Some(parsed)
+                }
+            } else {
+                None
+            };
+            match client.toggle_broadcast(next, ports, snap.focused_session_id.as_deref()) {
+                Ok(()) => pal.ok(if next {
+                    "已为当前房间开启局域网广播转发"
+                } else {
+                    "已关闭当前房间局域网广播转发"
+                }),
+                Err(e) => pal.err(&format_cli_error(&e)),
+            }
+        }
+        _ => return Ok(()),
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn print_relays_table(snap: &AppSnapshot, pal: Palette) {
+    println!("\n{}[公共节点列表]{}", pal.cyan, pal.reset);
+    for (i, r) in snap.relays.iter().enumerate() {
+        let en = if r.enabled {
+            format!("{}[启用]{}", pal.green, pal.reset)
+        } else {
+            format!("{}[停用]{}", pal.dim, pal.reset)
+        };
+        let rtt = match (r.reachable, r.last_rtt_ms) {
+            (Some(true), Some(ms)) if ms < 60.0 => {
+                format!("{}{:.0}ms{}", pal.green, ms, pal.reset)
+            }
+            (Some(true), Some(ms)) if ms < 150.0 => {
+                format!("{}{:.0}ms{}", pal.yellow, ms, pal.reset)
+            }
+            (Some(true), Some(ms)) => format!("{}{:.0}ms{}", pal.red, ms, pal.reset),
+            (Some(false), _) => format!("{}超时{}", pal.red, pal.reset),
+            _ => format!("{}未测{}", pal.dim, pal.reset),
+        };
+        println!(
+            "  {:>2}. {} {:<24} {:<8} {}",
+            i + 1,
+            en,
+            sanitize_for_terminal(&r.name),
+            rtt,
+            sanitize_for_terminal(&r.uri)
+        );
+    }
+    println!();
+}
+
+fn menu_relays_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    print_relays_table(&snap, pal);
+    println!("  1. 全部节点并发测速");
+    println!("  2. 从 GitHub 同步最新社区公共节点");
+    println!("  3. 启用/停用指定节点");
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择 [0-3]: ")? else {
+        return Ok(());
+    };
+    match c.as_str() {
+        "1" => {
+            pal.info("正在并发测速全部节点...");
+            if let Err(e) = client.ping_all_relays() {
+                pal.err(&format_cli_error(&e));
+            } else if let Ok(after) = client.snapshot() {
+                print_relays_table(&after, pal);
+            }
+        }
+        "2" => {
+            pal.info("正在同步最新社区节点并测速...");
+            if let Err(e) = client.sync_public_relays() {
+                pal.err(&format_cli_error(&e));
+            } else if let Ok(after) = client.snapshot() {
+                pal.ok("同步完成");
+                print_relays_table(&after, pal);
+            }
+        }
+        "3" => {
+            if let Some(pick) = prompt_sync("输入要切换启停的节点序号: ")? {
+                if let Ok(idx) = pick.parse::<usize>() {
+                    if let Some(r) = snap.relays.get(idx.saturating_sub(1)) {
+                        match client.toggle_relay(&r.id, !r.enabled) {
+                            Ok(()) => pal.ok(&format!(
+                                "节点「{}」已{}",
+                                sanitize_for_terminal(&r.name),
+                                if !r.enabled { "启用" } else { "停用" }
+                            )),
+                            Err(e) => pal.err(&format_cli_error(&e)),
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn menu_system_settings(client: &DaemonClient, data_dir: &Path, pal: Palette) -> io::Result<()> {
+    let Ok(snap) = client.snapshot() else {
+        pal.err("读取状态失败");
+        return Ok(());
+    };
+    println!("\n{}--- 系统设置 & 诊断 ---{}", pal.cyan, pal.reset);
+    println!("  当前昵称 : {}", sanitize_for_terminal(&snap.settings.nickname));
+    println!("  配置目录 : {}", data_dir.display());
+    println!(
+        "  EasyTier : {}",
+        snap.diagnostics
+            .easytier_path
+            .as_deref()
+            .unwrap_or("未检测到")
+    );
+    println!();
+    println!("  1. 修改联机昵称");
+    println!("  2. 查看最近 30 条运行日志");
+    println!("  3. 实时跟踪日志 (Ctrl+C 退出查看)");
+    println!("  4. 重新执行网络诊断 (NAT / IPv6 / 冲突网段)");
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择 [0-4]: ")? else {
+        return Ok(());
+    };
+    match c.as_str() {
+        "1" => {
+            if let Some(nick) = prompt_sync("输入新昵称: ")? {
+                if !nick.is_empty() {
+                    let mut settings = snap.settings.clone();
+                    settings.nickname = nick;
+                    settings.nickname_customized = true;
+                    match client.update_settings(&settings) {
+                        Ok(()) => pal.ok("昵称已更新"),
+                        Err(e) => pal.err(&format_cli_error(&e)),
+                    }
+                }
+            }
+        }
+        "2" => {
+            let _ = do_log_command(data_dir, 30, false, pal);
+        }
+        "3" => {
+            let _ = do_log_command(data_dir, 30, true, pal);
+        }
+        "4" => {
+            pal.info("正在执行网络诊断...");
+            if let Err(e) = client.run_diagnostics() {
+                pal.err(&format_cli_error(&e));
+            } else if let Ok(after) = client.snapshot() {
+                print_status_card(&after, Some(client.pid), pal);
+            }
+        }
+        _ => return Ok(()),
+    }
+    press_enter_to_continue(pal);
+    Ok(())
+}
+
+fn menu_update_uninstall(pal: Palette) -> io::Result<bool> {
+    println!("\n{}--- 更新与卸载 ---{}", pal.magenta, pal.reset);
+    println!("  1. 一键在线更新 LanLink 到最新版本（保留全部房间配置）");
+    println!("  2. 安装指定 Release 版本（如 v0.9.1）");
+    println!("  3. 卸载 LanLink");
+    println!("  0. 返回");
+    let Some(c) = prompt_sync("请选择 [0-3]: ")? else {
+        return Ok(false);
+    };
+    match c.as_str() {
+        "1" => {
+            if let Err(e) = do_update_command(None, pal) {
+                pal.err(&e);
+            }
+            press_enter_to_continue(pal);
+        }
+        "2" => {
+            if let Some(v) = prompt_sync("输入 Release 标签 (如 v0.9.1): ")? {
+                if !v.is_empty() {
+                    if let Err(e) = do_update_command(Some(v), pal) {
+                        pal.err(&e);
+                    }
+                    press_enter_to_continue(pal);
+                }
+            }
+        }
+        "3" => {
+            if let Err(e) = do_uninstall_command(false, pal) {
+                pal.err(&e);
+                press_enter_to_continue(pal);
+            } else {
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+fn stop_daemon_service(data_dir: &Path, client: Option<&DaemonClient>, pal: Palette) {
+    #[cfg(all(unix, not(target_os = "android")))]
+    if is_unix_root() && is_systemd_active() && data_dir == Path::new("/etc/lanlink") {
+        let _ = Command::new("systemctl").args(["stop", "lanlink"]).status();
+        pal.ok("已停止 systemd 后台服务 (lanlink.service)");
+        return;
+    }
+    if let Some(c) = client {
+        let _ = c.shutdown_daemon();
+        pal.ok("已停止 LanLink 后台守护进程");
+    } else if let Some(c) = DaemonClient::try_connect(data_dir) {
+        let _ = c.shutdown_daemon();
+        pal.ok("已停止 LanLink 后台守护进程");
+    } else {
+        pal.info("后台守护进程当前未运行。");
+    }
+}
+
+fn run_interactive_panel(
+    data_dir: &Path,
+    easytier_dir: Option<&Path>,
+    pal: Palette,
+) -> Result<(), String> {
+    let client = DaemonClient::ensure_running(data_dir, easytier_dir, pal)?;
+    loop {
+        let snap = client.snapshot()?;
+        print_panel_header(&snap, &client, pal);
+        let choice = match prompt_sync("请选择 [0-9]: ") {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取终端输入失败: {e}")),
+        };
+        let exit_now = match choice.as_str() {
+            "1" => {
+                let _ = menu_quick_host(&client, pal);
+                false
+            }
+            "2" => {
+                let _ = menu_join_invite(&client, pal);
+                false
+            }
+            "3" => {
+                let _ = menu_invite_and_peers(&client, pal);
+                false
+            }
+            "4" => {
+                let _ = menu_rooms_manage(&client, pal);
+                false
+            }
+            "5" => menu_stop_or_restart(&client, data_dir, pal).unwrap_or(false),
+            "6" => {
+                let _ = menu_mode_and_ports(&client, pal);
+                false
+            }
+            "7" => {
+                let _ = menu_relays_manage(&client, pal);
+                false
+            }
+            "8" => {
+                let _ = menu_system_settings(&client, data_dir, pal);
+                false
+            }
+            "9" => menu_update_uninstall(pal).unwrap_or(false),
+            "0" | "q" | "exit" => true,
+            "" => false,
+            _ => {
+                pal.warn("无效选项，请输入 0~9。");
+                false
+            }
+        };
+        if exit_now {
+            break;
+        }
+    }
+    pal.info("已退出管理面板（后台联机保持运行；随时输入 `lanlink` 重新打开）。");
+    Ok(())
+}
+
+// ============================================================================
+// Legacy Foreground Headless Compatibility (`--host` / `--join`)
+// ============================================================================
+
+async fn wait_legacy_until_stop_or_error(state: &Arc<AppState>) -> Result<(), String> {
     let mut rx = state.ws_tx.subscribe();
     let watch_session = async {
         loop {
@@ -254,21 +2835,13 @@ async fn wait_headless_until_stop_or_error(state: &Arc<AppState>) -> Result<(), 
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let snap = state.snapshot().await;
-                    if snap.session.status == SessionStatus::Error {
-                        return Err(snap
-                            .session
-                            .error_message
-                            .unwrap_or_else(|| "EasyTier 隧道异常退出".to_string()));
-                    }
-                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }
     };
     tokio::select! {
-        _ = wait_shutdown_signal() => {
+        _ = wait_daemon_shutdown_signal() => {
             println!("\n正在断开联机并清理进程...");
             state.stop_all_sessions().await;
             Ok(())
@@ -280,850 +2853,414 @@ async fn wait_headless_until_stop_or_error(state: &Arc<AppState>) -> Result<(), 
     }
 }
 
-async fn run_headless_host(state: &Arc<AppState>, mode: NetworkMode) -> Result<(), String> {
-    check_linux_tun_hint(mode);
-    println!("[LanLink] 正在以 {} 启动临时房主...", mode_label(mode));
-    state
-        .start_quick_ephemeral_host(Some(mode), false)
-        .await?;
-    let snap = state.snapshot().await;
-    let inv = state
-        .generate_invite(GenerateInviteRequest {
-            include_secret: true,
-            include_relays: true,
-            room_id: None,
-        })
-        .await?;
-    println!("----------------------------------------------------");
-    println!(" 房间号  : {}", sanitize_for_terminal(&snap.session.room_name));
-    println!(" 本机 IP : {}", sanitize_for_terminal(&snap.session.virtual_ip));
-    println!(" 邀请口令: {}", sanitize_for_terminal(&inv.invite_code));
-    println!("----------------------------------------------------");
-    println!("运行中，按 Ctrl+C 断开并退出...");
-    wait_headless_until_stop_or_error(state).await
-}
-
-async fn run_headless_join(
-    state: &Arc<AppState>,
-    raw_invite: &str,
-    mode_override: Option<NetworkMode>,
-    secret_override: Option<&str>,
+async fn run_legacy_foreground(
+    data_dir: PathBuf,
+    easytier_dir: Option<PathBuf>,
+    host: bool,
+    join: Option<String>,
+    mode_arg: Option<String>,
+    secret: Option<String>,
+    pal: Palette,
 ) -> Result<(), String> {
-    let token = extract_invite_token(raw_invite).unwrap_or_else(|| raw_invite.trim().to_string());
-    let payload = decode_invite(&token).map_err(|e| e.to_string())?;
-    let secret = payload
-        .room_secret
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            secret_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .ok_or_else(|| {
-            "该邀请口令未包含房间密码，请通过 `--secret <密码>` 指定或改用交互菜单加入"
-                .to_string()
-        })?;
-    let effective_mode = mode_override.unwrap_or(payload.recommended_mode);
-    check_linux_tun_hint(effective_mode);
-    let snap_before = state.snapshot().await;
-    println!(
-        "[LanLink] 正在加入房间 {}（模式: {}）...",
-        sanitize_for_terminal(&payload.room_name),
-        mode_label(effective_mode)
-    );
-    state
-        .start_session(StartSessionRequest {
-            role: RoomRole::Client,
-            nickname: snap_before.settings.nickname,
-            room_name: payload.room_name,
-            room_secret: secret,
-            mode: effective_mode,
-            peer_uris: payload.peer_uris,
-            enable_kcp: snap_before.settings.enable_kcp,
-            virtual_ip_override: None,
-            host_virtual_ip_override: Some(payload.host_virtual_ip),
-            broadcast_relay: payload.broadcast_relay,
-            broadcast_ports: payload.broadcast_ports,
-            civ6_addon: payload.civ6_addon_suggested,
-            concurrent: false,
-            room_id: None,
-            label: None,
-            game_presets: payload.game_presets,
-        })
-        .await?;
-    let snap = state.snapshot().await;
-    println!("----------------------------------------------------");
-    println!(" 已加入  : {}", sanitize_for_terminal(&snap.session.room_name));
-    println!(" 本机 IP : {}", sanitize_for_terminal(&snap.session.virtual_ip));
-    println!(" 房主 IP : {}", sanitize_for_terminal(&snap.session.host_virtual_ip));
-    println!("----------------------------------------------------");
-    println!("运行中，按 Ctrl+C 断开并退出...");
-    wait_headless_until_stop_or_error(state).await
-}
-
-async fn print_main_menu(state: &Arc<AppState>) {
-    let snap = state.snapshot().await;
-    let active_count = snap
-        .sessions
-        .iter()
-        .filter(|s| matches!(s.session.status, SessionStatus::Connected | SessionStatus::Starting))
-        .count();
-    println!();
-    println!("================ LanLink CLI v{} ================", snap.core_version);
-    println!(
-        " 昵称: {}  |  默认模式: {}",
-        snap.settings.nickname,
-        mode_label(snap.settings.preferred_mode)
-    );
-    if !snap.diagnostics.easytier_found {
-        println!(" [提示] 未检测到 easytier-core，请确保 easytier-core 在同目录或 PATH 中");
-    }
-    if active_count > 0 {
-        let s = &snap.session;
-        let peer_cnt = snap.peers.len();
-        println!(
-            " 状态: {} ({} 个活跃房间) | 当前: {} [{}]",
-            status_label(s.status),
-            active_count,
-            if s.label.is_empty() { &s.room_name } else { &s.label },
-            role_label(s.role)
-        );
-        println!(
-            " IP  : 本机 {} / 房主 {} | 在线成员: {} 人 | 模式: {}",
-            if s.virtual_ip.is_empty() { "-" } else { &s.virtual_ip },
-            if s.host_virtual_ip.is_empty() { "-" } else { &s.host_virtual_ip },
-            peer_cnt,
-            mode_label(s.mode)
-        );
-    } else {
-        println!(" 状态: 未连接");
-    }
-    println!("----------------------------------------------------");
-    println!(" 1. 快速开房 / 启动默认房间");
-    println!(" 2. 粘贴邀请口令加入");
-    println!(" 3. 常用房间管理 (列表启动 / 新建 / 多连 / 删除)");
-    println!(" 4. 当前房间与成员 (邀请口令 / 成员 / 切换 / 断开)");
-    println!(" 5. 连接模式与端口转发 (TUN / 免权限 / 预设 / 广播)");
-    println!(" 6. 公共节点与测速同步");
-    println!(" 7. 修改昵称 & 最近日志");
-    println!(" 0. 断开全部并退出");
-    println!("====================================================");
-}
-
-async fn menu_quick_host(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    let snap = state.snapshot().await;
-    let has_active = !snap.sessions.is_empty();
-    println!("\n--- 快速开房 ---");
-    println!(" 1. 启动当前默认常用房间");
-    println!(" 2. 新建临时房间 (自动避让网段，不污染列表)");
-    println!(" 0. 返回");
-    let Some(choice) = prompt_line(stdin, "请选择 [0-2]: ").await? else {
-        return Ok(());
-    };
-    let concurrent = if has_active && matches!(choice.as_str(), "1" | "2") {
-        let Some(c) = prompt_line(stdin, "当前已有运行中房间：1=同时多连  2=替换当前 [1]: ").await?
-        else {
-            return Ok(());
-        };
-        c != "2"
-    } else {
-        false
-    };
-
-    let res = match choice.as_str() {
-        "1" => state.start_active_room(None, concurrent).await,
-        "2" => {
-            let mode = snap.settings.preferred_mode;
-            state.start_quick_ephemeral_host(Some(mode), concurrent).await
-        }
-        _ => return Ok(()),
-    };
-    match res {
-        Ok(()) => {
-            println!("[成功] 房间已启动！");
-            if let Ok(inv) = state
-                .generate_invite(GenerateInviteRequest {
-                    include_secret: true,
-                    include_relays: true,
-                    room_id: None,
-                })
-                .await
-            {
-                println!("邀请口令（直接发给好友）:\n{}", inv.invite_code);
-            }
-        }
-        Err(e) => println!("[失败] {e}"),
-    }
-    Ok(())
-}
-
-async fn menu_join_invite(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    println!("\n--- 粘贴邀请口令加入 ---");
-    let Some(raw) = prompt_line(stdin, "请粘贴 lanlink://v1/... 口令或整段分享消息（直接回车返回）: ").await?
-    else {
-        return Ok(());
-    };
-    if raw.is_empty() {
-        return Ok(());
-    }
-    let token = extract_invite_token(&raw).unwrap_or(raw);
-    let payload = match decode_invite(&token) {
-        Ok(p) => p,
-        Err(e) => {
-            println!("[失败] 无法解析口令: {e}");
-            return Ok(());
-        }
-    };
-    println!(
-        "解析成功 -> 房间: {} | 推荐模式: {} | 房主 IP: {}",
-        payload.room_name,
-        mode_label(payload.recommended_mode),
-        payload.host_virtual_ip
-    );
-    let secret = match payload.room_secret.clone().filter(|s| !s.is_empty()) {
-        Some(s) => s,
-        None => {
-            let Some(s) = prompt_line(stdin, "口令未含密码，请输入房间密码: ").await? else {
-                return Ok(());
-            };
-            if s.is_empty() {
-                println!("[取消] 密码为空");
-                return Ok(());
-            }
-            s
-        }
-    };
-    let snap = state.snapshot().await;
-    let concurrent = if !snap.sessions.is_empty() {
-        let Some(c) = prompt_line(stdin, "当前已有运行中房间：1=同时多连  2=断开并切换 [1]: ").await?
-        else {
-            return Ok(());
-        };
-        c != "2"
-    } else {
-        false
-    };
-    let res = state
-        .start_session(StartSessionRequest {
-            role: RoomRole::Client,
-            nickname: snap.settings.nickname,
-            room_name: payload.room_name,
-            room_secret: secret,
-            mode: payload.recommended_mode,
-            peer_uris: payload.peer_uris,
-            enable_kcp: snap.settings.enable_kcp,
-            virtual_ip_override: None,
-            host_virtual_ip_override: Some(payload.host_virtual_ip),
-            broadcast_relay: payload.broadcast_relay,
-            broadcast_ports: payload.broadcast_ports,
-            civ6_addon: payload.civ6_addon_suggested,
-            concurrent,
-            room_id: None,
-            label: None,
-            game_presets: payload.game_presets,
-        })
-        .await;
-    match res {
-        Ok(()) => println!("[成功] 已加入房间！"),
-        Err(e) => println!("[失败] {e}"),
-    }
-    Ok(())
-}
-
-async fn menu_rooms(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    loop {
-        let snap = state.snapshot().await;
-        println!("\n--- 常用房间列表 ({}) ---", snap.rooms.len());
-        if snap.rooms.is_empty() {
-            println!(" (暂无保存的房间)");
-        } else {
-            for (idx, r) in snap.rooms.iter().enumerate() {
-                let running = snap
-                    .sessions
-                    .iter()
-                    .any(|s| s.room_id.as_deref() == Some(r.id.as_str()) || s.session.room_name == r.room_name);
-                let mark = if running { " [运行中]" } else { "" };
-                println!(
-                    " {}. {} ({}) [{} / {}]{}",
-                    idx + 1,
-                    r.label,
-                    r.room_name,
-                    role_label(r.role),
-                    mode_label(r.mode),
-                    mark
-                );
-            }
-        }
-        println!("----------------------------------------------------");
-        println!(" n. 新建房间   d. 删除房间   0. 返回主菜单");
-        let Some(input) = prompt_line(stdin, "输入房间序号直接连接，或输入 n/d/0: ").await? else {
-            return Ok(());
-        };
-        match input.as_str() {
-            "0" | "" => return Ok(()),
-            "n" | "N" => {
-                let Some(label) = prompt_line(stdin, "房间显示名（留空自动生成）: ").await? else {
-                    return Ok(());
-                };
-                let Some(mode_in) = prompt_line(stdin, "模式：1=虚拟局域网(TUN)  2=免权限(No-TUN) [1]: ").await?
-                else {
-                    return Ok(());
-                };
-                let mode = if mode_in == "2" {
-                    NetworkMode::NoTun
-                } else {
-                    NetworkMode::Tun
-                };
-                let Some(rname) = prompt_line(stdin, "自定义房间号（留空随机生成）: ").await? else {
-                    return Ok(());
-                };
-                let res = if rname.is_empty() {
-                    state
-                        .create_random_room((!label.is_empty()).then_some(label), Some(mode))
-                        .await
-                } else {
-                    let Some(sec) = prompt_line(stdin, "房间密码: ").await? else {
-                        return Ok(());
-                    };
-                    state
-                        .upsert_room(
-                            None,
-                            RoomProfileInput {
-                                label: if label.is_empty() { rname.clone() } else { label },
-                                role: RoomRole::Host,
-                                mode,
-                                room_name: rname,
-                                room_secret: sec,
-                                peer_uris: Vec::new(),
-                                use_public_relays: true,
-                                civ6_addon: false,
-                                broadcast_relay: false,
-                                broadcast_ports: Vec::new(),
-                                game_presets: Vec::new(),
-                                host_virtual_ip: None,
-                            },
-                        )
-                        .await
-                };
-                match res {
-                    Ok(r) => println!("[成功] 已创建房间「{}」({})", r.label, r.room_name),
-                    Err(e) => println!("[失败] {e}"),
-                }
-            }
-            "d" | "D" => {
-                let Some(num) = prompt_line(stdin, "输入要删除的房间序号: ").await? else {
-                    return Ok(());
-                };
-                if let Some(idx) = num.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(room) = snap.rooms.get(idx) {
-                        match state.delete_room(&room.id).await {
-                            Ok(()) => println!("[成功] 已删除房间「{}」", sanitize_for_terminal(&room.label)),
-                            Err(e) => println!("[失败] {}", format_cli_error(&e)),
-                        }
-                    } else {
-                        println!("[提示] 序号无效");
-                    }
-                } else {
-                    println!("[提示] 序号无效");
-                }
-            }
-            other => {
-                if let Some(idx) = other.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(room) = snap.rooms.get(idx) {
-                        let concurrent = if !snap.sessions.is_empty() {
-                            let Some(c) = prompt_line(stdin, "1=同时多连  2=断开其他并切换 [1]: ").await?
-                            else {
-                                return Ok(());
-                            };
-                            c != "2"
-                        } else {
-                            false
-                        };
-                        check_linux_tun_hint(room.mode);
-                        match state.start_active_room(Some(&room.id), concurrent).await {
-                            Ok(()) => println!("[成功] 已启动房间「{}」", sanitize_for_terminal(&room.label)),
-                            Err(e) => println!("[失败] {}", format_cli_error(&e)),
-                        }
-                    } else {
-                        println!("[提示] 无效序号");
-                    }
-                } else if !other.is_empty() {
-                    println!("[提示] 无效序号");
-                }
-            }
-        }
-    }
-}
-
-async fn menu_live_room(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    loop {
-        let snap = state.snapshot().await;
-        if snap.sessions.is_empty() {
-            println!("\n[提示] 当前没有已连接的房间。");
-            return Ok(());
-        }
-        println!("\n--- 当前活跃房间 ({}) ---", snap.sessions.len());
-        let focused_id = snap
-            .focused_session_id
-            .as_deref()
-            .unwrap_or(&snap.session.session_id);
-        for (i, entry) in snap.sessions.iter().enumerate() {
-            let cur = if entry.session_id == focused_id { " *" } else { "" };
-            println!(
-                " [R{}] {} | {} | IP: {} | {} 人{}",
-                i + 1,
-                if entry.label.is_empty() { &entry.session.room_name } else { &entry.label },
-                status_label(entry.session.status),
-                entry.session.virtual_ip,
-                entry.peers.len(),
-                cur
-            );
-        }
-        println!("\n--- 当前房间成员 ({}) ---", snap.peers.len());
-        for (i, p) in snap.peers.iter().enumerate() {
-            let tag = if p.is_self {
-                "[我]"
-            } else if p.virtual_ip == snap.session.host_virtual_ip {
-                "[房主]"
-            } else {
-                ""
-            };
-            let lat = p
-                .latency_ms
-                .map(|ms| format!("{ms:.1}ms"))
-                .unwrap_or_else(|| "-".into());
-            println!(
-                " {}. {:<18} {:<15} {:<6} {:<8} {}",
-                i + 1,
-                sanitize_for_terminal(&p.hostname),
-                sanitize_for_terminal(&p.virtual_ip),
-                sanitize_for_terminal(&p.route_type),
-                lat,
-                tag
-            );
-        }
-        println!("----------------------------------------------------");
-        println!(" 1. 生成并打印邀请口令");
-        println!(" 2. 戳一戳指定成员");
-        println!(" 3. 切换焦点房间 (多连时)");
-        println!(" 4. 断开当前房间");
-        println!(" 5. 断开全部房间");
-        println!(" 0. 返回主菜单");
-        let Some(choice) = prompt_line(stdin, "请选择 [0-5]: ").await? else {
-            return Ok(());
-        };
-        match choice.as_str() {
-            "1" => match state
-                .generate_invite(GenerateInviteRequest {
-                    include_secret: true,
-                    include_relays: true,
-                    room_id: None,
-                })
-                .await
-            {
-                Ok(inv) => println!("\n邀请口令:\n{}\n", inv.invite_code),
-                Err(e) => println!("[失败] {e}"),
-            },
-            "2" => {
-                let Some(num) = prompt_line(stdin, "输入要戳的成员序号: ").await? else {
-                    return Ok(());
-                };
-                if let Some(idx) = num.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(peer) = snap.peers.get(idx) {
-                        match state
-                            .poke_peer(PokePeerRequest {
-                                session_id: None,
-                                target_ip: peer.virtual_ip.clone(),
-                            })
-                            .await
-                        {
-                            Ok(name) => println!("[成功] 已戳了 {} 一下！", sanitize_for_terminal(&name)),
-                            Err(e) => println!("[失败] {}", format_cli_error(&e)),
-                        }
-                    } else {
-                        println!("[提示] 成员序号无效");
-                    }
-                } else {
-                    println!("[提示] 成员序号无效");
-                }
-            }
-            "3" => {
-                let Some(num) = prompt_line(stdin, "输入房间编号 (1..): ").await? else {
-                    return Ok(());
-                };
-                if let Some(idx) = num.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(entry) = snap.sessions.get(idx) {
-                        if let Err(e) = state.focus_session(&entry.session_id).await {
-                            println!("[失败] {}", format_cli_error(&e));
-                        }
-                    } else {
-                        println!("[提示] 房间编号无效");
-                    }
-                } else {
-                    println!("[提示] 房间编号无效");
-                }
-            }
-            "4" => {
-                state.stop_session().await;
-                println!("[成功] 已断开当前房间");
-            }
-            "5" => {
-                state.stop_all_sessions().await;
-                println!("[成功] 已断开所有房间");
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
-    }
-}
-
-async fn menu_mode_and_ports(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    loop {
-        let snap = state.snapshot().await;
-        println!("\n--- 连接模式与端口转发 ---");
-        println!(
-            " 当前默认模式: {} | 广播转发: {}",
-            mode_label(snap.settings.preferred_mode),
-            if snap.broadcast_relay.enabled { "已开启" } else { "关闭" }
-        );
-        if !snap.port_forwards.is_empty() {
-            println!(" 当前端口转发规则:");
-            for (i, r) in snap.port_forwards.iter().enumerate() {
-                println!(
-                    "  [P{}] {} ({:?} 本地 {} -> 远端 {})",
-                    i + 1,
-                    r.name,
-                    r.protocol,
-                    r.local_port,
-                    r.remote_port
-                );
-            }
-        }
-        println!("----------------------------------------------------");
-        println!(" 1. 切换为 虚拟局域网 (TUN)");
-        println!(" 2. 切换为 免权限端口隧道 (No-TUN)");
-        println!(" 3. 启用/关闭应用预设 (RDP / SSH / SMB / MC / 泰拉瑞亚等)");
-        println!(" 4. 手动添加端口转发规则");
-        println!(" 5. 删除端口转发规则");
-        println!(" 6. 开关当前房间的局域网广播转发 (仅 TUN)");
-        println!(" 0. 返回");
-        let Some(choice) = prompt_line(stdin, "请选择 [0-6]: ").await? else {
-            return Ok(());
-        };
-        match choice.as_str() {
-            "1" => match state.switch_network_mode(NetworkMode::Tun, None).await {
-                Ok(_) => println!("[成功] 已切换为 TUN 模式"),
-                Err(e) => println!("[失败] {e}"),
-            },
-            "2" => match state.switch_network_mode(NetworkMode::NoTun, None).await {
-                Ok(_) => println!("[成功] 已切换为免权限 No-TUN 模式"),
-                Err(e) => println!("[失败] {e}"),
-            },
-            "3" => {
-                let presets = state.all_game_presets();
-                let enabled_ids: std::collections::HashSet<&str> = snap
-                    .port_forwards
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .filter_map(|r| r.preset_id.as_deref())
-                    .collect();
-                for (i, p) in presets.iter().enumerate() {
-                    let on = if enabled_ids.contains(p.id.as_str()) { "[已开]" } else { "[关闭]" };
-                    println!(" {}. {} {} ({})", i + 1, on, p.name_zh, p.category);
-                }
-                let Some(num) = prompt_line(stdin, "输入序号切换开关（回车取消）: ").await? else {
-                    return Ok(());
-                };
-                if let Some(idx) = num.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(p) = presets.get(idx) {
-                        let enable = !enabled_ids.contains(p.id.as_str());
-                        match state.toggle_game_preset(&p.id, enable).await {
-                            Ok(_) => println!("[成功] {} 已{}", sanitize_for_terminal(&p.name_zh), if enable { "开启" } else { "关闭" }),
-                            Err(e) => println!("[失败] {}", format_cli_error(&e)),
-                        }
-                    } else {
-                        println!("[提示] 序号无效");
-                    }
-                }
-            }
-            "4" => {
-                let Some(name) = prompt_line(stdin, "规则名称 (如 SSH / RDP / Minecraft): ").await? else {
-                    return Ok(());
-                };
-                let Some(proto_in) = prompt_line(stdin, "协议 (1=TCP 2=UDP 3=TCP+UDP) [1]: ").await? else {
-                    return Ok(());
-                };
-                let protocol = match proto_in.as_str() {
-                    "2" => PortProtocol::Udp,
-                    "3" => PortProtocol::Both,
-                    _ => PortProtocol::Tcp,
-                };
-                let Some(port_in) = prompt_line(stdin, "端口号 (1-65535): ").await? else {
-                    return Ok(());
-                };
-                let Ok(port) = port_in.parse::<u16>() else {
-                    println!("[失败] 端口号无效");
-                    continue;
-                };
-                match state
-                    .add_port_forward(AddPortForwardRequest {
-                        name: if name.is_empty() { format!("Port {port}") } else { name },
-                        protocol,
-                        local_port: port,
-                        remote_port: port,
-                        preset_id: None,
-                    })
-                    .await
-                {
-                    Ok(_) => println!("[成功] 已添加端口转发 {port}"),
-                    Err(e) => println!("[失败] {e}"),
-                }
-            }
-            "5" => {
-                let Some(num) = prompt_line(stdin, "输入要删除的规则序号: ").await? else {
-                    return Ok(());
-                };
-                if let Some(idx) = num.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(rule) = snap.port_forwards.get(idx) {
-                        match state.remove_port_forward(&rule.id).await {
-                            Ok(()) => println!("[成功] 已删除 {}", sanitize_for_terminal(&rule.name)),
-                            Err(e) => println!("[失败] {}", format_cli_error(&e)),
-                        }
-                    } else {
-                        println!("[提示] 序号无效");
-                    }
-                } else {
-                    println!("[提示] 序号无效");
-                }
-            }
-            "6" => {
-                let next = !snap.broadcast_relay.enabled;
-                match state.toggle_broadcast_relay(next, None, None).await {
-                    Ok(()) => println!("[成功] 广播转发已{}", if next { "开启" } else { "关闭" }),
-                    Err(e) => println!("[失败] {e}"),
-                }
-            }
-            _ => return Ok(()),
-        }
-    }
-}
-
-async fn menu_relays(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    loop {
-        let snap = state.snapshot().await;
-        println!("\n--- 中继节点列表 ({}) ---", snap.relays.len());
-        for (i, r) in snap.relays.iter().enumerate() {
-            let state_tag = if r.enabled { "开" } else { "关" };
-            let rtt = match (r.reachable, r.last_rtt_ms) {
-                (Some(true), Some(ms)) => format!("{ms:.0}ms"),
-                (Some(false), _) => "不可达".into(),
-                _ => "未测".into(),
-            };
-            println!(" {}. [{}] {:<24} {:<8} {}", i + 1, state_tag, r.name, rtt, r.uri);
-        }
-        println!("----------------------------------------------------");
-        println!(" 1. 全部测速   2. 同步社区公共节点   3. 切换指定节点开关   0. 返回");
-        let Some(choice) = prompt_line(stdin, "请选择 [0-3]: ").await? else {
-            return Ok(());
-        };
-        match choice.as_str() {
-            "1" => {
-                println!("正在并发测速，请稍候...");
-                state.ping_all_relays().await;
-                println!("[完成] 测速结果已更新");
-            }
-            "2" => {
-                println!("正在同步社区公共节点...");
-                match state.sync_public_relays().await {
-                    Ok(added) => println!("[完成] 新增 {} 个社区公共节点", added.len()),
-                    Err(e) => println!("[失败] {e}"),
-                }
-            }
-            "3" => {
-                let Some(num) = prompt_line(stdin, "输入节点序号: ").await? else {
-                    return Ok(());
-                };
-                if let Some(idx) = num.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                    if let Some(node) = snap.relays.get(idx) {
-                        match state.toggle_relay_enabled(&node.id, !node.enabled).await {
-                            Ok(_) => println!("[成功] 已切换节点「{}」", sanitize_for_terminal(&node.name)),
-                            Err(e) => println!("[失败] {}", format_cli_error(&e)),
-                        }
-                    } else {
-                        println!("[提示] 序号无效");
-                    }
-                } else {
-                    println!("[提示] 序号无效");
-                }
-            }
-            _ => return Ok(()),
-        }
-    }
-}
-
-async fn menu_misc(
-    state: &Arc<AppState>,
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> io::Result<()> {
-    println!("\n--- 设置与日志 ---");
-    println!(" 1. 修改联机昵称");
-    println!(" 2. 查看最近 20 条日志");
-    println!(" 0. 返回");
-    let Some(choice) = prompt_line(stdin, "请选择 [0-2]: ").await? else {
-        return Ok(());
-    };
-    match choice.as_str() {
-        "1" => {
-            let Some(nick) = prompt_line(stdin, "输入新昵称: ").await? else {
-                return Ok(());
-            };
-            if !nick.is_empty() {
-                let mut settings = state.snapshot().await.settings;
-                settings.nickname = nick;
-                settings.nickname_customized = true;
-                match state.update_settings(settings).await {
-                    Ok(_) => println!("[成功] 昵称已更新"),
-                    Err(e) => println!("[失败] {e}"),
-                }
-            }
-        }
-        "2" => {
-            let snap = state.snapshot().await;
-            println!("\n--- 最近日志 ---");
-            let start = snap.recent_logs.len().saturating_sub(20);
-            for log in &snap.recent_logs[start..] {
-                println!(
-                    "[{}][{}][{}] {}",
-                    log.timestamp.format("%H:%M:%S"),
-                    sanitize_for_terminal(&log.level),
-                    sanitize_for_terminal(&log.source),
-                    sanitize_for_terminal(&log.message),
-                );
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-#[tokio::main]
-async fn main() {
-    let args = CliArgs::parse();
-    let data_dir = args.data_dir.unwrap_or_else(default_cli_data_dir);
     let shutdown_notify = Arc::new(Notify::new());
-
-    let state = match AppState::new_with_options(
+    let state = AppState::new_with_options(
         data_dir,
-        args.easytier_dir,
-        Arc::clone(&shutdown_notify),
+        easytier_dir,
+        shutdown_notify,
         None,
         None,
         None,
         0,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[LanLink CLI] 初始化失败: {e}");
-            std::process::exit(1);
-        }
-    };
+    )?;
 
-    spawn_poke_printer(&state);
-
-    // Headless quick modes for NAS / server / systemd
-    if let Some(invite) = args.join.as_deref() {
-        let mode_override = args.mode.as_deref().map(parse_mode_flag);
-        if let Err(e) = run_headless_join(&state, invite, mode_override, args.secret.as_deref()).await {
-            eprintln!("[失败] {}", format_cli_error(&e));
-            state.stop_all_sessions().await;
-            std::process::exit(1);
-        }
-        return;
-    }
-    if args.host {
-        let mode = args
-            .mode
+    if host {
+        let mode = mode_arg
             .as_deref()
             .map(parse_mode_flag)
             .unwrap_or(NetworkMode::Tun);
-        if let Err(e) = run_headless_host(&state, mode).await {
-            eprintln!("[失败] {}", format_cli_error(&e));
-            state.stop_all_sessions().await;
+        check_linux_tun_hint(mode, pal);
+        pal.info(&format!("正在前台以 {} 启动临时房主...", mode_label(mode)));
+        state.start_quick_ephemeral_host(Some(mode), false).await?;
+        let snap = state.snapshot().await;
+        let inv = state
+            .generate_invite(GenerateInviteRequest {
+                include_secret: true,
+                include_relays: true,
+                room_id: None,
+            })
+            .await?;
+        print_invite_card(&snap, &inv, pal);
+        println!("运行中，按 Ctrl+C 断开并退出（提示：使用 `lanlink host` 可后台常驻不断线）...");
+        wait_legacy_until_stop_or_error(&state).await
+    } else if let Some(raw_invite) = join {
+        let token =
+            extract_invite_token(&raw_invite).unwrap_or_else(|| raw_invite.trim().to_string());
+        let payload = decode_invite(&token).map_err(|e| e.to_string())?;
+        let sec = payload
+            .room_secret
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or(secret)
+            .ok_or_else(|| "该邀请口令不含房间密码，请通过 `--secret <密码>` 指定".to_string())?;
+        let mode = mode_arg
+            .as_deref()
+            .map(parse_mode_flag)
+            .unwrap_or(payload.recommended_mode);
+        check_linux_tun_hint(mode, pal);
+        let snap = state.snapshot().await;
+        state
+            .start_session(StartSessionRequest {
+                role: RoomRole::Client,
+                nickname: snap.settings.nickname,
+                room_name: payload.room_name.clone(),
+                room_secret: sec,
+                mode,
+                peer_uris: payload.peer_uris.clone(),
+                enable_kcp: snap.settings.enable_kcp,
+                virtual_ip_override: None,
+                host_virtual_ip_override: Some(payload.host_virtual_ip.clone()),
+                broadcast_relay: payload.broadcast_relay,
+                broadcast_ports: payload.broadcast_ports.clone(),
+                civ6_addon: false,
+                concurrent: false,
+                room_id: None,
+                label: Some(payload.room_name.clone()),
+                game_presets: payload.game_presets.clone(),
+            })
+            .await?;
+        let after = state.snapshot().await;
+        pal.ok(&format!(
+            "已加入房间「{}」| 本机 {} | 房主 {}",
+            sanitize_for_terminal(&after.session.label),
+            sanitize_for_terminal(&after.session.virtual_ip),
+            sanitize_for_terminal(&after.session.host_virtual_ip)
+        ));
+        println!("运行中，按 Ctrl+C 断开并退出...");
+        wait_legacy_until_stop_or_error(&state).await
+    } else {
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Entrypoint
+// ============================================================================
+
+fn main() {
+    let args = CliArgs::parse();
+    let pal = Palette::detect();
+    let data_dir = args.data_dir.unwrap_or_else(default_cli_data_dir);
+    let easytier_dir = args.easytier_dir;
+
+    // 1. Daemon mode runs Tokio runtime directly
+    if let Some(Commands::Daemon {
+        port,
+        auto_reconnect,
+    }) = args.command
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .try_init();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+        if let Err(e) = rt.block_on(run_daemon_mode(
+            data_dir,
+            easytier_dir,
+            port,
+            auto_reconnect,
+        )) {
+            eprintln!("[LanLink daemon] {e}");
             std::process::exit(1);
         }
         return;
     }
 
-    // Cooperative Ctrl+C / SIGTERM cancellation for interactive mode (never abrupt process::exit!)
-    let cancel_notify = Arc::new(Notify::new());
-    let cancel_sig = Arc::clone(&cancel_notify);
-    tokio::spawn(async move {
-        wait_shutdown_signal().await;
-        eprintln!("\n[LanLink CLI] 收到退出信号，正在断开连接并清理子进程...");
-        cancel_sig.notify_waiters();
-    });
-
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    loop {
-        print_main_menu(&state).await;
-        let choice = tokio::select! {
-            _ = cancel_notify.notified() => break,
-            res = prompt_line(&mut stdin, "请输入序号 [0-7]: ") => match res {
-                Ok(Some(c)) => c,
-                Ok(None) | Err(_) => break,
-            }
-        };
-        let action = async {
-            match choice.as_str() {
-                "1" => menu_quick_host(&state, &mut stdin).await,
-                "2" => menu_join_invite(&state, &mut stdin).await,
-                "3" => menu_rooms(&state, &mut stdin).await,
-                "4" => menu_live_room(&state, &mut stdin).await,
-                "5" => menu_mode_and_ports(&state, &mut stdin).await,
-                "6" => menu_relays(&state, &mut stdin).await,
-                "7" => menu_misc(&state, &mut stdin).await,
-                "0" | "q" | "Q" | "exit" => Err(io::Error::new(io::ErrorKind::Interrupted, "exit")),
-                "" => Ok(()),
-                _ => {
-                    println!("[提示] 无效序号，请输入 0~7");
-                    Ok(())
-                }
-            }
-        };
-        tokio::select! {
-            _ = cancel_notify.notified() => break,
-            res = action => {
-                if let Err(e) = res {
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        eprintln!("[输入错误] {e}");
-                    }
-                    break;
-                }
-            }
+    // 2. Legacy foreground `--host` / `--join` compatibility
+    if args.host || args.join.is_some() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+        if let Err(e) = rt.block_on(run_legacy_foreground(
+            data_dir,
+            easytier_dir,
+            args.host,
+            args.join,
+            args.mode,
+            args.secret,
+            pal,
+        )) {
+            pal.err(&format_cli_error(&e));
+            std::process::exit(1);
         }
+        return;
     }
 
-    println!("正在断开全部连接并安全退出...");
-    state.stop_all_sessions().await;
-    println!("再见！");
+    // 3. Fast synchronous 233boy-style subcommands & interactive panel
+    let res: Result<(), String> = match args.command {
+        None | Some(Commands::Menu) => {
+            run_interactive_panel(&data_dir, easytier_dir.as_deref(), pal)
+        }
+        Some(Commands::Host {
+            mode,
+            name,
+            new,
+            temp,
+            concurrent,
+        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+            |client| {
+                do_host_command(
+                    &client,
+                    mode.as_deref(),
+                    name,
+                    new,
+                    temp,
+                    concurrent,
+                    pal,
+                )
+            },
+        ),
+        Some(Commands::Join {
+            invite,
+            mode,
+            secret,
+            name,
+            temp,
+            concurrent,
+        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+            |client| {
+                do_join_command(
+                    &client,
+                    &invite,
+                    mode.as_deref(),
+                    secret.as_deref(),
+                    name,
+                    temp,
+                    concurrent,
+                    pal,
+                )
+            },
+        ),
+        Some(Commands::Url { room_id, no_secret }) => {
+            DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                |client| {
+                    let snap = client.snapshot()?;
+                    let inv = client.generate_invite(&GenerateInviteRequest {
+                        include_secret: !no_secret,
+                        include_relays: true,
+                        room_id,
+                    })?;
+                    print_invite_card(&snap, &inv, pal);
+                    Ok(())
+                },
+            )
+        }
+        Some(Commands::Status) => {
+            if let Some(client) = DaemonClient::try_connect(&data_dir) {
+                let snap = client.snapshot();
+                match snap {
+                    Ok(s) => {
+                        print_status_card(&s, Some(client.pid), pal);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                pal.warn("LanLink 后台守护进程当前未运行。");
+                pal.info("运行 `lanlink` 打开管理面板，或 `lanlink host` / `lanlink join <口令>` 立即启动。");
+                Ok(())
+            }
+        }
+        Some(Commands::Peers) => {
+            if let Some(client) = DaemonClient::try_connect(&data_dir) {
+                client.snapshot().map(|s| print_peers_table(&s, pal))
+            } else {
+                pal.warn("后台服务未运行，当前无在线成员。");
+                Ok(())
+            }
+        }
+        Some(Commands::Rooms) => {
+            DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                |client| client.snapshot().map(|s| print_rooms_list(&s, pal)),
+            )
+        }
+        Some(Commands::Start { target, concurrent }) => {
+            DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                |client| {
+                    let snap = client.snapshot()?;
+                    let resolved_id = match target {
+                        None => None,
+                        Some(t) => {
+                            if let Ok(idx) = t.parse::<usize>() {
+                                snap.rooms
+                                    .get(idx.saturating_sub(1))
+                                    .map(|r| r.id.clone())
+                                    .ok_or_else(|| format!("未找到序号为 {idx} 的房间"))?
+                                    .into()
+                            } else {
+                                snap.rooms
+                                    .iter()
+                                    .find(|r| r.id == t || r.label == t || r.room_name == t)
+                                    .map(|r| r.id.clone())
+                                    .ok_or_else(|| format!("未找到房间: {t}"))?
+                                    .into()
+                            }
+                        }
+                    };
+                    client.start_active_room(resolved_id.as_deref(), concurrent)?;
+                    let after = client.snapshot()?;
+                    print_status_card(&after, Some(client.pid), pal);
+                    Ok(())
+                },
+            )
+        }
+        Some(Commands::Stop { current, daemon }) => {
+            if daemon {
+                stop_daemon_service(&data_dir, None, pal);
+                Ok(())
+            } else if let Some(client) = DaemonClient::try_connect(&data_dir) {
+                client.snapshot().and_then(|snap| {
+                    if current {
+                        client.stop_session(snap.focused_session_id.as_deref(), false)?;
+                        pal.ok("已断开当前焦点房间。");
+                    } else {
+                        client.stop_session(None, true)?;
+                        pal.ok("已断开全部联机房间（后台服务保持待命；彻底停止后台可加 `--daemon`）。");
+                    }
+                    Ok(())
+                })
+            } else {
+                pal.info("后台服务未运行，当前无活跃联机。");
+                Ok(())
+            }
+        }
+        Some(Commands::Restart { daemon }) => {
+            if daemon {
+                #[cfg(all(unix, not(target_os = "android")))]
+                if is_unix_root() && has_systemd_unit() && data_dir == Path::new("/etc/lanlink") {
+                    let st = Command::new("systemctl")
+                        .args(["restart", "lanlink"])
+                        .status()
+                        .map_err(|e| format!("重启 systemd 服务失败: {e}"));
+                    match st {
+                        Ok(s) if s.success() => {
+                            pal.ok("已重启 systemd 后台服务 (lanlink.service)");
+                            Ok(())
+                        }
+                        Ok(_) => Err("systemctl restart lanlink 返回非零退出码".to_string()),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    stop_daemon_service(&data_dir, None, pal);
+                    std::thread::sleep(Duration::from_millis(400));
+                    DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).map(
+                        |c| {
+                            pal.ok(&format!("后台守护进程已重启 (PID {})", c.pid));
+                        },
+                    )
+                }
+                #[cfg(not(all(unix, not(target_os = "android"))))]
+                {
+                    stop_daemon_service(&data_dir, None, pal);
+                    std::thread::sleep(Duration::from_millis(400));
+                    DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).map(
+                        |c| {
+                            pal.ok(&format!("后台守护进程已重启 (PID {})", c.pid));
+                        },
+                    )
+                }
+            } else {
+                DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                    |client| {
+                        let snap = client.snapshot()?;
+                        let ids: Vec<String> = snap
+                            .sessions
+                            .iter()
+                            .filter_map(|s| s.room_id.clone())
+                            .collect();
+                        client.stop_session(None, true)?;
+                        if ids.is_empty() {
+                            client.start_active_room(None, false)?;
+                        } else {
+                            for (i, id) in ids.iter().enumerate() {
+                                client.start_active_room(Some(id), i > 0)?;
+                            }
+                        }
+                        let after = client.snapshot()?;
+                        print_status_card(&after, Some(client.pid), pal);
+                        Ok(())
+                    },
+                )
+            }
+        }
+        Some(Commands::Relays { action }) => {
+            DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                |client| {
+                    match action.to_ascii_lowercase().as_str() {
+                        "ping" => {
+                            pal.info("正在并发测速全部节点...");
+                            client.ping_all_relays()?;
+                        }
+                        "sync" => {
+                            pal.info("正在从 GitHub 同步最新社区公共节点...");
+                            client.sync_public_relays()?;
+                        }
+                        _ => {}
+                    }
+                    let snap = client.snapshot()?;
+                    print_relays_table(&snap, pal);
+                    Ok(())
+                },
+            )
+        }
+        Some(Commands::Log { lines, follow }) => do_log_command(&data_dir, lines, follow, pal),
+        Some(Commands::Update { version }) => do_update_command(version, pal),
+        Some(Commands::Uninstall { keep_data }) => do_uninstall_command(keep_data, pal),
+        Some(Commands::Daemon { .. }) => unreachable!(),
+    };
+
+    if let Err(e) = res {
+        pal.err(&format_cli_error(&e));
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_invite_from_chat_text() {
+        let msg = "快来 LanLink 联机！口令：lanlink://v1/abcDEF_123-456 记得开 MC";
+        assert_eq!(
+            extract_invite_token(msg).as_deref(),
+            Some("lanlink://v1/abcDEF_123-456")
+        );
+        assert_eq!(extract_invite_token("lanlink://v1/"), None);
+    }
+
+    #[test]
+    fn sanitize_strips_ansi_and_control_chars() {
+        let dirty = "\x1b[31mEvil\x1b[0m\r\nPeer\u{202E}Spoof";
+        assert_eq!(sanitize_for_terminal(dirty), "EvilPeerSpoof");
+    }
+
+    #[test]
+    fn format_bytes_human_readable() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn parse_mode_variants() {
+        assert_eq!(parse_mode_flag("tun"), NetworkMode::Tun);
+        assert_eq!(parse_mode_flag("no-tun"), NetworkMode::NoTun);
+        assert_eq!(parse_mode_flag("NO_TUN"), NetworkMode::NoTun);
+    }
 }

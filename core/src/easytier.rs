@@ -242,6 +242,17 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
             search_dirs.push(parent.join("bin"));
             if let Some(grand) = parent.parent() {
                 search_dirs.push(grand.join("bin"));
+                search_dirs.push(grand.join("lib").join("lanlink").join("bin"));
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        search_dirs.push(PathBuf::from("/usr/local/lib/lanlink/bin"));
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed).join(".local/lib/lanlink/bin"));
             }
         }
     }

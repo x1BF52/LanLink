@@ -450,27 +450,37 @@ jobs:
         run: |
           PKG_DIR="dist/lanlink-cli-linux-${{ matrix.arch }}"
           mkdir -p "$PKG_DIR/bin" dist
-          cp "core/target/${{ matrix.rust_target }}/release/lanlink-cli" "$PKG_DIR/lanlink-cli"
-          chmod +x "$PKG_DIR/lanlink-cli"
+          cp "core/target/${{ matrix.rust_target }}/release/lanlink-cli" "$PKG_DIR/lanlink"
+          chmod +x "$PKG_DIR/lanlink"
+          ln -sf lanlink "$PKG_DIR/lanlink-cli"
+          cp scripts/install-linux.sh "$PKG_DIR/install-linux.sh"
+          chmod +x "$PKG_DIR/install-linux.sh"
           cp linux-bin/easytier-core linux-bin/easytier-cli "$PKG_DIR/bin/"
           chmod +x "$PKG_DIR/bin/easytier-core" "$PKG_DIR/bin/easytier-cli"
           cat > "$PKG_DIR/README-LINUX.txt" <<'EOF'
-          LanLink Linux CLI (Static musl binary — works on Debian/Ubuntu/Arch/Fedora/Rocky/openSUSE/Alpine/NAS)
-          ====================================================================================================
+          LanLink Linux CLI (233boy-style manager + background daemon, static musl binary)
+          ================================================================================
 
-          Quick Start (Interactive 1/2/3 Menu):
-            ./lanlink-cli                # Driver-free No-TUN mode works without root
-            sudo ./lanlink-cli           # Required only for Virtual LAN (TUN) mode
+          One-Line Install (Recommended — installs `lanlink` + systemd daemon):
+            bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
 
-          Headless / Server / NAS Quick Flags:
-            sudo ./lanlink-cli --host
-            sudo ./lanlink-cli --join "lanlink://v1/..."
-            ./lanlink-cli --host --mode no-tun
+          Direct Portable Run (without global install):
+            sudo ./lanlink                 # Open interactive management panel (stays online after exit!)
+            sudo ./lanlink host            # Start background host & print invite code
+            sudo ./lanlink join "<CODE>"   # Join invite in background (auto-reconnects on reboot)
+            ./lanlink host --mode no-tun   # Driver-free No-TUN mode without root
 
-          Optional System-Wide Install:
-            sudo install -Dm755 lanlink-cli /usr/local/bin/lanlink-cli
-            sudo install -Dm755 bin/easytier-core /usr/local/bin/easytier-core
-            sudo install -Dm755 bin/easytier-cli /usr/local/bin/easytier-cli
+          Common Short Commands:
+            lanlink            Interactive panel (0 to exit without disconnecting)
+            lanlink host       Start background host & print invite
+            lanlink join <..>  Join invite code
+            lanlink url        Show current room invite code
+            lanlink status     Show daemon & room status
+            lanlink peers      Show connected peers & latency
+            lanlink stop       Disconnect rooms (--daemon to stop background daemon)
+            lanlink log [-f]   View or follow logs
+            lanlink update     Online upgrade (SHA-256 verified)
+            lanlink uninstall  Uninstall LanLink
           EOF
           TAR_NAME="LanLink-cli-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/$TAR_NAME" -C dist "lanlink-cli-linux-${{ matrix.arch }}"

@@ -137,7 +137,7 @@ pub struct StoredRoomProfile {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomProfileInput {
     pub label: String,
     pub role: RoomRole,
@@ -234,7 +234,7 @@ pub struct PortForwardRule {
     pub preset_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddPortForwardRequest {
     pub name: String,
     pub protocol: PortProtocol,
@@ -447,7 +447,7 @@ fn default_host_vip() -> String {
     "10.144.144.1".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateInviteRequest {
     #[serde(default = "default_true")]
     pub include_secret: bool,
@@ -457,7 +457,7 @@ pub struct GenerateInviteRequest {
     pub room_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateInviteResponse {
     pub invite_code: String,
     pub payload: InvitePayload,
@@ -743,7 +743,7 @@ pub struct PokeEvent {
 }
 
 /// Request to nudge/poke an online peer inside an active TUN session.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PokePeerRequest {
     #[serde(default)]
     pub session_id: Option<String>,
