@@ -635,6 +635,7 @@ class CoreClient {
     String? hostVirtualIpOverride,
     bool broadcastRelay = false,
     List<int> broadcastPorts = const [],
+    bool civ6Addon = false,
     bool concurrent = false,
     String? roomId,
     String? label,
@@ -650,6 +651,7 @@ class CoreClient {
       'enable_kcp': enableKcp,
       'broadcast_relay': broadcastRelay,
       if (broadcastPorts.isNotEmpty) 'broadcast_ports': broadcastPorts,
+      if (civ6Addon) 'civ6_addon': true,
       if (concurrent) 'concurrent': true,
       if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
       if (label != null && label.isNotEmpty) 'label': label,
@@ -733,11 +735,13 @@ class CoreClient {
     required String adapterId,
     required bool enable,
     String? targetHostIp,
+    String? sessionId,
   }) async {
     await _request('POST', '/api/v1/adapters/$adapterId/toggle', body: {
       'enable': enable,
       if (targetHostIp != null && targetHostIp.isNotEmpty)
         'target_host_ip': targetHostIp,
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
     });
   }
 
@@ -878,11 +882,13 @@ class CoreClient {
   Future<void> toggleCiv6Addon({
     required bool enable,
     String? targetHostIp,
+    String? sessionId,
   }) async {
     await _request('POST', '/api/v1/adapters/civ6/toggle', body: {
       'enable': enable,
       if (targetHostIp != null && targetHostIp.isNotEmpty)
         'target_host_ip': targetHostIp,
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
     });
   }
 

@@ -158,6 +158,7 @@ impl AppState {
                 host_virtual_ip_override: profile.host_virtual_ip,
                 broadcast_relay: profile.broadcast_relay,
                 broadcast_ports: profile.broadcast_ports,
+                civ6_addon: profile.civ6_addon,
                 concurrent,
                 room_id: Some(profile.id),
                 label: Some(profile.label),
@@ -195,6 +196,7 @@ impl AppState {
             }
         };
         let is_ephemeral = req.room_id.is_none() && matched_room_id.is_none();
+        let effective_civ6 = req.civ6_addon || matched_civ6;
         let req = StartSessionRequest {
             room_id: req.room_id.or(matched_room_id),
             label: req.label.or(matched_label),
@@ -204,6 +206,7 @@ impl AppState {
             } else {
                 req.broadcast_ports
             },
+            civ6_addon: effective_civ6,
             game_presets: if req.game_presets.is_empty() {
                 matched_presets
             } else {
@@ -211,7 +214,7 @@ impl AppState {
             },
             ..req
         };
-        self.start_session_locked(req, is_ephemeral, matched_civ6, None)
+        self.start_session_locked(req, is_ephemeral, effective_civ6, None)
             .await
     }
 
@@ -548,6 +551,7 @@ impl AppState {
             label: display_label.clone(),
             dev_name: dev_name.clone(),
             broadcast_relay: false,
+            civ6_addon: false,
             status: SessionStatus::Starting,
             role: normalized_req.role,
             mode: normalized_req.mode,
@@ -717,9 +721,10 @@ impl AppState {
         .await;
 
         if civ6_enabled {
-            let mut civ6 = self.civ6.lock().await;
-            match civ6
-                .enable(
+            let prev_civ6_owner = self.civ6_owner_session_id.read().await.clone();
+            let enable_res = {
+                let mut civ6 = self.civ6.lock().await;
+                civ6.enable(
                     normalized_req.mode,
                     normalized_req.role,
                     &virtual_ip,
@@ -727,9 +732,19 @@ impl AppState {
                     civ6_tunnel_port,
                 )
                 .await
-            {
+            };
+            match enable_res {
                 Ok(()) => {
+                    if let Some(prev_owner) = prev_civ6_owner {
+                        if prev_owner != slot.session_id {
+                            if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
+                                prev_slot.info.write().await.civ6_addon = false;
+                                prev_slot.last_req.write().await.civ6_addon = false;
+                            }
+                        }
+                    }
                     *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
+                    slot.info.write().await.civ6_addon = true;
                 }
                 Err(e) => {
                     self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
@@ -1344,6 +1359,7 @@ impl AppState {
                 host_virtual_ip_override: Some(suggested_vip),
                 broadcast_relay: false,
                 broadcast_ports: Vec::new(),
+                civ6_addon: false,
                 concurrent,
                 room_id: None,
                 label: Some(format!("临时房间 ({room_name})")),
@@ -1578,6 +1594,36 @@ impl AppState {
         if is_civ6_owner {
             self.civ6.lock().await.disable();
             *self.civ6_owner_session_id.write().await = None;
+            // Hand off Civ VI adapter cleanly to another connected room that enabled it
+            let remaining = self.sessions.read().await.clone();
+            for cand in remaining {
+                let wants_civ6 = cand.last_req.read().await.civ6_addon;
+                let (is_conn, mode, role, vip, host_vip, notun_port) = {
+                    let s = cand.info.read().await;
+                    (
+                        s.status == SessionStatus::Connected,
+                        s.mode,
+                        s.role,
+                        s.virtual_ip.clone(),
+                        s.host_virtual_ip.clone(),
+                        *cand.civ6_notun_tunnel_port.read().await,
+                    )
+                };
+                if wants_civ6 && is_conn {
+                    let ok = {
+                        let mut civ6 = self.civ6.lock().await;
+                        civ6.set_target_host_ip(host_vip.clone());
+                        civ6.enable(mode, role, &vip, &host_vip, notun_port)
+                            .await
+                            .is_ok()
+                    };
+                    if ok {
+                        *self.civ6_owner_session_id.write().await = Some(cand.session_id.clone());
+                        cand.info.write().await.civ6_addon = true;
+                        break;
+                    }
+                }
+            }
         }
 
         if self.broadcast_owner_session_id.read().await.as_deref() == Some(session_id) {

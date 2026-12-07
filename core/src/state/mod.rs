@@ -513,7 +513,9 @@ impl AppState {
 
         let diagnostics = self.diagnostics.read().await.clone();
         let recent_logs = self.logs.read().await.iter().cloned().collect();
-        let civ6 = self.civ6.lock().await.snapshot().await;
+        let civ6_owner_id = self.civ6_owner_session_id.read().await.clone();
+        let mut civ6 = self.civ6.lock().await.snapshot().await;
+        civ6.owner_session_id = civ6_owner_id.clone();
         let update_info = self.update_info.read().await.clone();
         let broadcast_owner_id = self.broadcast_owner_session_id.read().await.clone();
         let broadcast_relay = {
@@ -576,6 +578,7 @@ impl AppState {
                 label_zh: "探测房间".to_string(),
                 label_en: "Probe".to_string(),
             }],
+            owner_session_id: civ6_owner_id,
         }];
 
         AppSnapshot {

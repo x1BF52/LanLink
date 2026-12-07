@@ -639,10 +639,7 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  Future<void> _showAddBroadcastPortDialog(
-    List<int> currentPorts, {
-    required bool currentlyEnabled,
-  }) async {
+  Future<void> _showAddBroadcastPortDialog(List<int> currentPorts) async {
     final c = widget.controller;
     final s = c.strings;
     final portCtrl = TextEditingController();
@@ -746,7 +743,7 @@ class _GamesPageState extends State<GamesPage> {
                             ..sort();
                           final activeSid = c.snapshot.session.sessionId;
                           await c.toggleBroadcastRelay(
-                            currentlyEnabled || true,
+                            true,
                             ports: nextPorts,
                             sessionId: activeSid.isNotEmpty ? activeSid : null,
                           );
@@ -796,11 +793,19 @@ class _GamesPageState extends State<GamesPage> {
             (relay.ownerSessionId == null ||
                 relay.ownerSessionId == snap.session.sessionId))
         : (snap.activeRoom?.broadcastRelay ?? false);
-    final roomSavedPorts = snap.activeRoom?.broadcastPorts ?? const <int>[];
-    final displayPorts = isSessionActive
-        ? (relay.ports.isEmpty
-            ? (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts)
-            : relay.ports)
+    RoomProfile? focusedRoomProfile;
+    if (isSessionActive && snap.session.roomId != null) {
+      for (final r in snap.rooms) {
+        if (r.id == snap.session.roomId) {
+          focusedRoomProfile = r;
+          break;
+        }
+      }
+    }
+    focusedRoomProfile ??= snap.activeRoom;
+    final roomSavedPorts = focusedRoomProfile?.broadcastPorts ?? const <int>[];
+    final displayPorts = effectiveEnabled && isSessionActive && relay.ports.isNotEmpty
+        ? relay.ports
         : (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts);
 
     return CommonCard(
@@ -949,12 +954,9 @@ class _GamesPageState extends State<GamesPage> {
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  onPressed: () => _showAddBroadcastPortDialog(
-                    displayPorts,
-                    currentlyEnabled: effectiveEnabled,
-                  ),
+                  onPressed: () => _showAddBroadcastPortDialog(displayPorts),
                 ),
-              if (isSessionActive && relay.enabled && relay.forwardedPackets > 0)
+              if (isSessionActive && effectiveEnabled && relay.forwardedPackets > 0)
                 TonalBadge(
                   label: s.t(
                     '已转发 ${relay.forwardedPackets} 包',
@@ -1113,7 +1115,8 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  /// Dynamic collapsible section rendering all registered special-protocol game adapters (`snap.adapters`).
+  /// Dynamic collapsible section rendering all registered special-protocol game adapters (`snap.adapters`),
+  /// strictly scoped per-room (multi-connect safe: switching rooms shows THAT room's adapter state).
   Widget _buildSpecialPluginsCard(
     BuildContext context,
     Civ6AdapterState civ6,
@@ -1122,9 +1125,44 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final adapters = c.snapshot.adapters;
-    final activeCount = adapters.where((a) => a.enabled).length;
-    final anyEnabled = activeCount > 0 || civ6.enabled;
+    final snap = c.snapshot;
+    final isSessionActive = snap.session.isActive;
+    final targetRoomLabel = isSessionActive
+        ? (snap.session.label.isNotEmpty
+            ? snap.session.label
+            : snap.session.roomName)
+        : (snap.activeRoom?.label ?? '');
+    RoomProfile? focusedRoomProfile;
+    if (isSessionActive && snap.session.roomId != null) {
+      for (final r in snap.rooms) {
+        if (r.id == snap.session.roomId) {
+          focusedRoomProfile = r;
+          break;
+        }
+      }
+    }
+    focusedRoomProfile ??= snap.activeRoom;
+
+    bool isAdapterEnabledForCurrentRoom(AdapterSummary adapter) {
+      if (isSessionActive) {
+        return adapter.enabled &&
+            (adapter.ownerSessionId == null ||
+                adapter.ownerSessionId == snap.session.sessionId);
+      }
+      if (adapter.id == 'civ6') {
+        return focusedRoomProfile?.civ6Addon ?? false;
+      }
+      return adapter.enabled;
+    }
+
+    final adapters = snap.adapters;
+    final activeCount =
+        adapters.where(isAdapterEnabledForCurrentRoom).length;
+    final anyEnabled = activeCount > 0;
+    final civ6RunningForThisRoom = isSessionActive &&
+        civ6.enabled &&
+        (civ6.ownerSessionId == null ||
+            civ6.ownerSessionId == snap.session.sessionId);
 
     return CommonCard(
       padding: EdgeInsets.zero,
@@ -1148,30 +1186,34 @@ class _GamesPageState extends State<GamesPage> {
             Icons.extension_outlined,
             color: anyEnabled ? cs.primary : cs.onSurfaceVariant,
           ),
-          title: Row(
+          title: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Flexible(
-                child: Text(
-                  s.t('特殊游戏协议插件（可选）', 'Special Game Plugins (Optional)'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                ),
+              Text(
+                s.t('特殊游戏协议插件（按房间）', 'Special Game Plugins (Per-Room)'),
+                style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
               ),
-              if (activeCount > 0) ...[
-                const SizedBox(width: 8),
+              if (targetRoomLabel.isNotEmpty)
+                TonalBadge(
+                  label: s.t('当前房间：$targetRoomLabel', 'Room: $targetRoomLabel'),
+                ),
+              if (activeCount > 0)
                 TonalBadge(
                   backgroundColor: cs.primaryContainer,
                   foregroundColor: cs.onPrimaryContainer,
                   label: s.t('已启用 $activeCount 项', '$activeCount Active'),
                 ),
-              ],
             ],
           ),
           subtitle: Padding(
             padding: const EdgeInsets.only(top: 2),
             child: Text(
-              s.t('仅用于特殊局域网搜房协议，默认关闭', 'Non-standard LAN discovery plugins'),
+              s.t(
+                '按当前房间独立配置，多连互不干扰，默认关闭',
+                'Configured per room (multi-connect safe), off by default',
+              ),
               style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),
           ),
@@ -1188,163 +1230,219 @@ class _GamesPageState extends State<GamesPage> {
               for (final adapter in adapters) ...[
                 Divider(color: cs.outlineVariant.withValues(alpha: 0.45)),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            s.isZh ? adapter.nameZh : adapter.nameEn,
-                            style: tt.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            s.isZh
-                                ? adapter.descriptionZh
-                                : adapter.descriptionEn,
-                            style: tt.bodySmall?.copyWith(
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Switch(
-                      value: adapter.enabled,
-                      onChanged: c.coreConnected
-                          ? (v) async {
-                              if (_togglingAdapters.contains(adapter.id)) return;
-                              setState(() => _togglingAdapters.add(adapter.id));
-                              try {
-                                await c.toggleAdapter(
-                                  adapter.id,
-                                  v,
-                                  targetHostIp: _civ6HostIpCtrl.text.trim(),
-                                );
-                              } catch (e) {
-                                if (context.mounted) {
-                                  context.showToast(e.toString());
-                                }
-                              } finally {
-                                if (mounted) {
-                                  setState(
-                                    () => _togglingAdapters.remove(adapter.id),
-                                  );
-                                }
-                              }
-                            }
-                          : null,
-                    ),
-                  ],
-                ),
-                if (adapter.enabled) ...[
-                  const SizedBox(height: 12),
-                  if (adapter.id == 'civ6') ...[
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
+                Builder(
+                  builder: (ctx) {
+                    final adapterEffectiveOn =
+                        isAdapterEnabledForCurrentRoom(adapter);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        TonalBadge(
-                          icon: civ6.gameRunning
-                              ? Icons.videogame_asset_rounded
-                              : Icons.videogame_asset_off_outlined,
-                          backgroundColor: civ6.gameRunning
-                              ? cs.primaryContainer
-                              : cs.surfaceContainerHighest,
-                          foregroundColor: civ6.gameRunning
-                              ? cs.onPrimaryContainer
-                              : cs.onSurfaceVariant,
-                          label: civ6.gameRunning
-                              ? s.t('游戏运行中', 'Game Running')
-                              : s.t('未检测到游戏进程', 'Game Not Running'),
-                        ),
-                        TonalBadge(
-                          label:
-                              civ6.roomPort62900Ready ? '62900 OK' : '62900 --',
-                        ),
-                        TonalBadge(
-                          label: civ6.sessionPort62056Ready
-                              ? '62056 OK'
-                              : '62056 --',
-                        ),
-                        TonalBadge(label: civ6.activeMode),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                  ],
-                  Row(
-                    children: [
-                      if (adapter.id == 'civ6')
-                        Expanded(
-                          child: TextField(
-                            controller: _civ6HostIpCtrl,
-                            decoration: InputDecoration(
-                              labelText: s.t(
-                                '房主虚拟 IP（留空自动跟随）',
-                                'Host Virtual IP (Auto)',
-                              ),
-                              hintText: c.snapshot.session.hostVirtualIp.isNotEmpty
-                                  ? c.snapshot.session.hostVirtualIp
-                                  : civ6.targetHostIp,
-                              prefixIcon:
-                                  const Icon(Icons.radar_rounded, size: 18),
-                            ),
-                          ),
-                        ),
-                      for (final act in adapter.actions) ...[
-                        if (adapter.id == 'civ6') const SizedBox(width: 10),
-                        FilledButton.tonalIcon(
-                          onPressed: _probingCiv6
-                              ? null
-                              : () async {
-                                  setState(() => _probingCiv6 = true);
-                                  try {
-                                    final msg = await c.runAdapterAction(
-                                      adapter.id,
-                                      act.id,
-                                      targetHostIp: adapter.id == 'civ6'
-                                          ? _civ6HostIpCtrl.text.trim()
-                                          : null,
-                                    );
-                                    if (context.mounted) context.showToast(msg);
-                                  } catch (e) {
-                                    if (context.mounted) {
-                                      context.showToast(e.toString());
-                                    }
-                                  } finally {
-                                    if (mounted) {
-                                      setState(() => _probingCiv6 = false);
-                                    }
-                                  }
-                                },
-                          icon: _probingCiv6
-                              ? const SizedBox(
-                                  width: 14,
-                                  height: 14,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    s.isZh ? adapter.nameZh : adapter.nameEn,
+                                    style: tt.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
-                                )
-                              : const Icon(Icons.radar_rounded, size: 17),
-                          label: Text(s.isZh ? act.labelZh : act.labelEn),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    s.isZh
+                                        ? adapter.descriptionZh
+                                        : adapter.descriptionEn,
+                                    style: tt.bodySmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: adapterEffectiveOn,
+                              onChanged: c.coreConnected
+                                  ? (v) async {
+                                      if (_togglingAdapters
+                                          .contains(adapter.id)) {
+                                        return;
+                                      }
+                                      setState(
+                                        () => _togglingAdapters.add(adapter.id),
+                                      );
+                                      try {
+                                        await c.toggleAdapter(
+                                          adapter.id,
+                                          v,
+                                          targetHostIp:
+                                              _civ6HostIpCtrl.text.trim(),
+                                          sessionId: isSessionActive &&
+                                                  snap.session.sessionId
+                                                      .isNotEmpty
+                                              ? snap.session.sessionId
+                                              : null,
+                                        );
+                                      } catch (e) {
+                                        if (context.mounted) {
+                                          context.showToast(e.toString());
+                                        }
+                                      } finally {
+                                        if (mounted) {
+                                          setState(
+                                            () => _togglingAdapters
+                                                .remove(adapter.id),
+                                          );
+                                        }
+                                      }
+                                    }
+                                  : null,
+                            ),
+                          ],
                         ),
+                        if (adapterEffectiveOn) ...[
+                          const SizedBox(height: 12),
+                          if (adapter.id == 'civ6') ...[
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                if (!civ6RunningForThisRoom)
+                                  TonalBadge(
+                                    backgroundColor: cs.primaryContainer,
+                                    foregroundColor: cs.onPrimaryContainer,
+                                    label: s.t(
+                                      '已为当前房间启用 · 连接后自动生效',
+                                      'Enabled for room · starts on connect',
+                                    ),
+                                  )
+                                else ...[
+                                  TonalBadge(
+                                    icon: civ6.gameRunning
+                                        ? Icons.videogame_asset_rounded
+                                        : Icons.videogame_asset_off_outlined,
+                                    backgroundColor: civ6.gameRunning
+                                        ? cs.primaryContainer
+                                        : cs.surfaceContainerHighest,
+                                    foregroundColor: civ6.gameRunning
+                                        ? cs.onPrimaryContainer
+                                        : cs.onSurfaceVariant,
+                                    label: civ6.gameRunning
+                                        ? s.t('游戏运行中', 'Game Running')
+                                        : s.t('未检测到游戏进程', 'Game Not Running'),
+                                  ),
+                                  TonalBadge(
+                                    label: civ6.roomPort62900Ready
+                                        ? '62900 OK'
+                                        : '62900 --',
+                                  ),
+                                  TonalBadge(
+                                    label: civ6.sessionPort62056Ready
+                                        ? '62056 OK'
+                                        : '62056 --',
+                                  ),
+                                  TonalBadge(label: civ6.activeMode),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                          if (isSessionActive) ...[
+                            Row(
+                              children: [
+                                if (adapter.id == 'civ6')
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _civ6HostIpCtrl,
+                                      decoration: InputDecoration(
+                                        labelText: s.t(
+                                          '房主虚拟 IP（留空自动跟随）',
+                                          'Host Virtual IP (Auto)',
+                                        ),
+                                        hintText: c.snapshot.session
+                                                .hostVirtualIp.isNotEmpty
+                                            ? c.snapshot.session.hostVirtualIp
+                                            : civ6.targetHostIp,
+                                        prefixIcon: const Icon(
+                                          Icons.radar_rounded,
+                                          size: 18,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                for (final act in adapter.actions) ...[
+                                  if (adapter.id == 'civ6')
+                                    const SizedBox(width: 10),
+                                  FilledButton.tonalIcon(
+                                    onPressed: _probingCiv6
+                                        ? null
+                                        : () async {
+                                            setState(() => _probingCiv6 = true);
+                                            try {
+                                              final msg =
+                                                  await c.runAdapterAction(
+                                                adapter.id,
+                                                act.id,
+                                                targetHostIp:
+                                                    adapter.id == 'civ6'
+                                                        ? _civ6HostIpCtrl.text
+                                                            .trim()
+                                                        : null,
+                                              );
+                                              if (context.mounted) {
+                                                context.showToast(msg);
+                                              }
+                                            } catch (e) {
+                                              if (context.mounted) {
+                                                context.showToast(e.toString());
+                                              }
+                                            } finally {
+                                              if (mounted) {
+                                                setState(
+                                                  () => _probingCiv6 = false,
+                                                );
+                                              }
+                                            }
+                                          },
+                                    icon: _probingCiv6
+                                        ? const SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.radar_rounded,
+                                            size: 17,
+                                          ),
+                                    label: Text(
+                                      s.isZh ? act.labelZh : act.labelEn,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            if (civ6RunningForThisRoom ||
+                                adapter.id != 'civ6') ...[
+                              const SizedBox(height: 8),
+                              Text(
+                                adapter.id == 'civ6'
+                                    ? '${adapter.statusText}  ·  62900: ${civ6.discoveryRequests}/${civ6.discoveryResponses}  ·  62056: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}'
+                                    : adapter.statusText,
+                                style: tt.bodySmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                  fontFeatures: kTabularFigures,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ],
                       ],
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    adapter.id == 'civ6'
-                        ? '${adapter.statusText}  ·  62900: ${civ6.discoveryRequests}/${civ6.discoveryResponses}  ·  62056: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}'
-                        : adapter.statusText,
-                    style: tt.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
+                    );
+                  },
+                ),
               ],
           ],
         ),

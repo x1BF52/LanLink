@@ -76,6 +76,7 @@ class AppController extends ChangeNotifier {
   String? _pendingBroadcastSessionId;
   int _broadcastToggleRev = 0;
   final Map<String, bool> _pendingAdapterToggles = <String, bool>{};
+  final Map<String, String?> _pendingAdapterSessionIds = <String, String?>{};
   final Map<String, int> _adapterToggleRev = <String, int>{};
   String? _pendingSelectRoomId;
   int _selectRoomRev = 0;
@@ -629,18 +630,57 @@ class AppController extends ChangeNotifier {
       }
     }
     if (_pendingAdapterToggles.isNotEmpty) {
-      result = result.copyWith(
-        adapters: result.adapters
-            .map(
-              (a) => _pendingAdapterToggles.containsKey(a.id)
-                  ? a.copyWith(enabled: _pendingAdapterToggles[a.id])
-                  : a,
-            )
-            .toList(),
-        civ6: _pendingAdapterToggles.containsKey('civ6')
-            ? result.civ6.copyWith(enabled: _pendingAdapterToggles['civ6'])
-            : result.civ6,
-      );
+      final wantCiv6 = _pendingAdapterToggles['civ6'];
+      final civ6TargetSid = _pendingAdapterSessionIds['civ6'] ??
+          (result.session.sessionId.isNotEmpty
+              ? result.session.sessionId
+              : null);
+      if (result.session.isActive) {
+        result = result.copyWith(
+          adapters: result.adapters.map((a) {
+            if (!_pendingAdapterToggles.containsKey(a.id)) return a;
+            final want = _pendingAdapterToggles[a.id]!;
+            final sid = _pendingAdapterSessionIds[a.id] ?? civ6TargetSid;
+            if (want) {
+              return a.copyWith(enabled: true, ownerSessionId: sid);
+            }
+            if (sid == null ||
+                a.ownerSessionId == null ||
+                a.ownerSessionId == sid) {
+              return a.copyWith(enabled: false, clearOwnerSessionId: true);
+            }
+            return a;
+          }).toList(),
+          civ6: wantCiv6 == null
+              ? result.civ6
+              : (wantCiv6
+                  ? result.civ6.copyWith(
+                      enabled: true,
+                      ownerSessionId: civ6TargetSid,
+                    )
+                  : ((civ6TargetSid == null ||
+                          result.civ6.ownerSessionId == null ||
+                          result.civ6.ownerSessionId == civ6TargetSid)
+                      ? result.civ6.copyWith(
+                          enabled: false,
+                          clearOwnerSessionId: true,
+                        )
+                      : result.civ6)),
+        );
+      } else if (wantCiv6 != null) {
+        final activeId = result.activeRoom?.id;
+        result = result.copyWith(
+          rooms: activeId == null
+              ? result.rooms
+              : result.rooms
+                  .map(
+                    (r) => r.id == activeId
+                        ? r.copyWith(civ6Addon: wantCiv6)
+                        : r,
+                  )
+                  .toList(),
+        );
+      }
     }
     if (_pendingSelectRoomId != null &&
         result.rooms.any((r) => r.id == _pendingSelectRoomId)) {
@@ -892,10 +932,15 @@ class AppController extends ChangeNotifier {
     String adapterId,
     bool enable, {
     String? targetHostIp,
+    String? sessionId,
   }) async {
     final myRev = (_adapterToggleRev[adapterId] ?? 0) + 1;
     _adapterToggleRev[adapterId] = myRev;
     _pendingAdapterToggles[adapterId] = enable;
+    _pendingAdapterSessionIds[adapterId] = sessionId ??
+        (_snapshot.session.sessionId.isNotEmpty
+            ? _snapshot.session.sessionId
+            : null);
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
@@ -903,10 +948,12 @@ class AppController extends ChangeNotifier {
         adapterId: adapterId,
         enable: enable,
         targetHostIp: targetHostIp,
+        sessionId: sessionId,
       );
     } catch (_) {
       if (_adapterToggleRev[adapterId] == myRev) {
         _pendingAdapterToggles.remove(adapterId);
+        _pendingAdapterSessionIds.remove(adapterId);
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
@@ -914,6 +961,7 @@ class AppController extends ChangeNotifier {
     } finally {
       if (_adapterToggleRev[adapterId] == myRev) {
         _pendingAdapterToggles.remove(adapterId);
+        _pendingAdapterSessionIds.remove(adapterId);
       }
     }
   }
@@ -1075,26 +1123,13 @@ class AppController extends ChangeNotifier {
 
   Future<InvitePayload> parseInvite(String code) => _client.parseInvite(code);
 
-  /// Syncs bundled game presets, broadcast relay, and Civ6 add-on from an invite payload.
+  /// Syncs bundled game presets for No-TUN port forwarding from an invite payload.
+  /// Per-room broadcast relay and Civ6 add-on are stored directly on the imported room or
+  /// passed into `startSession` so they NEVER leak onto unrelated active rooms!
   Future<void> syncInviteAddons(InvitePayload payload) async {
     for (final presetId in payload.gamePresets) {
       try {
         await _client.toggleGamePreset(presetId: presetId, enable: true);
-      } catch (_) {}
-    }
-
-    if (payload.broadcastRelay && !_snapshot.broadcastRelay.enabled) {
-      try {
-        await _client.toggleBroadcastRelay(enable: true);
-      } catch (_) {}
-    }
-
-    if (payload.civ6AddonSuggested && !_snapshot.civ6.enabled) {
-      try {
-        await _client.toggleCiv6Addon(
-          enable: true,
-          targetHostIp: payload.hostVirtualIp,
-        );
       } catch (_) {}
     }
   }
@@ -1171,6 +1206,7 @@ class AppController extends ChangeNotifier {
     String? hostVirtualIp,
     bool broadcastRelay = false,
     List<int> broadcastPorts = const [],
+    bool civ6Addon = false,
     bool concurrent = false,
     List<String> gamePresets = const [],
   }) async {
@@ -1185,6 +1221,7 @@ class AppController extends ChangeNotifier {
       hostVirtualIpOverride: hostVirtualIp,
       broadcastRelay: broadcastRelay,
       broadcastPorts: broadcastPorts,
+      civ6Addon: civ6Addon,
       concurrent: concurrent,
       gamePresets: gamePresets,
     );
@@ -1224,6 +1261,7 @@ class AppController extends ChangeNotifier {
         hostVirtualIp: payload.hostVirtualIp,
         broadcastRelay: payload.broadcastRelay,
         broadcastPorts: payload.broadcastPorts,
+        civ6Addon: payload.civ6AddonSuggested,
         concurrent: concurrent,
         gamePresets: payload.gamePresets,
       );
@@ -1417,8 +1455,17 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> toggleCiv6Addon(bool enable, {String? targetHostIp}) =>
-      toggleAdapter('civ6', enable, targetHostIp: targetHostIp);
+  Future<void> toggleCiv6Addon(
+    bool enable, {
+    String? targetHostIp,
+    String? sessionId,
+  }) =>
+      toggleAdapter(
+        'civ6',
+        enable,
+        targetHostIp: targetHostIp,
+        sessionId: sessionId,
+      );
 
   Future<String> probeCiv6({String? targetHostIp}) =>
       _client.probeCiv6(targetHostIp: targetHostIp);

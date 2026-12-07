@@ -202,8 +202,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ),
                 ),
                 Md3FadeSlideReveal(
-                  visible: snap.broadcastRelay.enabled ||
-                      snap.adapters.any((a) => a.enabled),
+                  visible: (snap.broadcastRelay.enabled &&
+                          (snap.broadcastRelay.ownerSessionId == null ||
+                              snap.broadcastRelay.ownerSessionId ==
+                                  session.sessionId)) ||
+                      snap.adapters.any(
+                        (a) =>
+                            a.enabled &&
+                            (a.ownerSessionId == null ||
+                                a.ownerSessionId == session.sessionId),
+                      ),
                   child: Padding(
                     padding: const EdgeInsets.only(top: 10),
                     child: _buildActiveAddonStrip(context, snap),
@@ -933,7 +941,17 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final relay = snap.broadcastRelay;
-    final activeAdapters = snap.adapters.where((a) => a.enabled).toList();
+    final relayForThisRoom = relay.enabled &&
+        (relay.ownerSessionId == null ||
+            relay.ownerSessionId == snap.session.sessionId);
+    final activeAdapters = snap.adapters
+        .where(
+          (a) =>
+              a.enabled &&
+              (a.ownerSessionId == null ||
+                  a.ownerSessionId == snap.session.sessionId),
+        )
+        .toList();
 
     return CommonCard(
       color: cs.surfaceContainerLow,
@@ -946,7 +964,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (relay.enabled)
+              if (relayForThisRoom)
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [

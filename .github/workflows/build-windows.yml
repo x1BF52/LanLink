@@ -387,7 +387,7 @@ jobs:
           cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
           FILE_OUT=$(file target/${{ matrix.rust_target }}/release/lanlink-cli)
           echo "$FILE_OUT"
-          echo "$FILE_OUT" | grep -q "statically linked"
+          echo "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"
 
       - name: Download EasyTier Linux (${{ matrix.arch }}) binaries with SHA-256 verification
         env:

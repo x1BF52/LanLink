@@ -185,6 +185,9 @@ pub struct StartSessionRequest {
     /// Optional per-room UDP broadcast relay ports (empty = default UDP 4445 when enabled).
     #[serde(default)]
     pub broadcast_ports: Vec<u16>,
+    /// Optional per-room Civilization VI protocol adapter toggle (default false).
+    #[serde(default)]
+    pub civ6_addon: bool,
     /// Desktop-only: when true, keep existing active room(s) running and connect this room concurrently.
     #[serde(default)]
     pub concurrent: bool,
@@ -284,6 +287,9 @@ pub struct AdapterSummary {
     pub active_mode: String,
     pub status_text: String,
     pub actions: Vec<AdapterActionSpec>,
+    /// Session ID currently owning this host-wide adapter (if enabled while connected).
+    #[serde(default)]
+    pub owner_session_id: Option<String>,
 }
 
 /// Request to test connectivity to a specific game port on a virtual LAN peer (usually the host).
@@ -383,6 +389,9 @@ pub struct Civ6AdapterState {
     pub session_tx_packets: u64,
     pub session_rx_packets: u64,
     pub last_activity: String,
+    /// Session ID currently owning the Civ VI adapter (if running).
+    #[serde(default)]
+    pub owner_session_id: Option<String>,
 }
 
 impl Default for Civ6AdapterState {
@@ -402,6 +411,7 @@ impl Default for Civ6AdapterState {
             session_tx_packets: 0,
             session_rx_packets: 0,
             last_activity: "未启用（可选插件）".to_string(),
+            owner_session_id: None,
         }
     }
 }
@@ -608,6 +618,9 @@ pub struct ActiveSessionInfo {
     /// Per-room LAN broadcast relay toggle state for this session.
     #[serde(default)]
     pub broadcast_relay: bool,
+    /// Per-room Civilization VI protocol adapter toggle state for this session.
+    #[serde(default)]
+    pub civ6_addon: bool,
     pub status: SessionStatus,
     pub role: RoomRole,
     pub mode: NetworkMode,

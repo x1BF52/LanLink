@@ -12,6 +12,7 @@ use lanlink_core::models::{
     NetworkMode, PokePeerRequest, PortProtocol, RoomProfileInput, RoomRole, SessionStatus,
     StartSessionRequest, WsEvent,
 };
+#[cfg(all(unix, not(target_os = "android")))]
 use lanlink_core::network::is_elevated_admin;
 use lanlink_core::state::AppState;
 
@@ -345,6 +346,7 @@ async fn run_headless_join(
             host_virtual_ip_override: Some(payload.host_virtual_ip),
             broadcast_relay: payload.broadcast_relay,
             broadcast_ports: payload.broadcast_ports,
+            civ6_addon: payload.civ6_addon_suggested,
             concurrent: false,
             room_id: None,
             label: None,
@@ -522,6 +524,7 @@ async fn menu_join_invite(
             host_virtual_ip_override: Some(payload.host_virtual_ip),
             broadcast_relay: payload.broadcast_relay,
             broadcast_ports: payload.broadcast_ports,
+            civ6_addon: payload.civ6_addon_suggested,
             concurrent,
             room_id: None,
             label: None,

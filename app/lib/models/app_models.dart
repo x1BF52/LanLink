@@ -7,6 +7,7 @@ class ActiveSessionInfo {
     this.label = '',
     this.devName = 'LanLink',
     this.broadcastRelay = false,
+    this.civ6Addon = false,
     this.status = 'disconnected',
     this.role = 'host',
     this.mode = 'tun',
@@ -32,6 +33,7 @@ class ActiveSessionInfo {
   final String label;
   final String devName;
   final bool broadcastRelay;
+  final bool civ6Addon;
   final String status;
   final String role;
   final String mode;
@@ -63,6 +65,7 @@ class ActiveSessionInfo {
       label: (json['label'] as String?) ?? '',
       devName: (json['dev_name'] as String?) ?? 'LanLink',
       broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
+      civ6Addon: (json['civ6_addon'] as bool?) ?? false,
       status: (json['status'] as String?) ?? 'disconnected',
       role: (json['role'] as String?) ?? 'host',
       mode: (json['mode'] as String?) ?? 'tun',
@@ -159,6 +162,7 @@ class RoomProfile {
   final String updatedAt;
 
   RoomProfile copyWith({
+    bool? civ6Addon,
     bool? broadcastRelay,
     List<int>? broadcastPorts,
   }) {
@@ -171,7 +175,7 @@ class RoomProfile {
       roomSecret: roomSecret,
       peerUris: peerUris,
       usePublicRelays: usePublicRelays,
-      civ6Addon: civ6Addon,
+      civ6Addon: civ6Addon ?? this.civ6Addon,
       broadcastRelay: broadcastRelay ?? this.broadcastRelay,
       broadcastPorts: broadcastPorts ?? this.broadcastPorts,
       gamePresets: gamePresets,
@@ -446,6 +450,7 @@ class AdapterSummary {
     this.activeMode = 'inactive',
     this.statusText = '',
     this.actions = const [],
+    this.ownerSessionId,
   });
 
   final String id;
@@ -457,8 +462,13 @@ class AdapterSummary {
   final String activeMode;
   final String statusText;
   final List<AdapterActionSpec> actions;
+  final String? ownerSessionId;
 
-  AdapterSummary copyWith({bool? enabled}) {
+  AdapterSummary copyWith({
+    bool? enabled,
+    String? ownerSessionId,
+    bool clearOwnerSessionId = false,
+  }) {
     return AdapterSummary(
       id: id,
       nameZh: nameZh,
@@ -469,6 +479,9 @@ class AdapterSummary {
       activeMode: activeMode,
       statusText: statusText,
       actions: actions,
+      ownerSessionId: clearOwnerSessionId
+          ? null
+          : (ownerSessionId ?? this.ownerSessionId),
     );
   }
 
@@ -486,6 +499,7 @@ class AdapterSummary {
           .whereType<Map<String, dynamic>>()
           .map(AdapterActionSpec.fromJson)
           .toList(),
+      ownerSessionId: json['owner_session_id'] as String?,
     );
   }
 }
@@ -734,6 +748,7 @@ class Civ6AdapterState {
     this.sessionTxPackets = 0,
     this.sessionRxPackets = 0,
     this.lastActivity = '未启用（可选插件）',
+    this.ownerSessionId,
   });
 
   final bool enabled;
@@ -750,8 +765,13 @@ class Civ6AdapterState {
   final int sessionTxPackets;
   final int sessionRxPackets;
   final String lastActivity;
+  final String? ownerSessionId;
 
-  Civ6AdapterState copyWith({bool? enabled}) {
+  Civ6AdapterState copyWith({
+    bool? enabled,
+    String? ownerSessionId,
+    bool clearOwnerSessionId = false,
+  }) {
     return Civ6AdapterState(
       enabled: enabled ?? this.enabled,
       activeMode: activeMode,
@@ -767,6 +787,9 @@ class Civ6AdapterState {
       sessionTxPackets: sessionTxPackets,
       sessionRxPackets: sessionRxPackets,
       lastActivity: lastActivity,
+      ownerSessionId: clearOwnerSessionId
+          ? null
+          : (ownerSessionId ?? this.ownerSessionId),
     );
   }
 
@@ -789,6 +812,7 @@ class Civ6AdapterState {
       sessionTxPackets: (json['session_tx_packets'] as num?)?.toInt() ?? 0,
       sessionRxPackets: (json['session_rx_packets'] as num?)?.toInt() ?? 0,
       lastActivity: (json['last_activity'] as String?) ?? '',
+      ownerSessionId: json['owner_session_id'] as String?,
     );
   }
 }

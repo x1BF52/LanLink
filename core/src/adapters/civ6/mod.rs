@@ -155,6 +155,7 @@ impl Civ6AddonManager {
                 session_tx_packets: handle.counters.session_tx_packets.load(Ordering::Relaxed),
                 session_rx_packets: handle.counters.session_rx_packets.load(Ordering::Relaxed),
                 last_activity,
+                owner_session_id: None,
             }
         } else {
             Civ6AdapterState {
@@ -176,6 +177,7 @@ impl Civ6AddonManager {
                 session_tx_packets: 0,
                 session_rx_packets: 0,
                 last_activity: self.last_manual_note.clone(),
+                owner_session_id: None,
             }
         }
     }

@@ -184,6 +184,7 @@ Future<void> showRoomEditorDialog(
   var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
   var broadcastRelay = existing?.broadcastRelay ?? false;
+  var civ6Addon = existing?.civ6Addon ?? false;
   final broadcastPorts = <int>[
     if (existing != null && existing.broadcastPorts.isNotEmpty)
       ...existing.broadcastPorts
@@ -305,6 +306,162 @@ Future<void> showRoomEditorDialog(
                           ),
                     ),
                     const SizedBox(height: 16),
+                    Text(
+                      s.t('房间扩展功能（按房间独立生效）', 'Room Add-ons (Per-Room)'),
+                      style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: Theme.of(ctx).colorScheme.onSurface,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    _buildDialogSwitchRow(
+                      ctx,
+                      value: broadcastRelay,
+                      onChanged: (v) => setState(() {
+                        broadcastRelay = v;
+                        if (v && broadcastPorts.isEmpty) {
+                          broadcastPorts.add(4445);
+                        }
+                      }),
+                      title: s.t(
+                        '局域网广播转发',
+                        'LAN Broadcast Relay',
+                      ),
+                      subtitle: s.t(
+                        mode == 'tun'
+                            ? '默认关闭；仅转发本房间勾选的 UDP 端口，多连互不干扰'
+                            : '仅 TUN 模式生效；切换到 TUN 后自动应用下方勾选端口',
+                        mode == 'tun'
+                            ? 'Off by default; forwards only selected UDP ports for this room'
+                            : 'Applies in TUN mode only',
+                      ),
+                      extraContent: broadcastRelay
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final quick in const [
+                                      (4445, 'MC Java · 4445'),
+                                      (19132, 'MC 基岩 · 19132'),
+                                      (27015, 'Source · 27015'),
+                                    ])
+                                      FilterChip(
+                                        showCheckmark: false,
+                                        visualDensity: VisualDensity.compact,
+                                        selected:
+                                            broadcastPorts.contains(quick.$1),
+                                        label: Text(quick.$2),
+                                        onSelected: (sel) => setState(() {
+                                          if (sel) {
+                                            if (!broadcastPorts
+                                                .contains(quick.$1)) {
+                                              broadcastPorts.add(quick.$1);
+                                            }
+                                          } else if (broadcastPorts.length >
+                                              1) {
+                                            broadcastPorts.remove(quick.$1);
+                                          }
+                                        }),
+                                      ),
+                                    for (final port in broadcastPorts.where(
+                                      (p) =>
+                                          p != 4445 && p != 19132 && p != 27015,
+                                    ))
+                                      InputChip(
+                                        label: Text('UDP $port'),
+                                        visualDensity: VisualDensity.compact,
+                                        onDeleted: broadcastPorts.length > 1
+                                            ? () => setState(() {
+                                                  broadcastPorts.remove(port);
+                                                })
+                                            : null,
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        controller: broadcastPortCtrl,
+                                        keyboardType: TextInputType.number,
+                                        decoration: InputDecoration(
+                                          isDense: true,
+                                          hintText: s.t(
+                                            '添加 UDP 端口（1024-65535）',
+                                            'Add UDP port (1024-65535)',
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    FilledButton.tonal(
+                                      style: FilledButton.styleFrom(
+                                        minimumSize: const Size(0, 40),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                        ),
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      onPressed: () {
+                                        final parsed = int.tryParse(
+                                          broadcastPortCtrl.text.trim(),
+                                        );
+                                        if (parsed == null ||
+                                            parsed < 1024 ||
+                                            parsed > 65535 ||
+                                            parsed == 1900 ||
+                                            parsed == 5353 ||
+                                            parsed == 17892) {
+                                          setState(() {
+                                            submitError = s.t(
+                                              '请输入 1024~65535 的非保留 UDP 端口号',
+                                              'Enter a non-reserved port (1024-65535)',
+                                            );
+                                          });
+                                          return;
+                                        }
+                                        if (broadcastPorts.length >= 16) {
+                                          return;
+                                        }
+                                        setState(() {
+                                          submitError = null;
+                                          if (!broadcastPorts
+                                              .contains(parsed)) {
+                                            broadcastPorts.add(parsed);
+                                          }
+                                          broadcastPortCtrl.clear();
+                                        });
+                                      },
+                                      child: Text(s.t('添加', 'Add')),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            )
+                          : null,
+                    ),
+                    const SizedBox(height: 10),
+                    _buildDialogSwitchRow(
+                      ctx,
+                      value: civ6Addon,
+                      onChanged: (v) => setState(() => civ6Addon = v),
+                      title: s.t(
+                        '文明 6 局域网适配插件（可选）',
+                        'Civilization VI LAN Plugin (Optional)',
+                      ),
+                      subtitle: s.t(
+                        '仅在游玩《文明 6》且跨网段搜不到房间时开启（随本房间生效）',
+                        'Enable only for Civilization VI rooms; scoped to this room',
+                      ),
+                    ),
+                    const SizedBox(height: 14),
                     Container(
                       decoration: BoxDecoration(
                         color: Theme.of(ctx)
@@ -351,8 +508,8 @@ Future<void> showRoomEditorDialog(
                             padding: const EdgeInsets.only(top: 3),
                             child: Text(
                               s.t(
-                                '房间号、加密口令、广播转发与虚拟网段可按需自定义',
-                                'Room ID, secret, broadcast ports & virtual subnet',
+                                '房间号、加密口令、联机模式、节点与虚拟网段可按需自定义',
+                                'Room ID, secret, mode, relay nodes & virtual subnet',
                               ),
                               style:
                                   Theme.of(ctx).textTheme.bodySmall?.copyWith(
@@ -530,148 +687,6 @@ Future<void> showRoomEditorDialog(
                                   const Icon(Icons.lan_outlined, size: 20),
                             ),
                           ),
-                          const SizedBox(height: 10),
-                          _buildDialogSwitchRow(
-                            ctx,
-                            value: broadcastRelay,
-                            onChanged: (v) => setState(() {
-                              broadcastRelay = v;
-                              if (v && broadcastPorts.isEmpty) {
-                                broadcastPorts.add(4445);
-                              }
-                            }),
-                            title: s.t(
-                              '为此房间开启局域网广播转发',
-                              'Enable LAN Broadcast Relay',
-                            ),
-                            subtitle: s.t(
-                              mode == 'tun'
-                                  ? '默认关闭；仅按需转发本房间勾选的 UDP 端口（互不干扰其他房间）'
-                                  : '仅 TUN 模式生效；切换到 TUN 后将仅转发本房间勾选的端口',
-                              mode == 'tun'
-                                  ? 'Off by default; forwards only the selected UDP ports for this room'
-                                  : 'Applies in TUN mode only',
-                            ),
-                            extraContent: broadcastRelay
-                                ? Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      const SizedBox(height: 8),
-                                      Wrap(
-                                        spacing: 6,
-                                        runSpacing: 6,
-                                        children: [
-                                          for (final quick in const [
-                                            (4445, 'MC Java · 4445'),
-                                            (19132, 'MC 基岩 · 19132'),
-                                            (27015, 'Source · 27015'),
-                                          ])
-                                            FilterChip(
-                                              showCheckmark: false,
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              selected: broadcastPorts
-                                                  .contains(quick.$1),
-                                              label: Text(quick.$2),
-                                              onSelected: (sel) => setState(() {
-                                                if (sel) {
-                                                  if (!broadcastPorts
-                                                      .contains(quick.$1)) {
-                                                    broadcastPorts
-                                                        .add(quick.$1);
-                                                  }
-                                                } else if (broadcastPorts
-                                                        .length >
-                                                    1) {
-                                                  broadcastPorts
-                                                      .remove(quick.$1);
-                                                }
-                                              }),
-                                            ),
-                                          for (final port in broadcastPorts
-                                              .where((p) =>
-                                                  p != 4445 &&
-                                                  p != 19132 &&
-                                                  p != 27015))
-                                            InputChip(
-                                              label: Text('UDP $port'),
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              onDeleted:
-                                                  broadcastPorts.length > 1
-                                                      ? () => setState(() {
-                                                            broadcastPorts
-                                                                .remove(port);
-                                                          })
-                                                      : null,
-                                            ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 8),
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: TextField(
-                                              controller: broadcastPortCtrl,
-                                              keyboardType:
-                                                  TextInputType.number,
-                                              decoration: InputDecoration(
-                                                isDense: true,
-                                                hintText: s.t(
-                                                  '添加 UDP 端口（如 19132）',
-                                                  'Add UDP port (e.g. 19132)',
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          FilledButton.tonal(
-                                            style: FilledButton.styleFrom(
-                                              minimumSize: const Size(0, 40),
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                horizontal: 12,
-                                              ),
-                                              tapTargetSize:
-                                                  MaterialTapTargetSize
-                                                      .shrinkWrap,
-                                            ),
-                                            onPressed: () {
-                                              final parsed = int.tryParse(
-                                                broadcastPortCtrl.text.trim(),
-                                              );
-                                              if (parsed == null ||
-                                                  parsed < 1 ||
-                                                  parsed > 65535) {
-                                                setState(() {
-                                                  submitError = s.t(
-                                                    '请输入 1~65535 的有效端口号',
-                                                    'Enter a valid port (1-65535)',
-                                                  );
-                                                });
-                                                return;
-                                              }
-                                              if (broadcastPorts.length >= 16) {
-                                                return;
-                                              }
-                                              setState(() {
-                                                submitError = null;
-                                                if (!broadcastPorts
-                                                    .contains(parsed)) {
-                                                  broadcastPorts.add(parsed);
-                                                }
-                                                broadcastPortCtrl.clear();
-                                              });
-                                            },
-                                            child: Text(s.t('添加', 'Add')),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  )
-                                : null,
-                          ),
                         ],
                       ),
                     ),
@@ -718,7 +733,7 @@ Future<void> showRoomEditorDialog(
                             roomSecret: secretCtrl.text.trim(),
                             peerUris: peers,
                             usePublicRelays: usePublicRelays,
-                            civ6Addon: existing?.civ6Addon ?? false,
+                            civ6Addon: civ6Addon,
                             broadcastRelay: broadcastRelay,
                             broadcastPorts: broadcastRelay
                                 ? List<int>.from(broadcastPorts)
@@ -1476,9 +1491,19 @@ Future<void> showShareInviteDialog(
   }
   if (!context.mounted) return;
 
+  final snap = controller.snapshot;
+  final isLive = snap.session.isActive;
   final activePresets = controller.activeGenericPresets;
-  final broadcastOn = controller.snapshot.broadcastRelay.enabled;
-  final civ6On = controller.snapshot.civ6.enabled;
+  final broadcastOn = isLive
+      ? (snap.broadcastRelay.enabled &&
+          (snap.broadcastRelay.ownerSessionId == null ||
+              snap.broadcastRelay.ownerSessionId == snap.session.sessionId))
+      : (snap.activeRoom?.broadcastRelay ?? false);
+  final civ6On = isLive
+      ? (snap.civ6.enabled &&
+          (snap.civ6.ownerSessionId == null ||
+              snap.civ6.ownerSessionId == snap.session.sessionId))
+      : (snap.activeRoom?.civ6Addon ?? false);
   final isTun = controller.isTunEnabled;
 
   var regenSeq = 0;

@@ -70,7 +70,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('联机'), findsWidgets);
-    expect(find.text('启动联机'), findsOneWidget);
+    expect(find.text('启动连接'), findsOneWidget);
     expect(find.text('加入好友房间'), findsOneWidget);
     expect(find.text('新建房间'), findsOneWidget);
     // Live Room tab is hidden while disconnected
@@ -127,7 +127,7 @@ void main() {
     await tester.pump();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('启动联机'), findsOneWidget);
+    expect(find.text('启动连接'), findsOneWidget);
   });
 
   testWidgets('LiveRoomPage renders cleanly at narrow 400x520 without overflow',

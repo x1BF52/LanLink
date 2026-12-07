@@ -1064,10 +1064,13 @@ class DashboardPage extends StatelessWidget {
                   builder: (ctx) => AlertDialog(
                     icon: const Icon(Icons.bolt_rounded),
                     title: Text(s.t('开启临时房间', 'Start Quick Room')),
-                    content: Text(
-                      s.t(
-                        '你可以保留当前房间并同时多连一个临时房间，或断开当前房间再切换。',
-                        'Keep current room(s) and add a temporary room concurrently, or disconnect and switch.',
+                    content: SizedBox(
+                      width: responsiveDialogWidth(ctx, 460),
+                      child: Text(
+                        s.t(
+                          '你可以保留当前房间并同时多连一个临时房间，或断开当前房间再切换。',
+                          'Keep current room(s) and add a temporary room concurrently, or disconnect and switch.',
+                        ),
                       ),
                     ),
                     actions: [
@@ -1352,16 +1355,19 @@ class DashboardPage extends StatelessWidget {
                   ? s.t('连接「${r.label}」', 'Connect "${r.label}"')
                   : s.t('切换到「${r.label}」？', 'Switch to "${r.label}"?'),
             ),
-            content: Text(
-              canMultiConnect
-                  ? s.t(
-                      '你可以保留当前房间并同时多连「${r.label}」，或断开当前房间再切换。',
-                      'Keep current room(s) and connect "${r.label}" concurrently, or disconnect and switch.',
-                    )
-                  : s.t(
-                      '将断开当前房间并启动「${r.label}」。',
-                      'Will disconnect current room and start "${r.label}".',
-                    ),
+            content: SizedBox(
+              width: responsiveDialogWidth(ctx, 460),
+              child: Text(
+                canMultiConnect
+                    ? s.t(
+                        '你可以保留当前房间并同时多连「${r.label}」，或断开当前房间再切换。',
+                        'Keep current room(s) and connect "${r.label}" concurrently, or disconnect and switch.',
+                      )
+                    : s.t(
+                        '将断开当前房间并启动「${r.label}」。',
+                        'Will disconnect current room and start "${r.label}".',
+                      ),
+              ),
             ),
             actions: [
               TextButton(
@@ -1484,6 +1490,16 @@ class DashboardPage extends StatelessWidget {
                             : s.t('免权限', 'No-TUN')),
                   ),
                   TonalBadge(label: r.roomName),
+                  if (r.broadcastRelay)
+                    TonalBadge(
+                      icon: Icons.campaign_outlined,
+                      label: s.t('广播', 'Broadcast'),
+                    ),
+                  if (r.civ6Addon)
+                    TonalBadge(
+                      icon: Icons.extension_outlined,
+                      label: s.t('文明 6', 'Civ VI'),
+                    ),
                   for (final pid in r.gamePresets.take(2))
                     TonalBadge(
                       icon: Icons.widgets_outlined,

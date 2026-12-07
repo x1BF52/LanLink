@@ -958,7 +958,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                         : s.t('断开连接', 'Disconnect'))
                     : (c.busy
                         ? s.t('正在连接', 'Connecting')
-                        : s.t('启动联机', 'Start LAN'));
+                        : s.t('启动连接', 'Connect'));
     final Widget? primaryFab = showFab
         ? FloatingActionButton.extended(
             elevation: isDark ? 2 : 4,

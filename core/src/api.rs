@@ -674,6 +674,8 @@ async fn toggle_broadcast(
 struct ToggleCiv6Request {
     enable: bool,
     target_host_ip: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn toggle_civ6(
@@ -681,7 +683,7 @@ async fn toggle_civ6(
     Json(req): Json<ToggleCiv6Request>,
 ) -> impl IntoResponse {
     match state
-        .toggle_civ6_addon(req.enable, req.target_host_ip)
+        .toggle_civ6_addon(req.enable, req.target_host_ip, req.session_id.as_deref())
         .await
     {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
@@ -714,7 +716,7 @@ async fn toggle_generic_adapter(
     Json(req): Json<ToggleCiv6Request>,
 ) -> impl IntoResponse {
     match state
-        .toggle_adapter(&id, req.enable, req.target_host_ip)
+        .toggle_adapter(&id, req.enable, req.target_host_ip, req.session_id.as_deref())
         .await
     {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
@@ -970,15 +972,39 @@ mod tests {
             NetworkMode::Tun
         );
 
-        // 6. Civ VI add-on is disabled by default and toggles cleanly
+        // 6. Civ VI add-on is per-room, disabled by default, persists on active room only (no global idle bind)
         assert!(!state.snapshot().await.civ6.enabled);
+        let active_room_id_for_civ6 = state.snapshot().await.active_room_id.clone().unwrap();
         state
-            .toggle_civ6_addon(true, Some("10.144.144.1".into()))
+            .toggle_civ6_addon(true, Some("10.144.144.1".into()), None)
             .await
             .unwrap();
-        assert!(state.snapshot().await.civ6.enabled);
-        state.toggle_civ6_addon(false, None).await.unwrap();
-        assert!(!state.snapshot().await.civ6.enabled);
+        {
+            let snap = state.snapshot().await;
+            assert!(!snap.civ6.enabled, "idle room toggle should not start global Civ6 bridge");
+            let active_room = snap
+                .rooms
+                .iter()
+                .find(|r| r.id == active_room_id_for_civ6)
+                .unwrap();
+            assert!(active_room.civ6_addon);
+            assert!(snap
+                .rooms
+                .iter()
+                .filter(|r| r.id != active_room_id_for_civ6)
+                .all(|r| !r.civ6_addon));
+        }
+        state.toggle_civ6_addon(false, None, None).await.unwrap();
+        assert!(
+            !state
+                .snapshot()
+                .await
+                .rooms
+                .iter()
+                .find(|r| r.id == active_room_id_for_civ6)
+                .unwrap()
+                .civ6_addon
+        );
 
         // 7. Editing a non-active room must NOT hijack active_room_id
         let active_before = state.snapshot().await.active_room_id.clone();
@@ -1091,6 +1117,7 @@ mod tests {
                 host_virtual_ip_override: Some(host_vip.into()),
                 broadcast_relay: false,
                 broadcast_ports: Vec::new(),
+                civ6_addon: false,
                 concurrent: false,
                 room_id: None,
                 label: Some(room.into()),
@@ -1152,6 +1179,7 @@ mod tests {
                 host_virtual_ip_override: Some("10.144.88.1".into()),
                 broadcast_relay: false,
                 broadcast_ports: Vec::new(),
+                civ6_addon: false,
                 concurrent: true,
                 room_id: None,
                 label: Some("dup".into()),
@@ -1175,6 +1203,7 @@ mod tests {
                 host_virtual_ip_override: Some("10.144.88.1".into()),
                 broadcast_relay: false,
                 broadcast_ports: Vec::new(),
+                civ6_addon: false,
                 concurrent: true,
                 room_id: None,
                 label: Some("beta".into()),
