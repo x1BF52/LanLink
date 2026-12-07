@@ -59,27 +59,15 @@ pub struct PersistedConfig {
     pub machine_salt: String,
 }
 
-/// Verified community public EasyTier relay nodes.
+/// Verified community public EasyTier relay nodes (curated for regional & cross-ISP coverage).
 pub fn default_verified_public_relays() -> Vec<RelayNode> {
     let now = Utc::now();
     vec![
         RelayNode {
-            id: "pub-zkitefly".into(),
-            name: "社区 · 重庆电信 (Zkitefly)".into(),
-            uri: "tcp://183.66.27.22:39409".into(),
-            notes: "EasyTier 社区动态节点（支持同步更新）".into(),
-            is_public: true,
-            is_builtin: true,
-            enabled: true,
-            last_rtt_ms: None,
-            reachable: None,
-            created_at: now,
-        },
-        RelayNode {
-            id: "pub-murphy".into(),
-            name: "社区 · 国内低延迟 (Murphy)".into(),
-            uri: "tcp://183.230.36.171:11010".into(),
-            notes: "国内高可用社区公共节点".into(),
+            id: "pub-fuis".into(),
+            name: "华东 · 上海阿里云 BGP (Fuis)".into(),
+            uri: "tcp://et1.fuis.top:11010".into(),
+            notes: "上海阿里云 BGP 三网直连，全国低延迟主力".into(),
             is_public: true,
             is_builtin: true,
             enabled: true,
@@ -89,9 +77,33 @@ pub fn default_verified_public_relays() -> Vec<RelayNode> {
         },
         RelayNode {
             id: "pub-weiai".into(),
-            name: "社区 · 国内域名 (Weiai)".into(),
+            name: "华东 · 杭州多线公益 (Weiai)".into(),
             uri: "tcp://easytier.weiai.org.cn:11010".into(),
-            notes: "社区长期公益域名节点".into(),
+            notes: "长期维护老牌公益域名节点，三网稳定".into(),
+            is_public: true,
+            is_builtin: true,
+            enabled: true,
+            last_rtt_ms: None,
+            reachable: None,
+            created_at: now,
+        },
+        RelayNode {
+            id: "pub-murphy".into(),
+            name: "华南 · 广州低延迟 (Murphy)".into(),
+            uri: "tcp://183.230.36.171:11010".into(),
+            notes: "华南主力节点，移动与港澳线路友好".into(),
+            is_public: true,
+            is_builtin: true,
+            enabled: true,
+            last_rtt_ms: None,
+            reachable: None,
+            created_at: now,
+        },
+        RelayNode {
+            id: "pub-boi".into(),
+            name: "华北 · 北京阿里云 BGP (Boi)".into(),
+            uri: "tcp://boi.de5.net:11010".into(),
+            notes: "北京阿里云 BGP，华北/东北低延迟主力".into(),
             is_public: true,
             is_builtin: true,
             enabled: true,
@@ -101,9 +113,9 @@ pub fn default_verified_public_relays() -> Vec<RelayNode> {
         },
         RelayNode {
             id: "pub-225284".into(),
-            name: "社区 · 海外备用 (225284)".into(),
+            name: "海外 · 跨区备用 (225284)".into(),
             uri: "tcp://225284.xyz:11010".into(),
-            notes: "海外兜底节点（跨区联机备用）".into(),
+            notes: "美国高速节点，海外/留学生跨区联机兜底".into(),
             is_public: true,
             is_builtin: true,
             enabled: true,
