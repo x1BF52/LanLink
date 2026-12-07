@@ -530,8 +530,7 @@ bool _winNotifyIconAdded = false;
 Timer? _winNotifyCleanupTimer;
 
 void _writeUtf16Fixed(Pointer<Uint8> base, int byteOffset, int maxCodeUnits, String text) {
-  final out = base.cast<Uint16>();
-  final startIdx = byteOffset ~/ 2;
+  final out = Pointer<Uint16>.fromAddress(base.address + byteOffset);
   final limit = maxCodeUnits - 1;
   var written = 0;
   // Walk Unicode scalar values (runes) so truncation never splits a UTF-16 surrogate pair
@@ -541,17 +540,17 @@ void _writeUtf16Fixed(Pointer<Uint8> base, int byteOffset, int maxCodeUnits, Str
     if (rune <= 0xFFFF) {
       if (rune >= 0xD800 && rune <= 0xDFFF) continue;
       if (written + 1 > limit) break;
-      out[startIdx + written] = rune;
+      out[written] = rune;
       written += 1;
     } else {
       if (written + 2 > limit) break;
       final adj = rune - 0x10000;
-      out[startIdx + written] = 0xD800 + (adj >> 10);
-      out[startIdx + written + 1] = 0xDC00 + (adj & 0x3FF);
+      out[written] = 0xD800 + (adj >> 10);
+      out[written + 1] = 0xDC00 + (adj & 0x3FF);
       written += 2;
     }
   }
-  out[startIdx + written] = 0;
+  out[written] = 0;
 }
 
 /// Displays a native Windows 10/11 Action Center toast notification via Win32 `Shell_NotifyIconW`
@@ -598,18 +597,19 @@ bool showWindowsSystemNotification({
       // 0: cbSize (u32), 8: hWnd (u64), 16: uID (u32), 20: uFlags (u32),
       // 32: hIcon (u64), 40: szTip[128], 304: szInfo[256], 816: uTimeout (u32),
       // 820: szInfoTitle[64], 948: dwInfoFlags (u32)
-      data.cast<Uint32>().value = _kNotifyIconDataWSizeX64;
-      (data + 8).cast<IntPtr>().value = hwnd;
-      (data + 16).cast<Uint32>().value = _kWinNotifyIconId;
+      final baseAddr = data.address;
+      Pointer<Uint32>.fromAddress(baseAddr).value = _kNotifyIconDataWSizeX64;
+      Pointer<IntPtr>.fromAddress(baseAddr + 8).value = hwnd;
+      Pointer<Uint32>.fromAddress(baseAddr + 16).value = _kWinNotifyIconId;
       // NIF_ICON (0x02) | NIF_TIP (0x04) | NIF_INFO (0x10)
-      (data + 20).cast<Uint32>().value = 0x02 | 0x04 | 0x10;
-      (data + 32).cast<IntPtr>().value = hIcon;
+      Pointer<Uint32>.fromAddress(baseAddr + 20).value = 0x02 | 0x04 | 0x10;
+      Pointer<IntPtr>.fromAddress(baseAddr + 32).value = hIcon;
       _writeUtf16Fixed(data, 40, 128, 'LanLink');
       _writeUtf16Fixed(data, 304, 256, body.trim());
-      (data + 816).cast<Uint32>().value = 0;
+      Pointer<Uint32>.fromAddress(baseAddr + 816).value = 0;
       _writeUtf16Fixed(data, 820, 64, title.trim().isEmpty ? 'LanLink' : title.trim());
       // NIIF_INFO (0x01)
-      (data + 948).cast<Uint32>().value = 0x01;
+      Pointer<Uint32>.fromAddress(baseAddr + 948).value = 0x01;
 
       // NIM_ADD = 0, NIM_MODIFY = 1, NIM_SETVERSION = 4 (NOTIFYICON_VERSION_4 = 4)
       var ok = false;
@@ -624,7 +624,7 @@ bool showWindowsSystemNotification({
       if (!ok) {
         ok = shellNotifyIconW(0, data) != 0;
         if (ok) {
-          (data + 816).cast<Uint32>().value = 4; // NOTIFYICON_VERSION_4
+          Pointer<Uint32>.fromAddress(baseAddr + 816).value = 4; // NOTIFYICON_VERSION_4
           shellNotifyIconW(4, data);
         }
       }
@@ -660,9 +660,10 @@ void cleanupWindowsSystemNotification() {
     );
     final data = calloc<Uint8>(_kNotifyIconDataWSizeX64);
     try {
-      data.cast<Uint32>().value = _kNotifyIconDataWSizeX64;
-      (data + 8).cast<IntPtr>().value = _winNotifyHwnd;
-      (data + 16).cast<Uint32>().value = _kWinNotifyIconId;
+      final baseAddr = data.address;
+      Pointer<Uint32>.fromAddress(baseAddr).value = _kNotifyIconDataWSizeX64;
+      Pointer<IntPtr>.fromAddress(baseAddr + 8).value = _winNotifyHwnd;
+      Pointer<Uint32>.fromAddress(baseAddr + 16).value = _kWinNotifyIconId;
       // NIM_DELETE = 2
       shellNotifyIconW(2, data);
     } finally {

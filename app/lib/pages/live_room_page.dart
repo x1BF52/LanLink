@@ -1335,9 +1335,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
                 final cols = box.maxWidth >= 680 ? 2 : 1;
                 final tileWidth = (box.maxWidth - (cols - 1) * 10) / cols;
-                // Keep normal 2-column desktop tiles slim (68px); only expand to 94px when narrow
-                // enough (<340px, e.g. 320px/125% scale) that badges wrap onto a 2nd line.
-                final tileExtent = tileWidth < 340 ? 94.0 : 68.0;
+                // Keep normal 2-column desktop tiles slim (68px); expand to 94px whenever card
+                // inner width drops below 360px (tileWidth < 384px) so the 3-line compact layout
+                // never overflows on either mobile or narrow Windows tiles with mstsc button.
+                final tileExtent = tileWidth < 384 ? 94.0 : 68.0;
                 final rows = (visiblePlayers.length / cols).ceil();
                 final contentHeight = rows * tileExtent + (rows - 1) * 8;
                 final needsFabPad = contentHeight > box.maxHeight - 88;
@@ -1550,7 +1551,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             ? cs.tertiary
             : cs.primary;
     final latText = lat != null ? '${lat.toStringAsFixed(0)} ms' : null;
-    final leftIdentity = Row(
+    Widget buildLeftIdentity({required bool compactCard}) => Row(
       children: [
         AnimatedScale(
           scale: isBouncing ? 0.86 : 1.0,
@@ -1572,85 +1573,80 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         ),
         const SizedBox(width: 10),
         Expanded(
-          child: LayoutBuilder(
-            builder: (ctx, box) {
-              final narrowTile = box.maxWidth < 210;
-              return Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  Row(
+                  Flexible(
+                    child: Text(
+                      p.hostname,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tt.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  if (!compactCard) ...[
+                    const SizedBox(width: 6),
+                    TonalBadge(
+                      label: routeLabel,
+                      backgroundColor: badgeBg,
+                      foregroundColor: badgeFg,
+                    ),
+                    if (isHostIp) ...[
+                      const SizedBox(width: 4),
+                      TonalBadge(label: s.t('房主', 'Host')),
+                    ],
+                  ],
+                ],
+              ),
+              if (compactCard) ...[
+                const SizedBox(height: 4),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Flexible(
-                        child: Text(
-                          p.hostname,
+                      TonalBadge(
+                        label: routeLabel,
+                        backgroundColor: badgeBg,
+                        foregroundColor: badgeFg,
+                      ),
+                      if (isHostIp) ...[
+                        const SizedBox(width: 4),
+                        TonalBadge(label: s.t('房主', 'Host')),
+                      ],
+                      if (latText != null) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          latText,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: tt.bodyMedium?.copyWith(
+                          softWrap: false,
+                          style: tt.labelMedium?.copyWith(
+                            color: latColor,
                             fontWeight: FontWeight.w700,
+                            fontFeatures: kTabularFigures,
                           ),
                         ),
-                      ),
-                      if (!narrowTile) ...[
-                        const SizedBox(width: 6),
-                        TonalBadge(
-                          label: routeLabel,
-                          backgroundColor: badgeBg,
-                          foregroundColor: badgeFg,
-                        ),
-                        if (isHostIp) ...[
-                          const SizedBox(width: 4),
-                          TonalBadge(label: s.t('房主', 'Host')),
-                        ],
                       ],
                     ],
                   ),
-                  if (narrowTile) ...[
-                    const SizedBox(height: 4),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          TonalBadge(
-                            label: routeLabel,
-                            backgroundColor: badgeBg,
-                            foregroundColor: badgeFg,
-                          ),
-                          if (isHostIp) ...[
-                            const SizedBox(width: 4),
-                            TonalBadge(label: s.t('房主', 'Host')),
-                          ],
-                          if (latText != null) ...[
-                            const SizedBox(width: 6),
-                            Text(
-                              latText,
-                              maxLines: 1,
-                              softWrap: false,
-                              style: tt.labelMedium?.copyWith(
-                                color: latColor,
-                                fontWeight: FontWeight.w700,
-                                fontFeatures: kTabularFigures,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 3),
-                  Text(
-                    subtitleText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: tt.bodySmall?.copyWith(
-                      color: isPoor ? cs.error : cs.onSurfaceVariant,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                ],
-              );
-            },
+                ),
+              ],
+              const SizedBox(height: 3),
+              Text(
+                subtitleText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.bodySmall?.copyWith(
+                  color: isPoor ? cs.error : cs.onSurfaceVariant,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+            ],
           ),
         ),
       ],
@@ -1665,9 +1661,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       radius: 14,
       child: LayoutBuilder(
         builder: (cardCtx, cardBox) {
-          // On compact mobile tiles (< 360px wide), latency sits inline with badges so the
-          // subtitle row (`IP · UDP · NAT`) keeps full width and never gets clipped into `...`.
-          final showTrailingLat = latText != null && cardBox.maxWidth >= 360;
+          // On compact tiles (< 360px inner width), badges + latency share a dedicated line
+          // so the subtitle row (`IP · UDP · NAT`) keeps full width and never clips into `...`.
+          final compactCard = cardBox.maxWidth < 360;
+          final showTrailingLat = latText != null && !compactCard;
+          final leftIdentity = buildLeftIdentity(compactCard: compactCard);
           return Row(
             children: [
               // Only the front identity section (avatar + name) accepts the hidden multi-tap poke,
