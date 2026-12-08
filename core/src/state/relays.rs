@@ -330,7 +330,12 @@ async fn fetch_relay_feed_racing(urls: Vec<String>) -> (Vec<ParsedFeedNode>, Str
                 .timeout(Duration::from_secs(6))
                 .build();
             let ua = format!("LanLink/{}", env!("CARGO_PKG_VERSION"));
-            let Ok(resp) = agent.get(&url).set("User-Agent", &ua).call() else {
+            let Ok(resp) = agent
+                .get(&url)
+                .set("User-Agent", &ua)
+                .set("Cache-Control", "no-cache")
+                .call()
+            else {
                 return;
             };
             // Cap response size to 256 KB so a hostile/broken mirror can never exhaust memory

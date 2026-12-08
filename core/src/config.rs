@@ -21,11 +21,11 @@ pub const INVITE_PREFIX: &str = "lanlink://v1/";
 pub const DYNAMIC_PUBLIC_NODE_ENDPOINT: &str =
     "https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json";
 /// Parallel domestic mirrors + direct GitHub raw URLs for auto-syncing `relays.json`.
+/// Avoids jsDelivr `@main` CDN endpoints whose 12h `s-maxage=43200` cache serves stale node lists.
 pub const GITHUB_PUBLIC_RELAYS_URLS: &[&str] = &[
-    "https://ghfast.top/https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
     "https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
-    "https://jsd.onmicrosoft.cn/gh/x1BF52/LanLink@main/relays.json",
-    "https://cdn.jsdelivr.net/gh/x1BF52/LanLink@main/relays.json",
+    "https://hk.gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
+    "https://ghfast.top/https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
     "https://raw.githubusercontent.com/x1BF52/LanLink/main/relays.json",
 ];
 

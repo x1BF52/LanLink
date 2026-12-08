@@ -1483,18 +1483,39 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
-  String _formatNatLabel(String raw, {required bool isZh}) {
+  String _formatNatLabel(String raw, {required bool isZh, bool compact = false}) {
     final trimmed = raw.trim();
-    if (!isZh) {
-      return trimmed.isEmpty ? 'Unknown' : trimmed;
-    }
     final normalized = trimmed.toLowerCase().replaceAll(RegExp(r'[\s_-]'), '');
+    if (!isZh) {
+      return switch (normalized) {
+        'openinternet' => compact ? 'Open' : 'OpenInternet',
+        'nopat' => 'NoPAT',
+        'fullcone' => 'FullCone',
+        'restricted' || 'restrictedcone' => 'Restricted',
+        'portrestricted' || 'portrestrictedcone' =>
+          compact ? 'PortRestr' : 'PortRestricted',
+        'symmetric' ||
+        'symudpfirewall' ||
+        'symmetricudpwall' ||
+        'symmetriceasyinc' ||
+        'symmetriceasydec' =>
+          compact ? 'Sym' : 'Symmetric',
+        '' || 'unknown' || 'noipv4' => 'Unknown',
+        _ => trimmed,
+      };
+    }
     return switch (normalized) {
-      'openinternet' => '公网直连',
-      'fullcone' => '全锥型',
-      'restricted' || 'restrictedcone' => '受限型',
+      'openinternet' => compact ? '公网' : '公网直连',
+      'nopat' => compact ? '无NAT' : '无 NAT',
+      'fullcone' => compact ? '全锥' : '全锥型',
+      'restricted' || 'restrictedcone' => compact ? '受限' : '受限型',
       'portrestricted' || 'portrestrictedcone' => '端口受限',
-      'symmetric' => '对称型',
+      'symmetric' ||
+      'symudpfirewall' ||
+      'symmetricudpwall' ||
+      'symmetriceasyinc' ||
+      'symmetriceasydec' =>
+        compact ? '对称' : '对称型',
       '' || 'unknown' || 'noipv4' => '未知',
       _ => trimmed,
     };
@@ -1534,15 +1555,24 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     final protoRaw = p.tunnelProto.trim();
     final hasProto = protoRaw.isNotEmpty && protoRaw != '-';
-    final protoSegment = p.isSelf
-        ? s.t('本机', 'Local')
-        : hasProto
-            ? protoRaw.toUpperCase()
-            : (isP2p ? 'P2P' : s.t('中继转发', 'Relayed'));
-    final natLabel = _formatNatLabel(p.natType, isZh: s.isZh);
-    final subtitleText = (loss >= 1.0 && !p.isSelf)
-        ? '${p.virtualIp}  ·  $protoSegment  ·  ${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%'
-        : '${p.virtualIp}  ·  $protoSegment  ·  $natLabel';
+    String buildSubtitle({required bool compactCard}) {
+      final protoSegment = p.isSelf
+          ? s.t('本机', 'Local')
+          : hasProto
+              ? protoRaw.toUpperCase()
+              : (isP2p
+                  ? 'P2P'
+                  : (compactCard
+                      ? s.t('中继', 'Relay')
+                      : s.t('中继转发', 'Relayed')));
+      final natLabel =
+          _formatNatLabel(p.natType, isZh: s.isZh, compact: compactCard);
+      final sep = compactCard ? ' · ' : '  ·  ';
+      if (loss >= 1.0 && !p.isSelf) {
+        return '${p.virtualIp}$sep$protoSegment$sep${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%';
+      }
+      return '${p.virtualIp}$sep$protoSegment$sep$natLabel';
+    }
 
     final isBouncing = _bouncingPeerIp == p.virtualIp;
     final latColor = isPoor
@@ -1591,15 +1621,15 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ),
                   if (!compactCard) ...[
                     const SizedBox(width: 6),
+                    if (isHostIp) ...[
+                      TonalBadge(label: s.t('房主', 'Host')),
+                      const SizedBox(width: 4),
+                    ],
                     TonalBadge(
                       label: routeLabel,
                       backgroundColor: badgeBg,
                       foregroundColor: badgeFg,
                     ),
-                    if (isHostIp) ...[
-                      const SizedBox(width: 4),
-                      TonalBadge(label: s.t('房主', 'Host')),
-                    ],
                   ],
                 ],
               ),
@@ -1610,15 +1640,15 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if (isHostIp) ...[
+                        TonalBadge(label: s.t('房主', 'Host')),
+                        const SizedBox(width: 4),
+                      ],
                       TonalBadge(
                         label: routeLabel,
                         backgroundColor: badgeBg,
                         foregroundColor: badgeFg,
                       ),
-                      if (isHostIp) ...[
-                        const SizedBox(width: 4),
-                        TonalBadge(label: s.t('房主', 'Host')),
-                      ],
                       if (latText != null) ...[
                         const SizedBox(width: 6),
                         Text(
@@ -1638,10 +1668,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               ],
               const SizedBox(height: 3),
               Text(
-                subtitleText,
+                buildSubtitle(compactCard: compactCard),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: tt.bodySmall?.copyWith(
+                  fontSize: compactCard ? 11.5 : null,
+                  letterSpacing: compactCard ? -0.1 : null,
                   color: isPoor ? cs.error : cs.onSurfaceVariant,
                   fontFeatures: kTabularFigures,
                 ),
