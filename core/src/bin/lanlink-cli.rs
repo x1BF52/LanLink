@@ -12,7 +12,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use lanlink_core::backup::{ExportBackupResponse, ImportBackupResponse};
 use lanlink_core::config::decode_invite;
+use lanlink_core::easytier::discover_easytier_binaries;
 use lanlink_core::models::{
     has_forbidden_control_or_format_chars, AddPortForwardRequest, AppSnapshot, GamePreset,
     GenerateInviteRequest, GenerateInviteResponse, NetworkMode, PokePeerRequest, PortProtocol,
@@ -40,8 +42,8 @@ const INSTALL_SCRIPT_URLS: &[&str] = &[
 #[command(
     name = "lanlink",
     version,
-    about = "LanLink 轻量级命令行管理脚本（后台常驻不断线 · 支持一键开房/加房/多连/测速/热更新）",
-    after_help = "常用快捷命令:\n  lanlink                 打开交互管理面板（退出不断线）\n  lanlink host            后台一键开房并打印邀请口令\n  lanlink join <口令>      粘贴微信/QQ 邀请口令后台加入（自动开机自连）\n  lanlink url             打印当前房间邀请口令\n  lanlink status          查看运行状态、虚拟 IP 与在线人数\n  lanlink peers           查看在线成员直连/中继与延迟\n  lanlink stop            断开当前联机（加 --daemon 同时停止后台服务）\n  lanlink log [-f]        查看/实时跟踪后台日志\n  lanlink update          一键在线更新\n  lanlink uninstall       一键卸载"
+    about = "LanLink 轻量级命令行管理脚本（后台常驻不断线 · 支持一键开房/加房/多连/私服中继/加密备份）",
+    after_help = "常用快捷命令:\n  lanlink                 打开交互管理面板（退出不断线）\n  lanlink host            后台一键开房并打印邀请口令\n  lanlink join <口令>      粘贴微信/QQ 邀请口令后台加入（自动开机自连）\n  lanlink url             打印当前房间邀请口令\n  lanlink status          查看运行状态、虚拟 IP 与在线人数\n  lanlink peers           查看在线成员直连/中继与延迟\n  lanlink subnet          配置局域网单机(/32)或子网路由网关\n  lanlink wol             配置 WoL 代发或远程唤醒主机\n  lanlink relay-server    一键部署 VPS 私有中继服务器 (start|stop|status|url|log)\n  lanlink backup          口令加密配置导出与跨设备迁移 (export|import)\n  lanlink stop            断开当前联机（加 --daemon 同时停止后台服务）\n  lanlink log [-f]        查看/实时跟踪后台日志\n  lanlink update          一键在线更新\n  lanlink uninstall       一键卸载"
 )]
 struct CliArgs {
     /// 自定义配置与数据存储目录
@@ -83,9 +85,24 @@ enum Commands {
         /// 网络模式（tun 虚拟局域网 / no-tun 免权限端口隧道）
         #[arg(long, short = 'm', value_parser = ["tun", "no-tun", "no_tun"])]
         mode: Option<String>,
-        /// 自定义房间名称（指定时自动新建并保存为常用房间）
+        /// 自定义房间显示名称（指定时自动新建或复用同名房间）
         #[arg(long, short = 'n')]
         name: Option<String>,
+        /// 指定固定房间号（适合 NAS / Docker 幂等部署，需配合 --room-secret）
+        #[arg(long)]
+        room_name: Option<String>,
+        /// 指定固定房间密码（配合 --room-name 使用）
+        #[arg(long)]
+        room_secret: Option<String>,
+        /// 指定本机固定虚拟 IP（例如 10.144.144.1，自动启用专业组网）
+        #[arg(long)]
+        virtual_ip: Option<String>,
+        /// 额外指定自定义节点 URI（可多次传入，例如 --peer tcp://1.2.3.4:11010）
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// 不使用内置公共中继节点（仅使用 --peer 指定的私有中继）
+        #[arg(long)]
+        no_public_relays: bool,
         /// 强制新建一个常用房间，不复用现有默认房主房间
         #[arg(long)]
         new: bool,
@@ -217,6 +234,88 @@ enum Commands {
         /// 指定房间 ID（不填则操作当前活跃/默认房间）
         #[arg(long)]
         room: Option<String>,
+    },
+
+    /// VPS 私有中继服务器一键部署（纯中继无 TUN · 支持房间白名单 / 仅打洞 / 带宽限速）
+    #[command(name = "relay-server", visible_alias = "relay")]
+    RelayServer {
+        /// 子动作: status（默认）/ start / stop / url / log
+        #[arg(default_value = "status")]
+        action: String,
+        /// 监听端口（TCP + UDP，默认 11010）
+        #[arg(long, short = 'p', default_value_t = 11010)]
+        port: u16,
+        /// 允许中继的房间名白名单（空格或逗号分隔，支持通配符如 "home-* game-*"）
+        #[arg(long, short = 'w')]
+        whitelist: Option<String>,
+        /// 允许所有房间中继（等价于白名单 "*"；建议同时配置 --mbps-limit 防止带宽滥用）
+        #[arg(long)]
+        public: bool,
+        /// 仅协助 P2P 打洞与节点发现，不转发任何数据流量（最省 VPS 流量）
+        #[arg(long)]
+        rpc_only: bool,
+        /// 外网中继带宽上限（单位 Mbps，例如 --mbps-limit 20）
+        #[arg(long)]
+        mbps_limit: Option<u64>,
+        /// 允许转发外网房间的 KCP 弱网加速包
+        #[arg(long)]
+        kcp_relay: bool,
+        /// 同时监听 IPv6（[::]:PORT）
+        #[arg(long)]
+        ipv6: bool,
+        /// 生成客户端节点地址时使用的公网 IP 或域名
+        #[arg(long)]
+        host: Option<String>,
+        /// 前台直接运行 easytier-core（供 systemd / procd / Docker 容器调用）
+        #[arg(long)]
+        foreground: bool,
+    },
+
+    /// 口令加密配置备份与跨设备一键迁移（支持 Windows / Android / Linux / Docker 互通）
+    #[command(visible_alias = "bak")]
+    Backup {
+        /// 子动作: export（导出加密备份）/ import（导入恢复）
+        action: String,
+        /// 导出输出文件路径或导入 .llbak 文件路径
+        #[arg(long, short = 'f')]
+        file: Option<PathBuf>,
+        /// 导入时直接传入 LLBAK1:... 加密文本
+        #[arg(long)]
+        blob: Option<String>,
+        /// 备份加密/解密口令（也可通过环境变量 LANLINK_BACKUP_PASSPHRASE 传入）
+        #[arg(long, short = 'p')]
+        passphrase: Option<String>,
+        /// 导入时覆盖现有房间与自定义节点（默认合并导入，自动去重）
+        #[arg(long)]
+        replace: bool,
+        /// 合并导入时同时恢复昵称、主题和专业组网偏好
+        #[arg(long)]
+        apply_settings: bool,
+        /// 导出时直接向标准输出打印 LLBAK1:... 密文而不写文件
+        #[arg(long)]
+        stdout: bool,
+    },
+
+    /// 修改常用运行参数（昵称 / 专业组网模式 / 传输调优，适合脚本与 Docker 自动化）
+    Config {
+        /// 设置联机昵称
+        #[arg(long)]
+        nickname: Option<String>,
+        /// 开启或关闭专业组网模式（on / off）
+        #[arg(long, value_parser = ["on", "off"])]
+        pro_mode: Option<String>,
+        /// 开启或关闭 KCP 弱网加速（on / off）
+        #[arg(long, value_parser = ["on", "off"])]
+        kcp: Option<String>,
+        /// 开启或关闭 QUIC 代理（on / off，需专业模式）
+        #[arg(long, value_parser = ["on", "off"])]
+        quic: Option<String>,
+        /// 开启或关闭延迟优先路由（on / off，需专业模式）
+        #[arg(long, value_parser = ["on", "off"])]
+        latency_first: Option<String>,
+        /// 添加一条自定义中继节点 URI（例如 tcp://1.2.3.4:11010）
+        #[arg(long)]
+        add_relay: Option<String>,
     },
 
     /// 查看或实时跟踪后台运行日志
@@ -1114,6 +1213,31 @@ impl DaemonClient {
         Ok(())
     }
 
+    fn export_backup(&self, passphrase: &str) -> Result<ExportBackupResponse, String> {
+        self.post_json(
+            "/api/v1/backup/export",
+            &serde_json::json!({ "passphrase": passphrase }),
+        )
+    }
+
+    fn import_backup(
+        &self,
+        passphrase: &str,
+        blob: &str,
+        replace: bool,
+        apply_settings: bool,
+    ) -> Result<ImportBackupResponse, String> {
+        self.post_json(
+            "/api/v1/backup/import",
+            &serde_json::json!({
+                "passphrase": passphrase,
+                "blob": blob,
+                "mode": if replace { "replace" } else { "merge" },
+                "apply_settings": apply_settings,
+            }),
+        )
+    }
+
     fn shutdown_daemon(&self) -> Result<(), String> {
         let _: serde_json::Value = self.post_empty("/api/v1/shutdown")?;
         Ok(())
@@ -1634,15 +1758,37 @@ fn print_rooms_list(snap: &AppSnapshot, pal: Palette) {
 // Core CLI Operations (backed by background daemon)
 // ============================================================================
 
-fn do_host_command(
-    client: &DaemonClient,
-    mode_arg: Option<&str>,
+#[derive(Default)]
+struct HostCmdOpts<'a> {
+    mode_arg: Option<&'a str>,
     name: Option<String>,
+    room_name: Option<String>,
+    room_secret: Option<String>,
+    virtual_ip: Option<String>,
+    peers: Vec<String>,
+    no_public_relays: bool,
     force_new: bool,
     ephemeral: bool,
     concurrent: bool,
+}
+
+fn do_host_command(
+    client: &DaemonClient,
+    opts: HostCmdOpts<'_>,
     pal: Palette,
 ) -> Result<(), String> {
+    let HostCmdOpts {
+        mode_arg,
+        name,
+        room_name,
+        room_secret,
+        virtual_ip,
+        peers,
+        no_public_relays,
+        force_new,
+        ephemeral,
+        concurrent,
+    } = opts;
     let mode = mode_arg.map(parse_mode_flag);
     if let Some(m) = mode {
         check_linux_tun_hint(m, pal);
@@ -1652,7 +1798,64 @@ fn do_host_command(
 
     let snap = client.snapshot()?;
 
-    if ephemeral {
+    // Deterministic host room setup (ideal for NAS / Docker / unattended Linux servers)
+    if let Some(rn) = room_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let rs = room_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "使用 `--room-name` 时必须同时提供 `--room-secret <房间密码>`".to_string())?;
+        let target_mode = mode.unwrap_or(NetworkMode::Tun);
+        let label = name.unwrap_or_else(|| rn.clone());
+        let local_vip = virtual_ip
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if local_vip.is_some() && !snap.settings.pro_mode {
+            let mut next_settings = snap.settings.clone();
+            next_settings.pro_mode = true;
+            let _ = client.update_settings(&next_settings);
+        }
+        let target_id = if let Some(existing) = snap.rooms.iter().find(|r| r.room_name == rn) {
+            let mut input = room_to_input(existing);
+            input.label = label;
+            input.role = RoomRole::Host;
+            input.mode = target_mode;
+            input.room_secret = rs;
+            if !peers.is_empty() {
+                input.peer_uris = peers;
+            }
+            input.use_public_relays = !no_public_relays;
+            if let Some(vip) = local_vip {
+                input.host_virtual_ip = Some(vip.clone());
+                input.local_virtual_ip = Some(vip);
+            }
+            let updated = client.update_room(&existing.id, &input)?;
+            updated.id
+        } else {
+            let created = client.create_room(&RoomProfileInput {
+                label,
+                role: RoomRole::Host,
+                mode: target_mode,
+                room_name: rn,
+                room_secret: rs,
+                peer_uris: peers,
+                use_public_relays: !no_public_relays,
+                civ6_addon: false,
+                broadcast_relay: false,
+                broadcast_ports: Vec::new(),
+                game_presets: Vec::new(),
+                host_virtual_ip: local_vip.clone(),
+                local_virtual_ip: local_vip,
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
+                wol_whitelist_only: false,
+                wol_devices: Vec::new(),
+            })?;
+            created.id
+        };
+        pal.info("正在启动固定配置的房主房间...");
+        client.start_active_room(Some(&target_id), concurrent)?;
+    } else if ephemeral {
         pal.info("正在后台启动临时房主...");
         client.start_quick_host(mode, concurrent)?;
     } else if force_new || name.is_some() {
@@ -2133,6 +2336,700 @@ fn do_wol_command(client: &DaemonClient, opts: WolCmdOpts, pal: Palette) -> Resu
     Ok(())
 }
 
+// ============================================================================
+// Private VPS Relay Server (`lanlink relay-server`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayServerConfig {
+    port: u16,
+    whitelist: String,
+    rpc_only: bool,
+    mbps_limit: Option<u64>,
+    kcp_relay: bool,
+    ipv6: bool,
+    host: Option<String>,
+    network_name: String,
+    network_secret: String,
+}
+
+struct RelayServerCmdOpts {
+    action: String,
+    port: u16,
+    whitelist: Option<String>,
+    public: bool,
+    rpc_only: bool,
+    mbps_limit: Option<u64>,
+    kcp_relay: bool,
+    ipv6: bool,
+    host: Option<String>,
+    foreground: bool,
+}
+
+fn relay_server_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("relay-server")
+}
+
+fn relay_server_config_path(data_dir: &Path) -> PathBuf {
+    relay_server_dir(data_dir).join("relay-server.json")
+}
+
+fn relay_server_toml_path(data_dir: &Path) -> PathBuf {
+    relay_server_dir(data_dir).join("relay-server.toml")
+}
+
+fn relay_server_pid_path(data_dir: &Path) -> PathBuf {
+    relay_server_dir(data_dir).join("relay-server.pid")
+}
+
+fn relay_server_log_path(data_dir: &Path) -> PathBuf {
+    relay_server_dir(data_dir).join("relay-server.log")
+}
+
+fn sanitize_relay_whitelist(raw: &str) -> Result<String, String> {
+    if has_forbidden_control_or_format_chars(raw) || raw.contains('"') || raw.contains('\\') {
+        return Err("白名单不能包含引号、反斜杠或控制字符".into());
+    }
+    let tokens: Vec<String> = raw
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '，')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if tokens.len() > 64 {
+        return Err("白名单房间条目过多（最多 64 条）".into());
+    }
+    for tok in &tokens {
+        if tok.chars().count() > 64 {
+            return Err(format!("白名单条目过长: {tok}"));
+        }
+    }
+    Ok(tokens.join(" "))
+}
+
+fn validate_relay_port(port: u16) -> Result<(), String> {
+    if port < 1024
+        || port == 1900
+        || port == 5353
+        || port == DEFAULT_DAEMON_PORT
+        || port == lanlink_core::poke::POKE_UDP_PORT
+        || port == lanlink_core::wol::WOL_UDP_PORT
+    {
+        return Err(format!(
+            "中继监听端口 {port} 不可用（请选择 1024~65535 且避开系统与 LanLink 保留端口）"
+        ));
+    }
+    Ok(())
+}
+
+fn build_relay_server_toml(cfg: &RelayServerConfig, rpc_port: u16) -> Result<String, String> {
+    validate_relay_port(cfg.port)?;
+    let clean_wl = sanitize_relay_whitelist(&cfg.whitelist)?;
+    if has_forbidden_control_or_format_chars(&cfg.network_name)
+        || has_forbidden_control_or_format_chars(&cfg.network_secret)
+    {
+        return Err("内部中继凭据包含非法字符".into());
+    }
+    let mut listeners = vec![
+        format!("\"tcp://0.0.0.0:{}\"", cfg.port),
+        format!("\"udp://0.0.0.0:{}\"", cfg.port),
+    ];
+    if cfg.ipv6 {
+        listeners.push(format!("\"tcp://[::]:{}\"", cfg.port));
+        listeners.push(format!("\"udp://[::]:{}\"", cfg.port));
+    }
+
+    let mut lines = vec![
+        "# Generated by LanLink `relay-server` — Private EasyTier Relay Node (No-TUN)".to_string(),
+        "instance_name = \"lanlink-relay\"".to_string(),
+        "hostname = \"lanlink-relay\"".to_string(),
+        "dhcp = false".to_string(),
+        format!("listeners = [{}]", listeners.join(", ")),
+        format!("rpc_portal = \"127.0.0.1:{rpc_port}\""),
+        String::new(),
+        "[network_identity]".to_string(),
+        format!("network_name = \"{}\"", cfg.network_name),
+        format!("network_secret = \"{}\"", cfg.network_secret),
+        String::new(),
+        "[flags]".to_string(),
+        "no_tun = true".to_string(),
+        "enable_exit_node = false".to_string(),
+        "accept_dns = false".to_string(),
+        format!("enable_ipv6 = {}", cfg.ipv6),
+        "multi_thread = true".to_string(),
+        format!("relay_network_whitelist = \"{clean_wl}\""),
+        format!("relay_all_peer_rpc = {}", cfg.rpc_only),
+        format!("disable_relay_data = {}", cfg.rpc_only),
+        format!("enable_relay_foreign_network_kcp = {}", cfg.kcp_relay),
+    ];
+    if let Some(mbps) = cfg.mbps_limit.filter(|&m| m > 0) {
+        let clamped_mbps = mbps.min(100_000);
+        let bps = clamped_mbps.saturating_mul(125_000);
+        lines.push(format!("foreign_relay_bps_limit = {bps}"));
+    }
+    lines.push(String::new());
+    Ok(lines.join("\n"))
+}
+
+fn generate_hex_token(bytes_len: usize) -> String {
+    let mut buf = vec![0u8; bytes_len];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn pick_free_loopback_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(15889)
+}
+
+fn detect_public_ipv4_best_effort() -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    for url in ["https://4.ipw.cn", "https://api.ipify.org", "https://ifconfig.me/ip"] {
+        if let Ok(resp) = agent.get(url).set("User-Agent", "LanLink-CLI").call() {
+            if let Ok(body) = resp.into_string() {
+                let ip = body.trim();
+                if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_relay_server_pid(data_dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(relay_server_pid_path(data_dir)).ok()?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    if pid <= 1 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+        if !cmdline.contains("easytier-core") || !cmdline.contains("relay-server.toml") {
+            return None;
+        }
+        Some(pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Without /proc cmdline verification, avoid blindly signaling potentially recycled PIDs.
+        None
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn validate_service_path_arg(p: &Path, label: &str) -> Result<String, String> {
+    let s = p
+        .to_str()
+        .ok_or_else(|| format!("{label} 路径包含非 UTF-8 字符，无法写入系统服务"))?;
+    if s.is_empty()
+        || has_forbidden_control_or_format_chars(s)
+        || s.contains('"')
+        || s.contains('\'')
+        || s.contains('\\')
+        || s.contains('%')
+        || s.contains('$')
+        || s.contains('`')
+    {
+        return Err(format!(
+            "{label} 路径包含系统服务不支持的特殊字符（引号/反斜杠/%/$/` 或控制字符）: {s}"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn has_systemd_root_for_relay() -> bool {
+    is_elevated_admin() && Path::new("/run/systemd/system").is_dir()
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn has_procd_root_for_relay() -> bool {
+    is_elevated_admin() && Path::new("/sbin/procd").exists()
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn is_relay_systemd_active() -> bool {
+    Path::new("/etc/systemd/system/lanlink-relay.service").is_file()
+        && Command::new("systemctl")
+            .args(["is-active", "--quiet", "lanlink-relay"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn is_relay_procd_active() -> bool {
+    Path::new("/etc/init.d/lanlink-relay").is_file()
+        && Command::new("/etc/init.d/lanlink-relay")
+            .arg("running")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+fn print_relay_server_urls(cfg: &RelayServerConfig, pal: Palette) {
+    let host = cfg
+        .host
+        .clone()
+        .or_else(detect_public_ipv4_best_effort)
+        .unwrap_or_else(|| "<你的VPS公网IP或域名>".to_string());
+    let mode_desc = if cfg.rpc_only {
+        "仅打洞信令 (RPC-Only · 零中继数据流量)".to_string()
+    } else if cfg.whitelist == "*" {
+        "公开全放行 (白名单: *)".to_string()
+    } else {
+        format!("私有白名单 ({})", cfg.whitelist)
+    };
+    println!(
+        "\n{}================ LanLink 私有中继服务器 ================ {}",
+        pal.cyan, pal.reset
+    );
+    println!("  运行模式 : {mode_desc}");
+    println!(
+        "  监听端口 : TCP/UDP {}{}",
+        cfg.port,
+        if cfg.ipv6 { " (IPv4 + IPv6)" } else { " (IPv4)" }
+    );
+    if let Some(mbps) = cfg.mbps_limit.filter(|&m| m > 0) {
+        println!("  带宽上限 : {mbps} Mbps");
+    }
+    println!("\n  {}在 LanLink「节点 → 添加自定义节点」中填入任意一条:{}", pal.bold, pal.reset);
+    println!("    {}tcp://{host}:{}{}", pal.green, cfg.port, pal.reset);
+    println!("    {}udp://{host}:{}{}", pal.green, cfg.port, pal.reset);
+    println!(
+        "\n  {}防火墙放行提示: 请确保 VPS 安全组/防火墙已放行 TCP & UDP {} 端口{}",
+        pal.dim, cfg.port, pal.reset
+    );
+    println!(
+        "{}========================================================{}\n",
+        pal.cyan, pal.reset
+    );
+}
+
+fn stop_relay_server(data_dir: &Path, pal: Palette) -> Result<(), String> {
+    let mut stopped_any = false;
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if Path::new("/etc/systemd/system/lanlink-relay.service").is_file() {
+            let _ = Command::new("systemctl")
+                .args(["stop", "lanlink-relay"])
+                .status();
+            stopped_any = true;
+        }
+        if Path::new("/etc/init.d/lanlink-relay").is_file() {
+            let _ = Command::new("/etc/init.d/lanlink-relay")
+                .arg("stop")
+                .status();
+            stopped_any = true;
+        }
+    }
+    if let Some(pid) = read_relay_server_pid(data_dir) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        stopped_any = true;
+    }
+    let _ = fs::remove_file(relay_server_pid_path(data_dir));
+    if stopped_any {
+        pal.ok("私有中继服务器已停止。");
+    } else {
+        pal.warn("私有中继服务器当前未在运行。");
+    }
+    Ok(())
+}
+
+fn do_relay_server_command(
+    data_dir: &Path,
+    easytier_dir: Option<&Path>,
+    opts: RelayServerCmdOpts,
+    pal: Palette,
+) -> Result<(), String> {
+    let action = opts.action.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "stop" => stop_relay_server(data_dir, pal),
+        "url" | "urls" => {
+            let raw = fs::read_to_string(relay_server_config_path(data_dir)).map_err(|_| {
+                "尚未配置私有中继服务器，请先运行 `lanlink relay-server start --whitelist \"房间名\"`".to_string()
+            })?;
+            let cfg: RelayServerConfig =
+                serde_json::from_str(&raw).map_err(|e| format!("读取中继配置失败: {e}"))?;
+            print_relay_server_urls(&cfg, pal);
+            Ok(())
+        }
+        "log" | "logs" => {
+            #[cfg(all(unix, not(target_os = "android")))]
+            if is_relay_systemd_active() {
+                let _ = Command::new("journalctl")
+                    .args(["-u", "lanlink-relay", "-n", "50", "--no-pager"])
+                    .status();
+                return Ok(());
+            }
+            let log_p = relay_server_log_path(data_dir);
+            if !log_p.is_file() {
+                pal.warn("暂无私有中继服务器日志。");
+                return Ok(());
+            }
+            let content = fs::read_to_string(&log_p).unwrap_or_default();
+            let all_lines: Vec<&str> = content.lines().collect();
+            let skip = all_lines.len().saturating_sub(50);
+            for l in &all_lines[skip..] {
+                println!("{}", sanitize_for_terminal(l));
+            }
+            Ok(())
+        }
+        "status" => {
+            let cfg_opt: Option<RelayServerConfig> = fs::read_to_string(relay_server_config_path(data_dir))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+            #[cfg(all(unix, not(target_os = "android")))]
+            let active_desc = if is_relay_systemd_active() {
+                Some(format!("{}运行中{} (systemd: lanlink-relay)", pal.green, pal.reset))
+            } else if is_relay_procd_active() {
+                Some(format!("{}运行中{} (OpenWrt procd)", pal.green, pal.reset))
+            } else {
+                read_relay_server_pid(data_dir)
+                    .map(|p| format!("{}运行中{} (PID {p})", pal.green, pal.reset))
+            };
+            #[cfg(not(all(unix, not(target_os = "android"))))]
+            let active_desc = read_relay_server_pid(data_dir)
+                .map(|p| format!("{}运行中{} (PID {p})", pal.green, pal.reset));
+
+            println!("\n{}[LanLink 私有中继服务器状态]{}", pal.cyan, pal.reset);
+            println!(
+                "  服务状态 : {}",
+                active_desc.unwrap_or_else(|| format!("{}未运行{}", pal.yellow, pal.reset))
+            );
+            if let Some(cfg) = cfg_opt {
+                print_relay_server_urls(&cfg, pal);
+            } else {
+                println!(
+                    "  {}快速启动示例:{}\n    仅限指定房间 : lanlink relay-server start --port 11010 --whitelist \"myroom-*\"\n    仅协助打洞   : lanlink relay-server start --port 11010 --rpc-only\n    全放行带限速 : lanlink relay-server start --port 11010 --public --mbps-limit 20\n",
+                    pal.dim, pal.reset
+                );
+            }
+            Ok(())
+        }
+        "start" | "restart" => {
+            let rdir = relay_server_dir(data_dir);
+            ensure_private_dir(&rdir)?;
+            let existing: Option<RelayServerConfig> =
+                fs::read_to_string(relay_server_config_path(data_dir))
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok());
+
+            let has_explicit_policy =
+                opts.whitelist.is_some() || opts.public || opts.rpc_only;
+            let cfg = if opts.foreground && !has_explicit_policy {
+                // Systemd / procd restarts with `--foreground` reuse persisted relay-server.json
+                existing.ok_or_else(|| {
+                    "未找到 relay-server.json，请指定 --whitelist / --rpc-only / --public".to_string()
+                })?
+            } else {
+                if !has_explicit_policy {
+                    return Err(
+                        "为防止 VPS 带宽被陌生人滥用，启动私有中继需明确指定转发策略：\n  \
+                         1) 仅限指定房间: lanlink relay-server start --whitelist \"房间名1 房间名2\"\n  \
+                         2) 仅打洞零流量: lanlink relay-server start --rpc-only\n  \
+                         3) 公开全放行  : lanlink relay-server start --public --mbps-limit 20"
+                            .to_string(),
+                    );
+                }
+                let whitelist = if opts.rpc_only {
+                    String::new()
+                } else if opts.public {
+                    "*".to_string()
+                } else {
+                    sanitize_relay_whitelist(opts.whitelist.as_deref().unwrap_or(""))?
+                };
+                if !opts.rpc_only && whitelist.is_empty() {
+                    return Err("白名单不能为空（如需仅打洞请使用 `--rpc-only`）".into());
+                }
+                let host = opts
+                    .host
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty() && !has_forbidden_control_or_format_chars(h));
+                let (network_name, network_secret) = match existing {
+                    Some(prev) => (prev.network_name, prev.network_secret),
+                    None => (
+                        format!("lanlink-relay-{}", generate_hex_token(4)),
+                        generate_hex_token(12),
+                    ),
+                };
+                let next = RelayServerConfig {
+                    port: opts.port,
+                    whitelist,
+                    rpc_only: opts.rpc_only,
+                    mbps_limit: opts.mbps_limit,
+                    kcp_relay: opts.kcp_relay,
+                    ipv6: opts.ipv6,
+                    host,
+                    network_name,
+                    network_secret,
+                };
+                let cfg_json = serde_json::to_string_pretty(&next)
+                    .map_err(|e| format!("序列化中继配置失败: {e}"))?;
+                write_private_file_atomic(
+                    &relay_server_config_path(data_dir),
+                    cfg_json.as_bytes(),
+                )?;
+                next
+            };
+
+            let bins = discover_easytier_binaries(easytier_dir);
+            let core_bin = bins.core_path.ok_or_else(|| {
+                "未找到 easytier-core 可执行文件，请先通过官方脚本安装或传入 --easytier-dir"
+                    .to_string()
+            })?;
+
+            let rpc_port = pick_free_loopback_port();
+            let toml_text = build_relay_server_toml(&cfg, rpc_port)?;
+            let toml_path = relay_server_toml_path(data_dir);
+            write_private_file_atomic(&toml_path, toml_text.as_bytes())?;
+
+            if opts.foreground {
+                pal.info(&format!(
+                    "正在前台运行 LanLink 私有中继服务器 (TCP/UDP {} · No-TUN)...",
+                    cfg.port
+                ));
+                #[cfg(unix)]
+                {
+                    // Replace current process with `easytier-core` via exec() so PID 1 in
+                    // Docker / systemd / procd receives SIGTERM/SIGINT directly with zero orphans.
+                    use std::os::unix::process::CommandExt;
+                    let err = Command::new(&core_bin).arg("-c").arg(&toml_path).exec();
+                    return Err(format!("exec easytier-core 失败: {err}"));
+                }
+                #[cfg(not(unix))]
+                {
+                    let status = Command::new(&core_bin)
+                        .arg("-c")
+                        .arg(&toml_path)
+                        .status()
+                        .map_err(|e| format!("启动 easytier-core 失败: {e}"))?;
+                    if !status.success() {
+                        return Err(format!("easytier-core 退出异常 ({status})"));
+                    }
+                    return Ok(());
+                }
+            }
+
+            #[cfg(all(unix, not(target_os = "android")))]
+            if has_systemd_root_for_relay() {
+                let exe = std::env::current_exe()
+                    .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/lanlink"));
+                let exe_str = validate_service_path_arg(&exe, "可执行文件")?;
+                let data_str = validate_service_path_arg(data_dir, "数据目录")?;
+                let mut exec_line = format!(
+                    "\"{exe_str}\" relay-server start --foreground --data-dir \"{data_str}\""
+                );
+                if let Some(et) = easytier_dir {
+                    let et_str = validate_service_path_arg(et, "EasyTier 目录")?;
+                    exec_line.push_str(&format!(" --easytier-dir \"{et_str}\""));
+                }
+                let unit = format!(
+                    "[Unit]\nDescription=LanLink Private Relay Server (No-TUN)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_line}\nRestart=always\nRestartSec=3\nLimitNOFILE=65535\nPrivateTmp=true\nNoNewPrivileges=true\n\n[Install]\nWantedBy=multi-user.target\n"
+                );
+                fs::write("/etc/systemd/system/lanlink-relay.service", unit)
+                    .map_err(|e| format!("写入 systemd 服务文件失败: {e}"))?;
+                let _ = Command::new("systemctl").arg("daemon-reload").status();
+                let st = Command::new("systemctl")
+                    .args(["enable", "--now", "lanlink-relay"])
+                    .status()
+                    .map_err(|e| format!("启动 lanlink-relay.service 失败: {e}"))?;
+                if !st.success() {
+                    return Err("systemctl enable --now lanlink-relay 失败，请运行 `journalctl -u lanlink-relay` 查看原因".into());
+                }
+                let _ = Command::new("systemctl")
+                    .args(["restart", "lanlink-relay"])
+                    .status();
+                pal.ok("私有中继服务器已注册为 systemd 服务 (lanlink-relay) 并启动！");
+                print_relay_server_urls(&cfg, pal);
+                return Ok(());
+            }
+
+            #[cfg(all(unix, not(target_os = "android")))]
+            if has_procd_root_for_relay() {
+                let exe = std::env::current_exe()
+                    .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/lanlink"));
+                let exe_str = validate_service_path_arg(&exe, "可执行文件")?;
+                let data_str = validate_service_path_arg(data_dir, "数据目录")?;
+                let script = format!(
+                    "#!/bin/sh /etc/rc.common\nSTART=96\nSTOP=10\nUSE_PROCD=1\n\nstart_service() {{\n    procd_open_instance\n    procd_set_param command '{exe_str}' relay-server start --foreground --data-dir '{data_str}'\n    procd_set_param respawn 3600 5 5\n    procd_set_param stdout 1\n    procd_set_param stderr 1\n    procd_close_instance\n}}\n"
+                );
+                let init_path = Path::new("/etc/init.d/lanlink-relay");
+                fs::write(init_path, script)
+                    .map_err(|e| format!("写入 OpenWrt procd 脚本失败: {e}"))?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(init_path, fs::Permissions::from_mode(0o755));
+                let _ = Command::new(init_path).arg("enable").status();
+                let _ = Command::new(init_path).arg("restart").status();
+                pal.ok("私有中继服务器已注册为 OpenWrt procd 服务并启动！");
+                print_relay_server_urls(&cfg, pal);
+                return Ok(());
+            }
+
+            // Detached background fallback (non-root Linux / container / macOS / Windows)
+            let _ = stop_relay_server(data_dir, pal);
+            let log_p = relay_server_log_path(data_dir);
+            let log_out = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_p)
+                .map_err(|e| format!("打开中继日志文件失败: {e}"))?;
+            let log_err = log_out
+                .try_clone()
+                .map_err(|e| format!("复制日志句柄失败: {e}"))?;
+            let mut cmd = Command::new(&core_bin);
+            cmd.arg("-c")
+                .arg(&toml_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err));
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::setsid();
+                        Ok(())
+                    });
+                }
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("后台启动 easytier-core 失败: {e}"))?;
+            write_private_file_atomic(
+                &relay_server_pid_path(data_dir),
+                child.id().to_string().as_bytes(),
+            )?;
+            pal.ok(&format!(
+                "私有中继服务器已在后台常驻启动 (PID {} · 日志: {})",
+                child.id(),
+                log_p.display()
+            ));
+            print_relay_server_urls(&cfg, pal);
+            Ok(())
+        }
+        other => Err(format!(
+            "未知 relay-server 子命令: {other}（可用: start / stop / status / url / log）"
+        )),
+    }
+}
+
+// ============================================================================
+// Encrypted Backup Export / Import (`lanlink backup`)
+// ============================================================================
+
+struct BackupCmdOpts {
+    action: String,
+    file: Option<PathBuf>,
+    blob: Option<String>,
+    passphrase: Option<String>,
+    replace: bool,
+    apply_settings: bool,
+    stdout: bool,
+}
+
+fn resolve_backup_passphrase(explicit: Option<String>, confirm: bool) -> Result<String, String> {
+    if let Some(p) = explicit.filter(|s| !s.is_empty()) {
+        return Ok(p);
+    }
+    if let Ok(env_p) = std::env::var("LANLINK_BACKUP_PASSPHRASE") {
+        if !env_p.is_empty() {
+            return Ok(env_p);
+        }
+    }
+    let p1 = prompt_sync("请输入备份加密口令 (至少 6 位): ")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "已取消".to_string())?;
+    if confirm {
+        let p2 = prompt_sync("请再次确认备份口令: ")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "已取消".to_string())?;
+        if p1 != p2 {
+            return Err("两次输入的口令不一致".into());
+        }
+    }
+    Ok(p1)
+}
+
+fn do_backup_command(
+    client: &DaemonClient,
+    opts: BackupCmdOpts,
+    pal: Palette,
+) -> Result<(), String> {
+    match opts.action.trim().to_ascii_lowercase().as_str() {
+        "export" => {
+            let pass = resolve_backup_passphrase(opts.passphrase, true)?;
+            let resp = client.export_backup(&pass)?;
+            if opts.stdout {
+                println!("{}", resp.blob);
+                return Ok(());
+            }
+            let out_path = opts
+                .file
+                .unwrap_or_else(|| PathBuf::from(&resp.filename));
+            let file_body = format!(
+                "# LanLink Encrypted Backup (format={})\n# Rooms: {}, Custom Relays: {}, Port Forwards: {}\n{}\n",
+                resp.format,
+                resp.rooms_count,
+                resp.custom_relays_count,
+                resp.port_forwards_count,
+                resp.blob
+            );
+            write_private_file_atomic(&out_path, file_body.as_bytes())?;
+            pal.ok(&format!(
+                "已导出加密备份至 {}（房间 {} 个 / 自定义节点 {} 个 / 端口规则 {} 条）",
+                out_path.display(),
+                resp.rooms_count,
+                resp.custom_relays_count,
+                resp.port_forwards_count
+            ));
+            Ok(())
+        }
+        "import" => {
+            let blob = if let Some(inline) = opts.blob.filter(|s| !s.trim().is_empty()) {
+                inline
+            } else if let Some(path) = opts.file {
+                fs::read_to_string(&path)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", path.display()))?
+            } else {
+                return Err(
+                    "导入备份需要指定 `--file <备份文件.llbak>` 或 `--blob \"LLBAK1:...\"`"
+                        .to_string(),
+                );
+            };
+            let pass = resolve_backup_passphrase(opts.passphrase, false)?;
+            let resp = client.import_backup(&pass, &blob, opts.replace, opts.apply_settings)?;
+            pal.ok(&format!(
+                "加密备份恢复成功（模式: {} · 新增房间 {}，跳过重复 {}，自定义节点 {}，端口规则 {}）",
+                resp.mode,
+                resp.imported_rooms,
+                resp.skipped_rooms,
+                resp.imported_relays,
+                resp.imported_forwards
+            ));
+            Ok(())
+        }
+        other => Err(format!("未知 backup 子命令: {other}（可用: export / import）")),
+    }
+}
+
 fn do_log_command(data_dir: &Path, lines: usize, follow: bool, pal: Palette) -> Result<(), String> {
     if follow {
         #[cfg(all(unix, not(target_os = "android")))]
@@ -2499,7 +3396,14 @@ fn menu_quick_host(client: &DaemonClient, pal: Palette) -> io::Result<()> {
     };
 
     let res = match choice {
-        "1" => do_host_command(client, None, None, false, false, concurrent, pal),
+        "1" => do_host_command(
+            client,
+            HostCmdOpts {
+                concurrent,
+                ..Default::default()
+            },
+            pal,
+        ),
         "2" => {
             let Some(name) = prompt_sync("房间名称 (留空自动命名): ")? else {
                 return Ok(());
@@ -2509,9 +3413,27 @@ fn menu_quick_host(client: &DaemonClient, pal: Palette) -> io::Result<()> {
             };
             let mode = if m == "2" { Some("no-tun") } else { Some("tun") };
             let name_opt = if name.is_empty() { None } else { Some(name) };
-            do_host_command(client, mode, name_opt, true, false, concurrent, pal)
+            do_host_command(
+                client,
+                HostCmdOpts {
+                    mode_arg: mode,
+                    name: name_opt,
+                    force_new: true,
+                    concurrent,
+                    ..Default::default()
+                },
+                pal,
+            )
         }
-        "3" => do_host_command(client, None, None, false, true, concurrent, pal),
+        "3" => do_host_command(
+            client,
+            HostCmdOpts {
+                ephemeral: true,
+                concurrent,
+                ..Default::default()
+            },
+            pal,
+        ),
         _ => return Ok(()),
     };
     if let Err(e) = res {
@@ -3527,6 +4449,11 @@ fn main() {
         Some(Commands::Host {
             mode,
             name,
+            room_name,
+            room_secret,
+            virtual_ip,
+            peers,
+            no_public_relays,
             new,
             temp,
             concurrent,
@@ -3534,11 +4461,18 @@ fn main() {
             |client| {
                 do_host_command(
                     &client,
-                    mode.as_deref(),
-                    name,
-                    new,
-                    temp,
-                    concurrent,
+                    HostCmdOpts {
+                        mode_arg: mode.as_deref(),
+                        name,
+                        room_name,
+                        room_secret,
+                        virtual_ip,
+                        peers,
+                        no_public_relays,
+                        force_new: new,
+                        ephemeral: temp,
+                        concurrent,
+                    },
                     pal,
                 )
             },
@@ -3784,6 +4718,131 @@ fn main() {
                 )
             },
         ),
+        Some(Commands::RelayServer {
+            action,
+            port,
+            whitelist,
+            public,
+            rpc_only,
+            mbps_limit,
+            kcp_relay,
+            ipv6,
+            host,
+            foreground,
+        }) => do_relay_server_command(
+            &data_dir,
+            easytier_dir.as_deref(),
+            RelayServerCmdOpts {
+                action,
+                port,
+                whitelist,
+                public,
+                rpc_only,
+                mbps_limit,
+                kcp_relay,
+                ipv6,
+                host,
+                foreground,
+            },
+            pal,
+        ),
+        Some(Commands::Backup {
+            action,
+            file,
+            blob,
+            passphrase,
+            replace,
+            apply_settings,
+            stdout,
+        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+            |client| {
+                do_backup_command(
+                    &client,
+                    BackupCmdOpts {
+                        action,
+                        file,
+                        blob,
+                        passphrase,
+                        replace,
+                        apply_settings,
+                        stdout,
+                    },
+                    pal,
+                )
+            },
+        ),
+        Some(Commands::Config {
+            nickname,
+            pro_mode,
+            kcp,
+            quic,
+            latency_first,
+            add_relay,
+        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+            |client| {
+                let snap = client.snapshot()?;
+                let mut next = snap.settings.clone();
+                let mut changed = false;
+                if let Some(nick) = nickname.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                {
+                    next.nickname = nick;
+                    next.nickname_customized = true;
+                    changed = true;
+                }
+                if let Some(v) = pro_mode {
+                    next.pro_mode = v.eq_ignore_ascii_case("on");
+                    changed = true;
+                }
+                if let Some(v) = kcp {
+                    next.enable_kcp = v.eq_ignore_ascii_case("on");
+                    changed = true;
+                }
+                if let Some(v) = quic {
+                    next.enable_quic_proxy = v.eq_ignore_ascii_case("on");
+                    changed = true;
+                }
+                if let Some(v) = latency_first {
+                    next.latency_first = v.eq_ignore_ascii_case("on");
+                    changed = true;
+                }
+                if changed {
+                    client.update_settings(&next)?;
+                    pal.ok("配置参数已更新");
+                }
+                if let Some(uri) = add_relay
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let exists = snap
+                        .relays
+                        .iter()
+                        .any(|r| r.uri.eq_ignore_ascii_case(uri));
+                    if !exists {
+                        let _: serde_json::Value = client.post_json(
+                            "/api/v1/relays",
+                            &serde_json::json!({
+                                "name": "自定义节点",
+                                "uri": uri,
+                                "notes": "CLI/Docker",
+                            }),
+                        )?;
+                        pal.ok(&format!("已添加自定义节点: {uri}"));
+                    }
+                }
+                if !changed && add_relay.is_none() {
+                    println!(
+                        "昵称: {} | 模式: {} | KCP: {} | QUIC: {} | 延迟优先: {}",
+                        sanitize_for_terminal(&next.nickname),
+                        if next.pro_mode { "专业组网" } else { "简洁联机" },
+                        if next.enable_kcp { "开" } else { "关" },
+                        if next.enable_quic_proxy { "开" } else { "关" },
+                        if next.latency_first { "开" } else { "关" },
+                    );
+                }
+                Ok(())
+            },
+        ),
         Some(Commands::Log { lines, follow }) => do_log_command(&data_dir, lines, follow, pal),
         Some(Commands::Update { version }) => do_update_command(version, pal),
         Some(Commands::Uninstall { keep_data }) => do_uninstall_command(keep_data, pal),
@@ -3828,5 +4887,36 @@ mod tests {
         assert_eq!(parse_mode_flag("tun"), NetworkMode::Tun);
         assert_eq!(parse_mode_flag("no-tun"), NetworkMode::NoTun);
         assert_eq!(parse_mode_flag("NO_TUN"), NetworkMode::NoTun);
+    }
+
+    #[test]
+    fn relay_server_toml_whitelist_rpc_only_and_security_guards() {
+        let cfg = RelayServerConfig {
+            port: 11010,
+            whitelist: "home-*, game-room".into(),
+            rpc_only: false,
+            mbps_limit: Some(20),
+            kcp_relay: true,
+            ipv6: false,
+            host: Some("relay.example.com".into()),
+            network_name: "lanlink-relay-1234abcd".into(),
+            network_secret: "abcdef1234567890".into(),
+        };
+        let toml_text = build_relay_server_toml(&cfg, 15889).unwrap();
+        assert!(toml_text.contains("no_tun = true"));
+        assert!(toml_text.contains("enable_exit_node = false"));
+        assert!(toml_text.contains("relay_network_whitelist = \"home-* game-room\""));
+        assert!(toml_text.contains("foreign_relay_bps_limit = 2500000"));
+        assert!(toml_text.contains("enable_relay_foreign_network_kcp = true"));
+        assert!(!toml_text.contains("[::]"));
+
+        // Injection / reserved port rejected
+        let mut bad = cfg.clone();
+        bad.whitelist = "ok\"\n[flags]\nenable_exit_node = true".into();
+        assert!(build_relay_server_toml(&bad, 15889).is_err());
+
+        let mut bad_port = cfg;
+        bad_port.port = 17890;
+        assert!(build_relay_server_toml(&bad_port, 15889).is_err());
     }
 }

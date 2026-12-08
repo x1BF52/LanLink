@@ -402,4 +402,32 @@ void main() {
     expect(report, isNot(contains('114.222.88.99')));
     expect(report, isNot(contains('Alice')));
   });
+
+  test('BackupExportResult and BackupImportResult parse cleanly', () {
+    final bakExp = BackupExportResult.fromJson(const {
+      'format': 'lanlink-backup-v1',
+      'filename': 'LanLink-backup-20261208.llbak',
+      'blob': 'LLBAK1:abcdef',
+      'rooms_count': 2,
+      'custom_relays_count': 1,
+      'port_forwards_count': 3,
+    });
+    expect(bakExp.blob, 'LLBAK1:abcdef');
+    expect(bakExp.roomsCount, 2);
+    expect(bakExp.customRelaysCount, 1);
+    expect(bakExp.portForwardsCount, 3);
+
+    final bakImp = BackupImportResult.fromJson(const {
+      'mode': 'merge',
+      'imported_rooms': 2,
+      'skipped_rooms': 1,
+      'imported_relays': 1,
+      'imported_forwards': 3,
+      'settings_applied': true,
+    });
+    expect(bakImp.mode, 'merge');
+    expect(bakImp.importedRooms, 2);
+    expect(bakImp.skippedRooms, 1);
+    expect(bakImp.settingsApplied, isTrue);
+  });
 }

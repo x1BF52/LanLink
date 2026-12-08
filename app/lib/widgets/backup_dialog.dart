@@ -1,0 +1,678 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../models/app_models.dart';
+import '../state/app_controller.dart';
+import '../utils/ui_helpers.dart';
+import 'common_card.dart';
+import 'md3_motion.dart';
+
+/// MD3 dialog for passphrase-encrypted configuration export (`LLBAK1:...` / `.llbak`).
+Future<void> showBackupExportDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  final s = controller.strings;
+  final passCtrl = TextEditingController();
+  final confirmCtrl = TextEditingController();
+  var obscure = true;
+  var working = false;
+  var savingFile = false;
+  String? errorMsg;
+  BackupExportResult? result;
+
+  await showMd3Dialog<void>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [passCtrl, confirmCtrl],
+      child: StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          final tt = Theme.of(ctx).textTheme;
+
+          Future<void> runExport() async {
+            final p1 = passCtrl.text;
+            final p2 = confirmCtrl.text;
+            if (p1.trim().isEmpty || p1.length < 6) {
+              setDialogState(
+                () => errorMsg = s.t(
+                  '请设置至少 6 位非空备份口令',
+                  'Passphrase must be at least 6 characters',
+                ),
+              );
+              return;
+            }
+            if (p1 != p2) {
+              setDialogState(
+                () => errorMsg = s.t(
+                  '两次输入的口令不一致',
+                  'Passphrases do not match',
+                ),
+              );
+              return;
+            }
+            setDialogState(() {
+              working = true;
+              errorMsg = null;
+            });
+            try {
+              final res = await controller.exportEncryptedBackup(
+                passphrase: p1,
+              );
+              if (!ctx.mounted) return;
+              passCtrl.clear();
+              confirmCtrl.clear();
+              setDialogState(() => result = res);
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() => errorMsg = e.toString());
+            } finally {
+              if (ctx.mounted) {
+                setDialogState(() => working = false);
+              }
+            }
+          }
+
+          return AlertDialog(
+            icon: const Icon(Icons.enhanced_encryption_outlined),
+            title: Text(s.t('导出加密配置备份', 'Export Encrypted Backup')),
+            content: SizedBox(
+              width: responsiveDialogWidth(ctx, 500),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.t(
+                        '使用你设定的口令（PBKDF2-SHA256 + ChaCha20-Poly1305）加密打包全部房间、密码、自定义节点与端口规则，可直接迁移到电脑、手机、Linux 或 Docker。',
+                        'Encrypts saved rooms, secrets, custom relays, and port rules with your passphrase for cross-device migration.',
+                      ),
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    if (result == null) ...[
+                      TextField(
+                        controller: passCtrl,
+                        obscureText: obscure,
+                        onChanged: (_) {
+                          if (errorMsg != null) {
+                            setDialogState(() => errorMsg = null);
+                          }
+                        },
+                        decoration: InputDecoration(
+                          labelText: s.t('设置备份口令（至少 6 位）', 'Backup Passphrase'),
+                          prefixIcon: const Icon(Icons.key_rounded, size: 19),
+                          suffixIcon: IconButton(
+                            tooltip: obscure
+                                ? s.t('显示口令', 'Show')
+                                : s.t('隐藏口令', 'Hide'),
+                            onPressed: () =>
+                                setDialogState(() => obscure = !obscure),
+                            icon: Icon(
+                              obscure
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                              size: 19,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: confirmCtrl,
+                        obscureText: obscure,
+                        onChanged: (_) {
+                          if (errorMsg != null) {
+                            setDialogState(() => errorMsg = null);
+                          }
+                        },
+                        decoration: InputDecoration(
+                          labelText: s.t('再次确认口令', 'Confirm Passphrase'),
+                          prefixIcon: const Icon(
+                            Icons.verified_user_outlined,
+                            size: 19,
+                          ),
+                        ),
+                      ),
+                    ] else ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: cs.primaryContainer.withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                TonalBadge(
+                                  icon: Icons.meeting_room_outlined,
+                                  label: s.t(
+                                    '房间 ${result!.roomsCount}',
+                                    'Rooms ${result!.roomsCount}',
+                                  ),
+                                ),
+                                TonalBadge(
+                                  icon: Icons.hub_outlined,
+                                  label: s.t(
+                                    '自定义节点 ${result!.customRelaysCount}',
+                                    'Relays ${result!.customRelaysCount}',
+                                  ),
+                                ),
+                                TonalBadge(
+                                  icon: Icons.alt_route_rounded,
+                                  label: s.t(
+                                    '端口规则 ${result!.portForwardsCount}',
+                                    'Forwards ${result!.portForwardsCount}',
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: cs.surface,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: cs.outlineVariant
+                                      .withValues(alpha: 0.5),
+                                ),
+                              ),
+                              child: SelectableText(
+                                result!.blob.length > 180
+                                    ? '${result!.blob.substring(0, 180)}…'
+                                    : result!.blob,
+                                style: const TextStyle(
+                                  fontFamily: 'Cascadia Mono',
+                                  fontSize: 11.5,
+                                  height: 1.4,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                FilledButton.icon(
+                                  onPressed: () async {
+                                    await Clipboard.setData(
+                                      ClipboardData(text: result!.blob),
+                                    );
+                                    if (ctx.mounted) {
+                                      ctx.showToast(
+                                        s.t(
+                                          '已复制加密备份密文（可粘贴到其他设备导入）',
+                                          'Encrypted backup copied',
+                                        ),
+                                      );
+                                    }
+                                  },
+                                  icon: const Icon(
+                                    Icons.copy_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    s.t('复制密文', 'Copy Backup Text'),
+                                  ),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed: savingFile
+                                      ? null
+                                      : () async {
+                                          setDialogState(
+                                            () => savingFile = true,
+                                          );
+                                          try {
+                                            final saved = await controller
+                                                .saveEncryptedBackupFile(
+                                              result!,
+                                            );
+                                            if (ctx.mounted) {
+                                              final name = saved
+                                                  .split(Platform.pathSeparator)
+                                                  .last;
+                                              ctx.showToast(
+                                                Platform.isAndroid
+                                                    ? s.t(
+                                                        '已调用系统分享：$name',
+                                                        'Shared $name',
+                                                      )
+                                                    : s.t(
+                                                        '已保存备份文件：$name',
+                                                        'Saved backup: $name',
+                                                      ),
+                                              );
+                                            }
+                                          } catch (e) {
+                                            if (ctx.mounted) {
+                                              ctx.showToast(e.toString());
+                                            }
+                                          } finally {
+                                            if (ctx.mounted) {
+                                              setDialogState(
+                                                () => savingFile = false,
+                                              );
+                                            }
+                                          }
+                                        },
+                                  icon: savingFile
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : Icon(
+                                          Platform.isAndroid
+                                              ? Icons.share_rounded
+                                              : Icons.save_alt_rounded,
+                                          size: 16,
+                                        ),
+                                  label: Text(
+                                    Platform.isAndroid
+                                        ? s.t('分享发送', 'Share')
+                                        : s.t('保存 .llbak 文件', 'Save .llbak'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (errorMsg != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        errorMsg!,
+                        style: TextStyle(color: cs.error, fontSize: 12.5),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(
+                  result == null
+                      ? s.t('取消', 'Cancel')
+                      : s.t('完成', 'Done'),
+                ),
+              ),
+              if (result == null)
+                FilledButton.icon(
+                  onPressed: working ? null : runExport,
+                  icon: working
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.lock_outline_rounded, size: 17),
+                  label: Text(s.t('加密导出', 'Encrypt & Export')),
+                ),
+            ],
+          );
+        },
+      ),
+    ),
+  );
+}
+
+/// MD3 dialog for decrypting and restoring a `LLBAK1:...` or `.llbak` backup.
+Future<void> showBackupImportDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  final s = controller.strings;
+  final blobCtrl = TextEditingController();
+  final passCtrl = TextEditingController();
+  final filePathCtrl = TextEditingController();
+  final recentFilesFuture = controller.listRecentBackupFiles();
+  var obscure = true;
+  var mode = 'merge'; // 'merge' | 'replace'
+  var applySettings = false;
+  var working = false;
+  String? errorMsg;
+
+  await showMd3Dialog<void>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [blobCtrl, passCtrl, filePathCtrl],
+      child: StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          final tt = Theme.of(ctx).textTheme;
+
+          Future<void> loadFile(String path) async {
+            final clean = path.trim().replaceAll('"', '');
+            if (clean.isEmpty) return;
+            try {
+              final f = File(clean);
+              if (!f.existsSync()) {
+                setDialogState(
+                  () => errorMsg = s.t('找不到指定备份文件', 'Backup file not found'),
+                );
+                return;
+              }
+              if (f.lengthSync() > 256 * 1024) {
+                setDialogState(
+                  () => errorMsg = s.t(
+                    '备份文件超过 256 KB 上限，请确认选择了正确的 .llbak 文件',
+                    'Backup file exceeds 256 KB limit',
+                  ),
+                );
+                return;
+              }
+              final content = await f.readAsString();
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                blobCtrl.text = content.trim();
+                errorMsg = null;
+              });
+              ctx.showToast(
+                s.t(
+                  '已载入备份文件：${clean.split(Platform.pathSeparator).last}',
+                  'Loaded backup file',
+                ),
+              );
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() => errorMsg = e.toString());
+            }
+          }
+
+          Future<void> runImport() async {
+            var rawBlob = blobCtrl.text.trim();
+            if (rawBlob.isEmpty && filePathCtrl.text.trim().isNotEmpty) {
+              await loadFile(filePathCtrl.text);
+              if (!ctx.mounted) return;
+              rawBlob = blobCtrl.text.trim();
+            }
+            if (rawBlob.isEmpty) {
+              setDialogState(
+                () => errorMsg = s.t(
+                  '请先粘贴 LLBAK1:... 加密备份内容或载入 .llbak 文件',
+                  'Paste LLBAK1:... backup text or load a .llbak file',
+                ),
+              );
+              return;
+            }
+            if (passCtrl.text.trim().isEmpty || passCtrl.text.length < 6) {
+              setDialogState(
+                () => errorMsg = s.t(
+                  '请输入至少 6 位备份解密口令',
+                  'Enter backup passphrase (at least 6 chars)',
+                ),
+              );
+              return;
+            }
+            if (mode == 'replace') {
+              final confirmed = await showMd3ConfirmDeleteDialog(
+                context: ctx,
+                title: s.t('确认覆盖现有配置？', 'Replace Existing Configuration?'),
+                message: s.t(
+                  '覆盖模式将替换当前设备的全部已保存房间、自定义节点、转发规则以及主题/昵称/专业模式偏好（本地开机自启设置不受影响）。确定继续吗？',
+                  'Replace mode overwrites all saved rooms, custom relays, port forwards, and portable preferences on this device (local boot settings are kept). Continue?',
+                ),
+                confirmLabel: s.t('确认覆盖', 'Replace'),
+                cancelLabel: s.t('取消', 'Cancel'),
+              );
+              if (!confirmed || !ctx.mounted) return;
+            }
+            setDialogState(() {
+              working = true;
+              errorMsg = null;
+            });
+            try {
+              final res = await controller.importEncryptedBackup(
+                passphrase: passCtrl.text,
+                blob: rawBlob,
+                mode: mode,
+                applySettings: mode == 'replace' || applySettings,
+              );
+              if (!ctx.mounted) return;
+              passCtrl.clear();
+              Navigator.pop(ctx);
+              if (context.mounted) {
+                context.showToast(
+                  s.t(
+                    '已恢复配置：新增房间 ${res.importedRooms} 个${res.skippedRooms > 0 ? "（跳过重复 ${res.skippedRooms}）" : ""}，节点 ${res.importedRelays} 个，规则 ${res.importedForwards} 条',
+                    'Restored: ${res.importedRooms} rooms${res.skippedRooms > 0 ? " (${res.skippedRooms} skipped)" : ""}, ${res.importedRelays} relays, ${res.importedForwards} forwards',
+                  ),
+                );
+              }
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                working = false;
+                errorMsg = e.toString();
+              });
+            }
+          }
+
+          return AlertDialog(
+            icon: const Icon(Icons.restore_rounded),
+            title: Text(s.t('导入加密配置备份', 'Import Encrypted Backup')),
+            content: SizedBox(
+              width: responsiveDialogWidth(ctx, 540),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (!Platform.isAndroid) ...[
+                      FutureBuilder<List<File>>(
+                        future: recentFilesFuture,
+                        builder: (fbCtx, snap) {
+                          final files = snap.data ?? const [];
+                          if (files.isEmpty) return const SizedBox.shrink();
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: files.map((f) {
+                                final name =
+                                    f.path.split(Platform.pathSeparator).last;
+                                return ActionChip(
+                                  visualDensity: VisualDensity.compact,
+                                  avatar: const Icon(
+                                    Icons.description_outlined,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    name,
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
+                                  onPressed: () {
+                                    filePathCtrl.text = f.path;
+                                    loadFile(f.path);
+                                  },
+                                );
+                              }).toList(),
+                            ),
+                          );
+                        },
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: filePathCtrl,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                labelText: s.t(
+                                  '本地 .llbak 文件路径（可选）',
+                                  'Local .llbak file path (optional)',
+                                ),
+                                hintText: r'C:\Users\...\LanLink-backup.llbak',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            onPressed: () => loadFile(filePathCtrl.text),
+                            child: Text(s.t('读取', 'Load')),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    TextField(
+                      controller: blobCtrl,
+                      maxLines: 3,
+                      onChanged: (_) {
+                        if (errorMsg != null) {
+                          setDialogState(() => errorMsg = null);
+                        }
+                      },
+                      decoration: InputDecoration(
+                        labelText: s.t(
+                          '加密备份密文 (LLBAK1:...)',
+                          'Encrypted Backup Text (LLBAK1:...)',
+                        ),
+                        hintText: 'LLBAK1:...',
+                        suffixIcon: IconButton(
+                          tooltip: s.t('从剪贴板粘贴', 'Paste from Clipboard'),
+                          onPressed: () async {
+                            final data = await Clipboard.getData(
+                              Clipboard.kTextPlain,
+                            );
+                            final text = data?.text?.trim() ?? '';
+                            if (text.isNotEmpty && ctx.mounted) {
+                              setDialogState(() {
+                                blobCtrl.text = text;
+                                errorMsg = null;
+                              });
+                            }
+                          },
+                          icon: const Icon(
+                            Icons.content_paste_rounded,
+                            size: 19,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: passCtrl,
+                      obscureText: obscure,
+                      onChanged: (_) {
+                        if (errorMsg != null) {
+                          setDialogState(() => errorMsg = null);
+                        }
+                      },
+                      decoration: InputDecoration(
+                        labelText: s.t('备份解密口令', 'Decryption Passphrase'),
+                        prefixIcon: const Icon(Icons.key_rounded, size: 19),
+                        suffixIcon: IconButton(
+                          onPressed: () =>
+                              setDialogState(() => obscure = !obscure),
+                          icon: Icon(
+                            obscure
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                            size: 19,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SegmentedButton<String>(
+                      showSelectedIcon: false,
+                      segments: [
+                        ButtonSegment(
+                          value: 'merge',
+                          label: Text(s.t('合并导入（推荐）', 'Merge (Safe)')),
+                        ),
+                        ButtonSegment(
+                          value: 'replace',
+                          label: Text(s.t('覆盖替换', 'Replace All')),
+                        ),
+                      ],
+                      selected: {mode},
+                      onSelectionChanged: (v) =>
+                          setDialogState(() => mode = v.first),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      mode == 'merge'
+                          ? s.t(
+                              '保留当前设备现有房间与节点，自动跳过重复房间，安全无损。',
+                              'Keeps existing rooms & relays, deduplicating matching entries.',
+                            )
+                          : s.t(
+                              '将替换当前设备的已保存房间、自定义节点、转发规则及外观/昵称/专业模式偏好（不影响本地开机自启设置）。',
+                              'Replaces saved rooms, custom relays, forwards & portable preferences (keeps local boot settings).',
+                            ),
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        height: 1.4,
+                      ),
+                    ),
+                    if (mode == 'merge')
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: applySettings,
+                        onChanged: (v) =>
+                            setDialogState(() => applySettings = v ?? false),
+                        title: Text(
+                          s.t(
+                            '同时同步备份中的外观主题、昵称与专业组网偏好',
+                            'Also restore theme, nickname & Pro mode preferences',
+                          ),
+                          style: tt.bodySmall,
+                        ),
+                      ),
+                    if (errorMsg != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        errorMsg!,
+                        style: TextStyle(color: cs.error, fontSize: 12.5),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: working ? null : () => Navigator.pop(ctx),
+                child: Text(s.t('取消', 'Cancel')),
+              ),
+              FilledButton.icon(
+                onPressed: working ? null : runImport,
+                icon: working
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.download_done_rounded, size: 17),
+                label: Text(s.t('解密并导入', 'Decrypt & Import')),
+              ),
+            ],
+          );
+        },
+      ),
+    ),
+  );
+}

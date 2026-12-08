@@ -1270,6 +1270,557 @@ impl AppState {
         Ok(())
     }
 
+    /// Export saved rooms, custom relay nodes, per-room port forwards, and portable preferences
+    /// into a passphrase-encrypted `LLBAK1:...` envelope suitable for cross-device migration.
+    pub async fn export_encrypted_backup(
+        &self,
+        passphrase: String,
+    ) -> Result<crate::backup::ExportBackupResponse, String> {
+        crate::backup::validate_passphrase(&passphrase)?;
+        let cfg = self.persisted.read().await.clone();
+
+        let mut rooms = Vec::with_capacity(cfg.rooms.len());
+        for stored in &cfg.rooms {
+            let room_secret = self
+                .store
+                .decrypt_secret(&stored.encrypted_secret)
+                .unwrap_or_default();
+            rooms.push(crate::models::RoomProfile {
+                id: stored.id.clone(),
+                label: stored.label.clone(),
+                role: stored.role,
+                mode: stored.mode,
+                room_name: stored.room_name.clone(),
+                room_secret,
+                peer_uris: stored.peer_uris.clone(),
+                use_public_relays: stored.use_public_relays,
+                civ6_addon: stored.civ6_addon,
+                broadcast_relay: stored.broadcast_relay,
+                broadcast_ports: stored.broadcast_ports.clone(),
+                game_presets: stored.game_presets.clone(),
+                host_virtual_ip: stored.host_virtual_ip.clone(),
+                local_virtual_ip: stored.local_virtual_ip.clone(),
+                proxy_networks: stored.proxy_networks.clone(),
+                accept_routes: stored.accept_routes.clone(),
+                allow_wol_relay: stored.allow_wol_relay,
+                wol_whitelist_only: stored.wol_whitelist_only,
+                wol_devices: stored.wol_devices.clone(),
+                updated_at: stored.updated_at,
+            });
+        }
+        let custom_relays: Vec<crate::models::RelayNode> = cfg
+            .relays
+            .iter()
+            .filter(|r| !r.is_builtin)
+            .cloned()
+            .collect();
+        let port_forwards = cfg.port_forwards.clone();
+        let portable_settings = crate::backup::PortableBackupSettings::from(&cfg.settings);
+
+        let rooms_count = rooms.len();
+        let custom_relays_count = custom_relays.len();
+        let port_forwards_count = port_forwards.len();
+
+        let payload = crate::backup::BackupPayloadV1 {
+            version: 1,
+            exported_at: Utc::now().to_rfc3339(),
+            source_app_version: env!("CARGO_PKG_VERSION").to_string(),
+            rooms,
+            custom_relays,
+            port_forwards,
+            settings: portable_settings,
+        };
+
+        let blob = tokio::task::spawn_blocking(move || {
+            crate::backup::seal_backup(&payload, &passphrase)
+        })
+        .await
+        .map_err(|e| format!("加密任务中断: {e}"))??;
+
+        let filename = format!("LanLink-backup-{}.llbak", Utc::now().format("%Y%m%d-%H%M%S"));
+        self.append_log(
+            "info",
+            "backup",
+            format!(
+                "已生成加密配置备份（房间 {rooms_count} 个 / 自定义节点 {custom_relays_count} 个 / 端口规则 {port_forwards_count} 条）"
+            ),
+        )
+        .await;
+
+        Ok(crate::backup::ExportBackupResponse {
+            format: "lanlink-backup-v1".to_string(),
+            filename,
+            blob,
+            rooms_count,
+            custom_relays_count,
+            port_forwards_count,
+        })
+    }
+
+    /// Decrypt, validate, and import a passphrase-encrypted `LLBAK1:...` backup.
+    pub async fn import_encrypted_backup(
+        &self,
+        req: crate::backup::ImportBackupRequest,
+    ) -> Result<crate::backup::ImportBackupResponse, String> {
+        let mode = req.mode.trim().to_ascii_lowercase();
+        let replace_mode = match mode.as_str() {
+            "" | "merge" => false,
+            "replace" => true,
+            other => return Err(format!("不支持的导入模式: {other}（仅支持 merge / replace）")),
+        };
+        let passphrase = req.passphrase;
+        let blob = req.blob;
+        let payload = tokio::task::spawn_blocking(move || {
+            crate::backup::open_backup(&blob, &passphrase)
+        })
+        .await
+        .map_err(|e| format!("解密任务中断: {e}"))??;
+
+        if payload.rooms.len() > 64 {
+            return Err("备份包含的房间数量超过上限（最多 64 个）".into());
+        }
+        if payload.custom_relays.len() > 64 {
+            return Err("备份包含的自定义节点数量超过上限（最多 64 个）".into());
+        }
+        if payload.port_forwards.len() > 128 {
+            return Err("备份包含的端口转发规则超过上限（最多 128 条）".into());
+        }
+
+        // Pre-validate every room, relay, and port forward before mutating persisted state.
+        let mut sanitized_rooms: Vec<(String, crate::models::StoredRoomProfile, String, String)> =
+            Vec::with_capacity(payload.rooms.len());
+        for raw_room in &payload.rooms {
+            let room_name = raw_room.room_name.trim().to_string();
+            let room_secret = raw_room.room_secret.trim().to_string();
+            if room_name.is_empty()
+                || room_name.chars().count() > 64
+                || room_secret.is_empty()
+                || room_secret.chars().count() > 128
+                || crate::models::has_forbidden_control_or_format_chars(&room_name)
+                || crate::models::has_forbidden_control_or_format_chars(&room_secret)
+            {
+                return Err(format!("备份中的房间 `{}` 凭据格式无效", raw_room.label));
+            }
+            let label = if raw_room.label.trim().is_empty() {
+                room_name.clone()
+            } else {
+                raw_room.label.trim().to_string()
+            };
+            if label.chars().count() > 64
+                || crate::models::has_forbidden_control_or_format_chars(&label)
+            {
+                return Err("备份中的房间名称格式无效".into());
+            }
+
+            let mut peer_uris = Vec::new();
+            for u in &raw_room.peer_uris {
+                if peer_uris.len() >= 16 {
+                    break;
+                }
+                if !u.trim().is_empty() {
+                    peer_uris.push(
+                        crate::config::normalize_easytier_uri(u).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            let host_vip = raw_room
+                .host_virtual_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let ip: std::net::Ipv4Addr = s
+                        .parse()
+                        .map_err(|_| format!("备份房间 `{label}` 的房主虚拟 IP 无效: {s}"))?;
+                    if !ip.is_private() || crate::network::is_proxy_fake_ipv4(ip) {
+                        return Err(format!("备份房间 `{label}` 的房主虚拟 IP 必须是私有内网地址"));
+                    }
+                    Ok::<String, String>(ip.to_string())
+                })
+                .transpose()?;
+            let local_vip = raw_room
+                .local_virtual_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let ip: std::net::Ipv4Addr = s
+                        .parse()
+                        .map_err(|_| format!("备份房间 `{label}` 的固定虚拟 IP 无效: {s}"))?;
+                    if !ip.is_private() || crate::network::is_proxy_fake_ipv4(ip) {
+                        return Err(format!("备份房间 `{label}` 的固定虚拟 IP 必须是私有内网地址"));
+                    }
+                    Ok::<String, String>(ip.to_string())
+                })
+                .transpose()?;
+
+            let mut proxy_networks = Vec::new();
+            for pn in &raw_room.proxy_networks {
+                if proxy_networks.len() >= 16 {
+                    break;
+                }
+                let (_, p_prefix, norm_cidr) =
+                    crate::network::validate_private_cidr_or_host_ip(&pn.cidr, 12, 32)?;
+                let norm_mapped = match pn
+                    .mapped_cidr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(m) => {
+                        let (_, m_prefix, m_norm) =
+                            crate::network::validate_private_cidr_or_host_ip(m, 12, 32)?;
+                        if m_prefix != p_prefix {
+                            return Err(format!(
+                                "备份房间 `{label}` 的子网映射前缀不一致: {norm_cidr} -> {m_norm}"
+                            ));
+                        }
+                        Some(m_norm)
+                    }
+                    None => None,
+                };
+                proxy_networks.push(crate::models::ProxyNetworkRule {
+                    cidr: norm_cidr,
+                    mapped_cidr: norm_mapped,
+                });
+            }
+
+            let mut accept_routes = Vec::new();
+            for ar in &raw_room.accept_routes {
+                if accept_routes.len() >= 16 {
+                    break;
+                }
+                let (_, _, norm) = crate::network::validate_private_cidr_or_host_ip(ar, 12, 32)?;
+                if !accept_routes.contains(&norm) {
+                    accept_routes.push(norm);
+                }
+            }
+
+            let mut wol_devices = Vec::new();
+            for wd in &raw_room.wol_devices {
+                if wol_devices.len() >= 16 {
+                    break;
+                }
+                let (_, norm_mac) = crate::wol::parse_and_normalize_mac(&wd.mac)?;
+                let dev_name = wd.name.trim().to_string();
+                if dev_name.is_empty()
+                    || dev_name.chars().count() > 48
+                    || crate::models::has_forbidden_control_or_format_chars(&dev_name)
+                {
+                    continue;
+                }
+                let relay_ip = wd
+                    .relay_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                    .filter(|ip| ip.is_private())
+                    .map(|ip| ip.to_string());
+                wol_devices.push(crate::models::WolDevice {
+                    id: if wd.id.trim().is_empty() {
+                        uuid::Uuid::new_v4().to_string()
+                    } else {
+                        wd.id.clone()
+                    },
+                    name: dev_name,
+                    mac: norm_mac,
+                    relay_ip,
+                });
+            }
+
+            let mut broadcast_ports: Vec<u16> = raw_room
+                .broadcast_ports
+                .iter()
+                .copied()
+                .filter(|&p| p >= 1024 && p != 17890)
+                .take(8)
+                .collect();
+            broadcast_ports.sort_unstable();
+            broadcast_ports.dedup();
+
+            let encrypted_secret = self
+                .store
+                .encrypt_secret(&room_secret)
+                .map_err(|e| e.to_string())?;
+            let orig_id = if raw_room.id.trim().is_empty() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                raw_room.id.clone()
+            };
+            let stored = crate::models::StoredRoomProfile {
+                id: orig_id.clone(),
+                label,
+                role: raw_room.role,
+                mode: raw_room.mode,
+                room_name: room_name.clone(),
+                encrypted_secret,
+                peer_uris,
+                use_public_relays: raw_room.use_public_relays,
+                civ6_addon: raw_room.civ6_addon,
+                broadcast_relay: raw_room.broadcast_relay,
+                broadcast_ports,
+                game_presets: raw_room.game_presets.iter().take(16).cloned().collect(),
+                host_virtual_ip: host_vip,
+                local_virtual_ip: local_vip,
+                proxy_networks,
+                accept_routes,
+                allow_wol_relay: raw_room.allow_wol_relay,
+                wol_whitelist_only: raw_room.wol_whitelist_only,
+                wol_devices,
+                updated_at: Utc::now(),
+            };
+            sanitized_rooms.push((orig_id, stored, room_name, room_secret));
+        }
+
+        let mut sanitized_relays: Vec<crate::models::RelayNode> = Vec::new();
+        for rel in &payload.custom_relays {
+            if rel.is_builtin {
+                continue;
+            }
+            let norm_uri = match crate::config::normalize_easytier_uri(&rel.uri) {
+                Ok(u) => u,
+                Err(_) => continue,
+            };
+            let name = rel.name.trim();
+            let clean_name = if name.is_empty()
+                || name.chars().count() > 48
+                || crate::models::has_forbidden_control_or_format_chars(name)
+            {
+                norm_uri.clone()
+            } else {
+                name.to_string()
+            };
+            sanitized_relays.push(crate::models::RelayNode {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: clean_name,
+                uri: norm_uri,
+                notes: rel.notes.chars().take(120).collect(),
+                is_public: false,
+                is_builtin: false,
+                enabled: rel.enabled,
+                last_rtt_ms: None,
+                reachable: None,
+                created_at: Utc::now(),
+            });
+        }
+
+        let mut sanitized_forwards: Vec<crate::models::PortForwardRule> = Vec::new();
+        for pf in &payload.port_forwards {
+            if pf.local_port == 0
+                || pf.remote_port == 0
+                || pf.local_port == 17890
+                || pf.local_port == crate::poke::POKE_UDP_PORT
+                || pf.local_port == crate::wol::WOL_UDP_PORT
+                || pf.local_port == 1900
+                || pf.local_port == 5353
+            {
+                continue;
+            }
+            let remote_ip = pf
+                .remote_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| ip.is_private() && !crate::network::is_proxy_fake_ipv4(*ip))
+                .map(|ip| ip.to_string());
+            let clean_name = if pf.name.trim().is_empty()
+                || crate::models::has_forbidden_control_or_format_chars(&pf.name)
+            {
+                format!("Port {}", pf.local_port)
+            } else {
+                pf.name.trim().chars().take(48).collect()
+            };
+            sanitized_forwards.push(crate::models::PortForwardRule {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: clean_name,
+                protocol: pf.protocol,
+                local_port: pf.local_port,
+                remote_port: pf.remote_port,
+                enabled: pf.enabled,
+                preset_id: pf.preset_id.clone(),
+                room_id: pf.room_id.clone(),
+                remote_ip,
+            });
+        }
+
+        let should_apply_settings = replace_mode || req.apply_settings;
+
+        let (imported_rooms, skipped_rooms, imported_relays, imported_forwards, cfg_clone) = {
+            let mut cfg = self.persisted.write().await;
+            let mut room_id_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut imported_rooms = 0usize;
+            let mut skipped_rooms = 0usize;
+
+            if replace_mode {
+                cfg.rooms.clear();
+                cfg.port_forwards.clear();
+                cfg.relays.retain(|r| r.is_builtin);
+            }
+
+            // Build lookup of existing (room_name, plaintext_secret) -> room_id for merge deduplication.
+            let mut existing_creds: std::collections::HashMap<(String, String), String> =
+                std::collections::HashMap::new();
+            let mut used_room_ids: std::collections::HashSet<String> =
+                cfg.rooms.iter().map(|r| r.id.clone()).collect();
+            for existing in &cfg.rooms {
+                let sec = self
+                    .store
+                    .decrypt_secret(&existing.encrypted_secret)
+                    .unwrap_or_default();
+                existing_creds.insert((existing.room_name.clone(), sec), existing.id.clone());
+            }
+
+            for (orig_id, mut stored, r_name, r_secret) in sanitized_rooms {
+                if !replace_mode {
+                    if let Some(existing_id) = existing_creds.get(&(r_name.clone(), r_secret.clone())) {
+                        room_id_map.insert(orig_id, existing_id.clone());
+                        skipped_rooms += 1;
+                        continue;
+                    }
+                }
+                if used_room_ids.contains(&stored.id) {
+                    stored.id = uuid::Uuid::new_v4().to_string();
+                }
+                let final_id = stored.id.clone();
+                used_room_ids.insert(final_id.clone());
+                room_id_map.insert(orig_id, final_id.clone());
+                existing_creds.insert((r_name, r_secret), final_id);
+                cfg.rooms.push(stored);
+                imported_rooms += 1;
+            }
+
+            // Ensure active_room_id points to a valid room if any exist.
+            if !cfg
+                .active_room_id
+                .as_deref()
+                .is_some_and(|aid| cfg.rooms.iter().any(|r| r.id == aid))
+            {
+                cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
+            }
+
+            // Merge custom relays deduplicated by normalized URI.
+            let mut existing_uris: std::collections::HashSet<String> =
+                cfg.relays.iter().map(|r| r.uri.to_ascii_lowercase()).collect();
+            let mut imported_relays = 0usize;
+            for relay in sanitized_relays {
+                let key = relay.uri.to_ascii_lowercase();
+                if existing_uris.insert(key) {
+                    cfg.relays.push(relay);
+                    imported_relays += 1;
+                }
+            }
+
+            // Merge port forwards remapping room_id via room_id_map.
+            let mut imported_forwards = 0usize;
+            for mut pf in sanitized_forwards {
+                let mapped_rid = match pf.room_id {
+                    Some(ref orig) => room_id_map.get(orig).cloned(),
+                    None => cfg.active_room_id.clone(),
+                };
+                let Some(rid) = mapped_rid else {
+                    continue;
+                };
+                let dup = cfg.port_forwards.iter().any(|existing| {
+                    existing.room_id.as_deref() == Some(rid.as_str())
+                        && existing.protocol == pf.protocol
+                        && existing.local_port == pf.local_port
+                });
+                if dup {
+                    continue;
+                }
+                pf.room_id = Some(rid);
+                cfg.port_forwards.push(pf);
+                imported_forwards += 1;
+            }
+
+            if should_apply_settings {
+                let ps = &payload.settings;
+                let nick = ps.nickname.trim();
+                if !nick.is_empty()
+                    && nick.chars().count() <= 32
+                    && !crate::models::has_forbidden_control_or_format_chars(nick)
+                {
+                    cfg.settings.nickname = nick.to_string();
+                    cfg.settings.nickname_customized = true;
+                }
+                cfg.settings.preferred_mode = ps.preferred_mode;
+                cfg.settings.enable_kcp = ps.enable_kcp;
+                if matches!(ps.theme_mode.as_str(), "system" | "light" | "dark") {
+                    cfg.settings.theme_mode = ps.theme_mode.clone();
+                }
+                if ps.seed_color_hex.starts_with('#') && ps.seed_color_hex.len() == 7 {
+                    cfg.settings.seed_color_hex = ps.seed_color_hex.clone();
+                }
+                if matches!(ps.language.as_str(), "zh" | "en") {
+                    cfg.settings.language = ps.language.clone();
+                }
+                if ps.relay_feed_url.len() <= 512
+                    && !crate::models::has_forbidden_control_or_format_chars(&ps.relay_feed_url)
+                {
+                    cfg.settings.relay_feed_url = ps.relay_feed_url.clone();
+                }
+                if ps.ui_scale.is_finite() {
+                    cfg.settings.ui_scale = ps.ui_scale.clamp(0.85, 1.25);
+                }
+                cfg.settings.pro_mode = ps.pro_mode;
+                cfg.settings.enable_quic_proxy = ps.enable_quic_proxy;
+                cfg.settings.latency_first = ps.latency_first;
+                cfg.settings.use_smoltcp = ps.use_smoltcp;
+                cfg.settings.listen_port = ps.listen_port.filter(|&lp| {
+                    lp >= 1024
+                        && lp != self.listen_port
+                        && lp != 1900
+                        && lp != 5353
+                        && lp != crate::poke::POKE_UDP_PORT
+                        && lp != crate::wol::WOL_UDP_PORT
+                });
+            }
+
+            // Prune auto_start_room_ids if replace_mode removed previously referenced rooms.
+            let valid_ids: std::collections::HashSet<String> =
+                cfg.rooms.iter().map(|r| r.id.clone()).collect();
+            cfg.settings
+                .auto_start_room_ids
+                .retain(|id| valid_ids.contains(id));
+
+            (
+                imported_rooms,
+                skipped_rooms,
+                imported_relays,
+                imported_forwards,
+                cfg.clone(),
+            )
+        };
+
+        self.save_config_snapshot(cfg_clone).await?;
+        self.append_log(
+            "info",
+            "backup",
+            format!(
+                "已恢复加密备份（模式: {} · 新增房间 {imported_rooms}，跳过重复 {skipped_rooms}，节点 {imported_relays}，规则 {imported_forwards}）",
+                if replace_mode { "覆盖" } else { "合并" }
+            ),
+        )
+        .await;
+        self.broadcast_snapshot().await;
+
+        Ok(crate::backup::ImportBackupResponse {
+            mode: if replace_mode {
+                "replace".to_string()
+            } else {
+                "merge".to_string()
+            },
+            imported_rooms,
+            skipped_rooms,
+            imported_relays,
+            imported_forwards,
+            settings_applied: should_apply_settings,
+        })
+    }
+
     pub async fn check_update(&self) -> Result<UpdateInfo, String> {
         let info = check_for_update(None).await?;
         *self.update_info.write().await = Some(info.clone());

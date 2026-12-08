@@ -3,6 +3,7 @@ pub mod adapters;
 mod android_jni;
 pub mod api;
 pub mod autostart;
+pub mod backup;
 pub mod config;
 pub mod easytier;
 pub mod lan_broadcast;

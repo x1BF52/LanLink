@@ -8,6 +8,7 @@ import '../services/desktop_window_service.dart';
 import '../state/app_controller.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
+import '../widgets/backup_dialog.dart';
 import '../widgets/brand_logo.dart';
 import '../widgets/common_card.dart';
 import '../widgets/room_dialogs.dart';
@@ -1914,6 +1915,10 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               const SizedBox(height: 14),
 
+              // 5b. Encrypted Backup & Cross-Device Migration
+              _buildBackupCard(context, subIndent),
+              const SizedBox(height: 14),
+
               // 6. About LanLink
               _buildAboutCard(context, snap),
             ],
@@ -1922,6 +1927,81 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
         );
       },
+    );
+  }
+
+  Widget _buildBackupCard(BuildContext context, double subIndent) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    return CommonCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          CardHeader(
+            icon: Icons.enhanced_encryption_outlined,
+            title: s.t('配置备份与跨设备迁移', 'Encrypted Backup & Migration'),
+            trailing: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                  ),
+                  onPressed: !c.coreConnected
+                      ? null
+                      : () => showBackupImportDialog(context, c),
+                  icon: const Icon(Icons.restore_rounded, size: 17),
+                  label: Text(
+                    s.t('导入恢复', 'Import'),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                  ),
+                  onPressed: !c.coreConnected
+                      ? null
+                      : () => showBackupExportDialog(context, c),
+                  icon: const Icon(Icons.lock_outline_rounded, size: 17),
+                  label: Text(
+                    s.t('导出加密备份', 'Export Backup'),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: EdgeInsets.only(left: subIndent, right: 2),
+            child: Text(
+              s.t(
+                '用自定义口令将全部房间、密码、自定义节点与转发规则加密打包为密文或 .llbak 文件，支持 Windows / Android / Linux / Docker 跨平台无损迁移。',
+                'Encrypt rooms, secrets, custom relays, and forwards with a passphrase to migrate across Windows, Android, Linux, and Docker.',
+              ),
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                height: 1.45,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

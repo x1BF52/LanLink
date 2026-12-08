@@ -1,0 +1,82 @@
+# LanLink Docker Compose — NAS / 家庭服务器异地组网 & VPS 私有中继模板
+# 适用于 群晖 (Synology) / 威联通 (QNAP) / 飞牛 fnOS / Unraid / TrueNAS / 普通 Linux
+#
+# 常用启动命令:
+#   1. NAS 组网 / 子网网关 / WoL 唤醒代理:
+#        docker compose up -d lanlink-nas
+#   2. VPS 私有中继服务器 (零 TUN、支持房间白名单与限速):
+#        docker compose --profile relay up -d lanlink-relay
+#   3. 查看实时状态与成员:
+#        docker compose exec lanlink-nas lanlink status
+#        docker compose exec lanlink-nas lanlink peers
+
+services:
+  lanlink-nas:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lanlink-nas
+    restart: unless-stopped
+    # 使用宿主机网络后，支持物理局域网 WoL 魔术包广播、ARP 自动发现与最低转发延迟
+    network_mode: host
+    # TUN 虚拟网卡模式需要 NET_ADMIN 与 /dev/net/tun；若改用 LANLINK_MODE=no-tun 可删除这两项
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./lanlink-data:/data
+    environment:
+      # 房间昵称（在手机/电脑端成员列表中显示）
+      LANLINK_NICKNAME: "Home-NAS"
+      # 方式 1（推荐）：直接粘贴从手机/电脑端复制的邀请口令加入
+      # LANLINK_INVITE: "lanlink://v1/..."
+      # 方式 2：自定义固定房间名与密码开房（适合自建常驻组网）
+      LANLINK_ROOM_NAME: "my-home-lan"
+      LANLINK_ROOM_SECRET: "change-this-strong-secret"
+      LANLINK_ROOM_LABEL: "家里 NAS"
+      # 网络模式: tun (默认虚拟局域网) 或 no-tun (免特权)
+      LANLINK_MODE: "tun"
+      # 固定本机虚拟 IP（可选，建议与房间同网段）
+      LANLINK_LOCAL_VIRTUAL_IP: "10.144.144.1"
+      # 分享单台设备 (/32) 或整段内网 (/24)，支持 `源网段=映射网段` 防冲突，逗号分隔
+      # 示例：只暴露 NAS(192.168.1.50) 和路由器(192.168.1.1)，不暴露家里其他设备：
+      # LANLINK_SHARE_SUBNETS: "192.168.1.50/32=10.200.1.50/32,192.168.1.1/32=10.200.1.1/32"
+      # 放行远端共享私有网段（留空默认完全隔离，绝不劫持宿主机上网）
+      # LANLINK_ACCEPT_ROUTES: "10.200.2.0/24"
+      # 开启签名远程唤醒代发（手机端可远程唤醒同局域网内的台式机）
+      LANLINK_ALLOW_WOL_RELAY: "false"
+      # 额外自建中继节点（可选，逗号分隔）
+      # LANLINK_CUSTOM_RELAYS: "tcp://your-vps.example.com:11010,udp://your-vps.example.com:11010"
+
+  lanlink-relay:
+    profiles: ["relay"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lanlink-relay
+    restart: unless-stopped
+    # 私有中继纯 No-TUN 运行，无需 NET_ADMIN、无需 /dev/net/tun，零影响宿主机网络
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "11010:11010/tcp"
+      - "11010:11010/udp"
+    volumes:
+      - ./lanlink-relay-data:/data
+    environment:
+      LANLINK_RELAY_SERVER: "true"
+      LANLINK_RELAY_PORT: "11010"
+      # 安全起见三选一：
+      # 1) 仅限自己房间白名单（推荐，支持通配符，空格分隔）
+      LANLINK_RELAY_WHITELIST: "my-home-* game-*"
+      # 2) 仅协助 P2P 打洞信令、零数据中继流量（最省 VPS 带宽）
+      # LANLINK_RELAY_RPC_ONLY: "true"
+      # 3) 公开全放行（务必配合限速防刷流量）
+      # LANLINK_RELAY_PUBLIC: "false"
+      # 外网中继带宽上限 (Mbps)
+      LANLINK_RELAY_MBPS_LIMIT: "20"
+      # 允许转发 KCP 弱网加速包
+      LANLINK_RELAY_KCP: "true"
+      # 你的 VPS 公网域名或 IP（用于 `lanlink relay-server url` 打印节点地址）
+      # LANLINK_RELAY_HOST: "relay.example.com"

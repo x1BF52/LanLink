@@ -1,0 +1,11 @@
+.git
+.github
+app
+assets
+launcher
+core/target
+/bin
+*.exe
+*.apk
+*.zip
+*.tar.gz

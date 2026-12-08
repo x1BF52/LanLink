@@ -527,21 +527,38 @@ jobs:
             ./lanlink host --mode no-tun   # Driver-free No-TUN mode without root
 
           Common Short Commands:
-            lanlink            Interactive panel (0 to exit without disconnecting)
-            lanlink host       Start background host & print invite
-            lanlink join <..>  Join invite code
-            lanlink url        Show current room invite code
-            lanlink status     Show daemon & room status
-            lanlink peers      Show connected peers & latency
-            lanlink stop       Disconnect rooms (--daemon to stop background daemon)
-            lanlink log [-f]   View or follow logs
-            lanlink update     Online upgrade (SHA-256 verified)
-            lanlink uninstall  Uninstall LanLink
+            lanlink              Interactive panel (0 to exit without disconnecting)
+            lanlink host         Start background host & print invite
+            lanlink join <..>    Join invite code
+            lanlink url          Show current room invite code
+            lanlink status       Show daemon & room status
+            lanlink peers        Show connected peers & latency
+            lanlink subnet       Configure /32 host or LAN subnet routing gateway
+            lanlink wol          Configure WoL relay or send signed Wake-on-LAN
+            lanlink relay-server Deploy private VPS relay (start|stop|status|url|log)
+            lanlink backup       Encrypted config backup & migration (export|import)
+            lanlink stop         Disconnect rooms (--daemon to stop background daemon)
+            lanlink log [-f]     View or follow logs
+            lanlink update       Online upgrade (SHA-256 verified)
+            lanlink uninstall    Uninstall LanLink
           EOF
           TAR_NAME="LanLink-cli-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/$TAR_NAME" -C dist "lanlink-cli-linux-${{ matrix.arch }}"
           (cd dist && sha256sum "$TAR_NAME" > "$TAR_NAME.sha256")
           cat "dist/$TAR_NAME.sha256"
+
+      - name: Smoke test minimal Docker image (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          sh -n scripts/docker-entrypoint.sh
+          sh -n scripts/install-linux.sh
+          docker build --target prebuilt \
+            --build-arg PREBUILT_DIR="dist/lanlink-cli-linux-x86_64" \
+            -t lanlink:ci-test .
+          docker run --rm lanlink:ci-test --version
+          docker run --rm lanlink:ci-test relay-server --help
+          docker run --rm lanlink:ci-test backup --help
+          docker image ls lanlink:ci-test
 
       - name: Upload Linux CLI (${{ matrix.arch }}) artifact
         uses: actions/upload-artifact@v4

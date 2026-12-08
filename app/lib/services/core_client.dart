@@ -1210,4 +1210,42 @@ class CoreClient {
   Future<void> updateSettings(UserSettings settings) async {
     await _request('PUT', '/api/v1/settings', body: settings.toJson());
   }
+
+  Future<BackupExportResult> exportEncryptedBackup({
+    required String passphrase,
+  }) async {
+    final data = _expectMap(
+      await _request(
+        'POST',
+        '/api/v1/backup/export',
+        body: {'passphrase': passphrase},
+        timeout: const Duration(seconds: 45),
+      ),
+      'exportEncryptedBackup',
+    );
+    return BackupExportResult.fromJson(data);
+  }
+
+  Future<BackupImportResult> importEncryptedBackup({
+    required String passphrase,
+    required String blob,
+    String mode = 'merge',
+    bool applySettings = false,
+  }) async {
+    final data = _expectMap(
+      await _request(
+        'POST',
+        '/api/v1/backup/import',
+        body: {
+          'passphrase': passphrase,
+          'blob': blob,
+          'mode': mode,
+          'apply_settings': applySettings,
+        },
+        timeout: const Duration(seconds: 45),
+      ),
+      'importEncryptedBackup',
+    );
+    return BackupImportResult.fromJson(data);
+  }
 }

@@ -301,11 +301,23 @@ do_uninstall() {
     rm -f "$UNIT_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
+  if has_systemd && [ -f "/etc/systemd/system/lanlink-relay.service" ]; then
+    info "停止并移除私有中继 systemd 服务 (lanlink-relay.service)..."
+    systemctl disable --now "lanlink-relay" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/lanlink-relay.service"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
   if [ -n "${PROCD_INIT:-}" ] && [ -f "$PROCD_INIT" ]; then
     info "停止并移除 OpenWrt procd 服务 (${PROCD_INIT})..."
     "$PROCD_INIT" stop >/dev/null 2>&1 || true
     "$PROCD_INIT" disable >/dev/null 2>&1 || true
     rm -f "$PROCD_INIT"
+  fi
+  if [ -f "/etc/init.d/lanlink-relay" ]; then
+    info "停止并移除 OpenWrt 私有中继服务 (/etc/init.d/lanlink-relay)..."
+    "/etc/init.d/lanlink-relay" stop >/dev/null 2>&1 || true
+    "/etc/init.d/lanlink-relay" disable >/dev/null 2>&1 || true
+    rm -f "/etc/init.d/lanlink-relay"
   fi
 
   rm -f "${BIN_DIR}/lanlink" "${BIN_DIR}/lanlink-cli"

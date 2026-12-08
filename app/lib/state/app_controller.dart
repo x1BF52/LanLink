@@ -2080,6 +2080,96 @@ class AppController extends ChangeNotifier {
     return outPath;
   }
 
+  Future<BackupExportResult> exportEncryptedBackup({
+    required String passphrase,
+  }) =>
+      _client.exportEncryptedBackup(passphrase: passphrase);
+
+  Future<BackupImportResult> importEncryptedBackup({
+    required String passphrase,
+    required String blob,
+    String mode = 'merge',
+    bool applySettings = false,
+  }) =>
+      _client.importEncryptedBackup(
+        passphrase: passphrase,
+        blob: blob,
+        mode: mode,
+        applySettings: applySettings,
+      );
+
+  /// Default directory where `.llbak` backup files are saved & discovered on desktop.
+  String resolveBackupDirectory() {
+    if (Platform.isWindows) {
+      final profile = Platform.environment['USERPROFILE'];
+      if (profile != null && profile.isNotEmpty) {
+        final desktop = Directory('$profile\\Desktop');
+        if (desktop.existsSync()) return desktop.path;
+        final docs = Directory('$profile\\Documents');
+        if (docs.existsSync()) return '${docs.path}\\LanLink';
+      }
+      final localApp = Platform.environment['LOCALAPPDATA'];
+      if (localApp != null && localApp.isNotEmpty) {
+        return '$localApp\\LanLink\\backups';
+      }
+    }
+    final logFile = _snapshot.diagnostics.logFilePath;
+    if (logFile != null && logFile.isNotEmpty) {
+      return File(logFile).parent.path;
+    }
+    return Directory.systemTemp.path;
+  }
+
+  /// Write an exported `.llbak` backup file cleanly and either share via Android Share Sheet
+  /// or reveal the file in Windows Explorer.
+  Future<String> saveEncryptedBackupFile(BackupExportResult exported) async {
+    final safeName = exported.filename
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+        .trim();
+    final filename = safeName.isEmpty ? 'LanLink-backup.llbak' : safeName;
+    final content =
+        '# LanLink Encrypted Backup (format=${exported.format})\n'
+        '# Rooms: ${exported.roomsCount}, Custom Relays: ${exported.customRelaysCount}, Port Forwards: ${exported.portForwardsCount}\n'
+        '${exported.blob}\n';
+
+    if (Platform.isAndroid) {
+      await AndroidBridge.instance.shareText(
+        content,
+        subject: filename,
+      );
+      return filename;
+    }
+
+    final dir = resolveBackupDirectory();
+    await Directory(dir).create(recursive: true);
+    final sep = Platform.pathSeparator;
+    final outPath = '$dir$sep$filename';
+    await File(outPath).writeAsString(content, encoding: utf8, flush: true);
+    await revealFileInOsManager(outPath);
+    return outPath;
+  }
+
+  /// Discover recent `.llbak` backup files in the default desktop backup directory (non-recursive).
+  Future<List<File>> listRecentBackupFiles() async {
+    if (Platform.isAndroid) return const [];
+    try {
+      final dir = Directory(resolveBackupDirectory());
+      if (!dir.existsSync()) return const [];
+      final files = <File>[];
+      await for (final ent in dir.list(followLinks: false)) {
+        if (ent is File && ent.path.toLowerCase().endsWith('.llbak')) {
+          files.add(ent);
+        }
+      }
+      files.sort(
+        (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
+      );
+      return files.take(5).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   @override
   void notifyListeners() {
     if (_disposed) return;

@@ -1729,6 +1729,64 @@ class AppSnapshot {
   }
 }
 
+class BackupExportResult {
+  const BackupExportResult({
+    required this.format,
+    required this.filename,
+    required this.blob,
+    this.roomsCount = 0,
+    this.customRelaysCount = 0,
+    this.portForwardsCount = 0,
+  });
+
+  final String format;
+  final String filename;
+  final String blob;
+  final int roomsCount;
+  final int customRelaysCount;
+  final int portForwardsCount;
+
+  factory BackupExportResult.fromJson(Map<String, dynamic> json) {
+    return BackupExportResult(
+      format: (json['format'] as String?) ?? 'lanlink-backup-v1',
+      filename: (json['filename'] as String?) ?? 'LanLink-backup.llbak',
+      blob: (json['blob'] as String?) ?? '',
+      roomsCount: (json['rooms_count'] as num?)?.toInt() ?? 0,
+      customRelaysCount: (json['custom_relays_count'] as num?)?.toInt() ?? 0,
+      portForwardsCount: (json['port_forwards_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class BackupImportResult {
+  const BackupImportResult({
+    required this.mode,
+    this.importedRooms = 0,
+    this.skippedRooms = 0,
+    this.importedRelays = 0,
+    this.importedForwards = 0,
+    this.settingsApplied = false,
+  });
+
+  final String mode;
+  final int importedRooms;
+  final int skippedRooms;
+  final int importedRelays;
+  final int importedForwards;
+  final bool settingsApplied;
+
+  factory BackupImportResult.fromJson(Map<String, dynamic> json) {
+    return BackupImportResult(
+      mode: (json['mode'] as String?) ?? 'merge',
+      importedRooms: (json['imported_rooms'] as num?)?.toInt() ?? 0,
+      skippedRooms: (json['skipped_rooms'] as num?)?.toInt() ?? 0,
+      importedRelays: (json['imported_relays'] as num?)?.toInt() ?? 0,
+      importedForwards: (json['imported_forwards'] as num?)?.toInt() ?? 0,
+      settingsApplied: (json['settings_applied'] as bool?) ?? false,
+    );
+  }
+}
+
 /// Legacy alias kept so any existing helper call continues working cleanly.
 String formatBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';

@@ -239,6 +239,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/autostart/run", post(run_autostart_handler))
         .route("/api/v1/service/install", post(install_service_handler))
         .route("/api/v1/service/uninstall", post(uninstall_service_handler))
+        .route("/api/v1/backup/export", post(export_backup_handler))
+        .route("/api/v1/backup/import", post(import_backup_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -543,6 +545,26 @@ async fn continuous_ping_handler(
 ) -> impl IntoResponse {
     let report = state.ping_target(req).await;
     Json(report)
+}
+
+async fn export_backup_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::backup::ExportBackupRequest>,
+) -> impl IntoResponse {
+    match state.export_encrypted_backup(req.passphrase).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn import_backup_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::backup::ImportBackupRequest>,
+) -> impl IntoResponse {
+    match state.import_encrypted_backup(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 async fn generate_invite(
@@ -1625,5 +1647,102 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_encrypted_backup_cross_device_migration() {
+        let dir_a = std::env::temp_dir().join(format!("lanlink-bak-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("lanlink-bak-b-{}", uuid::Uuid::new_v4()));
+        let state_a =
+            AppState::new(dir_a.clone(), None, Arc::new(tokio::sync::Notify::new())).unwrap();
+        let state_b =
+            AppState::new(dir_b.clone(), None, Arc::new(tokio::sync::Notify::new())).unwrap();
+
+        let room_a = state_a
+            .create_random_room(Some("家里书房".into()), None)
+            .await
+            .unwrap();
+        let _relay_a = state_a
+            .add_relay(RelayNodeInput {
+                name: "自建 VPS".into(),
+                uri: "tcp://1.2.3.4:11010".into(),
+                notes: "tokyo".into(),
+            })
+            .await
+            .unwrap();
+        let _pf_a = state_a
+            .add_port_forward(AddPortForwardRequest {
+                name: "NAS SSH".into(),
+                protocol: PortProtocol::Tcp,
+                local_port: 2222,
+                remote_port: 22,
+                preset_id: None,
+                room_id: Some(room_a.id.clone()),
+                remote_ip: Some("10.144.144.20".into()),
+            })
+            .await
+            .unwrap();
+
+        let exported = state_a
+            .export_encrypted_backup("super-secret-pass".into())
+            .await
+            .unwrap();
+        assert!(exported.blob.starts_with("LLBAK1:"));
+        assert!(exported.rooms_count >= 1);
+        assert_eq!(exported.custom_relays_count, 1);
+        assert_eq!(exported.port_forwards_count, 1);
+
+        // Wrong passphrase must fail cleanly on device B
+        assert!(state_b
+            .import_encrypted_backup(crate::backup::ImportBackupRequest {
+                passphrase: "wrong-passphrase".into(),
+                blob: exported.blob.clone(),
+                mode: "merge".into(),
+                apply_settings: false,
+            })
+            .await
+            .is_err());
+
+        // Merge import into device B (different secret.key!)
+        let merged = state_b
+            .import_encrypted_backup(crate::backup::ImportBackupRequest {
+                passphrase: "super-secret-pass".into(),
+                blob: exported.blob.clone(),
+                mode: "merge".into(),
+                apply_settings: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(merged.imported_rooms, exported.rooms_count);
+        assert_eq!(merged.imported_relays, 1);
+        assert_eq!(merged.imported_forwards, 1);
+        assert!(!merged.settings_applied);
+
+        // Second merge import must deduplicate cleanly (0 new rooms/relays/forwards)
+        let merged_again = state_b
+            .import_encrypted_backup(crate::backup::ImportBackupRequest {
+                passphrase: "super-secret-pass".into(),
+                blob: exported.blob.clone(),
+                mode: "merge".into(),
+                apply_settings: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(merged_again.imported_rooms, 0);
+        assert_eq!(merged_again.skipped_rooms, exported.rooms_count);
+        assert_eq!(merged_again.imported_relays, 0);
+        assert_eq!(merged_again.imported_forwards, 0);
+
+        // Verify decrypted room secret survived cross-device migration intact
+        let snap_b = state_b.snapshot().await;
+        let migrated_room = snap_b
+            .rooms
+            .iter()
+            .find(|r| r.room_name == room_a.room_name)
+            .expect("migrated room present");
+        assert_eq!(migrated_room.room_secret, room_a.room_secret);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }
