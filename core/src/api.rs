@@ -14,9 +14,9 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::config::decode_invite;
 use crate::models::{
-    AddPortForwardRequest, GenerateInviteRequest, NetworkMode, ParseInviteRequest, PortTestRequest,
-    RelayNodeInput, RoomProfileInput, StartSessionRequest, UpdateAutoStartRequest, UserSettings,
-    WsEvent,
+    AddPortForwardRequest, GenerateInviteRequest, InstallServiceRequest, NetworkMode,
+    ParseInviteRequest, PortTestRequest, RelayNodeInput, RoomProfileInput, StartSessionRequest,
+    UpdateAutoStartRequest, UserSettings, WsEvent,
 };
 use crate::network::test_remote_port;
 use crate::state::AppState;
@@ -231,6 +231,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/update/apply", post(apply_update_handler))
         .route("/api/v1/autostart", post(configure_autostart_handler))
         .route("/api/v1/autostart/run", post(run_autostart_handler))
+        .route("/api/v1/service/install", post(install_service_handler))
+        .route("/api/v1/service/uninstall", post(uninstall_service_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -266,6 +268,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "pid": std::process::id(),
             "parent_pid": state.parent_pid,
             "auth_required": auth_required,
+            "run_mode": state.run_mode,
         }))
     }
 }
@@ -821,6 +824,61 @@ async fn run_autostart_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     }
 }
 
+async fn install_service_handler(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req = match parse_optional_json::<InstallServiceRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    match state.install_windows_service(req).await {
+        Ok((needs_handoff, message)) => {
+            if needs_handoff {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    st.request_shutdown();
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "needs_handoff": needs_handoff,
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn uninstall_service_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.uninstall_windows_service().await {
+        Ok((needs_handoff, message)) => {
+            if needs_handoff {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    st.request_shutdown();
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "needs_handoff": needs_handoff,
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<UserSettings>,
@@ -1098,6 +1156,7 @@ mod tests {
                     broadcast_ports: Vec::new(),
                     game_presets: Vec::new(),
                     host_virtual_ip: None,
+                    local_virtual_ip: None,
                 },
             )
             .await
@@ -1119,6 +1178,73 @@ mod tests {
         assert!(all_presets.iter().any(|p| p.id == "sunshine_moonlight"));
         assert!(all_presets.iter().any(|p| p.id == "ssh_remote"));
         assert!(all_presets.iter().any(|p| p.id == "smb_share"));
+
+        // 8c. Per-room pinned static local_virtual_ip validation
+        assert!(state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Bad Public IP".into(),
+                    role: crate::models::RoomRole::Client,
+                    mode: NetworkMode::Tun,
+                    room_name: "vip-test".into(),
+                    room_secret: "vip-secret".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.144.1".into()),
+                    local_virtual_ip: Some("8.8.8.8".into()),
+                },
+            )
+            .await
+            .is_err());
+        assert!(state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Wrong Subnet".into(),
+                    role: crate::models::RoomRole::Client,
+                    mode: NetworkMode::Tun,
+                    room_name: "vip-test".into(),
+                    room_secret: "vip-secret".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.144.1".into()),
+                    local_virtual_ip: Some("10.144.145.10".into()),
+                },
+            )
+            .await
+            .is_err());
+        let pinned = state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Home RDP".into(),
+                    role: crate::models::RoomRole::Client,
+                    mode: NetworkMode::Tun,
+                    room_name: "vip-test".into(),
+                    room_secret: "vip-secret".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.144.1".into()),
+                    local_virtual_ip: Some("10.144.144.10".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pinned.local_virtual_ip.as_deref(), Some("10.144.144.10"));
+        state.delete_room(&pinned.id).await.unwrap();
 
         // 9. Clean up
         state.remove_relay(&relay.id).await.unwrap();

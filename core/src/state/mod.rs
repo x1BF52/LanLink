@@ -25,9 +25,9 @@ use crate::easytier::{
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
     ActiveSessionEntry, ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot,
-    AutoStartStatus, BroadcastRelayStatus, DiagnosticReport, GamePreset, LogEntry, PeerInfo,
-    PortForwardRule, PortProtocol, SessionStatus, StartSessionRequest, UpdateAutoStartRequest,
-    UpdateInfo, UserSettings, WsEvent,
+    AutoStartStatus, BroadcastRelayStatus, DiagnosticReport, GamePreset, InstallServiceRequest,
+    LogEntry, PeerInfo, PortForwardRule, PortProtocol, SessionStatus, StartSessionRequest,
+    UpdateAutoStartRequest, UpdateInfo, UserSettings, WindowsServiceStatus, WsEvent,
 };
 use crate::network::{
     fix_windows_firewall_for_lanlink_adapter, is_elevated_admin, run_diagnostics,
@@ -226,6 +226,7 @@ pub struct AppState {
     pub auth_token: std::sync::RwLock<Option<String>>,
     pub parent_pid: Option<u32>,
     pub launcher_exe: Option<PathBuf>,
+    pub run_mode: String,
     pub log_file_path: PathBuf,
     log_file_tx: mpsc::Sender<String>,
     pub persisted: RwLock<PersistedConfig>,
@@ -251,6 +252,7 @@ pub struct AppState {
     pub(crate) civ6_owner_session_id: RwLock<Option<String>>,
     pub diagnostics: RwLock<DiagnosticReport>,
     pub auto_start: RwLock<AutoStartStatus>,
+    pub service_status: RwLock<WindowsServiceStatus>,
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
     pub civ6: Mutex<Civ6AddonManager>,
     pub(crate) poke_cooldowns: Mutex<HashMap<(String, Ipv4Addr), Instant>>,
@@ -279,6 +281,7 @@ impl AppState {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_options(
         data_dir: PathBuf,
         easytier_dir: Option<PathBuf>,
@@ -287,6 +290,29 @@ impl AppState {
         parent_pid: Option<u32>,
         launcher_exe: Option<PathBuf>,
         listen_port: u16,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_mode(
+            data_dir,
+            easytier_dir,
+            shutdown_notify,
+            auth_token,
+            parent_pid,
+            launcher_exe,
+            listen_port,
+            "managed".to_string(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_mode(
+        data_dir: PathBuf,
+        easytier_dir: Option<PathBuf>,
+        shutdown_notify: Arc<Notify>,
+        auth_token: Option<String>,
+        parent_pid: Option<u32>,
+        launcher_exe: Option<PathBuf>,
+        listen_port: u16,
+        run_mode: String,
     ) -> Result<Arc<Self>, String> {
         let store =
             Arc::new(ConfigStore::new(data_dir).map_err(|e| format!("初始化配置存储失败: {e}"))?);
@@ -400,6 +426,7 @@ impl AppState {
             auth_token: std::sync::RwLock::new(normalized_token),
             parent_pid,
             launcher_exe,
+            run_mode: run_mode.clone(),
             log_file_path,
             log_file_tx,
             persisted: RwLock::new(persisted),
@@ -422,6 +449,12 @@ impl AppState {
             auto_start: RwLock::new(AutoStartStatus {
                 supported: cfg!(windows),
                 mode: "none".to_string(),
+                ..Default::default()
+            }),
+            service_status: RwLock::new(WindowsServiceStatus {
+                supported: cfg!(windows),
+                active_in_this_core: run_mode == "service",
+                run_mode,
                 ..Default::default()
             }),
             broadcast_relay: Mutex::new(None),
@@ -723,6 +756,7 @@ impl AppState {
             adapters,
             diagnostics,
             auto_start: self.auto_start.read().await.clone(),
+            service_status: self.service_status.read().await.clone(),
             settings: persisted.settings,
             update_info,
             recent_logs,
@@ -758,6 +792,84 @@ impl AppState {
         status
     }
 
+    pub async fn refresh_service_status(&self) -> WindowsServiceStatus {
+        let mode = self.run_mode.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            crate::win_service::query_windows_service_status(&mode)
+        })
+        .await
+        .unwrap_or_default();
+        *self.service_status.write().await = status.clone();
+        status
+    }
+
+    pub async fn install_windows_service(
+        &self,
+        req: InstallServiceRequest,
+    ) -> Result<(bool, String), String> {
+        let _guard = self.autostart_op_lock.lock().await;
+        // Persist updated auto_start_room_ids before syncing config.json into ProgramData\LanLink\data
+        if let Some(raw_ids) = req.auto_start_room_ids {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                let mut clean = Vec::new();
+                for rid in raw_ids {
+                    let t = rid.trim();
+                    if !t.is_empty()
+                        && !clean.iter().any(|x| x == t)
+                        && cfg.rooms.iter().any(|r| r.id == t)
+                    {
+                        clean.push(t.to_string());
+                        if clean.len() >= MAX_CONCURRENT_SESSIONS {
+                            break;
+                        }
+                    }
+                }
+                cfg.settings.auto_start_room_ids = clean;
+                cfg.clone()
+            };
+            self.save_config_snapshot(cfg_clone).await?;
+        }
+
+        let data_dir = self.store.data_dir().to_path_buf();
+        let easytier_dir = self.easytier_dir.clone();
+        let elevated = is_elevated_admin();
+        let run_mode = self.run_mode.clone();
+        let (needs_handoff, msg) = tokio::task::spawn_blocking(move || {
+            crate::win_service::install_or_upgrade_windows_service(
+                &data_dir,
+                easytier_dir.as_deref(),
+                elevated,
+                &run_mode,
+            )
+        })
+        .await
+        .map_err(|e| format!("安装 Windows 系统服务任务异常: {e}"))??;
+
+        let _ = self.refresh_autostart_status().await;
+        let _ = self.refresh_service_status().await;
+        self.append_log("ok", "service", &msg).await;
+        self.broadcast_snapshot().await;
+        Ok((needs_handoff, msg))
+    }
+
+    pub async fn uninstall_windows_service(&self) -> Result<(bool, String), String> {
+        let _guard = self.autostart_op_lock.lock().await;
+        let data_dir = self.store.data_dir().to_path_buf();
+        let elevated = is_elevated_admin();
+        let run_mode = self.run_mode.clone();
+        let (needs_handoff, msg) = tokio::task::spawn_blocking(move || {
+            crate::win_service::uninstall_windows_service(&data_dir, elevated, &run_mode)
+        })
+        .await
+        .map_err(|e| format!("卸载 Windows 系统服务任务异常: {e}"))??;
+
+        let _ = self.refresh_service_status().await;
+        self.append_log("info", "service", &msg).await;
+        self.broadcast_snapshot().await;
+        Ok((needs_handoff, msg))
+    }
+
     pub async fn configure_autostart(
         &self,
         req: UpdateAutoStartRequest,
@@ -787,17 +899,42 @@ impl AppState {
             (ids, any_tun)
         };
 
+        // In Windows Service mode, updating room selection updates persisted config directly
+        // without creating a duplicate Registry / Task Scheduler logon entry!
+        if self.run_mode == "service" {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                cfg.settings.auto_start_room_ids = clean_room_ids.clone();
+                cfg.clone()
+            };
+            self.save_config_snapshot(cfg_clone).await?;
+            let status = self.refresh_autostart_status().await;
+            self.append_log(
+                "ok",
+                "service",
+                format!(
+                    "已更新 Windows 系统服务开机自连房间（共 {} 个）",
+                    clean_room_ids.len()
+                ),
+            )
+            .await;
+            self.broadcast_snapshot().await;
+            return Ok(status);
+        }
+
         let launcher_exe = self.launcher_exe.clone();
         let data_dir = self.store.data_dir().to_path_buf();
         let elevated = is_elevated_admin();
         let prefer_elevated = req.prefer_elevated || (any_tun && elevated);
         let enable = req.enabled;
         let silent = req.silent;
+        let headless = req.headless;
 
         let status = tokio::task::spawn_blocking(move || {
             crate::autostart::apply_autostart_os(
                 enable,
                 silent,
+                headless,
                 prefer_elevated,
                 elevated,
                 launcher_exe.as_deref(),
@@ -812,6 +949,7 @@ impl AppState {
             let mut cfg = self.persisted.write().await;
             cfg.settings.auto_start_on_boot = status.enabled;
             cfg.settings.auto_start_silent = silent;
+            cfg.settings.auto_start_headless = headless;
             cfg.settings.auto_start_room_ids = clean_room_ids.clone();
             cfg.clone()
         };
@@ -824,10 +962,17 @@ impl AppState {
             } else {
                 "系统登录启动项"
             };
+            let style_label = if headless {
+                "纯无头后台"
+            } else if silent {
+                "静默托盘"
+            } else {
+                "显示窗口"
+            };
             format!(
                 "已开启开机自启（{}，{}，自连 {} 个房间）",
                 mode_label,
-                if silent { "静默托盘" } else { "显示窗口" },
+                style_label,
                 clean_room_ids.len()
             )
         } else {
@@ -938,6 +1083,7 @@ impl AppState {
         report.log_file_path = Some(self.log_file_path.display().to_string());
         *self.diagnostics.write().await = report.clone();
         let _ = self.refresh_autostart_status().await;
+        let _ = self.refresh_service_status().await;
         self.append_log("info", "diagnostics", "已完成网络与运行环境体检")
             .await;
         self.broadcast_snapshot().await;
@@ -1074,6 +1220,7 @@ impl AppState {
             // Preserve OS-managed autostart state when generic settings (nickname/theme/scale) are saved
             new_settings.auto_start_on_boot = cfg.settings.auto_start_on_boot;
             new_settings.auto_start_silent = cfg.settings.auto_start_silent;
+            new_settings.auto_start_headless = cfg.settings.auto_start_headless;
             new_settings.auto_start_room_ids = cfg.settings.auto_start_room_ids.clone();
             cfg.settings = new_settings;
             (reason, cfg.clone())
@@ -1105,6 +1252,12 @@ impl AppState {
     }
 
     pub async fn apply_update(&self) -> Result<ApplyUpdateResponse, String> {
+        if self.run_mode == "service" {
+            return Err(
+                "当前正在以 Windows 系统服务模式运行：请先下载新版 LanLink.exe 覆盖打开后，在「设置 → 开机自启与后台服务」中点击「同步升级服务」"
+                    .to_string(),
+            );
+        }
         let Ok(_update_guard) = self.update_op_lock.try_lock() else {
             return Err("正在下载更新中，请勿重复点击".into());
         };

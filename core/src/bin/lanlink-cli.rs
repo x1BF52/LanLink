@@ -1665,6 +1665,7 @@ fn do_join_command(
                 broadcast_ports: payload.broadcast_ports.clone(),
                 game_presets: payload.game_presets.clone(),
                 host_virtual_ip: Some(payload.host_virtual_ip.clone()),
+                local_virtual_ip: None,
             })?;
             saved.id
         };
@@ -2338,6 +2339,7 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     broadcast_ports: Vec::new(),
                     game_presets: Vec::new(),
                     host_virtual_ip: None,
+                    local_virtual_ip: None,
                 })
             };
             match created_res {

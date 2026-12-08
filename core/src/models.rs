@@ -108,6 +108,9 @@ pub struct RoomProfile {
     pub game_presets: Vec<String>,
     #[serde(default)]
     pub host_virtual_ip: Option<String>,
+    /// Optional per-room pinned static virtual IPv4 for this device (e.g. `10.144.144.10`).
+    #[serde(default)]
+    pub local_virtual_ip: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -134,6 +137,8 @@ pub struct StoredRoomProfile {
     pub game_presets: Vec<String>,
     #[serde(default)]
     pub host_virtual_ip: Option<String>,
+    #[serde(default)]
+    pub local_virtual_ip: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -158,6 +163,8 @@ pub struct RoomProfileInput {
     pub game_presets: Vec<String>,
     #[serde(default)]
     pub host_virtual_ip: Option<String>,
+    #[serde(default)]
+    pub local_virtual_ip: Option<String>,
 }
 
 /// Request to start a room session directly (or from an active RoomProfile).
@@ -564,6 +571,9 @@ pub struct UserSettings {
     /// When true, Windows auto-start launches LanLink silently into the system tray.
     #[serde(default = "default_true")]
     pub auto_start_silent: bool,
+    /// When true, Windows auto-start launches pure headless `lanlink-core` without Flutter GUI (~15 MB RAM).
+    #[serde(default)]
+    pub auto_start_headless: bool,
     /// Saved room IDs (up to 4) to automatically connect on Windows boot auto-start.
     #[serde(default)]
     pub auto_start_room_ids: Vec<String>,
@@ -577,6 +587,8 @@ pub struct AutoStartStatus {
     /// `"none"`, `"registry"`, or `"task_scheduler"` (elevated `/RL HIGHEST` for zero-UAC TUN auto-connect).
     pub mode: String,
     #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
     pub registered_exe: Option<String>,
     #[serde(default)]
     pub current_exe: Option<String>,
@@ -586,15 +598,39 @@ pub struct AutoStartStatus {
     pub needs_elevation_for_tun: bool,
 }
 
+/// Real-time Windows Service (`LanLinkService`) & headless background core status.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WindowsServiceStatus {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    /// True when the currently connected core instance itself is running inside Windows SCM (`--service`).
+    pub active_in_this_core: bool,
+    /// `"managed"` (GUI child), `"headless"` (detached user daemon), or `"service"` (Windows Service).
+    pub run_mode: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub version_mismatch: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateAutoStartRequest {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub silent: bool,
     #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
     pub room_ids: Vec<String>,
     #[serde(default)]
     pub prefer_elevated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstallServiceRequest {
+    #[serde(default)]
+    pub auto_start_room_ids: Option<Vec<String>>,
 }
 
 fn default_ui_scale() -> f64 {
@@ -617,6 +653,7 @@ impl Default for UserSettings {
             broadcast_relay_enabled: false,
             auto_start_on_boot: false,
             auto_start_silent: true,
+            auto_start_headless: false,
             auto_start_room_ids: Vec::new(),
         }
     }
@@ -760,6 +797,8 @@ pub struct AppSnapshot {
     pub diagnostics: DiagnosticReport,
     #[serde(default)]
     pub auto_start: AutoStartStatus,
+    #[serde(default)]
+    pub service_status: WindowsServiceStatus,
     pub settings: UserSettings,
     #[serde(default)]
     pub update_info: Option<UpdateInfo>,

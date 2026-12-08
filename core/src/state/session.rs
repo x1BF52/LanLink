@@ -124,6 +124,7 @@ impl AppState {
                 broadcast_ports: stored.broadcast_ports.clone(),
                 game_presets: stored.game_presets.clone(),
                 host_virtual_ip: stored.host_virtual_ip.clone(),
+                local_virtual_ip: stored.local_virtual_ip.clone(),
                 updated_at: stored.updated_at,
             };
 
@@ -154,7 +155,7 @@ impl AppState {
                 mode: profile.mode,
                 peer_uris,
                 enable_kcp,
-                virtual_ip_override: None,
+                virtual_ip_override: profile.local_virtual_ip,
                 host_virtual_ip_override: profile.host_virtual_ip,
                 broadcast_relay: profile.broadcast_relay,
                 broadcast_ports: profile.broadcast_ports,
@@ -1534,6 +1535,7 @@ impl AppState {
                     game_presets: saved_presets,
                     host_virtual_ip: (!session.host_virtual_ip.is_empty())
                         .then_some(session.host_virtual_ip.clone()),
+                    local_virtual_ip: None,
                 },
             )
             .await?;

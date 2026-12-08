@@ -1,0 +1,913 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+use crate::models::WindowsServiceStatus;
+
+pub const SERVICE_NAME: &str = "LanLinkService";
+#[cfg(windows)]
+pub const SERVICE_DISPLAY_NAME: &str = "LanLink Virtual LAN Service";
+#[cfg(windows)]
+pub const SERVICE_DESCRIPTION: &str =
+    "LanLink 无人值守虚拟局域网后台服务（开机锁屏前自动连接预设房间，支持桌面端热挂载管理）";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServiceMeta {
+    pub version: String,
+    pub user_data_dir: String,
+    #[serde(default)]
+    pub installer_sid: Option<String>,
+}
+
+/// Root directory for Windows Service deployment (`C:\ProgramData\LanLink`).
+pub fn service_root_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            let trimmed = pd.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("LanLink");
+            }
+        }
+        PathBuf::from(r"C:\ProgramData\LanLink")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/var/lib/lanlink")
+    }
+}
+
+pub fn service_bin_dir() -> PathBuf {
+    service_root_dir().join("service")
+}
+
+pub fn service_data_dir() -> PathBuf {
+    service_root_dir().join("data")
+}
+
+pub fn service_token_path() -> PathBuf {
+    service_bin_dir().join("service_token.txt")
+}
+
+pub fn service_meta_path() -> PathBuf {
+    service_bin_dir().join("service_meta.json")
+}
+
+pub fn headless_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("headless_token.txt")
+}
+
+pub fn generate_runtime_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+pub fn read_trimmed_token(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_string();
+    (trimmed.len() >= 32 && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control))
+        .then_some(trimmed)
+}
+
+/// Parse `sc.exe query LanLinkService` output (language-agnostic via numeric STATE code `4` = RUNNING).
+pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
+    let upper = output.to_ascii_uppercase();
+    // Error 1060 ("The specified service does not exist")
+    if upper.contains("1060") || upper.trim().is_empty() {
+        return (false, false);
+    }
+    // `STATE : 4  RUNNING` (numeric state code 4 is identical across all Windows locales!)
+    let mut installed = false;
+    let mut running = false;
+    for line in upper.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("SERVICE_NAME") || trimmed.contains("TYPE") || trimmed.contains("STATE") {
+            installed = true;
+        }
+        if trimmed.contains("STATE") && trimmed.contains(':') {
+            if let Some((_, right)) = trimmed.split_once(':') {
+                let first_tok = right.split_whitespace().next().unwrap_or("");
+                if first_tok == "4" || right.contains("RUNNING") {
+                    installed = true;
+                    running = true;
+                }
+            }
+        }
+    }
+    (installed, running)
+}
+
+/// Build the `sc.exe create` binPath command string for `LanLinkService`.
+pub fn format_service_bin_path(exe_path: &Path, data_dir: &Path, easytier_dir: &Path) -> String {
+    format!(
+        "\"{}\" --service --data-dir \"{}\" --easytier-dir \"{}\"",
+        exe_path.to_string_lossy(),
+        data_dir.to_string_lossy(),
+        easytier_dir.to_string_lossy()
+    )
+}
+
+/// Atomically write a secret runtime token file (and lock ACLs on Windows / mode 0600 on Unix).
+pub fn write_runtime_token_file(
+    path: &Path,
+    token: &str,
+    grant_read_sid: Option<&str>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("创建令牌临时文件失败: {e}"))?;
+        if let Err(e) = f.write_all(token.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入令牌文件失败: {e}"));
+        }
+        let _ = f.sync_all();
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换令牌文件失败: {e}"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = win_impl::restrict_token_file_acl(path, grant_read_sid);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = grant_read_sid;
+    }
+    Ok(())
+}
+
+/// Copy `config.json`, `.secret.key`, and optional `plugins/` JSON files between two data directories.
+pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
+    if src == dst {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("创建数据目录 {} 失败: {e}", dst.display()))?;
+    for fname in ["config.json", ".secret.key"] {
+        let s = src.join(fname);
+        if s.is_file() {
+            fs::copy(&s, dst.join(fname))
+                .map_err(|e| format!("同步 {fname} 到 {} 失败: {e}", dst.display()))?;
+        }
+    }
+    let src_plugins = src.join("plugins");
+    if src_plugins.is_dir() {
+        let dst_plugins = dst.join("plugins");
+        let _ = fs::create_dir_all(&dst_plugins);
+        if let Ok(entries) = fs::read_dir(&src_plugins) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        let _ = fs::copy(&p, dst_plugins.join(name));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_service_meta() -> Option<ServiceMeta> {
+    let raw = fs::read_to_string(service_meta_path()).ok()?;
+    serde_json::from_str::<ServiceMeta>(&raw).ok()
+}
+
+/// Query real-time Windows Service installation & running status.
+pub fn query_windows_service_status(active_run_mode: &str) -> WindowsServiceStatus {
+    let active_in_this_core = active_run_mode == "service";
+    #[cfg(windows)]
+    {
+        let (installed, running) = win_impl::query_sc_status();
+        let meta = read_service_meta();
+        let installed_version = meta.map(|m| m.version);
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let version_mismatch = installed
+            && installed_version
+                .as_deref()
+                .is_some_and(|v| !v.is_empty() && v != cur_ver);
+        WindowsServiceStatus {
+            supported: true,
+            installed,
+            running: running || active_in_this_core,
+            active_in_this_core,
+            run_mode: active_run_mode.to_string(),
+            installed_version,
+            version_mismatch,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        WindowsServiceStatus {
+            supported: false,
+            installed: false,
+            running: false,
+            active_in_this_core,
+            run_mode: active_run_mode.to_string(),
+            installed_version: None,
+            version_mismatch: false,
+        }
+    }
+}
+
+/// Prepare and register `LanLinkService`, returning `(needs_handoff_shutdown, message)`.
+/// Must be called from an elevated Windows process; spawns a detached helper to start the
+/// service right after this core releases port 17890.
+pub fn install_or_upgrade_windows_service(
+    current_data_dir: &Path,
+    easytier_dir: Option<&Path>,
+    is_elevated_admin: bool,
+    active_run_mode: &str,
+) -> Result<(bool, String), String> {
+    #[cfg(windows)]
+    {
+        if !is_elevated_admin {
+            return Err("NEEDS_ELEVATION:安装或升级 Windows 系统服务需要管理员权限".to_string());
+        }
+        win_impl::install_service_blocking(current_data_dir, easytier_dir, active_run_mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (current_data_dir, easytier_dir, is_elevated_admin, active_run_mode);
+        Err("Windows 系统服务仅支持 Windows 平台（Linux 请使用一键安装脚本的 systemd 服务）".to_string())
+    }
+}
+
+/// Uninstall `LanLinkService`, syncing room/config data back to the user's portable data directory.
+pub fn uninstall_windows_service(
+    current_data_dir: &Path,
+    is_elevated_admin: bool,
+    active_run_mode: &str,
+) -> Result<(bool, String), String> {
+    #[cfg(windows)]
+    {
+        if !is_elevated_admin {
+            return Err("NEEDS_ELEVATION:卸载 Windows 系统服务需要管理员权限".to_string());
+        }
+        win_impl::uninstall_service_blocking(current_data_dir, active_run_mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (current_data_dir, is_elevated_admin, active_run_mode);
+        Err("Windows 系统服务仅支持 Windows 平台".to_string())
+    }
+}
+
+/// Entry point for `lanlink-core.exe --service` (must run on the process main thread before Tokio).
+pub fn run_windows_service_dispatcher(
+    port: u16,
+    data_dir: PathBuf,
+    easytier_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::run_scm_dispatcher(port, data_dir, easytier_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (port, data_dir, easytier_dir);
+        Err("`--service` 仅支持 Windows 平台".to_string())
+    }
+}
+
+/// Helper invoked detached during install/upgrade: waits for old core PID to release port 17890,
+/// then starts (or restarts) `LanLinkService`.
+pub fn run_helper_start_service(wait_pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::helper_start_service(wait_pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wait_pid;
+        Ok(())
+    }
+}
+
+/// Helper invoked detached during uninstall: stops & deletes `LanLinkService` cleanly.
+pub fn run_helper_uninstall_service(wait_pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::helper_uninstall_service(wait_pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wait_pid;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, NO_ERROR};
+    use windows_sys::Win32::System::Services::{
+        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    use crate::autostart::{apply_autostart_os, parse_sid_from_whoami_csv};
+    use crate::easytier::discover_easytier_binaries;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    struct ServiceBootConfig {
+        port: u16,
+        data_dir: PathBuf,
+        easytier_dir: Option<PathBuf>,
+    }
+
+    static SERVICE_BOOT_CFG: OnceLock<ServiceBootConfig> = OnceLock::new();
+    static SERVICE_SHUTDOWN: OnceLock<Arc<Notify>> = OnceLock::new();
+    static SERVICE_STATUS_HANDLE_CELL: Mutex<usize> = Mutex::new(0);
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
+        Command::new(program)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("执行 {program} 失败: {e}"))
+    }
+
+    pub fn query_sc_status() -> (bool, bool) {
+        let Ok(out) = run_hidden("sc.exe", &["query", SERVICE_NAME]) else {
+            return (false, false);
+        };
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() && combined.contains("1060") {
+            return (false, false);
+        }
+        parse_sc_query_state(&combined)
+    }
+
+    fn current_user_sid() -> Option<String> {
+        let out = run_hidden("whoami.exe", &["/user", "/fo", "csv", "/nh"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_sid_from_whoami_csv(&text)
+    }
+
+    /// Lock `service_token.txt` / `headless_token.txt` so ONLY SYSTEM, Administrators, and the
+    /// specific installing user SID can read it (prevents other local accounts from accessing API).
+    pub fn restrict_token_file_acl(path: &Path, grant_read_sid: Option<&str>) -> Result<(), String> {
+        let path_str = path.to_string_lossy().into_owned();
+        let mut args: Vec<String> = vec![
+            path_str,
+            "/inheritance:r".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-18:(F)".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-32-544:(F)".to_string(),
+        ];
+        if let Some(sid) = grant_read_sid.filter(|s| s.starts_with("S-1-")) {
+            args.push("/grant:r".to_string());
+            args.push(format!("*{sid}:(R)"));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = run_hidden("icacls.exe", &arg_refs);
+        Ok(())
+    }
+
+    /// Lock service binary directory so non-admins cannot plant/overwrite `lanlink-core.exe` or `easytier-core.exe`.
+    fn restrict_service_bin_dir_acl(dir: &Path) {
+        let dir_str = dir.to_string_lossy().into_owned();
+        let _ = run_hidden(
+            "icacls.exe",
+            &[
+                &dir_str,
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)(F)",
+                "/grant:r",
+                "*S-1-5-32-544:(OI)(CI)(F)",
+                "/grant:r",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+            ],
+        );
+    }
+
+    /// Lock service data directory so SYSTEM, Administrators, and installing user can access configs.
+    fn restrict_service_data_dir_acl(dir: &Path, installer_sid: Option<&str>) {
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mut args: Vec<String> = vec![
+            dir_str,
+            "/inheritance:r".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-18:(OI)(CI)(F)".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-32-544:(OI)(CI)(F)".to_string(),
+        ];
+        if let Some(sid) = installer_sid.filter(|s| s.starts_with("S-1-")) {
+            args.push("/grant:r".to_string());
+            args.push(format!("*{sid}:(OI)(CI)(F)"));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = run_hidden("icacls.exe", &arg_refs);
+    }
+
+    fn wait_pid_exit(pid: u32, max_ms: u32) {
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                let _ = WaitForSingleObject(h, max_ms);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    fn spawn_detached_helper(exe: &Path, flag: &str, pid_arg: u32) -> Result<(), String> {
+        Command::new(exe)
+            .args([flag, &pid_arg.to_string()])
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("拉起后台服务切换辅助进程失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn install_service_blocking(
+        current_data_dir: &Path,
+        easytier_dir: Option<&Path>,
+        active_run_mode: &str,
+    ) -> Result<(bool, String), String> {
+        let cur_exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取当前核心程序路径: {e}"))?;
+        let bins = discover_easytier_binaries(easytier_dir);
+        let et_core = bins
+            .core_path
+            .ok_or_else(|| "未找到 easytier-core.exe，无法安装系统服务".to_string())?;
+        let et_dir = et_core
+            .parent()
+            .ok_or_else(|| "无法定位 EasyTier 目录".to_string())?;
+
+        let svc_dir = service_bin_dir();
+        let svc_et_dir = svc_dir.join("bin");
+        let svc_data = service_data_dir();
+        let prev_meta = read_service_meta();
+        let installer_sid = current_user_sid()
+            .filter(|s| s != "S-1-5-18")
+            .or_else(|| prev_meta.as_ref().and_then(|m| m.installer_sid.clone()));
+
+        // If service is already running from another instance, stop it before overwriting binaries.
+        let (already_installed, already_running) = query_sc_status();
+        if already_running && active_run_mode != "service" {
+            let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
+            for _ in 0..25 {
+                let (_, r) = query_sc_status();
+                if !r {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        fs::create_dir_all(&svc_et_dir)
+            .map_err(|e| format!("创建服务目录 {} 失败: {e}", svc_et_dir.display()))?;
+        fs::create_dir_all(&svc_data)
+            .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
+
+        // Copy core + EasyTier binaries (skip self-copy if already running from svc_dir)
+        let target_core = svc_dir.join("lanlink-core.exe");
+        if active_run_mode != "service" {
+            fs::copy(&cur_exe, &target_core)
+                .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
+            for fname in ["easytier-core.exe", "easytier-cli.exe", "wintun.dll"] {
+                let src_f = et_dir.join(fname);
+                if src_f.is_file() {
+                    fs::copy(&src_f, svc_et_dir.join(fname))
+                        .map_err(|e| format!("复制 {fname} 到服务目录失败: {e}"))?;
+                }
+            }
+        }
+
+        // Sync user's rooms/config/secret key into C:\ProgramData\LanLink\data
+        sync_data_dir_files(current_data_dir, &svc_data)?;
+
+        // Harden directory ACLs before writing token & registering SYSTEM service
+        restrict_service_bin_dir_acl(&svc_dir);
+        restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref());
+
+        // Preserve existing valid token if upgrading in place, otherwise mint a fresh 256-bit token
+        let token = read_trimmed_token(&service_token_path()).unwrap_or_else(generate_runtime_token);
+        write_runtime_token_file(&service_token_path(), &token, installer_sid.as_deref())?;
+
+        let user_data_dir_str = prev_meta
+            .as_ref()
+            .map(|m| m.user_data_dir.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current_data_dir.to_string_lossy().into_owned());
+        let meta = ServiceMeta {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            user_data_dir: user_data_dir_str,
+            installer_sid: installer_sid.clone(),
+        };
+        let meta_bytes =
+            serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化服务元数据失败: {e}"))?;
+        let _ = fs::write(service_meta_path(), meta_bytes);
+
+        let bin_path_arg = format_service_bin_path(&target_core, &svc_data, &svc_et_dir);
+
+        let sc_out = if already_installed {
+            run_hidden(
+                "sc.exe",
+                &[
+                    "config",
+                    SERVICE_NAME,
+                    "binPath=",
+                    &bin_path_arg,
+                    "start=",
+                    "auto",
+                    "DisplayName=",
+                    SERVICE_DISPLAY_NAME,
+                ],
+            )?
+        } else {
+            run_hidden(
+                "sc.exe",
+                &[
+                    "create",
+                    SERVICE_NAME,
+                    "binPath=",
+                    &bin_path_arg,
+                    "start=",
+                    "auto",
+                    "DisplayName=",
+                    SERVICE_DISPLAY_NAME,
+                ],
+            )?
+        };
+        if !sc_out.status.success() {
+            let detail = format!(
+                "{} {}",
+                String::from_utf8_lossy(&sc_out.stdout).trim(),
+                String::from_utf8_lossy(&sc_out.stderr).trim()
+            );
+            return Err(format!("注册 Windows 系统服务失败: {detail}"));
+        }
+
+        let _ = run_hidden("sc.exe", &["description", SERVICE_NAME, SERVICE_DESCRIPTION]);
+        let _ = run_hidden(
+            "sc.exe",
+            &[
+                "failure",
+                SERVICE_NAME,
+                "reset=",
+                "86400",
+                "actions=",
+                "restart/5000/restart/10000/restart/30000",
+            ],
+        );
+
+        // Clean up Registry Run / Task Scheduler logon entries so Windows never launches LanLink twice
+        let _ = apply_autostart_os(false, true, false, false, true, None, current_data_dir, false);
+
+        if active_run_mode == "service" {
+            return Ok((false, "Windows 系统服务配置已同步更新".to_string()));
+        }
+
+        // Spawn elevated detached helper to wait for THIS core to release port 17890, then start LanLinkService!
+        let my_pid = std::process::id();
+        spawn_detached_helper(&target_core, "--helper-start-service", my_pid)?;
+        Ok((
+            true,
+            "Windows 系统服务已安装，正在无缝切换至后台服务运行（开机锁屏前自动连网）".to_string(),
+        ))
+    }
+
+    pub fn uninstall_service_blocking(
+        current_data_dir: &Path,
+        active_run_mode: &str,
+    ) -> Result<(bool, String), String> {
+        let _ = current_data_dir;
+        let meta = read_service_meta();
+        let svc_data = service_data_dir();
+        if let Some(ref m) = meta {
+            if !m.user_data_dir.trim().is_empty() {
+                let user_dir = PathBuf::from(&m.user_data_dir);
+                if svc_data.is_dir() && user_dir != svc_data {
+                    let _ = sync_data_dir_files(&svc_data, &user_dir);
+                }
+            }
+        }
+
+        if active_run_mode == "service" {
+            // Copy current exe to %TEMP% so the detached helper can stop & delete the service cleanly
+            // without holding a file lock inside C:\ProgramData\LanLink\service\.
+            let cur_exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取服务程序路径: {e}"))?;
+            let helper_exe = std::env::temp_dir()
+                .join(format!("lanlink-svc-uninstall-{}.exe", uuid::Uuid::new_v4()));
+            fs::copy(&cur_exe, &helper_exe)
+                .map_err(|e| format!("创建卸载辅助程序失败: {e}"))?;
+            let my_pid = std::process::id();
+            spawn_detached_helper(&helper_exe, "--helper-uninstall-service", my_pid)?;
+            return Ok((
+                true,
+                "正在停止并卸载 LanLink 系统服务（房间配置已同步回本地用户目录）".to_string(),
+            ));
+        }
+
+        let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
+        for _ in 0..25 {
+            let (_, r) = query_sc_status();
+            if !r {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = run_hidden("sc.exe", &["delete", SERVICE_NAME]);
+        let _ = fs::remove_dir_all(service_bin_dir());
+        Ok((false, "已卸载 LanLink Windows 系统服务".to_string()))
+    }
+
+    pub fn helper_start_service(wait_pid: u32) -> Result<(), String> {
+        wait_pid_exit(wait_pid, 12_000);
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = run_hidden("sc.exe", &["start", SERVICE_NAME]);
+        Ok(())
+    }
+
+    pub fn helper_uninstall_service(wait_pid: u32) -> Result<(), String> {
+        let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
+        wait_pid_exit(wait_pid, 12_000);
+        for _ in 0..25 {
+            let (_, r) = query_sc_status();
+            if !r {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = run_hidden("sc.exe", &["delete", SERVICE_NAME]);
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = fs::remove_dir_all(service_bin_dir());
+        Ok(())
+    }
+
+    fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, wait_hint: u32) {
+        if handle.is_null() {
+            return;
+        }
+        let controls = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        };
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls,
+            dwWin32ExitCode: NO_ERROR,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: wait_hint,
+        };
+        unsafe {
+            let _ = SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn service_control_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                let raw = *SERVICE_STATUS_HANDLE_CELL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let handle = raw as SERVICE_STATUS_HANDLE;
+                report_status(handle, SERVICE_STOP_PENDING, 10_000);
+                if let Some(notify) = SERVICE_SHUTDOWN.get() {
+                    notify.notify_one();
+                }
+                ERROR_SUCCESS
+            }
+            SERVICE_CONTROL_INTERROGATE => ERROR_SUCCESS,
+            _ => ERROR_SUCCESS,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let wide_name = to_wide_null(SERVICE_NAME);
+        let handle = RegisterServiceCtrlHandlerExW(
+            wide_name.as_ptr(),
+            Some(service_control_handler),
+            std::ptr::null(),
+        );
+        if handle.is_null() {
+            return;
+        }
+        *SERVICE_STATUS_HANDLE_CELL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = handle as usize;
+        report_status(handle, SERVICE_START_PENDING, 10_000);
+
+        let shutdown = Arc::new(Notify::new());
+        let _ = SERVICE_SHUTDOWN.set(shutdown.clone());
+
+        let Some(cfg) = SERVICE_BOOT_CFG.get() else {
+            report_status(handle, SERVICE_STOPPED, 0);
+            return;
+        };
+
+        let meta = read_service_meta();
+        let token = read_trimmed_token(&service_token_path()).unwrap_or_else(|| {
+            let fresh = generate_runtime_token();
+            let _ = write_runtime_token_file(
+                &service_token_path(),
+                &fresh,
+                meta.as_ref().and_then(|m| m.installer_sid.as_deref()),
+            );
+            fresh
+        });
+
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(_) => {
+                report_status(handle, SERVICE_STOPPED, 0);
+                return;
+            }
+        };
+
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::channel::<Result<Arc<crate::state::AppState>, String>>();
+        let port = cfg.port;
+        let data_dir = cfg.data_dir.clone();
+        let easytier_dir = cfg.easytier_dir.clone();
+
+        // Report RUNNING immediately so Windows boot never stalls on SCM wait, and auto-connect saved rooms!
+        report_status(handle, SERVICE_RUNNING, 0);
+
+        rt.block_on(async move {
+            tokio::spawn(async move {
+                if let Ok(Ok(Ok(state))) =
+                    tokio::task::spawn_blocking(move || ready_rx.recv()).await
+                {
+                    // Brief pre-logon NIC settle before connecting auto-start rooms
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    let _ = state.run_autostart_rooms().await;
+                }
+            });
+
+            let _ = crate::run_core_server_with_mode(
+                port,
+                data_dir,
+                easytier_dir,
+                None,
+                Some(token),
+                None,
+                "service".to_string(),
+                shutdown,
+                Some(ready_tx),
+                false,
+            )
+            .await;
+        });
+
+        report_status(handle, SERVICE_STOPPED, 0);
+    }
+
+    pub fn run_scm_dispatcher(
+        port: u16,
+        data_dir: PathBuf,
+        easytier_dir: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let _ = SERVICE_BOOT_CFG.set(ServiceBootConfig {
+            port,
+            data_dir,
+            easytier_dir,
+        });
+        let mut wide_name = to_wide_null(SERVICE_NAME);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: wide_name.as_mut_ptr(),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: std::ptr::null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok == 0 {
+            Err("StartServiceCtrlDispatcherW 失败（--service 仅可由 Windows 服务管理器启动）".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_sc_query_state_multilingual() {
+        let en_running = r#"
+SERVICE_NAME: LanLinkService
+        TYPE               : 10  WIN32_OWN_PROCESS
+        STATE              : 4  RUNNING
+                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)
+"#;
+        assert_eq!(parse_sc_query_state(en_running), (true, true));
+
+        let zh_stopped = r#"
+SERVICE_NAME: LanLinkService
+        TYPE               : 10  WIN32_OWN_PROCESS
+        STATE              : 1  STOPPED
+"#;
+        assert_eq!(parse_sc_query_state(zh_stopped), (true, false));
+
+        let not_found = "[SC] EnumQueryServicesStatus:OpenService 失败 1060:\n指定的服务未安装。";
+        assert_eq!(parse_sc_query_state(not_found), (false, false));
+    }
+
+    #[test]
+    fn test_format_service_bin_path() {
+        let s = format_service_bin_path(
+            Path::new(r"C:\ProgramData\LanLink\service\lanlink-core.exe"),
+            Path::new(r"C:\ProgramData\LanLink\data"),
+            Path::new(r"C:\ProgramData\LanLink\service\bin"),
+        );
+        assert_eq!(
+            s,
+            r#""C:\ProgramData\LanLink\service\lanlink-core.exe" --service --data-dir "C:\ProgramData\LanLink\data" --easytier-dir "C:\ProgramData\LanLink\service\bin""#
+        );
+    }
+
+    #[test]
+    fn test_sync_data_dir_files_and_runtime_token() {
+        let root = std::env::temp_dir().join(format!("lanlink_svc_test_{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("plugins")).unwrap();
+        fs::write(src.join("config.json"), r#"{"ok":true}"#).unwrap();
+        fs::write(src.join(".secret.key"), [42u8; 32]).unwrap();
+        fs::write(src.join("plugins").join("custom.json"), r#"[]"#).unwrap();
+
+        sync_data_dir_files(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("config.json")).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(fs::read(dst.join(".secret.key")).unwrap(), vec![42u8; 32]);
+        assert!(dst.join("plugins").join("custom.json").is_file());
+
+        let tok_path = root.join("token.txt");
+        let tok = generate_runtime_token();
+        assert_eq!(tok.len(), 64);
+        write_runtime_token_file(&tok_path, &tok, None).unwrap();
+        assert_eq!(read_trimmed_token(&tok_path).as_deref(), Some(tok.as_str()));
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

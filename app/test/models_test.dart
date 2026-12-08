@@ -180,11 +180,33 @@ void main() {
       'supported': true,
       'enabled': true,
       'mode': 'task_scheduler',
+      'headless': true,
       'path_mismatch': false,
       'needs_elevation_for_tun': false,
     });
     expect(autoStart.supported, isTrue);
     expect(autoStart.isTaskScheduler, isTrue);
+    expect(autoStart.headless, isTrue);
+
+    final svc = WindowsServiceStatus.fromJson(const {
+      'supported': true,
+      'installed': true,
+      'running': true,
+      'active_in_this_core': true,
+      'run_mode': 'service',
+      'installed_version': '0.9.1',
+      'version_mismatch': false,
+    });
+    expect(svc.isServiceActive, isTrue);
+    expect(svc.runMode, 'service');
+
+    final pinnedRoom = RoomProfile.fromJson(const {
+      'id': 'r1',
+      'label': 'Home',
+      'room_name': 'home-lan',
+      'local_virtual_ip': '10.144.144.10',
+    });
+    expect(pinnedRoom.localVirtualIp, '10.144.144.10');
 
     final br = BroadcastRelayStatus.fromJson(const {
       'enabled': true,

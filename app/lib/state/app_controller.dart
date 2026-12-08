@@ -192,6 +192,8 @@ class AppController extends ChangeNotifier {
     }
   }
   bool get coreConnected => _coreConnected;
+  bool get isAttachedToExternalCore => _client.isAttachedToExternalCore;
+  String get attachedCoreMode => _client.attachedCoreMode;
   bool get busy => _busy;
   BusyAction get busyAction => _busyAction;
   bool get checkingUpdate => _checkingUpdate;
@@ -387,7 +389,7 @@ class AppController extends ChangeNotifier {
     await init();
   }
 
-  Future<void> shutdownCleanly() async {
+  Future<void> shutdownCleanly({bool forceStopExternal = false}) async {
     _disposed = true;
     _wsGeneration++;
     _reconnectTimer?.cancel();
@@ -395,7 +397,7 @@ class AppController extends ChangeNotifier {
     if (AndroidBridge.instance.isAndroid) {
       await AndroidBridge.instance.stopVpn();
     }
-    await _client.shutdownDaemonCleanly();
+    await _client.shutdownDaemonCleanly(forceStopExternal: forceStopExternal);
   }
 
   /// In-place UAC elevation for `lanlink-core.exe` on Windows (GUI stays open, zero flicker).
@@ -1028,6 +1030,7 @@ class AppController extends ChangeNotifier {
     List<int> broadcastPorts = const [],
     List<String> gamePresets = const [],
     String? hostVirtualIp,
+    String? localVirtualIp,
   }) async {
     if (id != null && id.isNotEmpty) {
       return _client.updateRoom(
@@ -1044,6 +1047,7 @@ class AppController extends ChangeNotifier {
         broadcastPorts: broadcastPorts,
         gamePresets: gamePresets,
         hostVirtualIp: hostVirtualIp,
+        localVirtualIp: localVirtualIp,
       );
     }
     return _client.createRoom(
@@ -1059,6 +1063,7 @@ class AppController extends ChangeNotifier {
       broadcastPorts: broadcastPorts,
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
+      localVirtualIp: localVirtualIp,
     );
   }
 
@@ -1592,12 +1597,14 @@ class AppController extends ChangeNotifier {
   Future<AutoStartStatus> configureAutoStart({
     required bool enabled,
     required bool silent,
+    bool headless = false,
     required List<String> roomIds,
     bool preferElevated = false,
   }) async {
     final status = await _client.configureAutoStart(
       enabled: enabled,
       silent: silent,
+      headless: headless,
       roomIds: roomIds,
       preferElevated: preferElevated,
     );
@@ -1606,12 +1613,78 @@ class AppController extends ChangeNotifier {
       settings: _snapshot.settings.copyWith(
         autoStartOnBoot: status.enabled,
         autoStartSilent: silent,
+        autoStartHeadless: headless,
         autoStartRoomIds: roomIds,
       ),
       recentLogs: _logs,
     );
     notifyListeners();
     return status;
+  }
+
+  /// Installs or upgrades `LanLinkService` on Windows and seamlessly hot-attaches to it.
+  Future<String> installWindowsService({
+    List<String>? autoStartRoomIds,
+  }) async {
+    final res = await _client.installWindowsService(
+      autoStartRoomIds: autoStartRoomIds,
+    );
+    final msg = (res['message'] as String?) ?? 'Windows 系统服务已安装';
+    final needsHandoff = (res['needs_handoff'] as bool?) ?? false;
+    if (needsHandoff) {
+      _wsGeneration++;
+      await _wsSub?.cancel();
+      await _client.closeWebSocket();
+      // Wait for old managed core to exit and SCM to bring up LanLinkService, then hot-attach!
+      for (var i = 0; i < 16; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final info = await _client.fetchHealthInfo(
+          timeout: const Duration(milliseconds: 600),
+        );
+        if (info != null && info.runMode == 'service') {
+          break;
+        }
+      }
+      final ok = await _client.ensureDaemonRunning();
+      if (ok) {
+        await _syncInitialData();
+        unawaited(_connectWsLoop());
+      } else {
+        _scheduleReconnect();
+      }
+    }
+    return msg;
+  }
+
+  /// Uninstalls `LanLinkService` (syncing rooms back to user dir) and seamlessly returns to portable core.
+  Future<String> uninstallWindowsService() async {
+    final res = await _client.uninstallWindowsService();
+    final msg = (res['message'] as String?) ?? '已卸载 Windows 系统服务';
+    final needsHandoff = (res['needs_handoff'] as bool?) ?? false;
+    if (needsHandoff) {
+      _wsGeneration++;
+      await _wsSub?.cancel();
+      await _client.closeWebSocket();
+      await _client.resetManagedSessionToken();
+      for (var i = 0; i < 18; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final info = await _client.fetchHealthInfo(
+          timeout: const Duration(milliseconds: 450),
+        );
+        if (info == null) {
+          break;
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      final ok = await _client.ensureDaemonRunning();
+      if (ok) {
+        await _syncInitialData();
+        unawaited(_connectWsLoop());
+      } else {
+        _scheduleReconnect();
+      }
+    }
+    return msg;
   }
 
   Future<void> updateSettings(UserSettings next) async {

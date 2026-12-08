@@ -143,6 +143,7 @@ class RoomProfile {
     this.broadcastPorts = const [],
     this.gamePresets = const [],
     this.hostVirtualIp,
+    this.localVirtualIp,
     this.updatedAt = '',
   });
 
@@ -159,12 +160,14 @@ class RoomProfile {
   final List<int> broadcastPorts;
   final List<String> gamePresets;
   final String? hostVirtualIp;
+  final String? localVirtualIp;
   final String updatedAt;
 
   RoomProfile copyWith({
     bool? civ6Addon,
     bool? broadcastRelay,
     List<int>? broadcastPorts,
+    String? localVirtualIp,
   }) {
     return RoomProfile(
       id: id,
@@ -180,6 +183,7 @@ class RoomProfile {
       broadcastPorts: broadcastPorts ?? this.broadcastPorts,
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
+      localVirtualIp: localVirtualIp ?? this.localVirtualIp,
       updatedAt: updatedAt,
     );
   }
@@ -207,6 +211,7 @@ class RoomProfile {
           .map((e) => e.toString())
           .toList(),
       hostVirtualIp: json['host_virtual_ip'] as String?,
+      localVirtualIp: json['local_virtual_ip'] as String?,
       updatedAt: (json['updated_at'] as String?) ?? '',
     );
   }
@@ -886,6 +891,7 @@ class AutoStartStatus {
     this.supported = false,
     this.enabled = false,
     this.mode = 'none',
+    this.headless = false,
     this.registeredExe,
     this.currentExe,
     this.pathMismatch = false,
@@ -895,6 +901,7 @@ class AutoStartStatus {
   final bool supported;
   final bool enabled;
   final String mode; // 'none', 'registry', 'task_scheduler'
+  final bool headless;
   final String? registeredExe;
   final String? currentExe;
   final bool pathMismatch;
@@ -907,11 +914,47 @@ class AutoStartStatus {
       supported: (json['supported'] as bool?) ?? false,
       enabled: (json['enabled'] as bool?) ?? false,
       mode: (json['mode'] as String?) ?? 'none',
+      headless: (json['headless'] as bool?) ?? false,
       registeredExe: json['registered_exe'] as String?,
       currentExe: json['current_exe'] as String?,
       pathMismatch: (json['path_mismatch'] as bool?) ?? false,
       needsElevationForTun:
           (json['needs_elevation_for_tun'] as bool?) ?? false,
+    );
+  }
+}
+
+class WindowsServiceStatus {
+  const WindowsServiceStatus({
+    this.supported = false,
+    this.installed = false,
+    this.running = false,
+    this.activeInThisCore = false,
+    this.runMode = 'managed',
+    this.installedVersion,
+    this.versionMismatch = false,
+  });
+
+  final bool supported;
+  final bool installed;
+  final bool running;
+  final bool activeInThisCore;
+  final String runMode; // 'managed', 'headless', 'service'
+  final String? installedVersion;
+  final bool versionMismatch;
+
+  bool get isServiceActive => activeInThisCore || (installed && running);
+  bool get isHeadlessMode => runMode == 'headless';
+
+  factory WindowsServiceStatus.fromJson(Map<String, dynamic> json) {
+    return WindowsServiceStatus(
+      supported: (json['supported'] as bool?) ?? false,
+      installed: (json['installed'] as bool?) ?? false,
+      running: (json['running'] as bool?) ?? false,
+      activeInThisCore: (json['active_in_this_core'] as bool?) ?? false,
+      runMode: (json['run_mode'] as String?) ?? 'managed',
+      installedVersion: json['installed_version'] as String?,
+      versionMismatch: (json['version_mismatch'] as bool?) ?? false,
     );
   }
 }
@@ -931,6 +974,7 @@ class UserSettings {
     this.broadcastRelayEnabled = false,
     this.autoStartOnBoot = false,
     this.autoStartSilent = true,
+    this.autoStartHeadless = false,
     this.autoStartRoomIds = const [],
   });
 
@@ -947,6 +991,7 @@ class UserSettings {
   final bool broadcastRelayEnabled;
   final bool autoStartOnBoot;
   final bool autoStartSilent;
+  final bool autoStartHeadless;
   final List<String> autoStartRoomIds;
 
   UserSettings copyWith({
@@ -963,6 +1008,7 @@ class UserSettings {
     bool? broadcastRelayEnabled,
     bool? autoStartOnBoot,
     bool? autoStartSilent,
+    bool? autoStartHeadless,
     List<String>? autoStartRoomIds,
   }) {
     return UserSettings(
@@ -980,6 +1026,7 @@ class UserSettings {
           broadcastRelayEnabled ?? this.broadcastRelayEnabled,
       autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
       autoStartSilent: autoStartSilent ?? this.autoStartSilent,
+      autoStartHeadless: autoStartHeadless ?? this.autoStartHeadless,
       autoStartRoomIds: autoStartRoomIds ?? this.autoStartRoomIds,
     );
   }
@@ -998,6 +1045,7 @@ class UserSettings {
         'broadcast_relay_enabled': broadcastRelayEnabled,
         'auto_start_on_boot': autoStartOnBoot,
         'auto_start_silent': autoStartSilent,
+        'auto_start_headless': autoStartHeadless,
         'auto_start_room_ids': autoStartRoomIds,
       };
 
@@ -1017,6 +1065,7 @@ class UserSettings {
       broadcastRelayEnabled: (json['broadcast_relay_enabled'] as bool?) ?? false,
       autoStartOnBoot: (json['auto_start_on_boot'] as bool?) ?? false,
       autoStartSilent: (json['auto_start_silent'] as bool?) ?? true,
+      autoStartHeadless: (json['auto_start_headless'] as bool?) ?? false,
       autoStartRoomIds: ((json['auto_start_room_ids'] as List?) ?? const [])
           .map((e) => e.toString())
           .where((e) => e.trim().isNotEmpty)
@@ -1193,6 +1242,7 @@ class AppSnapshot {
     this.adapters = const [],
     this.diagnostics = const DiagnosticReport(),
     this.autoStart = const AutoStartStatus(),
+    this.serviceStatus = const WindowsServiceStatus(),
     this.settings = const UserSettings(),
     this.updateInfo,
     this.recentLogs = const [],
@@ -1213,6 +1263,7 @@ class AppSnapshot {
   final List<AdapterSummary> adapters;
   final DiagnosticReport diagnostics;
   final AutoStartStatus autoStart;
+  final WindowsServiceStatus serviceStatus;
   final UserSettings settings;
   final UpdateInfo? updateInfo;
   final List<LogEntry> recentLogs;
@@ -1323,6 +1374,7 @@ class AppSnapshot {
     List<AdapterSummary>? adapters,
     DiagnosticReport? diagnostics,
     AutoStartStatus? autoStart,
+    WindowsServiceStatus? serviceStatus,
     UserSettings? settings,
     UpdateInfo? updateInfo,
     List<LogEntry>? recentLogs,
@@ -1346,6 +1398,7 @@ class AppSnapshot {
       adapters: adapters ?? this.adapters,
       diagnostics: diagnostics ?? this.diagnostics,
       autoStart: autoStart ?? this.autoStart,
+      serviceStatus: serviceStatus ?? this.serviceStatus,
       settings: settings ?? this.settings,
       updateInfo: updateInfo ?? this.updateInfo,
       recentLogs: recentLogs ?? this.recentLogs,
@@ -1405,6 +1458,11 @@ class AppSnapshot {
               json['auto_start'] as Map<String, dynamic>,
             )
           : const AutoStartStatus(),
+      serviceStatus: json['service_status'] is Map<String, dynamic>
+          ? WindowsServiceStatus.fromJson(
+              json['service_status'] as Map<String, dynamic>,
+            )
+          : const WindowsServiceStatus(),
       settings: json['settings'] is Map<String, dynamic>
           ? UserSettings.fromJson(json['settings'] as Map<String, dynamic>)
           : const UserSettings(),

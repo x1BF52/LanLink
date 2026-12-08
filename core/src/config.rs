@@ -371,6 +371,7 @@ impl ConfigStore {
                 broadcast_ports: Vec::new(),
                 game_presets: Vec::new(),
                 host_virtual_ip: None,
+                local_virtual_ip: None,
                 updated_at: Utc::now(),
             });
             cfg.active_room_id = Some(id);
@@ -428,6 +429,7 @@ impl ConfigStore {
                 broadcast_ports: r.broadcast_ports.clone(),
                 game_presets: r.game_presets.clone(),
                 host_virtual_ip: r.host_virtual_ip.clone(),
+                local_virtual_ip: r.local_virtual_ip.clone(),
                 updated_at: r.updated_at,
             })
             .collect()

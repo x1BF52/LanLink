@@ -221,6 +221,14 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   /// Handles clicking the window close button (`×`) or Alt+F4 on Windows.
   Future<void> _handleWindowCloseButton() async {
     if (_exiting) return;
+
+    // When attached to Windows Service or Headless background core, closing the GUI detaches
+    // cleanly and releases 100% of Flutter RAM while background rooms stay connected!
+    if (_controller.isAttachedToExternalCore) {
+      await _exitAppCompletely();
+      return;
+    }
+
     final sessionActive = _controller.snapshot.activeSessionCount > 0 ||
         _controller.snapshot.session.isActive;
 

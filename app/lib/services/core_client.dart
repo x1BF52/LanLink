@@ -24,6 +24,7 @@ class CoreHealthInfo {
     this.pid,
     this.parentPid,
     this.authRequired = false,
+    this.runMode = 'managed',
   });
 
   final String version;
@@ -32,6 +33,7 @@ class CoreHealthInfo {
   final int? pid;
   final int? parentPid;
   final bool authRequired;
+  final String runMode;
 }
 
 /// Manages the bundled `lanlink-core` daemon process and communicates over localhost REST + WebSocket.
@@ -41,7 +43,8 @@ class CoreClient {
 
   final String host;
   final int port;
-  final String _authToken;
+  String _authToken;
+  String _attachedCoreMode = 'managed';
 
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 5);
@@ -50,6 +53,9 @@ class CoreClient {
   WebSocket? _ws;
 
   String get baseUrl => 'http://$host:$port';
+  String get attachedCoreMode => _attachedCoreMode;
+  bool get isAttachedToExternalCore =>
+      _attachedCoreMode == 'service' || _attachedCoreMode == 'headless';
   // Auth token is sent strictly via the `X-LanLink-Token` WebSocket upgrade header
   // (never embedded in the URL query string so error logs/diagnostics can never leak it).
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
@@ -126,6 +132,7 @@ class CoreClient {
           pid: (decoded['pid'] as num?)?.toInt(),
           parentPid: (decoded['parent_pid'] as num?)?.toInt(),
           authRequired: (decoded['auth_required'] as bool?) ?? false,
+          runMode: (decoded['run_mode'] as String?) ?? 'managed',
         );
       }
       return null;
@@ -218,12 +225,64 @@ class CoreClient {
     return fut;
   }
 
+  String? _readExternalCoreToken(String runMode) {
+    if (!Platform.isWindows) return null;
+    try {
+      final File file;
+      if (runMode == 'service') {
+        final pd = Platform.environment['PROGRAMDATA'] ?? r'C:\ProgramData';
+        file = File('$pd\\LanLink\\service\\service_token.txt');
+      } else if (runMode == 'headless') {
+        final local = Platform.environment['LOCALAPPDATA'];
+        if (local == null || local.isEmpty) return null;
+        file = File('$local\\LanLink\\headless_token.txt');
+      } else {
+        return null;
+      }
+      if (!file.existsSync()) return null;
+      final raw = file.readAsStringSync().trim();
+      return raw.length >= 32 ? raw : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<bool> _ensureDaemonRunningInternal() async {
     final running = await fetchHealthInfo();
     if (running != null) {
+      // 1. Hot-attach to a running Windows Service or Headless background core!
+      if (Platform.isWindows &&
+          (running.runMode == 'service' || running.runMode == 'headless')) {
+        final extToken = _readExternalCoreToken(running.runMode);
+        if (extToken != null) {
+          final prevToken = _authToken;
+          _authToken = extToken;
+          if (await _verifyAuthenticatedAccess()) {
+            _attachedCoreMode = running.runMode;
+            _daemonProcess = null;
+            _logClient(
+              'info',
+              running.runMode == 'service'
+                  ? '已热挂载到后台 Windows 系统服务 (PID=${running.pid}, v${running.version})'
+                  : '已热挂载到后台无头引擎 (PID=${running.pid}, v${running.version})',
+            );
+            return true;
+          }
+          _authToken = prevToken;
+        }
+        if (running.runMode == 'service') {
+          _logClient(
+            'warn',
+            '检测到 LanLink 系统服务正在运行，但当前账号无权读取服务令牌（请以安装服务的账号或管理员运行）',
+          );
+          return false;
+        }
+      }
+
       if (running.version == expectedCoreVersion &&
           running.authRequired &&
           await _verifyAuthenticatedAccess()) {
+        _attachedCoreMode = running.runMode;
         return true;
       }
       // Never kill another live GUI instance's same-version authenticated core!
@@ -240,7 +299,7 @@ class CoreClient {
         return false;
       }
       if (!Platform.isAndroid) {
-        await shutdownDaemonCleanly();
+        await shutdownDaemonCleanly(forceStopExternal: true);
         final wentDown = await _waitUntilDown();
         if (!wentDown) {
           await _forceStopStaleWindowsCore(running, allowOwnChild: true);
@@ -248,6 +307,7 @@ class CoreClient {
         }
       }
     }
+    _attachedCoreMode = 'managed';
     if (Platform.isAndroid) {
       final res = await AndroidBridge.instance.startCore(
         authToken: _authToken,
@@ -328,7 +388,7 @@ class CoreClient {
     final args = _buildCoreArgs(exePath);
     final quotedArgs = args.map(quoteWindowsArg).join(' ');
 
-    await shutdownDaemonCleanly();
+    await shutdownDaemonCleanly(forceStopExternal: true);
     final wentDown = await _waitUntilDown(maxAttempts: 20);
     if (!wentDown) {
       await _forceStopStaleWindowsCore(previousInfo, allowOwnChild: true);
@@ -444,9 +504,13 @@ class CoreClient {
   }
 
   /// Ask `lanlink-core` to stop EasyTier and exit cleanly before GUI closes.
-  /// Waits directly on child `exitCode` when available (0ms wake-up on exit, avoiding Windows
-  /// loopback TCP `Connection Refused` retry delays).
-  Future<void> shutdownDaemonCleanly() async {
+  /// When attached to an external Windows Service or headless background core, detaches cleanly
+  /// (leaving background rooms connected!) unless `forceStopExternal` is explicitly set.
+  Future<void> shutdownDaemonCleanly({bool forceStopExternal = false}) async {
+    if (isAttachedToExternalCore && !forceStopExternal) {
+      await closeWebSocket();
+      return;
+    }
     final proc = _daemonProcess;
     try {
       final req = await _http
@@ -568,6 +632,7 @@ class CoreClient {
     List<int> broadcastPorts = const [],
     List<String> gamePresets = const [],
     String? hostVirtualIp,
+    String? localVirtualIp,
   }) async {
     final data = await _request('POST', '/api/v1/rooms', body: {
       'label': label,
@@ -583,6 +648,8 @@ class CoreClient {
       'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
+      if (localVirtualIp != null && localVirtualIp.isNotEmpty)
+        'local_virtual_ip': localVirtualIp,
     });
     return RoomProfile.fromJson(_expectMap(data, 'createRoom'));
   }
@@ -601,6 +668,7 @@ class CoreClient {
     List<int> broadcastPorts = const [],
     List<String> gamePresets = const [],
     String? hostVirtualIp,
+    String? localVirtualIp,
   }) async {
     final data = await _request('PUT', '/api/v1/rooms/$id', body: {
       'label': label,
@@ -616,6 +684,8 @@ class CoreClient {
       'game_presets': gamePresets,
       if (hostVirtualIp != null && hostVirtualIp.isNotEmpty)
         'host_virtual_ip': hostVirtualIp,
+      if (localVirtualIp != null && localVirtualIp.isNotEmpty)
+        'local_virtual_ip': localVirtualIp,
     });
     return RoomProfile.fromJson(_expectMap(data, 'updateRoom'));
   }
@@ -979,6 +1049,7 @@ class CoreClient {
   Future<AutoStartStatus> configureAutoStart({
     required bool enabled,
     required bool silent,
+    bool headless = false,
     required List<String> roomIds,
     bool preferElevated = false,
   }) async {
@@ -986,12 +1057,47 @@ class CoreClient {
       await _request('POST', '/api/v1/autostart', body: {
         'enabled': enabled,
         'silent': silent,
+        'headless': headless,
         'room_ids': roomIds,
         'prefer_elevated': preferElevated,
       }),
       'configureAutoStart',
     );
     return AutoStartStatus.fromJson(data);
+  }
+
+  Future<Map<String, dynamic>> installWindowsService({
+    List<String>? autoStartRoomIds,
+  }) async {
+    final data = _expectMap(
+      await _request(
+        'POST',
+        '/api/v1/service/install',
+        body: {
+          if (autoStartRoomIds != null) 'auto_start_room_ids': autoStartRoomIds,
+        },
+        timeout: const Duration(seconds: 30),
+      ),
+      'installWindowsService',
+    );
+    return data;
+  }
+
+  Future<Map<String, dynamic>> uninstallWindowsService() async {
+    final data = _expectMap(
+      await _request(
+        'POST',
+        '/api/v1/service/uninstall',
+        timeout: const Duration(seconds: 30),
+      ),
+      'uninstallWindowsService',
+    );
+    return data;
+  }
+
+  Future<void> resetManagedSessionToken() async {
+    _attachedCoreMode = 'managed';
+    _authToken = _generateSessionToken();
   }
 
   Future<int> runAutoStartRooms() async {

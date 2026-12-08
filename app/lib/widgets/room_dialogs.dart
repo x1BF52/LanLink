@@ -178,6 +178,9 @@ Future<void> showRoomEditorDialog(
   final hostIpCtrl = TextEditingController(
     text: existing?.hostVirtualIp ?? '',
   );
+  final localIpCtrl = TextEditingController(
+    text: existing?.localVirtualIp ?? '',
+  );
   final broadcastPortCtrl = TextEditingController();
 
   var role = existing?.role ?? 'host';
@@ -207,6 +210,7 @@ Future<void> showRoomEditorDialog(
         secretCtrl,
         extraPeerCtrl,
         hostIpCtrl,
+        localIpCtrl,
         broadcastPortCtrl,
       ],
       child: StatefulBuilder(
@@ -687,6 +691,27 @@ Future<void> showRoomEditorDialog(
                                   const Icon(Icons.lan_outlined, size: 20),
                             ),
                           ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: localIpCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t(
+                                '本机固定虚拟 IP（可选，改昵称不漂移）',
+                                'Pinned Local Virtual IP (Optional)',
+                              ),
+                              hintText: role == 'host'
+                                  ? '10.144.144.1'
+                                  : '10.144.144.10',
+                              helperText: s.t(
+                                '适合远程桌面 / SSH / NAS 固定书签，需与房间同网段',
+                                'Keeps IP fixed across nickname changes (same /24 subnet)',
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.push_pin_outlined,
+                                size: 20,
+                              ),
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -742,6 +767,9 @@ Future<void> showRoomEditorDialog(
                             hostVirtualIp: hostIpCtrl.text.trim().isEmpty
                                 ? null
                                 : hostIpCtrl.text.trim(),
+                            localVirtualIp: localIpCtrl.text.trim().isEmpty
+                                ? null
+                                : localIpCtrl.text.trim(),
                           );
                           if (ctx.mounted) {
                             Navigator.pop(ctx, true);

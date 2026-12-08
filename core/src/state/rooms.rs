@@ -42,6 +42,7 @@ impl AppState {
                 broadcast_ports: Vec::new(),
                 game_presets: Vec::new(),
                 host_virtual_ip: Some(suggested_vip),
+                local_virtual_ip: None,
             },
         )
         .await
@@ -90,7 +91,28 @@ impl AppState {
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
 
-        let host_virtual_ip = input
+        let parse_private_host_ipv4 = |raw: &str| -> Result<std::net::Ipv4Addr, String> {
+            let ip = raw
+                .trim()
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| format!("固定虚拟 IP 格式无效：`{raw}`（示例：10.144.144.10）"))?;
+            let octets = ip.octets();
+            if !ip.is_private()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || octets[3] == 0
+                || octets[3] == 255
+            {
+                return Err(format!(
+                    "固定虚拟 IP 必须是私有内网单播地址（10.x.x.x / 172.16-31.x.x / 192.168.x.x，末位 1~254）：`{raw}`"
+                ));
+            }
+            Ok(ip)
+        };
+
+        let mut host_virtual_ip = input
             .host_virtual_ip
             .as_deref()
             .map(str::trim)
@@ -105,6 +127,41 @@ impl AppState {
                     None
                 }
             });
+
+        let local_virtual_ip = match input
+            .local_virtual_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => {
+                let ip = parse_private_host_ipv4(raw)?;
+                if input.role == RoomRole::Host {
+                    // For Host rooms, pinning local_virtual_ip pins the room's host_virtual_ip too.
+                    host_virtual_ip = Some(ip.to_string());
+                } else {
+                    let effective_host = host_virtual_ip
+                        .as_deref()
+                        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                        .unwrap_or_else(|| HOST_DEFAULT_VIP.parse().unwrap());
+                    let ho = effective_host.octets();
+                    let lo = ip.octets();
+                    if ho[0] != lo[0] || ho[1] != lo[1] || ho[2] != lo[2] {
+                        return Err(format!(
+                            "成员固定 IP `{ip}` 必须与房主在同一网段（{}.{}.{}.x）",
+                            ho[0], ho[1], ho[2]
+                        ));
+                    }
+                    if ip == effective_host {
+                        return Err(format!(
+                            "成员固定 IP `{ip}` 不能与房主 IP 相同，请更换末位数字"
+                        ));
+                    }
+                }
+                Some(ip.to_string())
+            }
+        };
 
         let encrypted_secret = self
             .store
@@ -139,6 +196,7 @@ impl AppState {
             broadcast_ports: clean_broadcast_ports.clone(),
             game_presets: clean_presets.clone(),
             host_virtual_ip: host_virtual_ip.clone(),
+            local_virtual_ip: local_virtual_ip.clone(),
             updated_at: now,
         };
 
@@ -182,6 +240,7 @@ impl AppState {
             broadcast_ports: clean_broadcast_ports,
             game_presets: clean_presets,
             host_virtual_ip,
+            local_virtual_ip,
             updated_at: now,
         })
     }

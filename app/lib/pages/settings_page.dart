@@ -57,6 +57,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _applyAutoStart({
     required bool enabled,
     required bool silent,
+    bool headless = false,
     required List<String> roomIds,
     bool preferElevated = false,
   }) async {
@@ -79,11 +80,14 @@ class _SettingsPageState extends State<SettingsPage> {
       final status = await controller.configureAutoStart(
         enabled: enabled,
         silent: silent,
+        headless: headless,
         roomIds: roomIds,
         preferElevated: preferElevated,
       );
       if (mounted) {
-        if (!status.enabled) {
+        if (controller.snapshot.serviceStatus.activeInThisCore) {
+          context.showToast(s.t('系统服务自连房间已更新', 'Service auto-connect rooms updated'));
+        } else if (!status.enabled) {
           context.showToast(s.t('已关闭开机自启', 'Auto-start disabled'));
         } else if (preferElevated && status.isTaskScheduler) {
           context.showToast(
@@ -102,6 +106,7 @@ class _SettingsPageState extends State<SettingsPage> {
             await controller.configureAutoStart(
               enabled: enabled,
               silent: silent,
+              headless: headless,
               roomIds: roomIds,
               preferElevated: preferElevated,
             );
@@ -121,6 +126,74 @@ class _SettingsPageState extends State<SettingsPage> {
       }
       if (mounted) {
         context.showToast(err.replaceFirst('NEEDS_ELEVATION:', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _updatingAutoStart = false);
+    }
+  }
+
+  Future<void> _installOrUpgradeService() async {
+    if (_updatingAutoStart) return;
+    final controller = widget.controller;
+    final s = controller.strings;
+    setState(() => _updatingAutoStart = true);
+    try {
+      final validIds = controller.snapshot.settings.autoStartRoomIds
+          .where((id) => controller.snapshot.rooms.any((r) => r.id == id))
+          .toList();
+      // If currently attached to an older version of LanLinkService, uninstall it first
+      // (preserving rooms) so the newly bundled `lanlink-core.exe` installs cleanly.
+      if (controller.snapshot.serviceStatus.activeInThisCore &&
+          controller.snapshot.serviceStatus.versionMismatch) {
+        await controller.uninstallWindowsService();
+      }
+      if (!controller.snapshot.diagnostics.isElevatedAdmin) {
+        final ok = await controller.elevateCoreInPlaceWindows();
+        if (!ok) {
+          if (mounted) {
+            context.showToast(
+              s.t('安装系统服务需要管理员权限（已取消或被拦截）', 'Admin permission required'),
+            );
+          }
+          return;
+        }
+      }
+      final msg = await controller.installWindowsService(
+        autoStartRoomIds: validIds,
+      );
+      if (mounted) context.showToast(msg);
+    } catch (e) {
+      if (mounted) {
+        context.showToast(e.toString().replaceFirst('NEEDS_ELEVATION:', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _updatingAutoStart = false);
+    }
+  }
+
+  Future<void> _uninstallService() async {
+    if (_updatingAutoStart) return;
+    final controller = widget.controller;
+    final s = controller.strings;
+    setState(() => _updatingAutoStart = true);
+    try {
+      if (!controller.snapshot.diagnostics.isElevatedAdmin &&
+          !controller.snapshot.serviceStatus.activeInThisCore) {
+        final ok = await controller.elevateCoreInPlaceWindows();
+        if (!ok) {
+          if (mounted) {
+            context.showToast(
+              s.t('卸载系统服务需要管理员权限（已取消或被拦截）', 'Admin permission required'),
+            );
+          }
+          return;
+        }
+      }
+      final msg = await controller.uninstallWindowsService();
+      if (mounted) context.showToast(msg);
+    } catch (e) {
+      if (mounted) {
+        context.showToast(e.toString().replaceFirst('NEEDS_ELEVATION:', ''));
       }
     } finally {
       if (mounted) setState(() => _updatingAutoStart = false);
@@ -158,6 +231,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final settings = snap.settings;
     final diag = snap.diagnostics;
     final autoStart = snap.autoStart;
+    final svcStatus = snap.serviceStatus;
 
     if (settings.nickname != _syncedNickname && !_nickFocus.hasFocus) {
       _syncedNickname = settings.nickname;
@@ -542,23 +616,39 @@ class _SettingsPageState extends State<SettingsPage> {
                     children: [
                       CardHeader(
                         icon: Icons.power_settings_new_rounded,
-                        title: s.t('开机自启', 'Start on Boot'),
-                        trailing: autoStart.enabled
+                        title: s.t('开机自启与后台服务', 'Start on Boot & Service'),
+                        trailing: svcStatus.isServiceActive
                             ? TonalBadge(
-                                icon: autoStart.isTaskScheduler
-                                    ? Icons.verified_user_outlined
-                                    : Icons.check_circle_outline_rounded,
-                                backgroundColor: autoStart.isTaskScheduler
-                                    ? cs.primaryContainer
-                                    : cs.secondaryContainer,
-                                foregroundColor: autoStart.isTaskScheduler
-                                    ? cs.onPrimaryContainer
-                                    : cs.onSecondaryContainer,
-                                label: autoStart.isTaskScheduler
-                                    ? s.t('计划任务 · 免 UAC', 'Task · No UAC')
-                                    : s.t('已开启', 'Enabled'),
+                                icon: Icons.dns_outlined,
+                                backgroundColor: cs.primaryContainer,
+                                foregroundColor: cs.onPrimaryContainer,
+                                label: s.t('系统服务运行中', 'Service Running'),
                               )
-                            : null,
+                            : (svcStatus.isHeadlessMode
+                                ? TonalBadge(
+                                    icon: Icons.memory_rounded,
+                                    backgroundColor: cs.primaryContainer,
+                                    foregroundColor: cs.onPrimaryContainer,
+                                    label: s.t('无头后台运行中', 'Headless Active'),
+                                  )
+                                : (autoStart.enabled
+                                    ? TonalBadge(
+                                        icon: autoStart.isTaskScheduler
+                                            ? Icons.verified_user_outlined
+                                            : Icons.check_circle_outline_rounded,
+                                        backgroundColor: autoStart.isTaskScheduler
+                                            ? cs.primaryContainer
+                                            : cs.secondaryContainer,
+                                        foregroundColor: autoStart.isTaskScheduler
+                                            ? cs.onPrimaryContainer
+                                            : cs.onSecondaryContainer,
+                                        label: autoStart.headless
+                                            ? s.t('无头自启', 'Headless Boot')
+                                            : (autoStart.isTaskScheduler
+                                                ? s.t('计划任务 · 免 UAC', 'Task · No UAC')
+                                                : s.t('已开启', 'Enabled')),
+                                      )
+                                    : null)),
                       ),
                       const SizedBox(height: 4),
                       Padding(
@@ -566,63 +656,96 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            _buildSettingSwitchRow(
-                              context,
-                              title: s.t(
-                                '开机自动启动 LanLink',
-                                'Launch LanLink on Windows sign-in',
-                              ),
-                              subtitle: s.t(
-                                '登录桌面后自动运行，可按需静默驻留托盘并自动连接所选房间',
-                                'Start automatically after logon and optionally auto-connect rooms',
-                              ),
-                              value: autoStart.enabled,
-                              onChanged:
-                                  (!controller.coreConnected || _updatingAutoStart)
-                                      ? null
-                                      : (v) {
-                                          final existingValid = settings
-                                              .autoStartRoomIds
-                                              .where(
-                                                (id) => snap.rooms
-                                                    .any((r) => r.id == id),
-                                              )
-                                              .toList();
-                                          _applyAutoStart(
-                                            enabled: v,
-                                            silent: settings.autoStartSilent,
-                                            roomIds: existingValid,
-                                            preferElevated: v &&
-                                                (autoStart.isTaskScheduler ||
-                                                    diag.isElevatedAdmin),
-                                          );
-                                        },
-                            ),
-                            if (autoStart.enabled) ...[
-                              const Divider(height: 1),
+                            if (!svcStatus.installed) ...[
                               _buildSettingSwitchRow(
                                 context,
                                 title: s.t(
-                                  '静默启动到系统托盘',
-                                  'Start silently in system tray',
+                                  '开机自动启动 LanLink（绿色便携）',
+                                  'Launch LanLink on Windows sign-in',
                                 ),
                                 subtitle: s.t(
-                                  '开机时不弹出主窗口，可在右下角托盘随时打开',
-                                  'Keep main window hidden on boot; open anytime from tray',
+                                  '登录桌面后自动运行，支持静默托盘或纯无头后台省内存模式',
+                                  'Starts after logon in tray or pure headless mode (~15 MB RAM)',
                                 ),
-                                value: settings.autoStartSilent,
-                                onChanged: (!controller.coreConnected ||
-                                        _updatingAutoStart)
-                                    ? null
-                                    : (v) => _applyAutoStart(
-                                          enabled: true,
-                                          silent: v,
-                                          roomIds: settings.autoStartRoomIds,
-                                          preferElevated:
-                                              autoStart.isTaskScheduler ||
-                                                  diag.isElevatedAdmin,
-                                        ),
+                                value: autoStart.enabled,
+                                onChanged:
+                                    (!controller.coreConnected || _updatingAutoStart)
+                                        ? null
+                                        : (v) {
+                                            final existingValid = settings
+                                                .autoStartRoomIds
+                                                .where(
+                                                  (id) => snap.rooms
+                                                      .any((r) => r.id == id),
+                                                )
+                                                .toList();
+                                            _applyAutoStart(
+                                              enabled: v,
+                                              silent: settings.autoStartSilent,
+                                              headless: settings.autoStartHeadless,
+                                              roomIds: existingValid,
+                                              preferElevated: v &&
+                                                  (autoStart.isTaskScheduler ||
+                                                      diag.isElevatedAdmin),
+                                            );
+                                          },
                               ),
+                              if (autoStart.enabled) ...[
+                                const Divider(height: 1),
+                                _buildSettingSwitchRow(
+                                  context,
+                                  title: s.t(
+                                    '纯无头后台启动（省内存，关闭界面不断连）',
+                                    'Pure Headless Boot (~15 MB RAM)',
+                                  ),
+                                  subtitle: s.t(
+                                    '开机仅启动核心引擎而不拉起窗口进程，随时双击 LanLink 即可热挂载管理',
+                                    'Starts only lanlink-core on boot; opening GUI hot-attaches cleanly',
+                                  ),
+                                  value: autoStart.headless || settings.autoStartHeadless,
+                                  onChanged: (!controller.coreConnected ||
+                                          _updatingAutoStart)
+                                      ? null
+                                      : (v) => _applyAutoStart(
+                                            enabled: true,
+                                            silent: settings.autoStartSilent,
+                                            headless: v,
+                                            roomIds: settings.autoStartRoomIds,
+                                            preferElevated:
+                                                autoStart.isTaskScheduler ||
+                                                    diag.isElevatedAdmin,
+                                          ),
+                                ),
+                                if (!(autoStart.headless || settings.autoStartHeadless)) ...[
+                                  const Divider(height: 1),
+                                  _buildSettingSwitchRow(
+                                    context,
+                                    title: s.t(
+                                      '静默启动到系统托盘',
+                                      'Start silently in system tray',
+                                    ),
+                                    subtitle: s.t(
+                                      '开机时不弹出主窗口，可在右下角托盘随时打开',
+                                      'Keep main window hidden on boot; open anytime from tray',
+                                    ),
+                                    value: settings.autoStartSilent,
+                                    onChanged: (!controller.coreConnected ||
+                                            _updatingAutoStart)
+                                        ? null
+                                        : (v) => _applyAutoStart(
+                                              enabled: true,
+                                              silent: v,
+                                              headless: false,
+                                              roomIds: settings.autoStartRoomIds,
+                                              preferElevated:
+                                                  autoStart.isTaskScheduler ||
+                                                      diag.isElevatedAdmin,
+                                            ),
+                                  ),
+                                ],
+                              ],
+                            ],
+                            if (autoStart.enabled || svcStatus.installed) ...[
                               const Divider(height: 1),
                               Padding(
                                 padding: const EdgeInsets.symmetric(vertical: 12),
@@ -659,8 +782,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                     if (snap.rooms.isEmpty)
                                       Text(
                                         s.t(
-                                          '暂无已保存房间，开机将仅启动 LanLink 到后台。',
-                                          'No saved rooms yet; LanLink will launch idle on boot.',
+                                          '暂无已保存房间，开机将仅启动后台引擎待命。',
+                                          'No saved rooms yet; daemon will stay idle on boot.',
                                         ),
                                         style: tt.bodySmall?.copyWith(
                                           color: cs.onSurfaceVariant,
@@ -711,6 +834,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                                       enabled: true,
                                                       silent:
                                                           settings.autoStartSilent,
+                                                      headless: autoStart.headless ||
+                                                          settings.autoStartHeadless,
                                                       roomIds: nextIds,
                                                       preferElevated:
                                                           autoStart.isTaskScheduler ||
@@ -723,7 +848,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ],
                                 ),
                               ),
-                              if (autoStart.needsElevationForTun) ...[
+                              if (!svcStatus.installed &&
+                                  autoStart.needsElevationForTun) ...[
                                 Container(
                                   width: double.infinity,
                                   margin: const EdgeInsets.only(bottom: 10),
@@ -769,6 +895,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                                   enabled: true,
                                                   silent:
                                                       settings.autoStartSilent,
+                                                  headless: autoStart.headless ||
+                                                      settings.autoStartHeadless,
                                                   roomIds:
                                                       settings.autoStartRoomIds,
                                                   preferElevated: true,
@@ -781,7 +909,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ),
                                 ),
                               ],
-                              if (autoStart.pathMismatch) ...[
+                              if (!svcStatus.installed &&
+                                  autoStart.pathMismatch) ...[
                                 Container(
                                   width: double.infinity,
                                   margin: const EdgeInsets.only(bottom: 10),
@@ -827,6 +956,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                                   enabled: true,
                                                   silent:
                                                       settings.autoStartSilent,
+                                                  headless: autoStart.headless ||
+                                                      settings.autoStartHeadless,
                                                   roomIds:
                                                       settings.autoStartRoomIds,
                                                   preferElevated:
@@ -839,6 +970,154 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ),
                               ],
                             ],
+                            // Optional Windows Service Mode (Pre-logon unattended RDP/SSH host)
+                            const Divider(height: 1),
+                            Padding(
+                              padding: const EdgeInsets.only(top: 12, bottom: 4),
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: svcStatus.installed
+                                      ? cs.primaryContainer
+                                          .withValues(alpha: 0.35)
+                                      : cs.surfaceContainerHighest
+                                          .withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(
+                                          Icons.dns_outlined,
+                                          size: 18,
+                                          color: svcStatus.installed
+                                              ? cs.primary
+                                              : cs.onSurfaceVariant,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            s.t(
+                                              '无人值守 Windows 系统服务（锁屏前自连）',
+                                              'Unattended Windows Service (Pre-Logon)',
+                                            ),
+                                            style: tt.titleSmall?.copyWith(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      svcStatus.installed
+                                          ? s.t(
+                                              '已安装 LanLinkService${svcStatus.installedVersion != null ? " (v${svcStatus.installedVersion})" : ""}。电脑重启停在锁屏界面即可直接 RDP/SSH 连入，关闭窗口后台持续在线（仅 ~15 MB 内存）。',
+                                              'LanLinkService is installed. Rooms connect before Windows sign-in; closing this window keeps the service running.',
+                                            )
+                                          : s.t(
+                                              '适合远程桌面 / 家庭主机：开机停在 Windows 锁屏界面（未输密码）即可自动建网，纯无头运行约 15 MB 内存，关闭界面不断连。',
+                                              'Ideal for unattended RDP/SSH hosts: connects at the Windows lock screen before sign-in with ~15 MB RAM.',
+                                            ),
+                                      style: tt.bodySmall?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                        height: 1.4,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        if (!svcStatus.installed)
+                                          FilledButton.tonalIcon(
+                                            style: FilledButton.styleFrom(
+                                              minimumSize: const Size(0, 38),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 14,
+                                              ),
+                                            ),
+                                            onPressed: (!controller
+                                                        .coreConnected ||
+                                                    _updatingAutoStart)
+                                                ? null
+                                                : _installOrUpgradeService,
+                                            icon: _updatingAutoStart
+                                                ? const SizedBox(
+                                                    width: 14,
+                                                    height: 14,
+                                                    child:
+                                                        CircularProgressIndicator(
+                                                      strokeWidth: 2,
+                                                    ),
+                                                  )
+                                                : const Icon(
+                                                    Icons
+                                                        .install_desktop_rounded,
+                                                    size: 17,
+                                                  ),
+                                            label: Text(
+                                              s.t('安装为系统服务', 'Install Service'),
+                                            ),
+                                          )
+                                        else ...[
+                                          if (svcStatus.versionMismatch)
+                                            FilledButton.tonalIcon(
+                                              style: FilledButton.styleFrom(
+                                                minimumSize: const Size(0, 38),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 14,
+                                                ),
+                                              ),
+                                              onPressed: _updatingAutoStart
+                                                  ? null
+                                                  : _installOrUpgradeService,
+                                              icon: const Icon(
+                                                Icons.system_update_alt_rounded,
+                                                size: 17,
+                                              ),
+                                              label: Text(
+                                                s.t(
+                                                  '同步升级服务至 v${snap.coreVersion}',
+                                                  'Upgrade Service',
+                                                ),
+                                              ),
+                                            ),
+                                          OutlinedButton.icon(
+                                            style: OutlinedButton.styleFrom(
+                                              minimumSize: const Size(0, 38),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 14,
+                                              ),
+                                            ),
+                                            onPressed: _updatingAutoStart
+                                                ? null
+                                                : _uninstallService,
+                                            icon: const Icon(
+                                              Icons.delete_outline_rounded,
+                                              size: 17,
+                                            ),
+                                            label: Text(
+                                              s.t(
+                                                '卸载服务（切回绿色便携版）',
+                                                'Uninstall Service',
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),

@@ -12,6 +12,7 @@ pub mod poke;
 pub mod process_guard;
 pub mod state;
 pub mod updater;
+pub mod win_service;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -51,6 +52,26 @@ pub struct Cli {
     /// Optional path to the single-file LanLink.exe launcher (survives UAC elevation for self-update)
     #[arg(long)]
     pub launcher_exe: Option<PathBuf>,
+
+    /// Run in headless detached mode (no parent GUI PID; writes runtime token file for GUI hot-attach)
+    #[arg(long, default_value_t = false)]
+    pub headless: bool,
+
+    /// Automatically connect saved auto-start rooms once core server binds
+    #[arg(long, default_value_t = false)]
+    pub autostart: bool,
+
+    /// Run as a native Windows Service managed by Windows Service Control Manager (SCM)
+    #[arg(long, default_value_t = false)]
+    pub service: bool,
+
+    /// Internal elevated helper: wait for PID to exit, then start LanLinkService
+    #[arg(long, hide = true)]
+    pub helper_start_service: Option<u32>,
+
+    /// Internal elevated helper: stop & delete LanLinkService after PID exits
+    #[arg(long, hide = true)]
+    pub helper_uninstall_service: Option<u32>,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -101,11 +122,40 @@ pub async fn run_core_server(
     ready_tx: Option<std::sync::mpsc::Sender<Result<Arc<AppState>, String>>>,
     enable_ctrl_c: bool,
 ) -> Result<(), String> {
+    run_core_server_with_mode(
+        port,
+        data_dir,
+        easytier_dir,
+        parent_pid,
+        auth_token,
+        launcher_exe,
+        "managed".to_string(),
+        shutdown_notify,
+        ready_tx,
+        enable_ctrl_c,
+    )
+    .await
+}
+
+/// Extended server entry point supporting `"managed"`, `"headless"`, and `"service"` run modes.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_core_server_with_mode(
+    port: u16,
+    data_dir: PathBuf,
+    easytier_dir: Option<PathBuf>,
+    parent_pid: Option<u32>,
+    auth_token: Option<String>,
+    launcher_exe: Option<PathBuf>,
+    run_mode: String,
+    shutdown_notify: Arc<Notify>,
+    ready_tx: Option<std::sync::mpsc::Sender<Result<Arc<AppState>, String>>>,
+    enable_ctrl_c: bool,
+) -> Result<(), String> {
     if let Some(ppid) = parent_pid {
         spawn_parent_watchdog(ppid, shutdown_notify.clone());
     }
 
-    let state = match AppState::new_with_options(
+    let state = match AppState::new_with_mode(
         data_dir.clone(),
         easytier_dir,
         shutdown_notify.clone(),
@@ -113,6 +163,7 @@ pub async fn run_core_server(
         parent_pid,
         launcher_exe,
         port,
+        run_mode,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -184,7 +235,9 @@ pub async fn run_core_server(
     res.map_err(|e| format!("Axum server exited with error: {e}"))
 }
 
-pub async fn run_cli_main() {
+/// Synchronous CLI entrypoint used by `lanlink-core` binary so `--service` can invoke
+/// Windows `StartServiceCtrlDispatcherW` directly on the main thread before Tokio boots.
+pub fn run_cli_main_sync() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -192,23 +245,106 @@ pub async fn run_cli_main() {
         .try_init();
 
     let cli = Cli::parse();
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
-    let shutdown_notify = Arc::new(Notify::new());
 
-    if let Err(e) = run_core_server(
+    if let Some(pid) = cli.helper_start_service {
+        if let Err(e) = win_service::run_helper_start_service(pid) {
+            eprintln!("helper-start-service error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pid) = cli.helper_uninstall_service {
+        if let Err(e) = win_service::run_helper_uninstall_service(pid) {
+            eprintln!("helper-uninstall-service error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+
+    if cli.service {
+        if let Err(e) = win_service::run_windows_service_dispatcher(
+            cli.port,
+            data_dir,
+            cli.easytier_dir,
+        ) {
+            eprintln!("Fatal service error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    rt.block_on(run_cli_async(cli, data_dir));
+}
+
+async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
+    let shutdown_notify = Arc::new(Notify::new());
+    let run_mode = if cli.headless {
+        "headless".to_string()
+    } else {
+        "managed".to_string()
+    };
+
+    let (auth_token, headless_tok_path) = if cli.headless {
+        let tok_path = win_service::headless_token_path(&data_dir);
+        let tok = cli
+            .auth_token
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(win_service::generate_runtime_token);
+        if let Err(e) = win_service::write_runtime_token_file(&tok_path, &tok, None) {
+            eprintln!("Fatal: {e}");
+            std::process::exit(1);
+        }
+        (Some(tok), Some(tok_path))
+    } else {
+        (cli.auth_token, None)
+    };
+
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::channel::<Result<Arc<AppState>, String>>();
+    if cli.autostart {
+        tokio::spawn(async move {
+            if let Ok(Ok(Ok(state))) =
+                tokio::task::spawn_blocking(move || ready_rx.recv()).await
+            {
+                let _ = state.run_autostart_rooms().await;
+            }
+        });
+    } else {
+        drop(ready_rx);
+    }
+
+    let res = run_core_server_with_mode(
         cli.port,
         data_dir,
         cli.easytier_dir,
-        cli.parent_pid,
-        cli.auth_token,
+        if cli.headless { None } else { cli.parent_pid },
+        auth_token,
         cli.launcher_exe,
+        run_mode,
         shutdown_notify,
-        None,
+        if cli.autostart { Some(ready_tx) } else { None },
         true,
     )
-    .await
-    {
+    .await;
+
+    if let Some(tok_path) = headless_tok_path {
+        let _ = std::fs::remove_file(tok_path);
+    }
+
+    if let Err(e) = res {
         eprintln!("Fatal: {e}");
         std::process::exit(1);
     }
+}
+
+pub async fn run_cli_main() {
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    run_cli_async(cli, data_dir).await;
 }

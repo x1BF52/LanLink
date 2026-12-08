@@ -289,6 +289,7 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let after_update = raw_args.iter().any(|a| a == "--after-update");
+    let is_headless = raw_args.iter().any(|a| a == "--headless");
     let is_autostart = raw_args.iter().any(|a| a == "--autostart" || a == "--silent");
     let args: Vec<String> = raw_args
         .into_iter()
@@ -297,6 +298,43 @@ fn main() {
 
     #[cfg(windows)]
     let _launch_guard = NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1");
+
+    if is_headless {
+        // Pure headless launch: extract bundle and start ONLY `lanlink-core.exe` (zero Flutter RAM!).
+        let root = runtime_root();
+        let Ok(app_exe) = ensure_extracted(&root) else {
+            return;
+        };
+        let core_exe = app_exe.parent().map(|d| {
+            d.join(if cfg!(windows) {
+                "lanlink-core.exe"
+            } else {
+                "lanlink-core"
+            })
+        });
+        let Some(core_path) = core_exe.filter(|p| p.is_file()) else {
+            return;
+        };
+        let mut cmd = Command::new(&core_path);
+        if let Some(dir) = core_path.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.arg("--headless");
+        if is_autostart {
+            cmd.arg("--autostart");
+        }
+        if let Ok(self_exe) = std::env::current_exe() {
+            cmd.arg("--launcher-exe").arg(self_exe);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.spawn();
+        return;
+    }
 
     if after_update {
         // Wait for the previous GUI window to finish tearing down instead of focusing it & exiting!

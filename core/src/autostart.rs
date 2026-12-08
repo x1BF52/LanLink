@@ -45,9 +45,11 @@ pub fn resolve_autostart_exe(launcher_exe: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Build the exact command-line string written to HKCU `...\Run\LanLink`.
-pub fn format_registry_command(exe_path: &Path, silent: bool) -> String {
+pub fn format_registry_command(exe_path: &Path, silent: bool, headless: bool) -> String {
     let exe_str = exe_path.to_string_lossy();
-    if silent {
+    if headless {
+        format!("\"{exe_str}\" --autostart --headless")
+    } else if silent {
         format!("\"{exe_str}\" --autostart --silent")
     } else {
         format!("\"{exe_str}\" --autostart")
@@ -118,10 +120,13 @@ pub fn parse_command_from_task_xml(xml: &str) -> Option<String> {
 pub fn build_task_scheduler_xml(
     exe_path: &Path,
     silent: bool,
+    headless: bool,
     user_sid: Option<&str>,
 ) -> String {
     let exe_escaped = xml_escape(&exe_path.to_string_lossy());
-    let args = if silent {
+    let args = if headless {
+        "--autostart --headless"
+    } else if silent {
         "--autostart --silent"
     } else {
         "--autostart"
@@ -239,7 +244,7 @@ mod win_impl {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn query_registry_run() -> Option<String> {
+    pub fn query_registry_run() -> Option<(String, bool)> {
         let subkey = to_wide_null(REG_RUN_SUBKEY);
         let value = to_wide_null(REG_VALUE_NAME);
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -295,13 +300,15 @@ mod win_impl {
         let slice = &buf[..u16_len.min(buf.len())];
         let trimmed_end = slice.iter().rposition(|&c| c != 0).map(|i| i + 1).unwrap_or(0);
         let raw = String::from_utf16_lossy(&slice[..trimmed_end]);
-        parse_exe_from_registry_command(&raw)
+        let exe = parse_exe_from_registry_command(&raw)?;
+        let is_headless = raw.contains("--headless");
+        Some((exe, is_headless))
     }
 
-    pub fn set_registry_run(exe_path: &Path, silent: bool) -> Result<(), String> {
+    pub fn set_registry_run(exe_path: &Path, silent: bool, headless: bool) -> Result<(), String> {
         let subkey = to_wide_null(REG_RUN_SUBKEY);
         let value = to_wide_null(REG_VALUE_NAME);
-        let cmd_str = format_registry_command(exe_path, silent);
+        let cmd_str = format_registry_command(exe_path, silent, headless);
         let data_wide = to_wide_null(&cmd_str);
         let mut hkey: HKEY = std::ptr::null_mut();
         let rc_open = unsafe {
@@ -382,7 +389,7 @@ mod win_impl {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
-    pub fn query_scheduled_task() -> Option<String> {
+    pub fn query_scheduled_task() -> Option<(String, bool)> {
         let out = Command::new("schtasks.exe")
             .args(["/Query", "/TN", TASK_NAME, "/XML"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -393,7 +400,9 @@ mod win_impl {
             return None;
         }
         let xml = decode_windows_output(&out.stdout);
-        parse_command_from_task_xml(&xml)
+        let exe = parse_command_from_task_xml(&xml)?;
+        let is_headless = xml.contains("--headless");
+        Some((exe, is_headless))
     }
 
     fn current_user_sid() -> Option<String> {
@@ -413,10 +422,11 @@ mod win_impl {
     pub fn create_scheduled_task(
         exe_path: &Path,
         silent: bool,
+        headless: bool,
         data_dir: &Path,
     ) -> Result<(), String> {
         let sid = current_user_sid();
-        let xml = build_task_scheduler_xml(exe_path, silent, sid.as_deref());
+        let xml = build_task_scheduler_xml(exe_path, silent, headless, sid.as_deref());
         let xml_bytes = encode_utf16le_with_bom(&xml);
         let _ = std::fs::create_dir_all(data_dir);
         let tmp_xml = data_dir.join(format!("autostart-{}.xml", uuid::Uuid::new_v4()));
@@ -480,18 +490,30 @@ pub fn query_autostart_status(
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
 
-        let task_exe = win_impl::query_scheduled_task();
-        let reg_exe = win_impl::query_registry_run();
+        let task_entry = win_impl::query_scheduled_task();
+        let reg_entry = win_impl::query_registry_run();
 
-        let (enabled, mode, registered_exe) = if let Some(texe) = task_exe {
-            (true, "task_scheduler".to_string(), Some(texe))
-        } else if let Some(rexe) = reg_exe {
-            (true, "registry".to_string(), Some(rexe))
+        let (enabled, mode, headless, registered_exe) = if let Some((texe, h)) = task_entry {
+            (true, "task_scheduler".to_string(), h, Some(texe))
+        } else if let Some((rexe, h)) = reg_entry {
+            (true, "registry".to_string(), h, Some(rexe))
         } else {
-            (false, "none".to_string(), None)
+            (false, "none".to_string(), false, None)
         };
 
-        let path_mismatch = match (&registered_exe, &current_exe) {
+        let expected_exe_path = if headless && launcher_exe.is_none() {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.canonicalize().map(strip_windows_verbatim_prefix).unwrap_or(p))
+                .or(current_exe_path)
+        } else {
+            current_exe_path
+        };
+        let expected_exe = expected_exe_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let path_mismatch = match (&registered_exe, &expected_exe) {
             (Some(reg), Some(cur)) => !paths_match_windows(reg, cur),
             _ => false,
         };
@@ -502,8 +524,9 @@ pub fn query_autostart_status(
             supported: true,
             enabled,
             mode,
+            headless,
             registered_exe,
-            current_exe,
+            current_exe: expected_exe,
             path_mismatch,
             needs_elevation_for_tun,
         }
@@ -515,6 +538,7 @@ pub fn query_autostart_status(
             supported: false,
             enabled: false,
             mode: "none".to_string(),
+            headless: false,
             registered_exe: None,
             current_exe: None,
             path_mismatch: false,
@@ -525,9 +549,11 @@ pub fn query_autostart_status(
 
 /// Apply OS-level Windows auto-start registration (Task Scheduler `/RL HIGHEST` when elevated & requested,
 /// otherwise standard HKCU Registry `Run`). Ensures only ONE backend is registered so Windows never double-launches.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_autostart_os(
     enable: bool,
     silent: bool,
+    headless: bool,
     prefer_elevated_task: bool,
     is_elevated_admin: bool,
     launcher_exe: Option<&Path>,
@@ -542,7 +568,15 @@ pub fn apply_autostart_os(
             return Ok(query_autostart_status(launcher_exe, any_selected_room_is_tun));
         }
 
-        let Some(exe_path) = resolve_autostart_exe(launcher_exe) else {
+        let target_exe = if headless && launcher_exe.is_none() {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.canonicalize().map(strip_windows_verbatim_prefix).unwrap_or(p))
+                .or_else(|| resolve_autostart_exe(None))
+        } else {
+            resolve_autostart_exe(launcher_exe)
+        };
+        let Some(exe_path) = target_exe else {
             return Err("无法定位 LanLink 可执行文件路径，无法配置开机自启".to_string());
         };
         let exe_str = exe_path.to_string_lossy();
@@ -551,7 +585,7 @@ pub fn apply_autostart_os(
         }
 
         if prefer_elevated_task && is_elevated_admin {
-            win_impl::create_scheduled_task(&exe_path, silent, data_dir)?;
+            win_impl::create_scheduled_task(&exe_path, silent, headless, data_dir)?;
             // Clean up HKCU Run so Windows never launches LanLink twice
             let _ = win_impl::delete_registry_run();
         } else {
@@ -567,7 +601,7 @@ pub fn apply_autostart_os(
                     );
                 }
             }
-            win_impl::set_registry_run(&exe_path, silent)?;
+            win_impl::set_registry_run(&exe_path, silent, headless)?;
         }
 
         Ok(query_autostart_status(launcher_exe, any_selected_room_is_tun))
@@ -577,6 +611,7 @@ pub fn apply_autostart_os(
         let _ = (
             enable,
             silent,
+            headless,
             prefer_elevated_task,
             is_elevated_admin,
             launcher_exe,
@@ -594,7 +629,7 @@ mod tests {
     #[test]
     fn test_registry_command_format_and_parse() {
         let path = Path::new(r"C:\Users\张三\Desktop\LanLink.exe");
-        let cmd_silent = format_registry_command(path, true);
+        let cmd_silent = format_registry_command(path, true, false);
         assert_eq!(
             cmd_silent,
             r#""C:\Users\张三\Desktop\LanLink.exe" --autostart --silent"#
@@ -604,7 +639,13 @@ mod tests {
             Some(r"C:\Users\张三\Desktop\LanLink.exe")
         );
 
-        let cmd_visible = format_registry_command(path, false);
+        let cmd_headless = format_registry_command(path, true, true);
+        assert_eq!(
+            cmd_headless,
+            r#""C:\Users\张三\Desktop\LanLink.exe" --autostart --headless"#
+        );
+
+        let cmd_visible = format_registry_command(path, false, false);
         assert_eq!(
             cmd_visible,
             r#""C:\Users\张三\Desktop\LanLink.exe" --autostart"#
@@ -618,7 +659,7 @@ mod tests {
     #[test]
     fn test_task_scheduler_xml_escaping_and_roundtrip() {
         let path = Path::new(r"C:\Tools\A & B\LanLink.exe");
-        let xml = build_task_scheduler_xml(path, true, Some("S-1-5-21-100-200-1001"));
+        let xml = build_task_scheduler_xml(path, true, false, Some("S-1-5-21-100-200-1001"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
@@ -629,6 +670,9 @@ mod tests {
             parse_command_from_task_xml(&xml).as_deref(),
             Some(r"C:\Tools\A & B\LanLink.exe")
         );
+
+        let xml_headless = build_task_scheduler_xml(path, true, true, Some("S-1-5-21-100-200-1001"));
+        assert!(xml_headless.contains("<Arguments>--autostart --headless</Arguments>"));
 
         let utf16 = encode_utf16le_with_bom(&xml);
         assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
