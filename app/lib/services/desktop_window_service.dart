@@ -18,6 +18,7 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   bool _initialized = false;
   bool _windowRevealed = false;
+  bool _startHidden = false;
   bool _trayReady = false;
   bool _isMaximized = false;
   bool? _lastTrayIconConnected;
@@ -133,8 +134,9 @@ class DesktopWindowService with TrayListener, WindowListener {
   }
 
   /// Must be called from `main()` before `runApp()` on Windows.
-  Future<void> initWindow() async {
+  Future<void> initWindow({bool startHidden = false}) async {
     if (!Platform.isWindows || _initialized) return;
+    _startHidden = startHidden;
     try {
       await windowManager.ensureInitialized();
       final initialSize = _resolveInitialWindowSize();
@@ -155,19 +157,27 @@ class DesktopWindowService with TrayListener, WindowListener {
         await windowManager.setAsFrameless();
         await windowManager.setHasShadow(true);
         await windowManager.setPreventClose(true);
+        if (startHidden) {
+          await windowManager.hide();
+          setWindowsCloaked(false);
+        }
       });
       _isMaximized = await windowManager.isMaximized();
       maximizedNotifier.value = _isMaximized;
       windowManager.addListener(this);
       _initialized = true;
-      // Safety net: guarantee window becomes visible & uncloaked even if post-frame hook is delayed.
-      Timer(const Duration(milliseconds: 900), () {
-        if (!_windowRevealed) {
-          unawaited(revealWindowAfterFirstFrame());
-        } else {
-          setWindowsCloaked(false);
-        }
-      });
+      if (startHidden) {
+        _windowRevealed = true;
+      } else {
+        // Safety net: guarantee window becomes visible & uncloaked even if post-frame hook is delayed.
+        Timer(const Duration(milliseconds: 900), () {
+          if (!_windowRevealed) {
+            unawaited(revealWindowAfterFirstFrame());
+          } else {
+            setWindowsCloaked(false);
+          }
+        });
+      }
     } catch (_) {
       setWindowsCloaked(false);
       _initialized = false;
@@ -176,7 +186,7 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   /// Reveals the configured frameless window cleanly once Flutter's GPU surface has painted.
   Future<void> revealWindowAfterFirstFrame() async {
-    if (!isDesktopWindowActive || _windowRevealed) return;
+    if (!isDesktopWindowActive || _windowRevealed || _startHidden) return;
     _windowRevealed = true;
     try {
       setWindowsCloaked(true);

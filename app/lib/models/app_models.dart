@@ -881,6 +881,41 @@ class DiagnosticReport {
   }
 }
 
+class AutoStartStatus {
+  const AutoStartStatus({
+    this.supported = false,
+    this.enabled = false,
+    this.mode = 'none',
+    this.registeredExe,
+    this.currentExe,
+    this.pathMismatch = false,
+    this.needsElevationForTun = false,
+  });
+
+  final bool supported;
+  final bool enabled;
+  final String mode; // 'none', 'registry', 'task_scheduler'
+  final String? registeredExe;
+  final String? currentExe;
+  final bool pathMismatch;
+  final bool needsElevationForTun;
+
+  bool get isTaskScheduler => mode == 'task_scheduler';
+
+  factory AutoStartStatus.fromJson(Map<String, dynamic> json) {
+    return AutoStartStatus(
+      supported: (json['supported'] as bool?) ?? false,
+      enabled: (json['enabled'] as bool?) ?? false,
+      mode: (json['mode'] as String?) ?? 'none',
+      registeredExe: json['registered_exe'] as String?,
+      currentExe: json['current_exe'] as String?,
+      pathMismatch: (json['path_mismatch'] as bool?) ?? false,
+      needsElevationForTun:
+          (json['needs_elevation_for_tun'] as bool?) ?? false,
+    );
+  }
+}
+
 class UserSettings {
   const UserSettings({
     this.nickname = 'Player',
@@ -894,6 +929,9 @@ class UserSettings {
     this.closeToTray = true,
     this.uiScale = 1.0,
     this.broadcastRelayEnabled = false,
+    this.autoStartOnBoot = false,
+    this.autoStartSilent = true,
+    this.autoStartRoomIds = const [],
   });
 
   final String nickname;
@@ -907,6 +945,9 @@ class UserSettings {
   final bool closeToTray;
   final double uiScale;
   final bool broadcastRelayEnabled;
+  final bool autoStartOnBoot;
+  final bool autoStartSilent;
+  final List<String> autoStartRoomIds;
 
   UserSettings copyWith({
     String? nickname,
@@ -920,6 +961,9 @@ class UserSettings {
     bool? closeToTray,
     double? uiScale,
     bool? broadcastRelayEnabled,
+    bool? autoStartOnBoot,
+    bool? autoStartSilent,
+    List<String>? autoStartRoomIds,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -934,6 +978,9 @@ class UserSettings {
       uiScale: uiScale ?? this.uiScale,
       broadcastRelayEnabled:
           broadcastRelayEnabled ?? this.broadcastRelayEnabled,
+      autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
+      autoStartSilent: autoStartSilent ?? this.autoStartSilent,
+      autoStartRoomIds: autoStartRoomIds ?? this.autoStartRoomIds,
     );
   }
 
@@ -949,6 +996,9 @@ class UserSettings {
         'close_to_tray': closeToTray,
         'ui_scale': uiScale,
         'broadcast_relay_enabled': broadcastRelayEnabled,
+        'auto_start_on_boot': autoStartOnBoot,
+        'auto_start_silent': autoStartSilent,
+        'auto_start_room_ids': autoStartRoomIds,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -965,6 +1015,12 @@ class UserSettings {
       closeToTray: (json['close_to_tray'] as bool?) ?? true,
       uiScale: rawScale.clamp(0.85, 1.25),
       broadcastRelayEnabled: (json['broadcast_relay_enabled'] as bool?) ?? false,
+      autoStartOnBoot: (json['auto_start_on_boot'] as bool?) ?? false,
+      autoStartSilent: (json['auto_start_silent'] as bool?) ?? true,
+      autoStartRoomIds: ((json['auto_start_room_ids'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .where((e) => e.trim().isNotEmpty)
+          .toList(),
     );
   }
 }
@@ -999,15 +1055,48 @@ class LogEntry {
   }
 }
 
+class InvitePortForward {
+  const InvitePortForward({
+    required this.name,
+    required this.protocol,
+    required this.localPort,
+    required this.remotePort,
+  });
+
+  final String name;
+  final String protocol;
+  final int localPort;
+  final int remotePort;
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'protocol': protocol,
+        'local_port': localPort,
+        'remote_port': remotePort,
+      };
+
+  factory InvitePortForward.fromJson(Map<String, dynamic> json) {
+    return InvitePortForward(
+      name: (json['name'] as String?) ?? '',
+      protocol: (json['protocol'] as String?) ?? 'tcp',
+      localPort: (json['local_port'] as num?)?.toInt() ?? 0,
+      remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 class InvitePayload {
   const InvitePayload({
     this.version = 1,
     required this.roomName,
     this.roomSecret,
+    this.label,
     this.peerUris = const [],
+    this.usePublicRelays = true,
     this.recommendedMode = 'tun',
     this.hostVirtualIp = '10.144.144.1',
     this.gamePresets = const [],
+    this.customPortForwards = const [],
     this.broadcastRelay = false,
     this.broadcastPorts = const [],
     this.civ6AddonSuggested = false,
@@ -1016,26 +1105,39 @@ class InvitePayload {
   final int version;
   final String roomName;
   final String? roomSecret;
+  final String? label;
   final List<String> peerUris;
+  final bool usePublicRelays;
   final String recommendedMode;
   final String hostVirtualIp;
   final List<String> gamePresets;
+  final List<InvitePortForward> customPortForwards;
   final bool broadcastRelay;
   final List<int> broadcastPorts;
   final bool civ6AddonSuggested;
+
+  String get displayLabel =>
+      (label != null && label!.trim().isNotEmpty) ? label!.trim() : roomName;
 
   factory InvitePayload.fromJson(Map<String, dynamic> json) {
     return InvitePayload(
       version: (json['version'] as num?)?.toInt() ?? 1,
       roomName: (json['room_name'] as String?) ?? '',
       roomSecret: json['room_secret'] as String?,
+      label: json['label'] as String?,
       peerUris: ((json['peer_uris'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),
+      usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
       recommendedMode: (json['recommended_mode'] as String?) ?? 'tun',
       hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
       gamePresets: ((json['game_presets'] as List?) ?? const [])
           .map((e) => e.toString())
+          .toList(),
+      customPortForwards: ((json['custom_port_forwards'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(InvitePortForward.fromJson)
+          .where((e) => e.localPort >= 1 && e.remotePort >= 1)
           .toList(),
       broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
       broadcastPorts: ((json['broadcast_ports'] as List?) ?? const [])
@@ -1090,6 +1192,7 @@ class AppSnapshot {
     this.civ6 = const Civ6AdapterState(),
     this.adapters = const [],
     this.diagnostics = const DiagnosticReport(),
+    this.autoStart = const AutoStartStatus(),
     this.settings = const UserSettings(),
     this.updateInfo,
     this.recentLogs = const [],
@@ -1109,6 +1212,7 @@ class AppSnapshot {
   final Civ6AdapterState civ6;
   final List<AdapterSummary> adapters;
   final DiagnosticReport diagnostics;
+  final AutoStartStatus autoStart;
   final UserSettings settings;
   final UpdateInfo? updateInfo;
   final List<LogEntry> recentLogs;
@@ -1218,6 +1322,7 @@ class AppSnapshot {
     Civ6AdapterState? civ6,
     List<AdapterSummary>? adapters,
     DiagnosticReport? diagnostics,
+    AutoStartStatus? autoStart,
     UserSettings? settings,
     UpdateInfo? updateInfo,
     List<LogEntry>? recentLogs,
@@ -1240,6 +1345,7 @@ class AppSnapshot {
       civ6: civ6 ?? this.civ6,
       adapters: adapters ?? this.adapters,
       diagnostics: diagnostics ?? this.diagnostics,
+      autoStart: autoStart ?? this.autoStart,
       settings: settings ?? this.settings,
       updateInfo: updateInfo ?? this.updateInfo,
       recentLogs: recentLogs ?? this.recentLogs,
@@ -1294,6 +1400,11 @@ class AppSnapshot {
               json['diagnostics'] as Map<String, dynamic>,
             )
           : const DiagnosticReport(),
+      autoStart: json['auto_start'] is Map<String, dynamic>
+          ? AutoStartStatus.fromJson(
+              json['auto_start'] as Map<String, dynamic>,
+            )
+          : const AutoStartStatus(),
       settings: json['settings'] is Map<String, dynamic>
           ? UserSettings.fromJson(json['settings'] as Map<String, dynamic>)
           : const UserSettings(),

@@ -1118,7 +1118,9 @@ class _GamesPageState extends State<GamesPage> {
                       trailing: IconButton(
                         tooltip: s.t('删除规则', 'Delete'),
                         visualDensity: VisualDensity.compact,
-                        onPressed: () async {
+                        onPressed: r.id.startsWith('opt-')
+                            ? null
+                            : () async {
                           final confirmed = await showMd3ConfirmDeleteDialog(
                             context: context,
                             title: s.t('删除端口转发规则？', 'Delete Port Forward?'),

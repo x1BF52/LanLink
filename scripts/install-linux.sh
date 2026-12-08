@@ -319,6 +319,10 @@ do_install() {
   verify_sha256 "${tmp_dir}/${tar_name}" "${tmp_dir}/${tar_name}.sha256"
 
   info "正在解压并安装..."
+  if tar -tzf "${tmp_dir}/${tar_name}" | grep -qE '(^/|^\.\./|/\.\./|/\.\.$)'; then
+    err "压缩包包含非法路径，已拒绝解压"
+    exit 1
+  fi
   tar -xzf "${tmp_dir}/${tar_name}" -C "$tmp_dir"
   local extracted="${tmp_dir}/lanlink-cli-linux-${arch}"
   local src_bin=""
@@ -365,10 +369,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_DIR}/lanlink daemon --data-dir ${DATA_DIR} --easytier-dir ${LIB_DIR}/bin --auto-reconnect
+ExecStart="${BIN_DIR}/lanlink" daemon --data-dir "${DATA_DIR}" --easytier-dir "${LIB_DIR}/bin" --auto-reconnect
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
+PrivateTmp=true
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target

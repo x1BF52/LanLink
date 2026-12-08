@@ -5,8 +5,9 @@ use chrono::Utc;
 use crate::config::{encode_invite, generate_random_room_credentials, normalize_easytier_uri};
 use crate::easytier::HOST_DEFAULT_VIP;
 use crate::models::{
-    GenerateInviteRequest, GenerateInviteResponse, InvitePayload, NetworkMode, RelayNode,
-    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StoredRoomProfile,
+    GenerateInviteRequest, GenerateInviteResponse, InvitePayload, InvitePortForward, NetworkMode,
+    PortForwardRule, RelayNode, RoomProfile, RoomProfileInput, RoomRole, SessionStatus,
+    StoredRoomProfile,
 };
 use crate::network::{detect_occupied_ipv4_networks, suggest_room_host_vip};
 
@@ -237,6 +238,7 @@ impl AppState {
             cfg.rooms.retain(|r| r.id != id);
             cfg.port_forwards
                 .retain(|r| r.room_id.as_deref() != Some(id));
+            cfg.settings.auto_start_room_ids.retain(|rid| rid != id);
             if cfg.active_room_id.as_deref() == Some(id) {
                 cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
             }
@@ -273,60 +275,177 @@ impl AppState {
             return Err("当前临时房间尚未连接成功，请待连接就绪后再生成邀请链接".into());
         }
 
+        let collect_custom_forwards = |rules: &[PortForwardRule]| -> Vec<InvitePortForward> {
+            let mut out = Vec::new();
+            for r in rules {
+                if !r.enabled || r.preset_id.is_some() {
+                    continue;
+                }
+                let entry = InvitePortForward {
+                    name: r.name.clone(),
+                    protocol: r.protocol,
+                    local_port: r.local_port,
+                    remote_port: r.remote_port,
+                };
+                if !out.contains(&entry) {
+                    out.push(entry);
+                    if out.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+
+        let compact_invite_relays = |raw_uris: &[String],
+                                     use_public: bool,
+                                     relays: &[RelayNode],
+                                     connected_name: Option<&str>|
+         -> Vec<String> {
+            let public_uri_set: HashSet<&str> = relays
+                .iter()
+                .filter(|r| r.is_public)
+                .map(|r| r.uri.as_str())
+                .collect();
+            let mut private_uris: Vec<String> = Vec::new();
+            for u in raw_uris {
+                if !public_uri_set.contains(u.as_str()) && !private_uris.contains(u) {
+                    private_uris.push(u.clone());
+                    if private_uris.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            if !use_public {
+                return private_uris;
+            }
+            // Public-relay room: include all private relays + at most ONE anchor public relay
+            // (preferring the live connected relay, then fastest reachable public relay) so invite
+            // links stay ultra-short (~60 chars) while guaranteeing both peers meet on a common node.
+            if private_uris.is_empty() {
+                let anchor = connected_name
+                    .and_then(|cname| {
+                        relays
+                            .iter()
+                            .find(|r| r.is_public && r.enabled && r.name == cname)
+                            .map(|r| r.uri.clone())
+                    })
+                    .or_else(|| {
+                        let mut pubs: Vec<&RelayNode> = relays
+                            .iter()
+                            .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
+                            .collect();
+                        pubs.sort_by(|a, b| {
+                            a.last_rtt_ms
+                                .unwrap_or(500.0)
+                                .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        pubs.first().map(|r| r.uri.clone())
+                    })
+                    .or_else(|| raw_uris.first().cloned());
+                if let Some(a) = anchor {
+                    private_uris.push(a);
+                }
+            }
+            private_uris
+        };
+
         let (
             room_name,
             room_secret,
+            room_label,
             mode,
             host_vip,
             peer_uris,
+            use_public_relays,
             civ6_suggested,
             broadcast_suggested,
             broadcast_ports,
             room_presets,
+            custom_port_forwards,
         ) = if use_live_session {
             let slot = focused_slot.as_ref().unwrap();
             let secret = slot.room_secret.read().await.clone();
             let is_civ6_owner =
                 self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
             let civ6_for_slot = is_civ6_owner && self.civ6.lock().await.is_enabled();
-            let bports_for_slot = slot.last_req.read().await.broadcast_ports.clone();
-            // Strictly scope invite presets to THIS room / ephemeral session.
-            let presets_for_slot = if let Some(ref rid) = slot.room_id {
-                let cfg = self.persisted.read().await;
-                let mut ids: HashSet<String> = cfg
-                    .port_forwards
-                    .iter()
-                    .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
-                    .filter_map(|r| r.preset_id.clone())
-                    .collect();
-                if let Some(stored) = cfg.rooms.iter().find(|r| &r.id == rid) {
-                    for pid in &stored.game_presets {
+            let (bports_for_slot, last_use_public, last_presets) = {
+                let lr = slot.last_req.read().await;
+                (
+                    lr.broadcast_ports.clone(),
+                    lr.use_public_relays,
+                    lr.game_presets.clone(),
+                )
+            };
+            // Strictly scope invite presets & custom forwards to THIS room / ephemeral session.
+            let (presets_for_slot, custom_fws, effective_use_public, compact_peers, invite_label) =
+                if let Some(ref rid) = slot.room_id {
+                    let cfg = self.persisted.read().await;
+                    let room_rules: Vec<PortForwardRule> = cfg
+                        .port_forwards
+                        .iter()
+                        .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
+                        .cloned()
+                        .collect();
+                    let mut ids: HashSet<String> = room_rules
+                        .iter()
+                        .filter_map(|r| r.preset_id.clone())
+                        .collect();
+                    let stored_opt = cfg.rooms.iter().find(|r| &r.id == rid);
+                    let use_pub = stored_opt.map(|s| s.use_public_relays).unwrap_or(true);
+                    if let Some(stored) = stored_opt {
+                        for pid in &stored.game_presets {
+                            ids.insert(pid.clone());
+                        }
+                    }
+                    let presets = all_presets
+                        .iter()
+                        .filter(|p| !p.requires_special_adapter && ids.contains(&p.id))
+                        .map(|p| p.id.clone())
+                        .collect::<Vec<_>>();
+                    let custom = collect_custom_forwards(&room_rules);
+                    let peers = compact_invite_relays(
+                        &session.peer_uris,
+                        use_pub,
+                        &cfg.relays,
+                        session.connected_relay_name.as_deref(),
+                    );
+                    let lbl = stored_opt
+                        .map(|s| s.label.trim().to_string())
+                        .filter(|l| !l.is_empty() && l != &session.room_name);
+                    (presets, custom, use_pub, peers, lbl)
+                } else {
+                    let eph_rules = slot.ephemeral_port_forwards.read().await.clone();
+                    let mut ids: HashSet<String> = eph_rules
+                        .iter()
+                        .filter(|r| r.enabled)
+                        .filter_map(|r| r.preset_id.clone())
+                        .collect();
+                    for pid in &last_presets {
                         ids.insert(pid.clone());
                     }
-                }
-                all_presets
-                    .iter()
-                    .filter(|p| !p.requires_special_adapter && ids.contains(&p.id))
-                    .map(|p| p.id.clone())
-                    .collect::<Vec<_>>()
-            } else {
-                let mut ids: HashSet<String> = slot
-                    .ephemeral_port_forwards
-                    .read()
-                    .await
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .filter_map(|r| r.preset_id.clone())
-                    .collect();
-                for pid in &slot.last_req.read().await.game_presets {
-                    ids.insert(pid.clone());
-                }
-                all_presets
-                    .iter()
-                    .filter(|p| !p.requires_special_adapter && ids.contains(&p.id))
-                    .map(|p| p.id.clone())
-                    .collect::<Vec<_>>()
-            };
+                    let presets = all_presets
+                        .iter()
+                        .filter(|p| !p.requires_special_adapter && ids.contains(&p.id))
+                        .map(|p| p.id.clone())
+                        .collect::<Vec<_>>();
+                    let custom = collect_custom_forwards(&eph_rules);
+                    let use_pub = last_use_public.unwrap_or(true);
+                    let cfg = self.persisted.read().await;
+                    let peers = compact_invite_relays(
+                        &session.peer_uris,
+                        use_pub,
+                        &cfg.relays,
+                        session.connected_relay_name.as_deref(),
+                    );
+                    let trimmed_lbl = session.label.trim();
+                    let is_auto_temp = trimmed_lbl.is_empty()
+                        || trimmed_lbl == session.room_name
+                        || trimmed_lbl.starts_with("临时房间 (");
+                    let lbl = (!is_auto_temp).then(|| trimmed_lbl.to_string());
+                    (presets, custom, use_pub, peers, lbl)
+                };
             let live_bports = if session.broadcast_relay && session.mode == NetworkMode::Tun {
                 let bound = self
                     .broadcast_relay
@@ -346,13 +465,16 @@ impl AppState {
             (
                 session.room_name,
                 secret,
+                invite_label,
                 session.mode,
                 session.host_virtual_ip,
-                session.peer_uris,
+                compact_peers,
+                effective_use_public,
                 civ6_for_slot,
                 session.broadcast_relay && session.mode == NetworkMode::Tun,
                 live_bports,
                 presets_for_slot,
+                custom_fws,
             )
         } else {
             let cfg = self.persisted.read().await;
@@ -374,19 +496,21 @@ impl AppState {
                     .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
             }
             .ok_or_else(|| "未找到当前房间配置，请先创建或选择一个房间".to_string())?;
-            let matching_slot_host_vip = {
+            let (matching_slot_host_vip, matching_relay_name) = {
                 let slots = self.sessions.read().await.clone();
-                let mut matched = None;
+                let mut matched_vip = None;
+                let mut matched_relay = None;
                 for slot in slots {
                     if slot.room_id.as_deref() == Some(stored.id.as_str()) {
                         let s = slot.info.read().await;
                         if !s.host_virtual_ip.is_empty() {
-                            matched = Some(s.host_virtual_ip.clone());
+                            matched_vip = Some(s.host_virtual_ip.clone());
+                            matched_relay = s.connected_relay_name.clone();
                             break;
                         }
                     }
                 }
-                matched
+                (matched_vip, matched_relay)
             };
             let active_host_vip = matching_slot_host_vip
                 .or_else(|| {
@@ -406,35 +530,26 @@ impl AppState {
                         .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string())
                 });
             let sec = self.store.decrypt_secret(&stored.encrypted_secret).ok();
-            let mut uris = stored.peer_uris.clone();
-
+            let mut raw_uris = stored.peer_uris.clone();
             for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
-                if !uris.contains(&r.uri) {
-                    uris.push(r.uri.clone());
+                if !raw_uris.contains(&r.uri) {
+                    raw_uris.push(r.uri.clone());
                 }
             }
-            if stored.use_public_relays {
-                let mut pubs: Vec<&RelayNode> = cfg
-                    .relays
-                    .iter()
-                    .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
-                    .collect();
-                pubs.sort_by(|a, b| {
-                    a.last_rtt_ms
-                        .unwrap_or(500.0)
-                        .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for r in pubs.into_iter().take(3) {
-                    if !uris.contains(&r.uri) {
-                        uris.push(r.uri.clone());
-                    }
-                }
-            }
-            let mut preset_ids: HashSet<String> = cfg
+            let uris = compact_invite_relays(
+                &raw_uris,
+                stored.use_public_relays,
+                &cfg.relays,
+                matching_relay_name.as_deref(),
+            );
+            let room_rules: Vec<PortForwardRule> = cfg
                 .port_forwards
                 .iter()
                 .filter(|r| r.enabled && r.room_id.as_deref() == Some(stored.id.as_str()))
+                .cloned()
+                .collect();
+            let mut preset_ids: HashSet<String> = room_rules
+                .iter()
                 .filter_map(|r| r.preset_id.clone())
                 .collect();
             for pid in &stored.game_presets {
@@ -445,12 +560,18 @@ impl AppState {
                 .filter(|p| !p.requires_special_adapter && preset_ids.contains(&p.id))
                 .map(|p| p.id.clone())
                 .collect::<Vec<_>>();
+            let custom = collect_custom_forwards(&room_rules);
+            let invite_label = (!stored.label.trim().is_empty()
+                && stored.label.trim() != stored.room_name)
+                .then(|| stored.label.trim().to_string());
             (
                 stored.room_name.clone(),
                 sec,
+                invite_label,
                 stored.mode,
                 active_host_vip,
                 uris,
+                stored.use_public_relays,
                 stored.civ6_addon,
                 stored.broadcast_relay && stored.mode == NetworkMode::Tun,
                 if stored.broadcast_relay && stored.mode == NetworkMode::Tun {
@@ -459,6 +580,7 @@ impl AppState {
                     Vec::new()
                 },
                 presets,
+                custom,
             )
         };
 
@@ -470,14 +592,17 @@ impl AppState {
             } else {
                 None
             },
+            label: room_label,
             peer_uris: if req.include_relays {
                 peer_uris
             } else {
                 Vec::new()
             },
+            use_public_relays,
             recommended_mode: mode,
             host_virtual_ip: host_vip,
             game_presets: room_presets,
+            custom_port_forwards,
             broadcast_relay: broadcast_suggested,
             broadcast_ports,
             civ6_addon_suggested: civ6_suggested,

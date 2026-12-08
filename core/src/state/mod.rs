@@ -25,8 +25,9 @@ use crate::easytier::{
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
     ActiveSessionEntry, ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot,
-    BroadcastRelayStatus, DiagnosticReport, GamePreset, LogEntry, PeerInfo, PortForwardRule,
-    PortProtocol, SessionStatus, StartSessionRequest, UpdateInfo, UserSettings, WsEvent,
+    AutoStartStatus, BroadcastRelayStatus, DiagnosticReport, GamePreset, LogEntry, PeerInfo,
+    PortForwardRule, PortProtocol, SessionStatus, StartSessionRequest, UpdateAutoStartRequest,
+    UpdateInfo, UserSettings, WsEvent,
 };
 use crate::network::{
     fix_windows_firewall_for_lanlink_adapter, is_elevated_admin, run_diagnostics,
@@ -233,6 +234,8 @@ pub struct AppState {
     pub(crate) firewall_op_lock: Mutex<()>,
     pub(crate) update_op_lock: Mutex<()>,
     pub(crate) relay_sync_lock: Mutex<()>,
+    pub(crate) autostart_op_lock: Mutex<()>,
+    pub(crate) autostart_triggered: AtomicBool,
     pub(crate) ws_connections: AtomicUsize,
     pub(crate) session_gen: AtomicU64,
     pub(crate) shutting_down: AtomicBool,
@@ -247,6 +250,7 @@ pub struct AppState {
     /// Session ID currently owning the optional Civ VI adapter (at most 1 room at a time).
     pub(crate) civ6_owner_session_id: RwLock<Option<String>>,
     pub diagnostics: RwLock<DiagnosticReport>,
+    pub auto_start: RwLock<AutoStartStatus>,
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
     pub civ6: Mutex<Civ6AddonManager>,
     pub(crate) poke_cooldowns: Mutex<HashMap<(String, Ipv4Addr), Instant>>,
@@ -404,6 +408,8 @@ impl AppState {
             firewall_op_lock: Mutex::new(()),
             update_op_lock: Mutex::new(()),
             relay_sync_lock: Mutex::new(()),
+            autostart_op_lock: Mutex::new(()),
+            autostart_triggered: AtomicBool::new(false),
             ws_connections: AtomicUsize::new(0),
             session_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
@@ -413,6 +419,11 @@ impl AppState {
             broadcast_owner_session_id: RwLock::new(None),
             civ6_owner_session_id: RwLock::new(None),
             diagnostics: RwLock::new(init_diag),
+            auto_start: RwLock::new(AutoStartStatus {
+                supported: cfg!(windows),
+                mode: "none".to_string(),
+                ..Default::default()
+            }),
             broadcast_relay: Mutex::new(None),
             civ6: Mutex::new(Civ6AddonManager::default()),
             poke_cooldowns: Mutex::new(HashMap::new()),
@@ -711,6 +722,7 @@ impl AppState {
             civ6,
             adapters,
             diagnostics,
+            auto_start: self.auto_start.read().await.clone(),
             settings: persisted.settings,
             update_info,
             recent_logs,
@@ -724,10 +736,208 @@ impl AppState {
         });
     }
 
+    async fn any_autostart_room_is_tun(&self) -> bool {
+        let cfg = self.persisted.read().await;
+        cfg.settings.auto_start_room_ids.iter().any(|rid| {
+            cfg.rooms
+                .iter()
+                .find(|r| &r.id == rid)
+                .is_some_and(|r| r.mode == crate::models::NetworkMode::Tun)
+        })
+    }
+
+    pub async fn refresh_autostart_status(&self) -> AutoStartStatus {
+        let launcher_exe = self.launcher_exe.clone();
+        let any_tun = self.any_autostart_room_is_tun().await;
+        let status = tokio::task::spawn_blocking(move || {
+            crate::autostart::query_autostart_status(launcher_exe.as_deref(), any_tun)
+        })
+        .await
+        .unwrap_or_default();
+        *self.auto_start.write().await = status.clone();
+        status
+    }
+
+    pub async fn configure_autostart(
+        &self,
+        req: UpdateAutoStartRequest,
+    ) -> Result<AutoStartStatus, String> {
+        let _guard = self.autostart_op_lock.lock().await;
+        let (clean_room_ids, any_tun) = {
+            let cfg = self.persisted.read().await;
+            let mut ids: Vec<String> = Vec::new();
+            for rid in req.room_ids {
+                let trimmed = rid.trim();
+                if trimmed.is_empty() || ids.iter().any(|x| x == trimmed) {
+                    continue;
+                }
+                if cfg.rooms.iter().any(|r| r.id == trimmed) {
+                    ids.push(trimmed.to_string());
+                    if ids.len() >= MAX_CONCURRENT_SESSIONS {
+                        break;
+                    }
+                }
+            }
+            let any_tun = ids.iter().any(|rid| {
+                cfg.rooms
+                    .iter()
+                    .find(|r| &r.id == rid)
+                    .is_some_and(|r| r.mode == crate::models::NetworkMode::Tun)
+            });
+            (ids, any_tun)
+        };
+
+        let launcher_exe = self.launcher_exe.clone();
+        let data_dir = self.store.data_dir().to_path_buf();
+        let elevated = is_elevated_admin();
+        let prefer_elevated = req.prefer_elevated || (any_tun && elevated);
+        let enable = req.enabled;
+        let silent = req.silent;
+
+        let status = tokio::task::spawn_blocking(move || {
+            crate::autostart::apply_autostart_os(
+                enable,
+                silent,
+                prefer_elevated,
+                elevated,
+                launcher_exe.as_deref(),
+                &data_dir,
+                any_tun,
+            )
+        })
+        .await
+        .map_err(|e| format!("配置开机自启任务异常: {e}"))??;
+
+        let cfg_clone = {
+            let mut cfg = self.persisted.write().await;
+            cfg.settings.auto_start_on_boot = status.enabled;
+            cfg.settings.auto_start_silent = silent;
+            cfg.settings.auto_start_room_ids = clean_room_ids.clone();
+            cfg.clone()
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        *self.auto_start.write().await = status.clone();
+
+        let msg = if status.enabled {
+            let mode_label = if status.mode == "task_scheduler" {
+                "管理员计划任务（免 UAC 弹窗）"
+            } else {
+                "系统登录启动项"
+            };
+            format!(
+                "已开启开机自启（{}，{}，自连 {} 个房间）",
+                mode_label,
+                if silent { "静默托盘" } else { "显示窗口" },
+                clean_room_ids.len()
+            )
+        } else {
+            "已关闭开机自启".to_string()
+        };
+        self.append_log("ok", "autostart", msg).await;
+        self.broadcast_snapshot().await;
+        Ok(status)
+    }
+
+    /// Triggered once by desktop GUI when launched with `--autostart`.
+    /// Connects configured saved rooms in background with a brief network-settle delay & 1 retry.
+    pub async fn run_autostart_rooms(self: &Arc<Self>) -> Result<usize, String> {
+        if self.autostart_triggered.swap(true, Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let targets: Vec<(String, String, crate::models::NetworkMode)> = {
+            let cfg = self.persisted.read().await;
+            let mut out = Vec::new();
+            for rid in &cfg.settings.auto_start_room_ids {
+                if let Some(room) = cfg.rooms.iter().find(|r| &r.id == rid) {
+                    out.push((room.id.clone(), room.label.clone(), room.mode));
+                    if out.len() >= MAX_CONCURRENT_SESSIONS {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let count = targets.len();
+        self.append_log(
+            "info",
+            "autostart",
+            format!("检测到开机自启启动，即将自动连接 {count} 个预设房间..."),
+        )
+        .await;
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            // Brief settle delay so Windows Wi-Fi / DHCP settles right after logon
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+            let is_elevated = is_elevated_admin();
+            let mut connected = 0usize;
+            for (rid, label, mode) in targets {
+                if state.is_shutting_down() {
+                    break;
+                }
+                if mode == crate::models::NetworkMode::Tun && !is_elevated {
+                    state
+                        .append_log(
+                            "warn",
+                            "autostart",
+                            format!(
+                                "开机自连跳过房间「{label}」：该房间为 TUN 模式，请在设置中升级为「计划任务」开机自启以实现无感自连"
+                            ),
+                        )
+                        .await;
+                    state.broadcast_snapshot().await;
+                    continue;
+                }
+                let concurrent = connected > 0;
+                match state.start_active_room(Some(&rid), concurrent).await {
+                    Ok(_) => {
+                        connected += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    }
+                    Err(first_err) => {
+                        state
+                            .append_log(
+                                "warn",
+                                "autostart",
+                                format!(
+                                    "开机自连房间「{label}」首次失败（{first_err}），5 秒后自动重试一次..."
+                                ),
+                            )
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        if state.is_shutting_down() {
+                            break;
+                        }
+                        match state.start_active_room(Some(&rid), connected > 0).await {
+                            Ok(_) => {
+                                connected += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                            }
+                            Err(second_err) => {
+                                state
+                                    .append_log(
+                                        "error",
+                                        "autostart",
+                                        format!("开机自连房间「{label}」重试失败：{second_err}"),
+                                    )
+                                    .await;
+                                state.broadcast_snapshot().await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(count)
+    }
+
     pub async fn refresh_diagnostics(&self) -> DiagnosticReport {
         let mut report = run_diagnostics(self.easytier_dir.as_deref()).await;
         report.log_file_path = Some(self.log_file_path.display().to_string());
         *self.diagnostics.write().await = report.clone();
+        let _ = self.refresh_autostart_status().await;
         self.append_log("info", "diagnostics", "已完成网络与运行环境体检")
             .await;
         self.broadcast_snapshot().await;
@@ -861,6 +1071,10 @@ impl AppState {
             } else if cfg.settings.enable_kcp != new_settings.enable_kcp {
                 reason = Some("KCP 弱网加速设置已变更");
             }
+            // Preserve OS-managed autostart state when generic settings (nickname/theme/scale) are saved
+            new_settings.auto_start_on_boot = cfg.settings.auto_start_on_boot;
+            new_settings.auto_start_silent = cfg.settings.auto_start_silent;
+            new_settings.auto_start_room_ids = cfg.settings.auto_start_room_ids.clone();
             cfg.settings = new_settings;
             (reason, cfg.clone())
         };

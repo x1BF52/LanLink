@@ -2,6 +2,7 @@ pub mod adapters;
 #[cfg(target_os = "android")]
 mod android_jni;
 pub mod api;
+pub mod autostart;
 pub mod config;
 pub mod easytier;
 pub mod lan_broadcast;

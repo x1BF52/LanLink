@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::models::{
-    InvitePayload, NetworkMode, PortForwardRule, RelayNode, RoomProfile, RoomRole,
-    StoredRoomProfile, UserSettings,
+    InvitePayload, InvitePortForward, NetworkMode, PortForwardRule, PortProtocol, RelayNode,
+    RoomProfile, RoomRole, StoredRoomProfile, UserSettings,
 };
 
 pub const INVITE_PREFIX: &str = "lanlink://v1/";
@@ -54,6 +54,9 @@ pub struct PersistedConfig {
     pub active_room_id: Option<String>,
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRule>,
+    /// True once legacy unscoped port forwards (`room_id == None`) have been migrated once.
+    #[serde(default)]
+    pub port_forwards_migrated: bool,
     /// Per-machine random salt to prevent client virtual IP collisions across identical nicknames.
     #[serde(default)]
     pub machine_salt: String,
@@ -379,15 +382,18 @@ impl ConfigStore {
             dirty = true;
         }
 
-        // One-time migration: bind legacy unscoped port forwards (`room_id == None`)
+        // True one-time migration: bind legacy unscoped port forwards (`room_id == None`)
         // to the active saved room so every room has isolated port forwarding rules.
-        if let Some(ref active_rid) = cfg.active_room_id {
-            for rule in &mut cfg.port_forwards {
-                if rule.room_id.is_none() {
-                    rule.room_id = Some(active_rid.clone());
-                    dirty = true;
+        if !cfg.port_forwards_migrated {
+            if let Some(ref active_rid) = cfg.active_room_id {
+                for rule in &mut cfg.port_forwards {
+                    if rule.room_id.is_none() {
+                        rule.room_id = Some(active_rid.clone());
+                    }
                 }
             }
+            cfg.port_forwards_migrated = true;
+            dirty = true;
         }
 
         if dirty {
@@ -538,16 +544,301 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
     Ok(normalized)
 }
 
-/// Encode an InvitePayload into a compact `lanlink://v1/...` string.
-pub fn encode_invite(payload: &InvitePayload) -> Result<String, ConfigError> {
-    let json = serde_json::to_vec(payload)?;
-    Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+const INVITE_BIN_VERSION: u8 = 0x01;
+
+const FLAG_MODE_NOTUN: u8 = 1 << 0;
+const FLAG_HAS_SECRET: u8 = 1 << 1;
+const FLAG_HAS_CUSTOM_VIP: u8 = 1 << 2;
+const FLAG_BROADCAST_RELAY: u8 = 1 << 3;
+const FLAG_CIV6_ADDON: u8 = 1 << 4;
+const FLAG_HAS_LABEL: u8 = 1 << 5;
+const FLAG_CUSTOM_RELAYS_ONLY: u8 = 1 << 6;
+const FLAG_HAS_EXT: u8 = 1 << 7;
+
+const EXT_HAS_PEERS: u8 = 1 << 0;
+const EXT_HAS_PRESETS: u8 = 1 << 1;
+const EXT_HAS_BROADCAST_PORTS: u8 = 1 << 2;
+const EXT_HAS_PORT_FORWARDS: u8 = 1 << 3;
+
+fn push_len_str(buf: &mut Vec<u8>, s: &str) -> Result<(), ConfigError> {
+    let bytes = s.as_bytes();
+    if bytes.len() > u8::MAX as usize {
+        return Err(ConfigError::InvalidInvite("邀请码字段长度超过 255 字节上限".into()));
+    }
+    buf.push(bytes.len() as u8);
+    buf.extend_from_slice(bytes);
+    Ok(())
 }
 
-/// Parse a `lanlink://v1/...` invite code.
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, ConfigError> {
+    if *pos >= data.len() {
+        return Err(ConfigError::InvalidInvite("邀请码数据不完整或已被截断".into()));
+    }
+    let v = data[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn read_u16_be(data: &[u8], pos: &mut usize) -> Result<u16, ConfigError> {
+    if *pos + 2 > data.len() {
+        return Err(ConfigError::InvalidInvite("邀请码数据不完整或已被截断".into()));
+    }
+    let v = u16::from_be_bytes([data[*pos], data[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn read_len_str(data: &[u8], pos: &mut usize) -> Result<String, ConfigError> {
+    let len = read_u8(data, pos)? as usize;
+    if *pos + len > data.len() {
+        return Err(ConfigError::InvalidInvite("邀请码数据不完整或已被截断".into()));
+    }
+    let slice = &data[*pos..*pos + len];
+    *pos += len;
+    std::str::from_utf8(slice)
+        .map(str::to_string)
+        .map_err(|_| ConfigError::InvalidInvite("邀请码包含无效 UTF-8 字符".into()))
+}
+
+fn default_port_for_scheme_code(code: u8) -> u16 {
+    match code {
+        3 => 80,
+        4 => 443,
+        _ => 11010,
+    }
+}
+
+fn scheme_code_to_str(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("tcp"),
+        1 => Some("udp"),
+        2 => Some("wg"),
+        3 => Some("ws"),
+        4 => Some("wss"),
+        5 => Some("quic"),
+        _ => None,
+    }
+}
+
+fn encode_compact_uri(buf: &mut Vec<u8>, raw_uri: &str) -> Result<(), ConfigError> {
+    let norm = normalize_easytier_uri(raw_uri).unwrap_or_else(|_| raw_uri.trim().to_string());
+    if let Some((scheme, rest)) = norm.split_once("://") {
+        let code_opt = match scheme {
+            "tcp" => Some(0u8),
+            "udp" => Some(1u8),
+            "wg" => Some(2u8),
+            "ws" => Some(3u8),
+            "wss" => Some(4u8),
+            "quic" => Some(5u8),
+            _ => None,
+        };
+        if let Some(code) = code_opt {
+            let (authority, path_suffix) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+                if let Some((h, tail)) = after_bracket.split_once(']') {
+                    let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                    (format!("[{h}]"), p)
+                } else {
+                    (authority.to_string(), None)
+                }
+            } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+                if let Ok(p) = p_str.parse::<u16>() {
+                    (h.to_string(), Some(p))
+                } else {
+                    (authority.to_string(), None)
+                }
+            } else {
+                (authority.to_string(), None)
+            };
+            let host_and_path = format!("{host}{path_suffix}");
+            if host_and_path.len() <= u8::MAX as usize {
+                let def_port = default_port_for_scheme_code(code);
+                let custom_port = port_opt.filter(|&p| p != def_port);
+                let tag = code | if custom_port.is_some() { 0x80 } else { 0 };
+                buf.push(tag);
+                push_len_str(buf, &host_and_path)?;
+                if let Some(p) = custom_port {
+                    buf.extend_from_slice(&p.to_be_bytes());
+                }
+                return Ok(());
+            }
+        }
+    }
+    buf.push(0x0F);
+    push_len_str(buf, &norm)
+}
+
+fn decode_compact_uri(data: &[u8], pos: &mut usize) -> Result<String, ConfigError> {
+    let tag = read_u8(data, pos)?;
+    let code = tag & 0x0F;
+    if code == 0x0F {
+        return read_len_str(data, pos);
+    }
+    let scheme = scheme_code_to_str(code)
+        .ok_or_else(|| ConfigError::InvalidInvite("邀请码包含未知节点协议".into()))?;
+    let host_and_path = read_len_str(data, pos)?;
+    let port = if (tag & 0x80) != 0 {
+        read_u16_be(data, pos)?
+    } else {
+        default_port_for_scheme_code(code)
+    };
+    let (host, path_suffix) = match host_and_path.find('/') {
+        Some(idx) => (&host_and_path[..idx], &host_and_path[idx..]),
+        None => (host_and_path.as_str(), ""),
+    };
+    Ok(format!("{scheme}://{host}:{port}{path_suffix}"))
+}
+
+fn is_valid_private_host_vip(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+}
+
+/// Encode an InvitePayload into an ultra-compact binary `lanlink://v1/<base64url>` string.
+pub fn encode_invite(payload: &InvitePayload) -> Result<String, ConfigError> {
+    let room_name = payload.room_name.trim();
+    if room_name.is_empty() || room_name.chars().count() > 64 {
+        return Err(ConfigError::InvalidInvite("房间名称为空或过长（最多 64 字符）".into()));
+    }
+    let secret_opt = payload
+        .room_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let label_opt = payload
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != room_name)
+        .map(|s| crate::models::truncate_chars(s, 48));
+
+    let custom_vip_octets: Option<[u8; 4]> = payload
+        .host_virtual_ip
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| *ip != std::net::Ipv4Addr::new(10, 144, 144, 1))
+        .map(|ip| ip.octets());
+
+    let peers: Vec<&String> = payload.peer_uris.iter().take(8).collect();
+    let presets: Vec<&String> = payload.game_presets.iter().take(16).collect();
+    let custom_bports: Vec<u16> = if payload.broadcast_relay
+        && !payload.broadcast_ports.is_empty()
+        && payload.broadcast_ports.as_slice() != [4445u16]
+    {
+        payload.broadcast_ports.iter().copied().take(16).collect()
+    } else {
+        Vec::new()
+    };
+    let custom_pfs: Vec<&InvitePortForward> = payload.custom_port_forwards.iter().take(16).collect();
+
+    let mut ext_flags: u8 = 0;
+    if !peers.is_empty() {
+        ext_flags |= EXT_HAS_PEERS;
+    }
+    if !presets.is_empty() {
+        ext_flags |= EXT_HAS_PRESETS;
+    }
+    if !custom_bports.is_empty() {
+        ext_flags |= EXT_HAS_BROADCAST_PORTS;
+    }
+    if !custom_pfs.is_empty() {
+        ext_flags |= EXT_HAS_PORT_FORWARDS;
+    }
+
+    let mut flags: u8 = 0;
+    if payload.recommended_mode == NetworkMode::NoTun {
+        flags |= FLAG_MODE_NOTUN;
+    }
+    if secret_opt.is_some() {
+        flags |= FLAG_HAS_SECRET;
+    }
+    if custom_vip_octets.is_some() {
+        flags |= FLAG_HAS_CUSTOM_VIP;
+    }
+    if payload.broadcast_relay {
+        flags |= FLAG_BROADCAST_RELAY;
+    }
+    if payload.civ6_addon_suggested {
+        flags |= FLAG_CIV6_ADDON;
+    }
+    if label_opt.is_some() {
+        flags |= FLAG_HAS_LABEL;
+    }
+    if !payload.use_public_relays {
+        flags |= FLAG_CUSTOM_RELAYS_ONLY;
+    }
+    if ext_flags != 0 {
+        flags |= FLAG_HAS_EXT;
+    }
+
+    let mut buf = Vec::with_capacity(64);
+    buf.push(INVITE_BIN_VERSION);
+    buf.push(flags);
+    push_len_str(&mut buf, room_name)?;
+    if let Some(sec) = secret_opt {
+        push_len_str(&mut buf, sec)?;
+    }
+    if let Some(octets) = custom_vip_octets {
+        buf.extend_from_slice(&octets);
+    }
+    if let Some(ref lbl) = label_opt {
+        push_len_str(&mut buf, lbl)?;
+    }
+
+    if ext_flags != 0 {
+        buf.push(ext_flags);
+        if (ext_flags & EXT_HAS_PEERS) != 0 {
+            buf.push(peers.len() as u8);
+            for uri in peers {
+                encode_compact_uri(&mut buf, uri)?;
+            }
+        }
+        if (ext_flags & EXT_HAS_PRESETS) != 0 {
+            buf.push(presets.len() as u8);
+            for pid in presets {
+                push_len_str(&mut buf, pid.trim())?;
+            }
+        }
+        if (ext_flags & EXT_HAS_BROADCAST_PORTS) != 0 {
+            buf.push(custom_bports.len() as u8);
+            for p in custom_bports {
+                buf.extend_from_slice(&p.to_be_bytes());
+            }
+        }
+        if (ext_flags & EXT_HAS_PORT_FORWARDS) != 0 {
+            buf.push(custom_pfs.len() as u8);
+            for pf in custom_pfs {
+                let proto_bits: u8 = match pf.protocol {
+                    PortProtocol::Tcp => 0,
+                    PortProtocol::Udp => 1,
+                    PortProtocol::Both => 2,
+                };
+                let same_port = pf.local_port == pf.remote_port;
+                buf.push(proto_bits | if same_port { 0x04 } else { 0 });
+                buf.extend_from_slice(&pf.local_port.to_be_bytes());
+                if !same_port {
+                    buf.extend_from_slice(&pf.remote_port.to_be_bytes());
+                }
+                let trimmed_name = crate::models::truncate_chars(pf.name.trim(), 48);
+                push_len_str(&mut buf, &trimmed_name)?;
+            }
+        }
+    }
+
+    Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(buf)))
+}
+
+/// Parse a compact binary `lanlink://v1/<base64url>` invite code with strict sanitization.
 pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
     let trimmed = raw.trim();
-    if trimmed.len() > 16 * 1024 {
+    if trimmed.len() > 8 * 1024 {
         return Err(ConfigError::InvalidInvite("邀请码长度超出安全上限".into()));
     }
     if trimmed.starts_with("c6vps://") || trimmed.starts_with("c6p2://") {
@@ -562,78 +853,216 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(b64)
         .map_err(|e| ConfigError::InvalidInvite(format!("Base64 解码失败: {e}")))?;
-    let mut payload: InvitePayload = serde_json::from_slice(&bytes)
-        .map_err(|e| ConfigError::InvalidInvite(format!("JSON 解析失败: {e}")))?;
-    if payload.version != 1 {
+    if bytes.len() < 3 {
+        return Err(ConfigError::InvalidInvite("邀请码格式无效或长度不足".into()));
+    }
+    if bytes[0] == b'{' {
+        return Err(ConfigError::InvalidInvite(
+            "这是早期测试版的旧格式邀请码，请让房主更新到新版 LanLink 后重新复制邀请链接".into(),
+        ));
+    }
+    if bytes[0] != INVITE_BIN_VERSION {
         return Err(ConfigError::InvalidInvite(format!(
-            "不支持的邀请码版本 v{}",
-            payload.version
+            "不支持的邀请码版本 v{}，请更新 LanLink 到最新版本",
+            bytes[0]
         )));
     }
-    let room_name = payload.room_name.trim().to_string();
+
+    let mut pos = 1usize;
+    let flags = read_u8(&bytes, &mut pos)?;
+    let recommended_mode = if (flags & FLAG_MODE_NOTUN) != 0 {
+        NetworkMode::NoTun
+    } else {
+        NetworkMode::Tun
+    };
+    let use_public_relays = (flags & FLAG_CUSTOM_RELAYS_ONLY) == 0;
+    let broadcast_relay = (flags & FLAG_BROADCAST_RELAY) != 0;
+    let civ6_addon_suggested = (flags & FLAG_CIV6_ADDON) != 0;
+
+    let room_name = read_len_str(&bytes, &mut pos)?.trim().to_string();
     if room_name.is_empty() || room_name.chars().count() > 64 {
-        return Err(ConfigError::InvalidInvite("邀请码房间名称为空或过长（最多 64 字符）".into()));
+        return Err(ConfigError::InvalidInvite(
+            "邀请码房间名称为空或过长（最多 64 字符）".into(),
+        ));
     }
-    if crate::models::has_forbidden_control_or_format_chars(&room_name)
-        || payload
-            .room_secret
-            .as_deref()
-            .is_some_and(|s| {
-                s.chars().count() > 128
-                    || crate::models::has_forbidden_control_or_format_chars(s)
-            })
-    {
-        return Err(ConfigError::InvalidInvite("邀请码包含非法字符或密码过长".into()));
+    if crate::models::has_forbidden_control_or_format_chars(&room_name) {
+        return Err(ConfigError::InvalidInvite("邀请码房间名称包含非法字符".into()));
     }
-    payload.room_name = room_name;
-    let mut clean_uris = Vec::new();
-    for raw_uri in &payload.peer_uris {
-        if clean_uris.len() >= 8 {
-            break;
+
+    let room_secret = if (flags & FLAG_HAS_SECRET) != 0 {
+        let sec = read_len_str(&bytes, &mut pos)?;
+        if sec.chars().count() > 128 || crate::models::has_forbidden_control_or_format_chars(&sec) {
+            return Err(ConfigError::InvalidInvite("邀请码包含非法字符或密码过长".into()));
         }
-        if let Ok(norm) = normalize_easytier_uri(raw_uri) {
-            if is_safe_invite_relay_uri(&norm) && !clean_uris.contains(&norm) {
-                clean_uris.push(norm);
-            }
-        }
-    }
-    payload.peer_uris = clean_uris;
-    payload.game_presets.retain(|g| {
-        let t = g.trim();
-        !t.is_empty()
-            && t.len() <= 64
-            && !crate::models::has_forbidden_control_or_format_chars(t)
-    });
-    payload.game_presets.truncate(16);
-    // Only accept safe well-known game LAN discovery ports from untrusted invites so a crafted
-    // invite can never hijack local DNS/mDNS/SSDP/privileged UDP services.
-    let mut clean_bports = Vec::new();
-    for p in payload.broadcast_ports {
-        if SAFE_INVITE_BROADCAST_PORTS.contains(&p) && !clean_bports.contains(&p) {
-            clean_bports.push(p);
-            if clean_bports.len() >= 16 {
-                break;
-            }
-        }
-    }
-    payload.broadcast_ports = clean_bports;
+        (!sec.is_empty()).then_some(sec)
+    } else {
+        None
+    };
+
     // Enforce RFC1918 private unicast IPv4 for `host_virtual_ip` so a crafted invite
     // can never redirect No-TUN port forwards or Civ6 probes toward public/loopback hosts.
-    payload.host_virtual_ip = payload
-        .host_virtual_ip
-        .trim()
-        .parse::<std::net::Ipv4Addr>()
-        .ok()
-        .filter(|ip| {
-            ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-                && !ip.is_broadcast()
-        })
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "10.144.144.1".to_string());
-    Ok(payload)
+    let host_virtual_ip = if (flags & FLAG_HAS_CUSTOM_VIP) != 0 {
+        if pos + 4 > bytes.len() {
+            return Err(ConfigError::InvalidInvite("邀请码虚拟 IP 字段不完整".into()));
+        }
+        let ip = std::net::Ipv4Addr::new(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+        pos += 4;
+        if is_valid_private_host_vip(ip) {
+            ip.to_string()
+        } else {
+            "10.144.144.1".to_string()
+        }
+    } else {
+        "10.144.144.1".to_string()
+    };
+
+    let label = if (flags & FLAG_HAS_LABEL) != 0 {
+        let lbl = read_len_str(&bytes, &mut pos)?.trim().to_string();
+        if lbl.chars().count() > 64 || crate::models::has_forbidden_control_or_format_chars(&lbl) {
+            return Err(ConfigError::InvalidInvite("邀请码房间标题包含非法字符或过长".into()));
+        }
+        (!lbl.is_empty()).then_some(lbl)
+    } else {
+        None
+    };
+
+    let mut clean_uris = Vec::new();
+    let mut game_presets = Vec::new();
+    let mut broadcast_ports = Vec::new();
+    let mut custom_port_forwards: Vec<InvitePortForward> = Vec::new();
+
+    if (flags & FLAG_HAS_EXT) != 0 {
+        let ext_flags = read_u8(&bytes, &mut pos)?;
+        if (ext_flags & EXT_HAS_PEERS) != 0 {
+            let count = read_u8(&bytes, &mut pos)? as usize;
+            if count > 16 {
+                return Err(ConfigError::InvalidInvite("邀请码节点数量超出安全上限".into()));
+            }
+            for _ in 0..count {
+                let raw_uri = decode_compact_uri(&bytes, &mut pos)?;
+                if clean_uris.len() < 8 {
+                    if let Ok(norm) = normalize_easytier_uri(&raw_uri) {
+                        if is_safe_invite_relay_uri(&norm) && !clean_uris.contains(&norm) {
+                            clean_uris.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        if (ext_flags & EXT_HAS_PRESETS) != 0 {
+            let count = read_u8(&bytes, &mut pos)? as usize;
+            if count > 32 {
+                return Err(ConfigError::InvalidInvite("邀请码预设数量超出安全上限".into()));
+            }
+            for _ in 0..count {
+                let pid = read_len_str(&bytes, &mut pos)?.trim().to_string();
+                if game_presets.len() < 16
+                    && !pid.is_empty()
+                    && pid.len() <= 64
+                    && !crate::models::has_forbidden_control_or_format_chars(&pid)
+                    && !game_presets.contains(&pid)
+                {
+                    game_presets.push(pid);
+                }
+            }
+        }
+        if (ext_flags & EXT_HAS_BROADCAST_PORTS) != 0 {
+            let count = read_u8(&bytes, &mut pos)? as usize;
+            if count > 32 {
+                return Err(ConfigError::InvalidInvite("邀请码广播端口数量超出安全上限".into()));
+            }
+            for _ in 0..count {
+                let p = read_u16_be(&bytes, &mut pos)?;
+                if SAFE_INVITE_BROADCAST_PORTS.contains(&p)
+                    && !broadcast_ports.contains(&p)
+                    && broadcast_ports.len() < 16
+                {
+                    broadcast_ports.push(p);
+                }
+            }
+        }
+        if (ext_flags & EXT_HAS_PORT_FORWARDS) != 0 {
+            let count = read_u8(&bytes, &mut pos)? as usize;
+            if count > 32 {
+                return Err(ConfigError::InvalidInvite("邀请码端口规则数量超出安全上限".into()));
+            }
+            for _ in 0..count {
+                let pf_flags = read_u8(&bytes, &mut pos)?;
+                let protocol = match pf_flags & 0x03 {
+                    0 => PortProtocol::Tcp,
+                    1 => PortProtocol::Udp,
+                    2 => PortProtocol::Both,
+                    _ => {
+                        return Err(ConfigError::InvalidInvite("邀请码包含无效端口协议".into()));
+                    }
+                };
+                let local_port = read_u16_be(&bytes, &mut pos)?;
+                let remote_port = if (pf_flags & 0x04) != 0 {
+                    local_port
+                } else {
+                    read_u16_be(&bytes, &mut pos)?
+                };
+                let raw_name = read_len_str(&bytes, &mut pos)?;
+                if crate::models::has_forbidden_control_or_format_chars(&raw_name) {
+                    return Err(ConfigError::InvalidInvite("邀请码端口名称包含非法字符".into()));
+                }
+                let blocked_local = local_port == 0
+                    || remote_port == 0
+                    || local_port == 1900
+                    || local_port == 5353
+                    || local_port == 17890
+                    || local_port == crate::poke::POKE_UDP_PORT;
+                if blocked_local || custom_port_forwards.len() >= 16 {
+                    continue;
+                }
+                let dup = custom_port_forwards.iter().any(|existing| {
+                    existing.local_port == local_port
+                        && (existing.protocol == PortProtocol::Both
+                            || protocol == PortProtocol::Both
+                            || existing.protocol == protocol)
+                });
+                if dup {
+                    continue;
+                }
+                let trimmed_name = raw_name.trim();
+                let name = if trimmed_name.is_empty() {
+                    format!("Port {remote_port}")
+                } else {
+                    crate::models::truncate_chars(trimmed_name, 64)
+                };
+                custom_port_forwards.push(InvitePortForward {
+                    name,
+                    protocol,
+                    local_port,
+                    remote_port,
+                });
+            }
+        }
+    }
+
+    if pos != bytes.len() {
+        return Err(ConfigError::InvalidInvite("邀请码包含多余的未识别数据".into()));
+    }
+
+    if broadcast_relay && broadcast_ports.is_empty() {
+        broadcast_ports.push(4445);
+    }
+
+    Ok(InvitePayload {
+        version: 1,
+        room_name,
+        room_secret,
+        label,
+        peer_uris: clean_uris,
+        use_public_relays,
+        recommended_mode,
+        host_virtual_ip,
+        game_presets,
+        custom_port_forwards,
+        broadcast_relay,
+        broadcast_ports,
+        civ6_addon_suggested,
+    })
 }
 
 /// Well-known LAN game discovery UDP ports safe to accept automatically from an invite link.
@@ -761,10 +1190,18 @@ mod tests {
             version: 1,
             room_name: "weekend-lan".into(),
             room_secret: Some("pass123".into()),
-            peer_uris: vec!["tcp://1.2.3.4:11010".into()],
+            label: Some("周末联机".into()),
+            peer_uris: vec!["tcp://et1.fuis.top:11010".into()],
+            use_public_relays: true,
             recommended_mode: NetworkMode::Tun,
             host_virtual_ip: "10.144.144.1".into(),
             game_presets: vec!["minecraft_java".into()],
+            custom_port_forwards: vec![InvitePortForward {
+                name: "RDP".into(),
+                protocol: PortProtocol::Tcp,
+                local_port: 3389,
+                remote_port: 3389,
+            }],
             broadcast_relay: true,
             broadcast_ports: vec![4445, 19132],
             civ6_addon_suggested: true,
@@ -773,20 +1210,73 @@ mod tests {
         let decoded = decode_invite(&code).unwrap();
         assert_eq!(decoded.room_name, "weekend-lan");
         assert_eq!(decoded.room_secret.as_deref(), Some("pass123"));
+        assert_eq!(decoded.label.as_deref(), Some("周末联机"));
+        assert_eq!(decoded.peer_uris, vec!["tcp://et1.fuis.top:11010"]);
+        assert!(decoded.use_public_relays);
         assert_eq!(decoded.game_presets, vec!["minecraft_java"]);
+        assert_eq!(decoded.custom_port_forwards.len(), 1);
+        assert_eq!(decoded.custom_port_forwards[0].name, "RDP");
+        assert_eq!(decoded.custom_port_forwards[0].local_port, 3389);
         assert!(decoded.broadcast_relay);
         assert_eq!(decoded.broadcast_ports, vec![4445, 19132]);
         assert!(decoded.civ6_addon_suggested);
+
+        // Verify high information density for a typical default room + label + 1 anchor relay (< 105 chars!)
+        let typical = InvitePayload {
+            version: 1,
+            room_name: "lanlink-a8f3c2".into(),
+            room_secret: Some("x9k2m7p4q1r8".into()),
+            label: Some("周末开黑".into()),
+            peer_uris: vec!["tcp://et1.fuis.top:11010".into()],
+            use_public_relays: true,
+            recommended_mode: NetworkMode::Tun,
+            host_virtual_ip: "10.144.144.1".into(),
+            game_presets: Vec::new(),
+            custom_port_forwards: Vec::new(),
+            broadcast_relay: false,
+            broadcast_ports: Vec::new(),
+            civ6_addon_suggested: false,
+        };
+        let typical_code = encode_invite(&typical).unwrap();
+        assert!(
+            typical_code.len() < 105,
+            "Expected compact invite <105 chars, got {} chars: {}",
+            typical_code.len(),
+            typical_code
+        );
+        let typical_dec = decode_invite(&typical_code).unwrap();
+        assert_eq!(typical_dec.room_name, "lanlink-a8f3c2");
+        assert_eq!(typical_dec.label.as_deref(), Some("周末开黑"));
+        assert_eq!(typical_dec.peer_uris, vec!["tcp://et1.fuis.top:11010"]);
+        assert!(typical_dec.use_public_relays);
 
         // Public/non-RFC1918 host_virtual_ip and privileged/service broadcast_ports in crafted invite must be stripped
         let evil_payload = InvitePayload {
             host_virtual_ip: "8.8.8.8".into(),
             broadcast_ports: vec![53, 123, 1900, 5353, 17892, 4445, 27015],
+            custom_port_forwards: vec![
+                InvitePortForward {
+                    name: "PokeHijack".into(),
+                    protocol: PortProtocol::Udp,
+                    local_port: 17892,
+                    remote_port: 17892,
+                },
+                InvitePortForward {
+                    name: "SSH".into(),
+                    protocol: PortProtocol::Tcp,
+                    local_port: 2222,
+                    remote_port: 22,
+                },
+            ],
             ..payload
         };
         let evil_decoded = decode_invite(&encode_invite(&evil_payload).unwrap()).unwrap();
         assert_eq!(evil_decoded.host_virtual_ip, "10.144.144.1");
         assert_eq!(evil_decoded.broadcast_ports, vec![4445, 27015]);
+        assert_eq!(evil_decoded.custom_port_forwards.len(), 1);
+        assert_eq!(evil_decoded.custom_port_forwards[0].name, "SSH");
+        assert_eq!(evil_decoded.custom_port_forwards[0].local_port, 2222);
+        assert_eq!(evil_decoded.custom_port_forwards[0].remote_port, 22);
 
         assert_eq!(
             sanitize_broadcast_ports(&[0, 53, 1023, 1900, 5353, 17890, 17892, 4445, 19132, 4445], 17890),
@@ -794,6 +1284,8 @@ mod tests {
         );
 
         assert!(decode_invite("c6vps://legacy").is_err());
+        // Legacy JSON-encoded v1 invite must return clear upgrade error
+        assert!(decode_invite("lanlink://v1/eyJ2ZXJzaW9uIjoxLCJyb29tX25hbWUiOiJ0ZXN0In0").is_err());
     }
 
     #[test]

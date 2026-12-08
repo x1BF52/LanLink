@@ -15,7 +15,8 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use crate::config::decode_invite;
 use crate::models::{
     AddPortForwardRequest, GenerateInviteRequest, NetworkMode, ParseInviteRequest, PortTestRequest,
-    RelayNodeInput, RoomProfileInput, StartSessionRequest, UserSettings, WsEvent,
+    RelayNodeInput, RoomProfileInput, StartSessionRequest, UpdateAutoStartRequest, UserSettings,
+    WsEvent,
 };
 use crate::network::test_remote_port;
 use crate::state::AppState;
@@ -228,6 +229,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/diagnostics/test-port", post(test_port_handler))
         .route("/api/v1/update/check", get(check_update_handler))
         .route("/api/v1/update/apply", post(apply_update_handler))
+        .route("/api/v1/autostart", post(configure_autostart_handler))
+        .route("/api/v1/autostart/run", post(run_autostart_handler))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -797,6 +800,27 @@ async fn apply_update_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     }
 }
 
+async fn configure_autostart_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateAutoStartRequest>,
+) -> impl IntoResponse {
+    match state.configure_autostart(req).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn run_autostart_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.run_autostart_rooms().await {
+        Ok(started) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "scheduled_rooms": started})),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<UserSettings>,
@@ -1163,6 +1187,8 @@ mod tests {
                 room_id: None,
                 label: Some(room.into()),
                 game_presets: Vec::new(),
+                use_public_relays: None,
+                custom_port_forwards: Vec::new(),
             };
             Arc::new(crate::state::SessionSlot {
                 session_id: sid.into(),
@@ -1226,6 +1252,8 @@ mod tests {
                 room_id: None,
                 label: Some("dup".into()),
                 game_presets: Vec::new(),
+                use_public_relays: None,
+                custom_port_forwards: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -1250,6 +1278,8 @@ mod tests {
                 room_id: None,
                 label: Some("beta".into()),
                 game_presets: Vec::new(),
+                use_public_relays: None,
+                custom_port_forwards: Vec::new(),
             })
             .await
             .unwrap_err();

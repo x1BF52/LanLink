@@ -226,6 +226,19 @@ class CoreClient {
           await _verifyAuthenticatedAccess()) {
         return true;
       }
+      // Never kill another live GUI instance's same-version authenticated core!
+      final ownedByAnotherLiveGui = running.version == expectedCoreVersion &&
+          running.authRequired &&
+          running.parentPid != null &&
+          running.parentPid! > 0 &&
+          running.parentPid != pid;
+      if (ownedByAnotherLiveGui) {
+        _logClient(
+          'warn',
+          '检测到另一个 LanLink 实例正在运行核心引擎 (PID=${running.pid}, parent=${running.parentPid})，已避免强制终止冲突进程',
+        );
+        return false;
+      }
       if (!Platform.isAndroid) {
         await shutdownDaemonCleanly();
         final wentDown = await _waitUntilDown();
@@ -640,6 +653,8 @@ class CoreClient {
     String? roomId,
     String? label,
     List<String> gamePresets = const [],
+    bool? usePublicRelays,
+    List<InvitePortForward> customPortForwards = const [],
   }) async {
     await _request('POST', '/api/v1/session/start', body: {
       'role': role,
@@ -656,6 +671,10 @@ class CoreClient {
       if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
       if (label != null && label.isNotEmpty) 'label': label,
       if (gamePresets.isNotEmpty) 'game_presets': gamePresets,
+      if (usePublicRelays != null) 'use_public_relays': usePublicRelays,
+      if (customPortForwards.isNotEmpty)
+        'custom_port_forwards':
+            customPortForwards.map((e) => e.toJson()).toList(),
       if (hostVirtualIpOverride != null && hostVirtualIpOverride.isNotEmpty)
         'host_virtual_ip_override': hostVirtualIpOverride,
     });
@@ -853,6 +872,7 @@ class CoreClient {
     required int localPort,
     required int remotePort,
     String? presetId,
+    String? roomId,
   }) async {
     await _request('POST', '/api/v1/games/forwards', body: {
       'name': name,
@@ -860,6 +880,7 @@ class CoreClient {
       'local_port': localPort,
       'remote_port': remotePort,
       'preset_id': presetId,
+      if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
     });
   }
 
@@ -953,6 +974,32 @@ class CoreClient {
       'applyUpdate',
     );
     return ApplyUpdateResponse.fromJson(data);
+  }
+
+  Future<AutoStartStatus> configureAutoStart({
+    required bool enabled,
+    required bool silent,
+    required List<String> roomIds,
+    bool preferElevated = false,
+  }) async {
+    final data = _expectMap(
+      await _request('POST', '/api/v1/autostart', body: {
+        'enabled': enabled,
+        'silent': silent,
+        'room_ids': roomIds,
+        'prefer_elevated': preferElevated,
+      }),
+      'configureAutoStart',
+    );
+    return AutoStartStatus.fromJson(data);
+  }
+
+  Future<int> runAutoStartRooms() async {
+    final data = _expectMap(
+      await _request('POST', '/api/v1/autostart/run'),
+      'runAutoStartRooms',
+    );
+    return (data['scheduled_rooms'] as num?)?.toInt() ?? 0;
   }
 
   Future<void> updateSettings(UserSettings settings) async {

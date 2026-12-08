@@ -321,6 +321,15 @@ impl AppState {
                 self.listen_port
             ));
         }
+        if req.local_port == crate::poke::POKE_UDP_PORT
+            || req.local_port == 1900
+            || req.local_port == 5353
+        {
+            return Err(format!(
+                "本地端口 {} 为系统/内部保留端口，请更换其他本地端口",
+                req.local_port
+            ));
+        }
         let name = if req.name.trim().is_empty() {
             format!("Port {}", req.remote_port)
         } else {
@@ -371,6 +380,18 @@ impl AppState {
                 if conflicts {
                     return Err(format!(
                         "本地端口 {} 在当前房间已被另一条规则占用，请先删除或更换本地端口",
+                        rule.local_port
+                    ));
+                }
+                let active_bound_conflict = slot.bound_notun_ports.read().await.iter().any(|&(proto, p)| {
+                    p == rule.local_port
+                        && (proto == PortProtocol::Both
+                            || rule.protocol == PortProtocol::Both
+                            || proto == rule.protocol)
+                });
+                if active_bound_conflict {
+                    return Err(format!(
+                        "本地端口 {} 已被当前房间的隧道端口占用，请更换其他本地端口",
                         rule.local_port
                     ));
                 }
@@ -692,6 +713,21 @@ impl AppState {
                             *guard = Some(restored);
                         }
                     }
+                    drop(guard);
+                    // Roll back persisted & runtime intent so UI never diverges from failed startup
+                    slot.last_req.write().await.broadcast_relay = false;
+                    slot.info.write().await.broadcast_relay = false;
+                    if let Some(ref rid) = target_room_id {
+                        let cfg_clone = {
+                            let mut cfg = self.persisted.write().await;
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                                room.broadcast_relay = false;
+                            }
+                            cfg.clone()
+                        };
+                        let _ = self.save_config_snapshot(cfg_clone).await;
+                    }
+                    self.broadcast_snapshot().await;
                     return Err(e);
                 }
             };
@@ -700,12 +736,11 @@ impl AppState {
             *guard = Some(relay);
             drop(guard);
 
-            // Clear flag on any previous owner slot so only 1 room owns UDP broadcast ports at a time
+            // Clear live ownership flag on any previous owner slot (preserve its `last_req` preference for handoff!)
             if let Some(prev_owner) = prev_owner_id {
                 if prev_owner != slot.session_id {
                     if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
                         prev_slot.info.write().await.broadcast_relay = false;
-                        prev_slot.last_req.write().await.broadcast_relay = false;
                     }
                 }
             }
@@ -763,6 +798,7 @@ impl AppState {
         target_host_ip: Option<String>,
         session_id: Option<&str>,
     ) -> Result<(), String> {
+        let op_guard = self.session_op_lock.lock().await;
         let target_slot = self.find_slot(session_id).await;
 
         // Persist per-room Civ6 flag on the target room profile (never as a global app switch!)
@@ -865,7 +901,6 @@ impl AppState {
                 if prev_owner != slot.session_id {
                     if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
                         prev_slot.info.write().await.civ6_addon = false;
-                        prev_slot.last_req.write().await.civ6_addon = false;
                     }
                 }
             }
@@ -878,7 +913,10 @@ impl AppState {
                     .enable(NetworkMode::Tun, RoomRole::Host, &local_ip, &host_ip, None)
                     .await;
             }
-            self.hot_reload_if_notun("启用文明 6 插件").await;
+            let reload_sid = slot.session_id.clone();
+            drop(op_guard);
+            self.hot_reload_session_slot(&reload_sid, "启用文明 6 插件", true)
+                .await;
             return Ok(());
         }
 
@@ -893,7 +931,6 @@ impl AppState {
             if prev_owner != slot.session_id {
                 if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
                     prev_slot.info.write().await.civ6_addon = false;
-                    prev_slot.last_req.write().await.civ6_addon = false;
                 }
             }
         }

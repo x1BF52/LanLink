@@ -528,6 +528,7 @@ pub struct EasyTierRunner {
     #[allow(dead_code)]
     pub virtual_ip: String,
     stopped: bool,
+    saw_running: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -768,6 +769,7 @@ impl EasyTierRunner {
             cli_path: None,
             virtual_ip,
             stopped: false,
+            saw_running: false,
         })
     }
 
@@ -775,7 +777,12 @@ impl EasyTierRunner {
         if self.stopped {
             return Some("EasyTier 实例已停止".to_string());
         }
-        let raw = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME)?;
+        let Some(raw) = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME) else {
+            if self.saw_running {
+                return Some("EasyTier 实例已停止或异常退出".to_string());
+            }
+            return None;
+        };
         if let Some(info) = parse_easytier_ffi_running_info(&raw) {
             if !info.running || info.error_msg.is_some() {
                 return Some(
@@ -783,6 +790,7 @@ impl EasyTierRunner {
                         .unwrap_or_else(|| "EasyTier 实例已停止运行".to_string()),
                 );
             }
+            self.saw_running = true;
         }
         None
     }
@@ -1535,6 +1543,8 @@ mod tests {
             room_id: None,
             label: None,
             game_presets: Vec::new(),
+            use_public_relays: None,
+            custom_port_forwards: Vec::new(),
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
@@ -1637,6 +1647,8 @@ mod tests {
             room_id: None,
             label: None,
             game_presets: Vec::new(),
+            use_public_relays: None,
+            custom_port_forwards: Vec::new(),
         };
         let toml_str = build_easytier_toml(
             &req,

@@ -200,6 +200,12 @@ pub struct StartSessionRequest {
     /// Optional preset IDs bound to this room (used for per-room No-TUN ports & broadcast hints).
     #[serde(default)]
     pub game_presets: Vec<String>,
+    /// Optional explicit public-relay fallback flag (used by temporary invite joins).
+    #[serde(default)]
+    pub use_public_relays: Option<bool>,
+    /// Optional custom port forwarding rules carried from an invite link into a temporary session.
+    #[serde(default)]
+    pub custom_port_forwards: Vec<InvitePortForward>,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -422,15 +428,28 @@ impl Default for Civ6AdapterState {
     }
 }
 
-/// Invite link payload encoded inside `lanlink://v1/<base64url>`.
-/// Backward-compatible with v0.2 invite codes via `#[serde(default)]`.
+/// Compact custom port forwarding entry embedded inside an invite link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitePortForward {
+    pub name: String,
+    pub protocol: PortProtocol,
+    pub local_port: u16,
+    pub remote_port: u16,
+}
+
+/// Invite link payload encoded inside compact binary `lanlink://v1/<base64url>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvitePayload {
     pub version: u8,
     pub room_name: String,
     pub room_secret: Option<String>,
     #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
     pub peer_uris: Vec<String>,
+    /// When true, the joiner also connects to enabled public relays (in addition to any anchor/private `peer_uris`).
+    #[serde(default = "default_true")]
+    pub use_public_relays: bool,
     #[serde(default)]
     pub recommended_mode: NetworkMode,
     #[serde(default = "default_host_vip")]
@@ -438,6 +457,9 @@ pub struct InvitePayload {
     /// Enabled built-in game preset IDs to sync on join (e.g. `["minecraft_java", "terraria"]`).
     #[serde(default)]
     pub game_presets: Vec<String>,
+    /// Optional non-preset custom port forwarding rules configured on this room.
+    #[serde(default)]
+    pub custom_port_forwards: Vec<InvitePortForward>,
     /// Whether LAN broadcast relay should be enabled on join.
     #[serde(default)]
     pub broadcast_relay: bool,
@@ -536,6 +558,43 @@ pub struct UserSettings {
     /// Legacy preference kept for config backward-compatibility; broadcast relay is now per-room and OFF by default.
     #[serde(default)]
     pub broadcast_relay_enabled: bool,
+    /// Windows desktop auto-start on boot preference.
+    #[serde(default)]
+    pub auto_start_on_boot: bool,
+    /// When true, Windows auto-start launches LanLink silently into the system tray.
+    #[serde(default = "default_true")]
+    pub auto_start_silent: bool,
+    /// Saved room IDs (up to 4) to automatically connect on Windows boot auto-start.
+    #[serde(default)]
+    pub auto_start_room_ids: Vec<String>,
+}
+
+/// Real-time OS auto-start registration status (Windows Registry / Task Scheduler).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AutoStartStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    /// `"none"`, `"registry"`, or `"task_scheduler"` (elevated `/RL HIGHEST` for zero-UAC TUN auto-connect).
+    pub mode: String,
+    #[serde(default)]
+    pub registered_exe: Option<String>,
+    #[serde(default)]
+    pub current_exe: Option<String>,
+    #[serde(default)]
+    pub path_mismatch: bool,
+    #[serde(default)]
+    pub needs_elevation_for_tun: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateAutoStartRequest {
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub silent: bool,
+    #[serde(default)]
+    pub room_ids: Vec<String>,
+    #[serde(default)]
+    pub prefer_elevated: bool,
 }
 
 fn default_ui_scale() -> f64 {
@@ -556,6 +615,9 @@ impl Default for UserSettings {
             close_to_tray: true,
             ui_scale: 1.0,
             broadcast_relay_enabled: false,
+            auto_start_on_boot: false,
+            auto_start_silent: true,
+            auto_start_room_ids: Vec::new(),
         }
     }
 }
@@ -696,6 +758,8 @@ pub struct AppSnapshot {
     #[serde(default)]
     pub adapters: Vec<AdapterSummary>,
     pub diagnostics: DiagnosticReport,
+    #[serde(default)]
+    pub auto_start: AutoStartStatus,
     pub settings: UserSettings,
     #[serde(default)]
     pub update_info: Option<UpdateInfo>,

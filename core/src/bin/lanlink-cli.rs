@@ -495,23 +495,59 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lanlink");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
     {
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts
             .open(&tmp)
             .map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
-        file.write_all(content)
-            .map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
+        if let Err(e) = file.write_all(content) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入 {} 失败: {e}", tmp.display()));
+        }
         let _ = file.sync_all();
     }
-    fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败: {e}", path.display()))
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换 {} 失败: {e}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct DaemonLockGuard {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_daemon_lock(data_dir: &Path) -> Result<DaemonLockGuard, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let lock_path = data_dir.join("daemon.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|e| format!("打开守护进程锁文件失败: {e}"))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err("另一个 LanLink 守护进程正在运行或启动中".to_string());
+    }
+    Ok(DaemonLockGuard { _file: file })
 }
 
 fn read_daemon_meta(data_dir: &Path) -> Option<DaemonMeta> {
@@ -1048,6 +1084,9 @@ async fn run_daemon_mode(
         }
     }
 
+    #[cfg(unix)]
+    let _daemon_lock = acquire_daemon_lock(&data_dir)?;
+
     let port = pick_available_port(preferred_port)?;
     let token = generate_random_token();
     let my_pid = std::process::id();
@@ -1060,7 +1099,6 @@ async fn run_daemon_mode(
     };
     let meta_json =
         serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化 daemon.json 失败: {e}"))?;
-    write_private_file_atomic(&daemon_meta_path(&data_dir), &meta_json)?;
 
     let shutdown_notify = Arc::new(Notify::new());
     let daemon_shutting_down = Arc::new(AtomicBool::new(false));
@@ -1084,6 +1122,11 @@ async fn run_daemon_mode(
         let Ok(Ok(Ok(state))) = tokio::task::spawn_blocking(move || ready_rx.recv()).await else {
             return;
         };
+
+        // Only publish daemon.json AFTER TcpListener::bind succeeded so a failed launch never clobbers a live daemon.
+        if let Err(e) = write_private_file_atomic(&daemon_meta_path(&data_dir_watch), &meta_json) {
+            tracing::error!("写入 daemon.json 失败: {e}");
+        }
 
         // 1. Auto-reconnect saved rooms that were running before reboot/restart
         if auto_reconnect {
@@ -1126,10 +1169,7 @@ async fn run_daemon_mode(
                     }
                     let mut active_saved: Vec<String> = Vec::new();
                     for entry in &data.sessions {
-                        if matches!(
-                            entry.session.status,
-                            SessionStatus::Connected | SessionStatus::Starting
-                        ) {
+                        if entry.session.status == SessionStatus::Connected {
                             if let Some(rid) = &entry.room_id {
                                 if !active_saved.contains(rid) {
                                     active_saved.push(rid.clone());
@@ -1593,7 +1633,9 @@ fn do_join_command(
     check_linux_tun_hint(mode, pal);
 
     let snap = client.snapshot()?;
-    let label = name_override.unwrap_or_else(|| payload.room_name.clone());
+    let label = name_override
+        .or_else(|| payload.label.clone())
+        .unwrap_or_else(|| payload.room_name.clone());
 
     pal.info(&format!(
         "正在以 {} 加入房间「{}」({})...",
@@ -1617,7 +1659,7 @@ fn do_join_command(
                 room_name: payload.room_name.clone(),
                 room_secret: secret.clone(),
                 peer_uris: payload.peer_uris.clone(),
-                use_public_relays: true,
+                use_public_relays: payload.use_public_relays,
                 civ6_addon: false,
                 broadcast_relay: payload.broadcast_relay,
                 broadcast_ports: payload.broadcast_ports.clone(),
@@ -1649,6 +1691,8 @@ fn do_join_command(
             room_id: None,
             label: Some(label.clone()),
             game_presets: payload.game_presets.clone(),
+            use_public_relays: Some(payload.use_public_relays),
+            custom_port_forwards: payload.custom_port_forwards.clone(),
         })?;
     }
 
@@ -1783,9 +1827,19 @@ fn fetch_install_script_to_temp() -> Result<PathBuf, String> {
         if let Ok(resp) = agent.get(url).set("User-Agent", "LanLink-CLI").call() {
             if let Ok(body) = resp.into_string() {
                 if body.starts_with("#!/usr/bin/env bash") && body.contains("LanLink") {
+                    use std::os::unix::fs::OpenOptionsExt;
                     let out = std::env::temp_dir()
-                        .join(format!("lanlink-install-{}.sh", std::process::id()));
-                    write_private_file_atomic(&out, body.as_bytes())?;
+                        .join(format!("lanlink-install-{}.sh", uuid::Uuid::new_v4()));
+                    let mut file = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&out)
+                        .map_err(|e| format!("创建临时更新脚本失败: {e}"))?;
+                    file.write_all(body.as_bytes())
+                        .map_err(|e| format!("写入临时更新脚本失败: {e}"))?;
+                    let _ = file.sync_all();
                     return Ok(out);
                 }
             }
@@ -2925,8 +2979,15 @@ async fn run_legacy_foreground(
                 civ6_addon: false,
                 concurrent: false,
                 room_id: None,
-                label: Some(payload.room_name.clone()),
+                label: Some(
+                    payload
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| payload.room_name.clone()),
+                ),
                 game_presets: payload.game_presets.clone(),
+                use_public_relays: Some(payload.use_public_relays),
+                custom_port_forwards: payload.custom_port_forwards.clone(),
             })
             .await?;
         let after = state.snapshot().await;

@@ -35,6 +35,7 @@ class _SettingsPageState extends State<SettingsPage> {
   String _syncedNickname = '';
   bool _fixingFirewall = false;
   bool _exportingLog = false;
+  bool _updatingAutoStart = false;
   _LogFilterMode _logFilter = _LogFilterMode.all;
 
   @override
@@ -50,6 +51,79 @@ class _SettingsPageState extends State<SettingsPage> {
       await widget.controller.updateSettings(next);
     } catch (e) {
       if (mounted) context.showToast(e.toString());
+    }
+  }
+
+  Future<void> _applyAutoStart({
+    required bool enabled,
+    required bool silent,
+    required List<String> roomIds,
+    bool preferElevated = false,
+  }) async {
+    if (_updatingAutoStart) return;
+    final controller = widget.controller;
+    final s = controller.strings;
+    setState(() => _updatingAutoStart = true);
+    try {
+      if (preferElevated && !controller.snapshot.diagnostics.isElevatedAdmin) {
+        final ok = await controller.elevateCoreInPlaceWindows();
+        if (!ok) {
+          if (mounted) {
+            context.showToast(
+              s.t('未获取到管理员权限（已取消或被拦截）', 'Elevation cancelled or denied'),
+            );
+          }
+          return;
+        }
+      }
+      final status = await controller.configureAutoStart(
+        enabled: enabled,
+        silent: silent,
+        roomIds: roomIds,
+        preferElevated: preferElevated,
+      );
+      if (mounted) {
+        if (!status.enabled) {
+          context.showToast(s.t('已关闭开机自启', 'Auto-start disabled'));
+        } else if (preferElevated && status.isTaskScheduler) {
+          context.showToast(
+            s.t('已配置管理员计划任务开机自启（开机免 UAC 弹窗）', 'Scheduled Task auto-start ready'),
+          );
+        } else {
+          context.showToast(s.t('开机自启配置已更新', 'Auto-start updated'));
+        }
+      }
+    } catch (e) {
+      final err = e.toString();
+      if (err.contains('NEEDS_ELEVATION:') && Platform.isWindows && mounted) {
+        final ok = await controller.elevateCoreInPlaceWindows();
+        if (ok) {
+          try {
+            await controller.configureAutoStart(
+              enabled: enabled,
+              silent: silent,
+              roomIds: roomIds,
+              preferElevated: preferElevated,
+            );
+            if (mounted) {
+              context.showToast(
+                enabled
+                    ? s.t('开机自启配置已更新', 'Auto-start updated')
+                    : s.t('已关闭开机自启', 'Auto-start disabled'),
+              );
+            }
+            return;
+          } catch (retryErr) {
+            if (mounted) context.showToast(retryErr.toString());
+            return;
+          }
+        }
+      }
+      if (mounted) {
+        context.showToast(err.replaceFirst('NEEDS_ELEVATION:', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _updatingAutoStart = false);
     }
   }
 
@@ -83,6 +157,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final snap = controller.snapshot;
     final settings = snap.settings;
     final diag = snap.diagnostics;
+    final autoStart = snap.autoStart;
 
     if (settings.nickname != _syncedNickname && !_nickFocus.hasFocus) {
       _syncedNickname = settings.nickname;
@@ -459,6 +534,318 @@ class _SettingsPageState extends State<SettingsPage> {
                   ],
                 ),
               ),
+              if (Platform.isWindows) ...[
+                const SizedBox(height: 14),
+                CommonCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      CardHeader(
+                        icon: Icons.power_settings_new_rounded,
+                        title: s.t('开机自启', 'Start on Boot'),
+                        trailing: autoStart.enabled
+                            ? TonalBadge(
+                                icon: autoStart.isTaskScheduler
+                                    ? Icons.verified_user_outlined
+                                    : Icons.check_circle_outline_rounded,
+                                backgroundColor: autoStart.isTaskScheduler
+                                    ? cs.primaryContainer
+                                    : cs.secondaryContainer,
+                                foregroundColor: autoStart.isTaskScheduler
+                                    ? cs.onPrimaryContainer
+                                    : cs.onSecondaryContainer,
+                                label: autoStart.isTaskScheduler
+                                    ? s.t('计划任务 · 免 UAC', 'Task · No UAC')
+                                    : s.t('已开启', 'Enabled'),
+                              )
+                            : null,
+                      ),
+                      const SizedBox(height: 4),
+                      Padding(
+                        padding: EdgeInsets.only(left: subIndent, right: 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _buildSettingSwitchRow(
+                              context,
+                              title: s.t(
+                                '开机自动启动 LanLink',
+                                'Launch LanLink on Windows sign-in',
+                              ),
+                              subtitle: s.t(
+                                '登录桌面后自动运行，可按需静默驻留托盘并自动连接所选房间',
+                                'Start automatically after logon and optionally auto-connect rooms',
+                              ),
+                              value: autoStart.enabled,
+                              onChanged:
+                                  (!controller.coreConnected || _updatingAutoStart)
+                                      ? null
+                                      : (v) {
+                                          final existingValid = settings
+                                              .autoStartRoomIds
+                                              .where(
+                                                (id) => snap.rooms
+                                                    .any((r) => r.id == id),
+                                              )
+                                              .toList();
+                                          _applyAutoStart(
+                                            enabled: v,
+                                            silent: settings.autoStartSilent,
+                                            roomIds: existingValid,
+                                            preferElevated: v &&
+                                                (autoStart.isTaskScheduler ||
+                                                    diag.isElevatedAdmin),
+                                          );
+                                        },
+                            ),
+                            if (autoStart.enabled) ...[
+                              const Divider(height: 1),
+                              _buildSettingSwitchRow(
+                                context,
+                                title: s.t(
+                                  '静默启动到系统托盘',
+                                  'Start silently in system tray',
+                                ),
+                                subtitle: s.t(
+                                  '开机时不弹出主窗口，可在右下角托盘随时打开',
+                                  'Keep main window hidden on boot; open anytime from tray',
+                                ),
+                                value: settings.autoStartSilent,
+                                onChanged: (!controller.coreConnected ||
+                                        _updatingAutoStart)
+                                    ? null
+                                    : (v) => _applyAutoStart(
+                                          enabled: true,
+                                          silent: v,
+                                          roomIds: settings.autoStartRoomIds,
+                                          preferElevated:
+                                              autoStart.isTaskScheduler ||
+                                                  diag.isElevatedAdmin,
+                                        ),
+                              ),
+                              const Divider(height: 1),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 12),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            s.t(
+                                              '开机自动连接的房间（最多 4 个）',
+                                              'Rooms to auto-connect (up to 4)',
+                                            ),
+                                            style: tt.bodyMedium?.copyWith(
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ),
+                                        if (settings.autoStartRoomIds.isNotEmpty)
+                                          Text(
+                                            s.t(
+                                              '已选 ${settings.autoStartRoomIds.length} 个',
+                                              '${settings.autoStartRoomIds.length} selected',
+                                            ),
+                                            style: tt.labelSmall?.copyWith(
+                                              color: cs.primary,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    if (snap.rooms.isEmpty)
+                                      Text(
+                                        s.t(
+                                          '暂无已保存房间，开机将仅启动 LanLink 到后台。',
+                                          'No saved rooms yet; LanLink will launch idle on boot.',
+                                        ),
+                                        style: tt.bodySmall?.copyWith(
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      )
+                                    else
+                                      Wrap(
+                                        spacing: 8,
+                                        runSpacing: 8,
+                                        children: snap.rooms.map((room) {
+                                          final selected = settings
+                                              .autoStartRoomIds
+                                              .contains(room.id);
+                                          final modeTag = room.mode == 'tun'
+                                              ? 'TUN'
+                                              : s.t('免权限', 'No-TUN');
+                                          return FilterChip(
+                                            selected: selected,
+                                            visualDensity: VisualDensity.compact,
+                                            label: Text(
+                                              '${room.label} · $modeTag',
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                            onSelected: (!controller.coreConnected ||
+                                                    _updatingAutoStart)
+                                                ? null
+                                                : (nextSel) {
+                                                    final nextIds = List<String>.from(
+                                                      settings.autoStartRoomIds,
+                                                    );
+                                                    if (nextSel) {
+                                                      if (!nextIds.contains(room.id)) {
+                                                        if (nextIds.length >= 4) {
+                                                          context.showToast(
+                                                            s.t(
+                                                              '最多选择 4 个开机自连房间',
+                                                              'Up to 4 auto-connect rooms',
+                                                            ),
+                                                          );
+                                                          return;
+                                                        }
+                                                        nextIds.add(room.id);
+                                                      }
+                                                    } else {
+                                                      nextIds.remove(room.id);
+                                                    }
+                                                    _applyAutoStart(
+                                                      enabled: true,
+                                                      silent:
+                                                          settings.autoStartSilent,
+                                                      roomIds: nextIds,
+                                                      preferElevated:
+                                                          autoStart.isTaskScheduler ||
+                                                              diag.isElevatedAdmin,
+                                                    );
+                                                  },
+                                          );
+                                        }).toList(),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              if (autoStart.needsElevationForTun) ...[
+                                Container(
+                                  width: double.infinity,
+                                  margin: const EdgeInsets.only(bottom: 10),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cs.tertiaryContainer
+                                        .withValues(alpha: 0.65),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.admin_panel_settings_outlined,
+                                        size: 18,
+                                        color: cs.onTertiaryContainer,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          s.t(
+                                            '所选房间包含 TUN 模式，建议升级为「计划任务」自启，开机免 UAC 弹窗即可无感建网。',
+                                            'Selected TUN rooms need Task Scheduler auto-start to connect silently without UAC prompts.',
+                                          ),
+                                          style: tt.bodySmall?.copyWith(
+                                            color: cs.onTertiaryContainer,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      FilledButton.tonal(
+                                        style: FilledButton.styleFrom(
+                                          minimumSize: const Size(0, 36),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                          ),
+                                        ),
+                                        onPressed: _updatingAutoStart
+                                            ? null
+                                            : () => _applyAutoStart(
+                                                  enabled: true,
+                                                  silent:
+                                                      settings.autoStartSilent,
+                                                  roomIds:
+                                                      settings.autoStartRoomIds,
+                                                  preferElevated: true,
+                                                ),
+                                        child: Text(
+                                          s.t('升级计划任务', 'Upgrade'),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                              if (autoStart.pathMismatch) ...[
+                                Container(
+                                  width: double.infinity,
+                                  margin: const EdgeInsets.only(bottom: 10),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cs.errorContainer
+                                        .withValues(alpha: 0.55),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.drive_file_move_outlined,
+                                        size: 18,
+                                        color: cs.onErrorContainer,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          s.t(
+                                            '检测到程序路径已变动，点击立即同步最新的启动路径。',
+                                            'Executable path changed; click to update the boot entry.',
+                                          ),
+                                          style: tt.bodySmall?.copyWith(
+                                            color: cs.onErrorContainer,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      FilledButton.tonal(
+                                        style: FilledButton.styleFrom(
+                                          minimumSize: const Size(0, 36),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                          ),
+                                        ),
+                                        onPressed: _updatingAutoStart
+                                            ? null
+                                            : () => _applyAutoStart(
+                                                  enabled: true,
+                                                  silent:
+                                                      settings.autoStartSilent,
+                                                  roomIds:
+                                                      settings.autoStartRoomIds,
+                                                  preferElevated:
+                                                      autoStart.isTaskScheduler,
+                                                ),
+                                        child: Text(s.t('修复路径', 'Fix Path')),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(height: 14),
 
               // 3. Network & Environment Diagnostics
@@ -1396,7 +1783,7 @@ class _SettingsPageState extends State<SettingsPage> {
     required String title,
     required String subtitle,
     required bool value,
-    required ValueChanged<bool> onChanged,
+    required ValueChanged<bool>? onChanged,
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
@@ -1407,7 +1794,7 @@ class _SettingsPageState extends State<SettingsPage> {
         borderRadius: BorderRadius.circular(12),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: () => onChanged(!value),
+          onTap: onChanged == null ? null : () => onChanged(!value),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(

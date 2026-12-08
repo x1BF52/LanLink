@@ -243,14 +243,18 @@ class AppController extends ChangeNotifier {
       _coreConnected && !settings.nicknameCustomized;
 
   DateTime? _logsClearedAtUtc;
+  bool _pendingRunAutoStart = false;
 
   /// List of currently active generic game presets.
   List<GamePreset> get activeGenericPresets => _presets
       .where((p) => !p.requiresSpecialAdapter && isPresetEnabled(p))
       .toList();
 
-  Future<void> init() async {
+  Future<void> init({bool runAutoStart = false}) async {
     _reconnectTimer?.cancel();
+    if (runAutoStart) {
+      _pendingRunAutoStart = true;
+    }
     if (AndroidBridge.instance.isAndroid && _androidEventSub == null) {
       _androidEventSub = AndroidBridge.instance.events.listen(_onAndroidEvent);
     }
@@ -461,6 +465,10 @@ class AppController extends ChangeNotifier {
       // Drain any offline setting edit that occurred while _syncInitialData was awaiting snapshot
       if (_pendingOfflineSettings != null) {
         unawaited(_flushPendingOfflineSettings());
+      }
+      if (_pendingRunAutoStart) {
+        _pendingRunAutoStart = false;
+        unawaited(_client.runAutoStartRooms().catchError((_) => 0));
       }
     } catch (e) {
       _coreConnected = false;
@@ -1144,16 +1152,22 @@ class AppController extends ChangeNotifier {
     }
 
     final RoomProfile room;
+    final importedLabel =
+        (payload.label != null && payload.label!.trim().isNotEmpty)
+            ? payload.label!.trim()
+            : '加入 · ${payload.roomName}';
     if (existing != null) {
       room = await _client.updateRoom(
         id: existing.id,
-        label: existing.label,
+        label: (payload.label != null && payload.label!.trim().isNotEmpty)
+            ? payload.label!.trim()
+            : existing.label,
         role: 'client',
         mode: payload.recommendedMode,
         roomName: payload.roomName,
         roomSecret: secret,
         peerUris: payload.peerUris,
-        usePublicRelays: payload.peerUris.isEmpty,
+        usePublicRelays: payload.usePublicRelays,
         civ6Addon: payload.civ6AddonSuggested,
         broadcastRelay: payload.broadcastRelay,
         broadcastPorts: payload.broadcastPorts,
@@ -1162,19 +1176,34 @@ class AppController extends ChangeNotifier {
       );
     } else {
       room = await _client.createRoom(
-        label: '加入 · ${payload.roomName}',
+        label: importedLabel,
         role: 'client',
         mode: payload.recommendedMode,
         roomName: payload.roomName,
         roomSecret: secret,
         peerUris: payload.peerUris,
-        usePublicRelays: payload.peerUris.isEmpty,
+        usePublicRelays: payload.usePublicRelays,
         civ6Addon: payload.civ6AddonSuggested,
         broadcastRelay: payload.broadcastRelay,
         broadcastPorts: payload.broadcastPorts,
         gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
       );
+    }
+
+    // Also import any custom (non-preset) port forwards embedded in the invite link onto this room.
+    for (final cf in payload.customPortForwards) {
+      try {
+        await _client.addPortForward(
+          name: cf.name,
+          protocol: cf.protocol,
+          localPort: cf.localPort,
+          remotePort: cf.remotePort,
+          roomId: room.id,
+        );
+      } catch (_) {
+        // Ignore duplicate local-port conflicts if rule already exists on this room
+      }
     }
 
     // Preset port forwards are now bound strictly per-room on the backend via `gamePresets`
@@ -1196,6 +1225,9 @@ class AppController extends ChangeNotifier {
     bool civ6Addon = false,
     bool concurrent = false,
     List<String> gamePresets = const [],
+    String? label,
+    bool? usePublicRelays,
+    List<InvitePortForward> customPortForwards = const [],
   }) async {
     await _client.startSession(
       role: role,
@@ -1210,7 +1242,10 @@ class AppController extends ChangeNotifier {
       broadcastPorts: broadcastPorts,
       civ6Addon: civ6Addon,
       concurrent: concurrent,
+      label: label,
       gamePresets: gamePresets,
+      usePublicRelays: usePublicRelays,
+      customPortForwards: customPortForwards,
     );
   }
 
@@ -1251,6 +1286,9 @@ class AppController extends ChangeNotifier {
         civ6Addon: payload.civ6AddonSuggested,
         concurrent: concurrent,
         gamePresets: payload.gamePresets,
+        label: payload.label,
+        usePublicRelays: payload.usePublicRelays,
+        customPortForwards: payload.customPortForwards,
       );
     } finally {
       _busy = false;
@@ -1549,6 +1587,31 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       // Failure already rolled back inside updateSettings
     }
+  }
+
+  Future<AutoStartStatus> configureAutoStart({
+    required bool enabled,
+    required bool silent,
+    required List<String> roomIds,
+    bool preferElevated = false,
+  }) async {
+    final status = await _client.configureAutoStart(
+      enabled: enabled,
+      silent: silent,
+      roomIds: roomIds,
+      preferElevated: preferElevated,
+    );
+    _snapshot = _snapshot.copyWith(
+      autoStart: status,
+      settings: _snapshot.settings.copyWith(
+        autoStartOnBoot: status.enabled,
+        autoStartSilent: silent,
+        autoStartRoomIds: roomIds,
+      ),
+      recentLogs: _logs,
+    );
+    notifyListeners();
+    return status;
   }
 
   Future<void> updateSettings(UserSettings next) async {

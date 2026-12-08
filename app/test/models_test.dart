@@ -158,6 +158,33 @@ void main() {
     );
     expect(const InvitePayload(roomName: 'r').recommendedMode, 'tun');
     expect(InvitePayload.fromJson(const {'room_name': 'r'}).recommendedMode, 'tun');
+    final richInvite = InvitePayload.fromJson(const {
+      'room_name': 'lan-1234',
+      'label': '周末开黑',
+      'use_public_relays': false,
+      'custom_port_forwards': [
+        {
+          'name': 'RDP',
+          'protocol': 'tcp',
+          'local_port': 13389,
+          'remote_port': 3389,
+        },
+      ],
+    });
+    expect(richInvite.displayLabel, '周末开黑');
+    expect(richInvite.usePublicRelays, isFalse);
+    expect(richInvite.customPortForwards.length, 1);
+    expect(richInvite.customPortForwards.single.localPort, 13389);
+
+    final autoStart = AutoStartStatus.fromJson(const {
+      'supported': true,
+      'enabled': true,
+      'mode': 'task_scheduler',
+      'path_mismatch': false,
+      'needs_elevation_for_tun': false,
+    });
+    expect(autoStart.supported, isTrue);
+    expect(autoStart.isTaskScheduler, isTrue);
 
     final br = BroadcastRelayStatus.fromJson(const {
       'enabled': true,

@@ -163,6 +163,8 @@ impl AppState {
                 room_id: Some(profile.id),
                 label: Some(profile.label),
                 game_presets: profile.game_presets,
+                use_public_relays: Some(profile.use_public_relays),
+                custom_port_forwards: Vec::new(),
             },
             false,
             profile.civ6_addon,
@@ -373,10 +375,16 @@ impl AppState {
             } else {
                 req.nickname.trim().to_string()
             };
-            let rels = if req.peer_uris.is_empty() {
-                collect_default_relay_uris(&cfg, true)
-            } else {
-                Vec::new()
+            let rels = match req.use_public_relays {
+                Some(true) => collect_default_relay_uris(&cfg, true),
+                Some(false) => Vec::new(),
+                None => {
+                    if req.peer_uris.is_empty() {
+                        collect_default_relay_uris(&cfg, true)
+                    } else {
+                        Vec::new()
+                    }
+                }
             };
             (nick, cfg.machine_salt.clone(), rels)
         };
@@ -459,7 +467,7 @@ impl AppState {
 
         // Pre-validation passed! Now safely tear down the replaced slot (or all slots for single-session start).
         if let Some(ref repl_id) = replace_slot_id {
-            self.stop_single_slot_locked(repl_id, false).await;
+            self.stop_single_slot_locked(repl_id, false, false).await;
         } else if !effective_concurrent {
             let had_any = !self.sessions.read().await.is_empty();
             if had_any {
@@ -483,7 +491,43 @@ impl AppState {
         let all_presets = self.all_game_presets();
         let ephemeral_rules: Vec<PortForwardRule> = if req.room_id.is_none() {
             was_ephemeral_port_forwards.unwrap_or_else(|| {
-                super::build_preset_port_forwards(&req.game_presets, &all_presets, None)
+                let mut rules =
+                    super::build_preset_port_forwards(&req.game_presets, &all_presets, None);
+                for cf in &req.custom_port_forwards {
+                    if cf.local_port == 0
+                        || cf.remote_port == 0
+                        || cf.local_port == self.listen_port
+                        || cf.local_port == crate::poke::POKE_UDP_PORT
+                        || cf.local_port == 1900
+                        || cf.local_port == 5353
+                    {
+                        continue;
+                    }
+                    let conflicts = rules.iter().any(|existing| {
+                        existing.enabled
+                            && existing.local_port == cf.local_port
+                            && (existing.protocol == PortProtocol::Both
+                                || cf.protocol == PortProtocol::Both
+                                || existing.protocol == cf.protocol)
+                    });
+                    if !conflicts {
+                        rules.push(PortForwardRule {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: if cf.name.trim().is_empty() {
+                                format!("Port {}", cf.remote_port)
+                            } else {
+                                cf.name.trim().to_string()
+                            },
+                            protocol: cf.protocol,
+                            local_port: cf.local_port,
+                            remote_port: cf.remote_port,
+                            enabled: true,
+                            preset_id: None,
+                            room_id: None,
+                        });
+                    }
+                }
+                rules
             })
         } else {
             Vec::new()
@@ -778,7 +822,6 @@ impl AppState {
                         if prev_owner != slot.session_id {
                             if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
                                 prev_slot.info.write().await.civ6_addon = false;
-                                prev_slot.last_req.write().await.civ6_addon = false;
                             }
                         }
                     }
@@ -868,12 +911,11 @@ impl AppState {
                     Ok(relay) => {
                         *guard = Some(relay);
                         drop(guard);
-                        // Clear broadcast flag on any previous owner slot so ownership stays single-master
+                        // Clear live ownership flag on any previous owner slot (preserve its `last_req` preference for handoff!)
                         if let Some(prev_owner) = prev_owner_id {
                             if prev_owner != slot.session_id {
                                 if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
                                     prev_slot.info.write().await.broadcast_relay = false;
-                                    prev_slot.last_req.write().await.broadcast_relay = false;
                                 }
                             }
                         }
@@ -1037,7 +1079,7 @@ impl AppState {
                     err_info.status = SessionStatus::Error;
                     err_info.error_message = Some(msg);
                     state_poll
-                        .stop_single_slot_locked(&slot_poll.session_id, false)
+                        .stop_single_slot_locked(&slot_poll.session_id, false, true)
                         .await;
                     if state_poll.sessions.read().await.is_empty() {
                         *state_poll.last_error_session.write().await = Some(err_info);
@@ -1403,6 +1445,8 @@ impl AppState {
                 room_id: None,
                 label: Some(format!("临时房间 ({room_name})")),
                 game_presets: Vec::new(),
+                use_public_relays: Some(true),
+                custom_port_forwards: Vec::new(),
             },
             true,
             false,
@@ -1461,12 +1505,13 @@ impl AppState {
                     .unwrap_or(&session.room_name);
                 format!("联机房 · {suffix}")
             });
-        let (saved_presets, saved_peers, saved_bports) = {
+        let (saved_presets, saved_peers, saved_bports, saved_use_public) = {
             let lr = slot.last_req.read().await;
             (
                 lr.game_presets.clone(),
                 lr.peer_uris.clone(),
                 lr.broadcast_ports.clone(),
+                lr.use_public_relays.unwrap_or(true),
             )
         };
         let is_civ6_owner =
@@ -1482,7 +1527,7 @@ impl AppState {
                     room_name: session.room_name.clone(),
                     room_secret: secret,
                     peer_uris: saved_peers,
-                    use_public_relays: true,
+                    use_public_relays: saved_use_public,
                     civ6_addon: civ6_addon_active,
                     broadcast_relay: session.broadcast_relay,
                     broadcast_ports: saved_bports,
@@ -1579,7 +1624,7 @@ impl AppState {
         if stop_all {
             self.stop_all_sessions_locked(true).await;
         } else if let Some(slot) = self.find_slot(session_id).await {
-            self.stop_single_slot_locked(&slot.session_id, true).await;
+            self.stop_single_slot_locked(&slot.session_id, true, true).await;
         } else {
             self.broadcast_snapshot().await;
         }
@@ -1595,7 +1640,7 @@ impl AppState {
             .collect();
         let had_any = !ids.is_empty();
         for id in ids {
-            self.stop_single_slot_locked(&id, false).await;
+            self.stop_single_slot_locked(&id, false, false).await;
         }
         // Clean up legacy unscoped rule as well when 0 sessions remain
         if let Ok(_fw_guard) =
@@ -1610,7 +1655,12 @@ impl AppState {
         }
     }
 
-    async fn stop_single_slot_locked(&self, session_id: &str, emit_log_and_snapshot: bool) {
+    async fn stop_single_slot_locked(
+        &self,
+        session_id: &str,
+        emit_log_and_snapshot: bool,
+        allow_handoff: bool,
+    ) {
         let Some(slot) = self.remove_slot_from_list(session_id).await else {
             return;
         };
@@ -1654,8 +1704,12 @@ impl AppState {
         if is_civ6_owner {
             self.civ6.lock().await.disable();
             *self.civ6_owner_session_id.write().await = None;
-            // Hand off Civ VI adapter cleanly to another connected room that enabled it
-            let remaining = self.sessions.read().await.clone();
+            // Hand off Civ VI adapter cleanly to another connected room that enabled it (skip during in-place slot reload)
+            let remaining = if allow_handoff {
+                self.sessions.read().await.clone()
+            } else {
+                Vec::new()
+            };
             for cand in remaining {
                 let wants_civ6 = cand.last_req.read().await.civ6_addon;
                 let (is_conn, mode, role, vip, host_vip, notun_port) = {
@@ -1692,8 +1746,8 @@ impl AppState {
             }
             *self.broadcast_owner_session_id.write().await = None;
             // Hand off broadcast relay cleanly to another connected TUN room that explicitly enabled it,
-            // preserving ONLY that room's configured broadcast ports.
-            {
+            // preserving ONLY that room's configured broadcast ports (skip during in-place slot reload).
+            if allow_handoff {
                 let remaining = self.sessions.read().await.clone();
                 for cand in remaining {
                     let (wants, custom_ports) = {
@@ -1832,19 +1886,6 @@ impl AppState {
             self.broadcast_snapshot().await;
             Ok(false)
         }
-    }
-
-    /// Seamlessly reload EasyTier for the focused No-TUN session when port forwards or add-on tunnels change.
-    pub(crate) fn hot_reload_if_notun<'a>(
-        self: &'a Arc<Self>,
-        reason: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            if let Some(slot) = self.focused_slot().await {
-                self.hot_reload_session_slot(&slot.session_id, reason, true)
-                    .await;
-            }
-        })
     }
 
     pub(crate) fn hot_reload_session_slot<'a>(

@@ -962,6 +962,12 @@ Widget _buildInvitePreviewCard(
   final cs = Theme.of(ctx).colorScheme;
   final tt = Theme.of(ctx).textTheme;
 
+  final hasFriendlyLabel =
+      payload.label != null && payload.label!.trim().isNotEmpty;
+  final titleText = hasFriendlyLabel
+      ? '${payload.label!.trim()}  (${payload.roomName})'
+      : s.t('房间号：${payload.roomName}', 'Room: ${payload.roomName}');
+
   return Container(
     width: double.infinity,
     padding: const EdgeInsets.all(14),
@@ -973,7 +979,7 @@ Widget _buildInvitePreviewCard(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          s.t('房间号：${payload.roomName}', 'Room: ${payload.roomName}'),
+          titleText,
           style: tt.titleSmall?.copyWith(
             fontWeight: FontWeight.w700,
             color: cs.onSecondaryContainer,
@@ -998,9 +1004,14 @@ Widget _buildInvitePreviewCard(
             ),
             TonalBadge(
               icon: Icons.dns_outlined,
-              label: payload.peerUris.isEmpty
-                  ? s.t('自动公共节点', 'Auto Public')
-                  : s.t('${payload.peerUris.length} 个同步节点', '${payload.peerUris.length} nodes'),
+              label: !payload.usePublicRelays
+                  ? s.t(
+                      '${payload.peerUris.length} 个私服节点',
+                      '${payload.peerUris.length} private',
+                    )
+                  : (payload.peerUris.isEmpty
+                      ? s.t('自动公共节点', 'Auto Public')
+                      : s.t('公共 + 锚点节点', 'Public + Anchor')),
             ),
             if (payload.broadcastRelay)
               TonalBadge(
@@ -1011,6 +1022,14 @@ Widget _buildInvitePreviewCard(
               TonalBadge(
                 icon: Icons.sports_esports_outlined,
                 label: _presetDisplayName(controller, pid),
+              ),
+            if (payload.customPortForwards.isNotEmpty)
+              TonalBadge(
+                icon: Icons.lan_outlined,
+                label: s.t(
+                  '+${payload.customPortForwards.length} 自定义端口',
+                  '+${payload.customPortForwards.length} ports',
+                ),
               ),
             if (payload.civ6AddonSuggested)
               TonalBadge(

@@ -289,6 +289,7 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let after_update = raw_args.iter().any(|a| a == "--after-update");
+    let is_autostart = raw_args.iter().any(|a| a == "--autostart" || a == "--silent");
     let args: Vec<String> = raw_args
         .into_iter()
         .filter(|a| a != "--after-update")
@@ -304,6 +305,12 @@ fn main() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(150));
+        }
+    } else if is_autostart {
+        // If LanLink is already running (e.g. user launched manually before the boot trigger fired),
+        // exit silently without stealing focus or popping up a hidden tray window.
+        if has_existing_window() {
+            return;
         }
     } else {
         if focus_existing_window_if_running() {

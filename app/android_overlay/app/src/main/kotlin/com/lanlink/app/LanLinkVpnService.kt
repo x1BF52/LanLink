@@ -72,6 +72,7 @@ class LanLinkVpnService : VpnService() {
         Thread(r, "lanlink-vpn-worker").apply { isDaemon = true }
     }
     private val sessionGen = AtomicInteger(0)
+    private val latestStartId = AtomicInteger(-1)
 
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -101,17 +102,18 @@ class LanLinkVpnService : VpnService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        latestStartId.set(startId)
         val action = intent.action ?: ACTION_START
         when (action) {
             ACTION_STOP -> {
-                if (!enqueueStop(notifyCore = false, eventName = null)) {
-                    stopSelf(startId)
+                if (!enqueueStop(notifyCore = false, eventName = null, stopStartId = startId)) {
+                    stopSelfResult(startId)
                 }
                 return START_NOT_STICKY
             }
             ACTION_DISCONNECT_NOTIFICATION -> {
-                if (!enqueueStop(notifyCore = true, eventName = "vpn_stopped")) {
-                    stopSelf(startId)
+                if (!enqueueStop(notifyCore = true, eventName = "vpn_stopped", stopStartId = startId)) {
+                    stopSelfResult(startId)
                 }
                 return START_NOT_STICKY
             }
@@ -144,7 +146,7 @@ class LanLinkVpnService : VpnService() {
                     if (!ok && sessionGen.get() == myGen) {
                         MainActivity.emitAndroidEvent("vpn_failed")
                         teardownLocked(notifyCore = true, eventName = null)
-                        stopSelf()
+                        stopSelfResult(startId)
                     }
                 } else {
                     // No-TUN keep-alive foreground mode: close any previous TUN fd cleanly.
@@ -155,18 +157,29 @@ class LanLinkVpnService : VpnService() {
             Log.w(TAG, "vpnExecutor rejected start task: ${e.message}")
             foregroundActive = false
             MainActivity.emitAndroidEvent("vpn_failed")
-            stopSelf(startId)
+            stopSelfResult(startId)
         }
 
         return START_NOT_STICKY
     }
 
-    private fun enqueueStop(notifyCore: Boolean, eventName: String?): Boolean {
-        sessionGen.incrementAndGet()
+    private fun enqueueStop(
+        notifyCore: Boolean,
+        eventName: String?,
+        stopStartId: Int? = null,
+    ): Boolean {
+        val myGen = sessionGen.incrementAndGet()
+        val targetStartId = stopStartId ?: latestStartId.get()
         return try {
             vpnExecutor.execute {
+                // If a newer ACTION_START arrived before this stop ran, abort stop so we never kill the new session!
+                if (sessionGen.get() != myGen) return@execute
                 teardownLocked(notifyCore = notifyCore, eventName = eventName)
-                stopSelf()
+                if (targetStartId > 0) {
+                    stopSelfResult(targetStartId)
+                } else {
+                    stopSelf()
+                }
             }
             true
         } catch (_: RejectedExecutionException) {
@@ -193,6 +206,7 @@ class LanLinkVpnService : VpnService() {
         // stop EasyTier FIRST before closing the TUN fd so EasyTier never reads a closed/reused fd.
         var canCloseTun = true
         if (vpnInterface != null) {
+            MainActivity.emitAndroidEvent("vpn_stopped")
             try {
                 if (LanLinkCoreJni.ensureLoaded()) {
                     val rc = LanLinkCoreJni.stopSession()

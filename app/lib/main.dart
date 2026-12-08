@@ -25,8 +25,10 @@ import 'widgets/tun_helper.dart';
 import 'widgets/update_dialog.dart';
 import 'widgets/window_title_bar.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final launchedByAutostart = args.contains('--autostart');
+  final launchedSilent = args.contains('--silent');
   final prevOnError = FlutterError.onError;
   FlutterError.onError = (FlutterErrorDetails details) {
     final stackFirst = details.stack
@@ -69,16 +71,23 @@ Future<void> main() async {
     if (!acquireSingleInstanceWindows()) {
       exit(0);
     }
-    await DesktopWindowService.instance.initWindow();
+    await DesktopWindowService.instance.initWindow(
+      startHidden: launchedSilent,
+    );
   }
-  runApp(const LanLinkApp());
+  runApp(LanLinkApp(launchedByAutostart: launchedByAutostart));
 }
 
 /// Strongly typed navigation tabs (avoids fragile integer indexing when the live Room tab appears/disappears).
 enum NavTab { connect, liveRoom, games, relays, settings }
 
 class LanLinkApp extends StatefulWidget {
-  const LanLinkApp({super.key});
+  const LanLinkApp({
+    super.key,
+    this.launchedByAutostart = false,
+  });
+
+  final bool launchedByAutostart;
 
   @override
   State<LanLinkApp> createState() => _LanLinkAppState();
@@ -134,7 +143,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
       ),
     );
     _controller.addListener(_onControllerChanged);
-    _controller.init();
+    _controller.init(runAutoStart: widget.launchedByAutostart);
 
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: _handleExitRequested,
