@@ -486,9 +486,6 @@ pub fn query_autostart_status(
     #[cfg(windows)]
     {
         let current_exe_path = resolve_autostart_exe(launcher_exe);
-        let current_exe = current_exe_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
 
         let task_entry = win_impl::query_scheduled_task();
         let reg_entry = win_impl::query_registry_run();
