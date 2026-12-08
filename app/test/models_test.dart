@@ -205,8 +205,38 @@ void main() {
       'label': 'Home',
       'room_name': 'home-lan',
       'local_virtual_ip': '10.144.144.10',
+      'proxy_networks': [
+        {'cidr': '192.168.1.0/24', 'mapped_cidr': '10.200.1.0/24'},
+      ],
+      'accept_routes': ['10.200.2.0/24'],
+      'allow_wol_relay': true,
+      'wol_devices': [
+        {
+          'id': 'w1',
+          'name': '书房主机',
+          'mac': 'AA:BB:CC:DD:EE:FF',
+          'relay_ip': '10.144.144.1',
+        },
+      ],
     });
     expect(pinnedRoom.localVirtualIp, '10.144.144.10');
+    expect(pinnedRoom.proxyNetworks.single.cidr, '192.168.1.0/24');
+    expect(pinnedRoom.proxyNetworks.single.mappedCidr, '10.200.1.0/24');
+    expect(pinnedRoom.acceptRoutes, ['10.200.2.0/24']);
+    expect(pinnedRoom.allowWolRelay, isTrue);
+    expect(pinnedRoom.wolDevices.single.mac, 'AA:BB:CC:DD:EE:FF');
+
+    final liveSession = ActiveSessionInfo.fromJson(const {
+      'status': 'connected',
+      'proxy_networks': [
+        {'cidr': '192.168.1.0/24'},
+      ],
+      'accept_routes': ['10.200.1.0/24'],
+      'allow_wol_relay': true,
+    });
+    expect(liveSession.proxyNetworks.single.cidr, '192.168.1.0/24');
+    expect(liveSession.acceptRoutes, ['10.200.1.0/24']);
+    expect(liveSession.allowWolRelay, isTrue);
 
     final br = BroadcastRelayStatus.fromJson(const {
       'enabled': true,

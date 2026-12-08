@@ -1137,6 +1137,134 @@ pub fn detect_occupied_ipv4_networks() -> Vec<Ipv4Network> {
     enumerate_local_ipv4_networks()
 }
 
+/// Strictly validate and normalize an RFC1918 private IPv4 CIDR (e.g. `192.168.1.55/24` -> `192.168.1.0/24`).
+/// Guarantees that BOTH the network address and broadcast address stay completely inside the same
+/// RFC1918 block (`10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16`), making `0.0.0.0/0`,
+/// public IP ranges, CGNAT, loopback, link-local, and `198.18.0.0/15` proxy TUN ranges impossible.
+pub fn validate_and_normalize_private_cidr(
+    raw: &str,
+    min_prefix: u8,
+    max_prefix: u8,
+) -> Result<(Ipv4Addr, u8, String), String> {
+    let trimmed = raw.trim();
+    let Some((ip_part, prefix_part)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "网段格式无效：`{trimmed}`（请使用 CIDR 格式，例如 192.168.1.0/24）"
+        ));
+    };
+    let ip: Ipv4Addr = ip_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("网段 IP 无效：`{trimmed}`"))?;
+    let prefix: u8 = prefix_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("网段掩码长度无效：`{trimmed}`"))?;
+    if prefix == 0 || prefix > 32 || prefix < min_prefix || prefix > max_prefix {
+        return Err(format!(
+            "安全限制：子网掩码长度必须在 /{min_prefix} ~ /{max_prefix} 之间（禁止 0.0.0.0/0 全局路由）：`{trimmed}`"
+        ));
+    }
+    let mask_u32 = u32::MAX << (32 - prefix);
+    let net_u32 = u32::from(ip) & mask_u32;
+    let bcast_u32 = net_u32 | !mask_u32;
+    let net = Ipv4Addr::from(net_u32);
+    let bcast = Ipv4Addr::from(bcast_u32);
+
+    let rfc1918_class = |a: Ipv4Addr| -> Option<u8> {
+        let o = a.octets();
+        if o[0] == 10 {
+            Some(1)
+        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+            Some(2)
+        } else if o[0] == 192 && o[1] == 168 {
+            Some(3)
+        } else {
+            None
+        }
+    };
+    let same_private_block = match (rfc1918_class(net), rfc1918_class(bcast)) {
+        (Some(c1), Some(c2)) => c1 == c2,
+        _ => false,
+    };
+    if !same_private_block {
+        return Err(format!(
+            "安全限制：仅允许私有内网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16），已拒绝 `{trimmed}`"
+        ));
+    }
+    Ok((net, prefix, format!("{net}/{prefix}")))
+}
+
+/// Returns true if `ip` falls inside the IPv4 CIDR `net/prefix` (safe for any `prefix` in `1..=32`).
+pub fn cidr_contains_ipv4(net: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
+    if prefix == 0 || prefix > 32 {
+        return false;
+    }
+    let mask = if prefix == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from(net) & mask) == (u32::from(ip) & mask)
+}
+
+/// Detect local physical RFC1918 LAN CIDRs (sorted with `192.168.x.x` first for home/office routers).
+pub fn detect_physical_private_lan_cidrs() -> Vec<String> {
+    let mut cidrs: Vec<(u8, String)> = Vec::new();
+    for net in detect_occupied_ipv4_networks() {
+        let p = net.prefix_len();
+        if !(16..=30).contains(&p) {
+            continue;
+        }
+        let cand = format!("{}/{p}", net.network_addr());
+        if let Ok((norm_net, norm_p, norm_str)) = validate_and_normalize_private_cidr(&cand, 16, 30) {
+            // Skip LanLink's own typical virtual subnet block (10.144..220.144.0/24)
+            let o = norm_net.octets();
+            if norm_p == 24 && o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+                continue;
+            }
+            let priority = if o[0] == 192 && o[1] == 168 {
+                0
+            } else if o[0] == 172 {
+                1
+            } else {
+                2
+            };
+            if !cidrs.iter().any(|(_, s)| s == &norm_str) {
+                cidrs.push((priority, norm_str));
+            }
+        }
+    }
+    cidrs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    cidrs.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Compute directed IPv4 broadcast addresses for active local physical private LAN adapters
+/// (used alongside `255.255.255.255` when broadcasting Wake-on-LAN magic packets).
+pub fn detect_physical_broadcast_addrs() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for net in detect_occupied_ipv4_networks() {
+        let p = net.prefix_len();
+        if !(16..=30).contains(&p) {
+            continue;
+        }
+        let mask_u32 = u32::from(net.mask);
+        let net_u32 = u32::from(net.ip) & mask_u32;
+        let bcast = Ipv4Addr::from(net_u32 | !mask_u32);
+        if !net.ip.is_private() || is_proxy_fake_ipv4(net.ip) {
+            continue;
+        }
+        let o = Ipv4Addr::from(net_u32).octets();
+        if p == 24 && o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            continue;
+        }
+        if !out.contains(&bcast) {
+            out.push(bcast);
+        }
+    }
+    out
+}
+
 /// Detect whether a proxy TUN adapter (e.g., Clash/FlClash/Mihomo Fake-IP `198.18.0.0/15`) is active.
 pub fn detect_proxy_tun_from_ips(ips: &[Ipv4Addr]) -> bool {
     ips.iter().any(|ip| {
@@ -1847,5 +1975,34 @@ mod tests {
             vec![Ipv4Addr::new(183, 66, 27, 22)]
         );
         assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
+    }
+
+    #[test]
+    fn test_validate_and_normalize_private_cidr() {
+        assert_eq!(
+            validate_and_normalize_private_cidr("192.168.1.55/24", 16, 30)
+                .unwrap()
+                .2,
+            "192.168.1.0/24"
+        );
+        assert_eq!(
+            validate_and_normalize_private_cidr("10.200.1.9/24", 12, 30)
+                .unwrap()
+                .2,
+            "10.200.1.0/24"
+        );
+        assert_eq!(
+            validate_and_normalize_private_cidr("172.16.5.1/16", 12, 30)
+                .unwrap()
+                .2,
+            "172.16.0.0/16"
+        );
+        // Must strictly reject 0.0.0.0/0, public ranges, proxy TUN 198.18.0.0/15, and overflow across RFC1918
+        assert!(validate_and_normalize_private_cidr("0.0.0.0/0", 12, 30).is_err());
+        assert!(validate_and_normalize_private_cidr("8.8.8.0/24", 12, 30).is_err());
+        assert!(validate_and_normalize_private_cidr("198.18.0.0/16", 12, 30).is_err());
+        assert!(validate_and_normalize_private_cidr("192.168.0.0/15", 12, 30).is_err());
+        assert!(validate_and_normalize_private_cidr("172.16.0.0/11", 12, 30).is_err());
+        assert!(validate_and_normalize_private_cidr("127.0.0.0/24", 12, 30).is_err());
     }
 }

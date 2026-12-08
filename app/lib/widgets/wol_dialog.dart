@@ -1,0 +1,410 @@
+import 'package:flutter/material.dart';
+
+import '../models/app_models.dart';
+import '../state/app_controller.dart';
+import '../utils/ui_helpers.dart';
+import 'md3_motion.dart';
+
+/// Clean MD3 dialog for signed Wake-on-LAN (WoL) remote wake-up inside an active room.
+/// Supports 1-click waking of saved devices (persisted on the current saved room)
+/// as well as ad-hoc MAC wake-up via any online relay peer (router / NAS / home PC).
+Future<void> showWolWakeDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  final s = controller.strings;
+  final initialSnap = controller.snapshot;
+
+  final nameCtrl = TextEditingController();
+  final macCtrl = TextEditingController();
+  final relayIpCtrl = TextEditingController(
+    text: initialSnap.session.hostVirtualIp.isNotEmpty
+        ? initialSnap.session.hostVirtualIp
+        : '',
+  );
+
+  var devices = List<WolDevice>.from(
+    initialSnap.runningSavedRoom?.wolDevices ?? const [],
+  );
+  String? wakingKey;
+  String? statusMsg;
+  var statusIsError = false;
+  var savingDevice = false;
+
+  await showMd3Dialog<void>(
+    context: context,
+    builder: (ctx) => DialogControllerScope(
+      notifiers: [nameCtrl, macCtrl, relayIpCtrl],
+      child: AnimatedBuilder(
+        animation: controller,
+        builder: (ctx, _) => StatefulBuilder(
+          builder: (ctx, setState) {
+            final cs = Theme.of(ctx).colorScheme;
+            final tt = Theme.of(ctx).textTheme;
+            final liveSnap = controller.snapshot;
+            final savedRoom = liveSnap.runningSavedRoom;
+            final livePeers = liveSnap.playerPeers
+                .where((p) => p.virtualIp.trim().isNotEmpty)
+                .toList();
+
+            Future<void> triggerWake({
+              required String mac,
+              String? relayIp,
+              required String key,
+            }) async {
+              setState(() {
+                wakingKey = key;
+                statusMsg = null;
+                statusIsError = false;
+              });
+              try {
+                final curSessionId = controller.snapshot.session.sessionId;
+                final msg = await controller.wakeWolDevice(
+                  mac: mac,
+                  relayIp: relayIp,
+                  sessionId: curSessionId.isNotEmpty ? curSessionId : null,
+                );
+                if (ctx.mounted) {
+                  setState(() {
+                    wakingKey = null;
+                    statusMsg = msg;
+                    statusIsError = false;
+                  });
+                }
+              } catch (e) {
+                if (ctx.mounted) {
+                  setState(() {
+                    wakingKey = null;
+                    statusMsg = e.toString();
+                    statusIsError = true;
+                  });
+                }
+              }
+            }
+
+            Future<bool> persistDevices(List<WolDevice> next) async {
+              final curRoom = controller.snapshot.runningSavedRoom;
+              if (curRoom == null) return false;
+              setState(() => savingDevice = true);
+              try {
+                final updated = await controller.saveRoom(
+                  id: curRoom.id,
+                  label: curRoom.label,
+                  role: curRoom.role,
+                  mode: curRoom.mode,
+                  roomName: curRoom.roomName,
+                  roomSecret: curRoom.roomSecret,
+                  peerUris: curRoom.peerUris,
+                  usePublicRelays: curRoom.usePublicRelays,
+                  civ6Addon: curRoom.civ6Addon,
+                  broadcastRelay: curRoom.broadcastRelay,
+                  broadcastPorts: curRoom.broadcastPorts,
+                  gamePresets: curRoom.gamePresets,
+                  hostVirtualIp: curRoom.hostVirtualIp,
+                  localVirtualIp: curRoom.localVirtualIp,
+                  proxyNetworks: curRoom.proxyNetworks,
+                  acceptRoutes: curRoom.acceptRoutes,
+                  allowWolRelay: curRoom.allowWolRelay,
+                  wolDevices: next,
+                );
+                if (ctx.mounted) {
+                  setState(() {
+                    devices = List<WolDevice>.from(updated.wolDevices);
+                    savingDevice = false;
+                    statusIsError = false;
+                  });
+                }
+                return true;
+              } catch (e) {
+                if (ctx.mounted) {
+                  setState(() {
+                    savingDevice = false;
+                    statusMsg = e.toString();
+                    statusIsError = true;
+                  });
+                }
+                return false;
+              }
+            }
+
+          return AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 24,
+            ),
+            icon: const Icon(Icons.power_settings_new_rounded),
+            title: Text(s.t('签名远程唤醒 (WoL)', 'Signed Wake-on-LAN')),
+            content: SizedBox(
+              width: responsiveDialogWidth(ctx, 500),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      s.t(
+                        '通过房间密钥 HMAC-SHA256 签名，请求家中常驻的路由器 / NAS / 主机向目标物理局域网广播 WoL 魔术包。',
+                        'Sends an HMAC-SHA256 signed wake request to an always-on peer (router/NAS/PC) with WoL relay enabled.',
+                      ),
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
+                    ),
+                    if (devices.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        s.t('常用唤醒设备', 'Saved Devices'),
+                        style: tt.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      for (var i = 0; i < devices.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: cs.outlineVariant.withValues(alpha: 0.7),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        devices[i].name,
+                                        style: tt.titleSmall?.copyWith(
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '${devices[i].mac} · ${s.t('代发', 'Via')} ${devices[i].relayIp ?? session.hostVirtualIp}',
+                                        style: tt.bodySmall?.copyWith(
+                                          color: cs.onSurfaceVariant,
+                                          fontFamily: 'Cascadia Mono',
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                FilledButton.tonalIcon(
+                                  onPressed: wakingKey != null
+                                      ? null
+                                      : () => triggerWake(
+                                            mac: devices[i].mac,
+                                            relayIp: devices[i].relayIp,
+                                            key: 'dev-$i',
+                                          ),
+                                  icon: wakingKey == 'dev-$i'
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : const Icon(
+                                          Icons.bolt_rounded,
+                                          size: 16,
+                                        ),
+                                  label: Text(s.t('唤醒', 'Wake')),
+                                ),
+                                if (savedRoom != null)
+                                  IconButton(
+                                    tooltip: s.t('删除', 'Remove'),
+                                    onPressed: savingDevice
+                                        ? null
+                                        : () {
+                                            final next =
+                                                List<WolDevice>.from(devices)
+                                                  ..removeAt(i);
+                                            persistDevices(next);
+                                          },
+                                    icon: Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 18,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                    const SizedBox(height: 12),
+                    Text(
+                      s.t('立即唤醒 / 添加设备', 'Wake Now / Add Device'),
+                      style: tt.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: macCtrl,
+                      onChanged: (_) => setState(() {}),
+                      decoration: InputDecoration(
+                        labelText: s.t('目标设备 MAC 地址', 'Target MAC Address'),
+                        hintText: 'AA:BB:CC:DD:EE:FF',
+                        prefixIcon: const Icon(Icons.memory_rounded, size: 19),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: relayIpCtrl,
+                      onChanged: (_) => setState(() {}),
+                      decoration: InputDecoration(
+                        labelText: s.t(
+                          '代发节点虚拟 IP（留空默认房主；填本机 IP 直接本机广播）',
+                          'Relay Peer Virtual IP (blank = host)',
+                        ),
+                        hintText: session.hostVirtualIp.isNotEmpty
+                            ? session.hostVirtualIp
+                            : '10.144.144.1',
+                        prefixIcon: const Icon(Icons.router_outlined, size: 19),
+                      ),
+                    ),
+                    if (livePeers.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: livePeers.take(6).map((p) {
+                          final selected =
+                              relayIpCtrl.text.trim() == p.virtualIp;
+                          final label = p.isSelf
+                              ? '${s.t('本机', 'Self')} (${p.virtualIp})'
+                              : '${p.hostname.isNotEmpty ? p.hostname : p.virtualIp} (${p.virtualIp})';
+                          return ChoiceChip(
+                            showCheckmark: false,
+                            visualDensity: VisualDensity.compact,
+                            selected: selected,
+                            label: Text(
+                              label,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            onSelected: (_) =>
+                                setState(() => relayIpCtrl.text = p.virtualIp),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                    if (savedRoom != null) ...[
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: nameCtrl,
+                        decoration: InputDecoration(
+                          labelText: s.t(
+                            '设备备注名（保存到本房间时可选）',
+                            'Device Name (optional for saving)',
+                          ),
+                          hintText: s.t('例如：书房台式机 / 家里 NAS', 'e.g. Home PC'),
+                          prefixIcon: const Icon(
+                            Icons.computer_rounded,
+                            size: 19,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (statusMsg != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: statusIsError
+                              ? cs.errorContainer
+                              : cs.primaryContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          statusMsg!,
+                          style: tt.bodySmall?.copyWith(
+                            color: statusIsError
+                                ? cs.onErrorContainer
+                                : cs.onPrimaryContainer,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(s.t('关闭', 'Close')),
+              ),
+              if (savedRoom != null)
+                OutlinedButton.icon(
+                  onPressed: savingDevice || macCtrl.text.trim().isEmpty
+                      ? null
+                      : () async {
+                          final mac = macCtrl.text.trim();
+                          final name = nameCtrl.text.trim().isNotEmpty
+                              ? nameCtrl.text.trim()
+                              : s.t('待唤醒主机', 'WoL Host');
+                          final relay = relayIpCtrl.text.trim().isEmpty
+                              ? null
+                              : relayIpCtrl.text.trim();
+                          final next = [
+                            ...devices,
+                            WolDevice(name: name, mac: mac, relayIp: relay),
+                          ];
+                          final ok = await persistDevices(next);
+                          if (ctx.mounted && ok) {
+                            nameCtrl.clear();
+                          }
+                        },
+                  icon: const Icon(Icons.bookmark_add_outlined, size: 17),
+                  label: Text(s.t('保存设备', 'Save')),
+                ),
+              FilledButton.icon(
+                onPressed: wakingKey != null || macCtrl.text.trim().isEmpty
+                    ? null
+                    : () => triggerWake(
+                          mac: macCtrl.text.trim(),
+                          relayIp: relayIpCtrl.text.trim().isEmpty
+                              ? null
+                              : relayIpCtrl.text.trim(),
+                          key: 'adhoc',
+                        ),
+                icon: wakingKey == 'adhoc'
+                    ? SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: cs.onPrimary,
+                        ),
+                      )
+                    : const Icon(Icons.bolt_rounded, size: 17),
+                label: Text(s.t('发送唤醒', 'Wake Now')),
+              ),
+            ],
+          );
+          },
+        ),
+      ),
+    ),
+  );
+}

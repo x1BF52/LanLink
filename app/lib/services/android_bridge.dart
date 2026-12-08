@@ -77,6 +77,7 @@ class AndroidBridge {
     required String roomName,
     String subtitle = '',
     required bool isTun,
+    List<String> acceptRoutes = const [],
   }) async {
     if (!isAndroid) return true;
     try {
@@ -85,6 +86,7 @@ class AndroidBridge {
         'roomName': roomName,
         'subtitle': subtitle,
         'isTun': isTun,
+        'acceptRoutes': acceptRoutes,
       });
       return ok ?? false;
     } catch (_) {

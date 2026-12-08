@@ -1,4 +1,61 @@
-// Strongly typed Dart models mirroring `lanlink-core` v0.3 JSON schema.
+// Strongly typed Dart models mirroring `lanlink-core` v0.9 JSON schema.
+
+class ProxyNetworkRule {
+  const ProxyNetworkRule({
+    required this.cidr,
+    this.mappedCidr,
+  });
+
+  final String cidr;
+  final String? mappedCidr;
+
+  Map<String, dynamic> toJson() => {
+        'cidr': cidr,
+        if (mappedCidr != null && mappedCidr!.trim().isNotEmpty)
+          'mapped_cidr': mappedCidr!.trim(),
+      };
+
+  factory ProxyNetworkRule.fromJson(Map<String, dynamic> json) {
+    final mapped = json['mapped_cidr'] as String?;
+    return ProxyNetworkRule(
+      cidr: (json['cidr'] as String?) ?? '',
+      mappedCidr:
+          mapped != null && mapped.trim().isNotEmpty ? mapped.trim() : null,
+    );
+  }
+}
+
+class WolDevice {
+  const WolDevice({
+    this.id = '',
+    required this.name,
+    required this.mac,
+    this.relayIp,
+  });
+
+  final String id;
+  final String name;
+  final String mac;
+  final String? relayIp;
+
+  Map<String, dynamic> toJson() => {
+        if (id.isNotEmpty) 'id': id,
+        'name': name,
+        'mac': mac,
+        if (relayIp != null && relayIp!.trim().isNotEmpty)
+          'relay_ip': relayIp!.trim(),
+      };
+
+  factory WolDevice.fromJson(Map<String, dynamic> json) {
+    final relay = json['relay_ip'] as String?;
+    return WolDevice(
+      id: (json['id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      mac: (json['mac'] as String?) ?? '',
+      relayIp: relay != null && relay.trim().isNotEmpty ? relay.trim() : null,
+    );
+  }
+}
 
 class ActiveSessionInfo {
   const ActiveSessionInfo({
@@ -8,6 +65,9 @@ class ActiveSessionInfo {
     this.devName = 'LanLink',
     this.broadcastRelay = false,
     this.civ6Addon = false,
+    this.proxyNetworks = const [],
+    this.acceptRoutes = const [],
+    this.allowWolRelay = false,
     this.status = 'disconnected',
     this.role = 'host',
     this.mode = 'tun',
@@ -34,6 +94,9 @@ class ActiveSessionInfo {
   final String devName;
   final bool broadcastRelay;
   final bool civ6Addon;
+  final List<ProxyNetworkRule> proxyNetworks;
+  final List<String> acceptRoutes;
+  final bool allowWolRelay;
   final String status;
   final String role;
   final String mode;
@@ -66,6 +129,15 @@ class ActiveSessionInfo {
       devName: (json['dev_name'] as String?) ?? 'LanLink',
       broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
       civ6Addon: (json['civ6_addon'] as bool?) ?? false,
+      proxyNetworks: ((json['proxy_networks'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ProxyNetworkRule.fromJson)
+          .toList(),
+      acceptRoutes: ((json['accept_routes'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .where((s) => s.isNotEmpty)
+          .toList(),
+      allowWolRelay: (json['allow_wol_relay'] as bool?) ?? false,
       status: (json['status'] as String?) ?? 'disconnected',
       role: (json['role'] as String?) ?? 'host',
       mode: (json['mode'] as String?) ?? 'tun',
@@ -144,6 +216,10 @@ class RoomProfile {
     this.gamePresets = const [],
     this.hostVirtualIp,
     this.localVirtualIp,
+    this.proxyNetworks = const [],
+    this.acceptRoutes = const [],
+    this.allowWolRelay = false,
+    this.wolDevices = const [],
     this.updatedAt = '',
   });
 
@@ -161,6 +237,10 @@ class RoomProfile {
   final List<String> gamePresets;
   final String? hostVirtualIp;
   final String? localVirtualIp;
+  final List<ProxyNetworkRule> proxyNetworks;
+  final List<String> acceptRoutes;
+  final bool allowWolRelay;
+  final List<WolDevice> wolDevices;
   final String updatedAt;
 
   RoomProfile copyWith({
@@ -168,6 +248,10 @@ class RoomProfile {
     bool? broadcastRelay,
     List<int>? broadcastPorts,
     String? localVirtualIp,
+    List<ProxyNetworkRule>? proxyNetworks,
+    List<String>? acceptRoutes,
+    bool? allowWolRelay,
+    List<WolDevice>? wolDevices,
   }) {
     return RoomProfile(
       id: id,
@@ -184,6 +268,10 @@ class RoomProfile {
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
       localVirtualIp: localVirtualIp ?? this.localVirtualIp,
+      proxyNetworks: proxyNetworks ?? this.proxyNetworks,
+      acceptRoutes: acceptRoutes ?? this.acceptRoutes,
+      allowWolRelay: allowWolRelay ?? this.allowWolRelay,
+      wolDevices: wolDevices ?? this.wolDevices,
       updatedAt: updatedAt,
     );
   }
@@ -212,6 +300,19 @@ class RoomProfile {
           .toList(),
       hostVirtualIp: json['host_virtual_ip'] as String?,
       localVirtualIp: json['local_virtual_ip'] as String?,
+      proxyNetworks: ((json['proxy_networks'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ProxyNetworkRule.fromJson)
+          .toList(),
+      acceptRoutes: ((json['accept_routes'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .where((s) => s.isNotEmpty)
+          .toList(),
+      allowWolRelay: (json['allow_wol_relay'] as bool?) ?? false,
+      wolDevices: ((json['wol_devices'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(WolDevice.fromJson)
+          .toList(),
       updatedAt: (json['updated_at'] as String?) ?? '',
     );
   }

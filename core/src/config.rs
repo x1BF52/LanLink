@@ -372,6 +372,10 @@ impl ConfigStore {
                 game_presets: Vec::new(),
                 host_virtual_ip: None,
                 local_virtual_ip: None,
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
+                wol_devices: Vec::new(),
                 updated_at: Utc::now(),
             });
             cfg.active_room_id = Some(id);
@@ -430,6 +434,10 @@ impl ConfigStore {
                 game_presets: r.game_presets.clone(),
                 host_virtual_ip: r.host_virtual_ip.clone(),
                 local_virtual_ip: r.local_virtual_ip.clone(),
+                proxy_networks: r.proxy_networks.clone(),
+                accept_routes: r.accept_routes.clone(),
+                allow_wol_relay: r.allow_wol_relay,
+                wol_devices: r.wol_devices.clone(),
                 updated_at: r.updated_at,
             })
             .collect()
@@ -1013,7 +1021,8 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
                     || local_port == 1900
                     || local_port == 5353
                     || local_port == 17890
-                    || local_port == crate::poke::POKE_UDP_PORT;
+                    || local_port == crate::poke::POKE_UDP_PORT
+                    || local_port == crate::wol::WOL_UDP_PORT;
                 if blocked_local || custom_port_forwards.len() >= 16 {
                     continue;
                 }
@@ -1083,6 +1092,7 @@ pub(crate) fn sanitize_broadcast_ports(ports: &[u16], core_listen_port: u16) -> 
             || p == 5353
             || p == core_listen_port
             || p == crate::poke::POKE_UDP_PORT
+            || p == crate::wol::WOL_UDP_PORT
         {
             continue;
         }

@@ -13,6 +13,7 @@ pub mod process_guard;
 pub mod state;
 pub mod updater;
 pub mod win_service;
+pub mod wol;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

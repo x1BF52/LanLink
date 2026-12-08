@@ -16,7 +16,7 @@ use crate::config::decode_invite;
 use crate::models::{
     AddPortForwardRequest, GenerateInviteRequest, InstallServiceRequest, NetworkMode,
     ParseInviteRequest, PortTestRequest, RelayNodeInput, RoomProfileInput, StartSessionRequest,
-    UpdateAutoStartRequest, UserSettings, WsEvent,
+    UpdateAutoStartRequest, UserSettings, WakeWolRequest, WsEvent,
 };
 use crate::network::test_remote_port;
 use crate::state::AppState;
@@ -198,6 +198,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/session/stop", post(stop_session))
         .route("/api/v1/session/focus", post(focus_session))
         .route("/api/v1/session/poke", post(poke_peer))
+        .route("/api/v1/wol/wake", post(wake_wol_handler))
+        .route("/api/v1/network/local-subnets", get(local_subnets_handler))
         .route("/api/v1/session/mode", post(switch_session_mode))
         .route("/api/v1/session/switch-to-client", post(switch_to_client))
         .route("/api/v1/invite/generate", post(generate_invite))
@@ -491,6 +493,23 @@ async fn poke_peer(
             .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
+}
+
+async fn wake_wol_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WakeWolRequest>,
+) -> impl IntoResponse {
+    match state.wake_wol_device(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn local_subnets_handler() -> impl IntoResponse {
+    let cidrs = tokio::task::spawn_blocking(crate::network::detect_physical_private_lan_cidrs)
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "subnets": cidrs }))
 }
 
 async fn generate_invite(
@@ -1157,6 +1176,10 @@ mod tests {
                     game_presets: Vec::new(),
                     host_virtual_ip: None,
                     local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_devices: Vec::new(),
                 },
             )
             .await
@@ -1197,6 +1220,10 @@ mod tests {
                     game_presets: Vec::new(),
                     host_virtual_ip: Some("10.144.144.1".into()),
                     local_virtual_ip: Some("8.8.8.8".into()),
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_devices: Vec::new(),
                 },
             )
             .await
@@ -1218,6 +1245,10 @@ mod tests {
                     game_presets: Vec::new(),
                     host_virtual_ip: Some("10.144.144.1".into()),
                     local_virtual_ip: Some("10.144.145.10".into()),
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_devices: Vec::new(),
                 },
             )
             .await
@@ -1239,11 +1270,85 @@ mod tests {
                     game_presets: Vec::new(),
                     host_virtual_ip: Some("10.144.144.1".into()),
                     local_virtual_ip: Some("10.144.144.10".into()),
+                    proxy_networks: vec![crate::models::ProxyNetworkRule {
+                        cidr: "192.168.1.9/24".into(),
+                        mapped_cidr: Some("10.200.1.77/24".into()),
+                    }],
+                    accept_routes: vec!["10.200.2.5/24".into()],
+                    allow_wol_relay: true,
+                    wol_devices: vec![crate::models::WolDevice {
+                        id: String::new(),
+                        name: "书房主机".into(),
+                        mac: "aa-bb-cc-dd-ee-ff".into(),
+                        relay_ip: Some("10.144.144.1".into()),
+                    }],
                 },
             )
             .await
             .unwrap();
         assert_eq!(pinned.local_virtual_ip.as_deref(), Some("10.144.144.10"));
+        assert_eq!(pinned.proxy_networks[0].cidr, "192.168.1.0/24");
+        assert_eq!(
+            pinned.proxy_networks[0].mapped_cidr.as_deref(),
+            Some("10.200.1.0/24")
+        );
+        assert_eq!(pinned.accept_routes, vec!["10.200.2.0/24"]);
+        assert!(pinned.allow_wol_relay);
+        assert_eq!(pinned.wol_devices[0].mac, "AA:BB:CC:DD:EE:FF");
+        // Reject unsafe 0.0.0.0/0 accept_routes and mismatched mapped_cidr prefix
+        assert!(state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Bad Route".into(),
+                    role: crate::models::RoomRole::Client,
+                    mode: NetworkMode::Tun,
+                    room_name: "vip-test2".into(),
+                    room_secret: "vip-secret".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.144.1".into()),
+                    local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: vec!["0.0.0.0/0".into()],
+                    allow_wol_relay: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .is_err());
+        assert!(state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Bad Map Prefix".into(),
+                    role: crate::models::RoomRole::Host,
+                    mode: NetworkMode::Tun,
+                    room_name: "vip-test3".into(),
+                    room_secret: "vip-secret".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: true,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.144.1".into()),
+                    local_virtual_ip: None,
+                    proxy_networks: vec![crate::models::ProxyNetworkRule {
+                        cidr: "192.168.1.0/24".into(),
+                        mapped_cidr: Some("10.200.0.0/16".into()),
+                    }],
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .is_err());
         state.delete_room(&pinned.id).await.unwrap();
 
         // 9. Clean up
@@ -1315,6 +1420,9 @@ mod tests {
                 game_presets: Vec::new(),
                 use_public_relays: None,
                 custom_port_forwards: Vec::new(),
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
             };
             Arc::new(crate::state::SessionSlot {
                 session_id: sid.into(),
@@ -1345,6 +1453,7 @@ mod tests {
                 runner: tokio::sync::Mutex::new(None),
                 poller_task: tokio::sync::Mutex::new(None),
                 poke_listener: tokio::sync::Mutex::new(None),
+                wol_listener: tokio::sync::Mutex::new(None),
                 civ6_notun_tunnel_port: tokio::sync::RwLock::new(None),
                 bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
                 ephemeral_port_forwards: tokio::sync::RwLock::new(Vec::new()),
@@ -1380,6 +1489,9 @@ mod tests {
                 game_presets: Vec::new(),
                 use_public_relays: None,
                 custom_port_forwards: Vec::new(),
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
             })
             .await
             .unwrap_err();
@@ -1406,6 +1518,9 @@ mod tests {
                 game_presets: Vec::new(),
                 use_public_relays: None,
                 custom_port_forwards: Vec::new(),
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
             })
             .await
             .unwrap_err();

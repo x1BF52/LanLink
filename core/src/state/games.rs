@@ -322,6 +322,7 @@ impl AppState {
             ));
         }
         if req.local_port == crate::poke::POKE_UDP_PORT
+            || req.local_port == crate::wol::WOL_UDP_PORT
             || req.local_port == 1900
             || req.local_port == 5353
         {

@@ -34,6 +34,7 @@ use crate::network::{
 };
 use crate::poke::PokeListener;
 use crate::updater::{check_for_update, download_and_apply_update, ApplyUpdateResponse};
+use crate::wol::WolRelayListener;
 
 const MAX_RECENT_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
@@ -59,6 +60,7 @@ pub(crate) struct SessionSlot {
     pub runner: Mutex<Option<EasyTierRunner>>,
     pub poller_task: Mutex<Option<JoinHandle<()>>>,
     pub poke_listener: Mutex<Option<PokeListener>>,
+    pub wol_listener: Mutex<Option<WolRelayListener>>,
     pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
     pub bound_notun_ports: RwLock<Vec<(PortProtocol, u16)>>,
     /// Per-session port forwarding rules when running an ephemeral (unsaved) room.

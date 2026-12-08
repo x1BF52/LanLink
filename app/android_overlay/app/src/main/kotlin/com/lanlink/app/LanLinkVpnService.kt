@@ -31,6 +31,7 @@ class LanLinkVpnService : VpnService() {
         const val EXTRA_ROOM_NAME = "room_name"
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_IS_TUN = "is_tun"
+        const val EXTRA_ACCEPT_ROUTES = "accept_routes"
 
         @Volatile
         private var activeInstance: LanLinkVpnService? = null
@@ -80,6 +81,9 @@ class LanLinkVpnService : VpnService() {
     @Volatile
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    @Volatile
+    private var lastAcceptRoutes: List<String> = emptyList()
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -123,6 +127,13 @@ class LanLinkVpnService : VpnService() {
         val roomName = intent.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
         val subtitle = intent.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
         val isTun = intent.getBooleanExtra(EXTRA_IS_TUN, true)
+        val acceptRoutes = if (intent.hasExtra(EXTRA_ACCEPT_ROUTES)) {
+            val list = intent.getStringArrayListExtra(EXTRA_ACCEPT_ROUTES) ?: arrayListOf()
+            lastAcceptRoutes = list.toList()
+            list
+        } else {
+            lastAcceptRoutes
+        }
 
         val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
         try {
@@ -142,7 +153,7 @@ class LanLinkVpnService : VpnService() {
                 if (sessionGen.get() != myGen) return@execute
                 acquireMulticastLock(myGen)
                 if (isTun) {
-                    val ok = establishTunAndBind(virtualIp, roomName, myGen)
+                    val ok = establishTunAndBind(virtualIp, roomName, acceptRoutes, myGen)
                     if (!ok && sessionGen.get() == myGen) {
                         MainActivity.emitAndroidEvent("vpn_failed")
                         teardownLocked(notifyCore = true, eventName = null)
@@ -250,7 +261,40 @@ class LanLinkVpnService : VpnService() {
         return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
     }
 
-    private fun establishTunAndBind(virtualIp: String, roomName: String, myGen: Int): Boolean {
+    private fun parseAllowedPrivateCidr(raw: String): Pair<String, Int>? {
+        val parts = raw.trim().split('/')
+        if (parts.size != 2) return null
+        val prefix = parts[1].toIntOrNull() ?: return null
+        if (prefix !in 12..30) return null
+        val octets = parts[0].split('.').mapNotNull { it.toIntOrNull() }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return null
+        val ipInt = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
+        val mask = (-1) shl (32 - prefix)
+        val netInt = ipInt and mask
+        val bcastInt = netInt or mask.inv()
+        val netOctets = listOf(
+            (netInt ushr 24) and 0xFF,
+            (netInt ushr 16) and 0xFF,
+            (netInt ushr 8) and 0xFF,
+            netInt and 0xFF,
+        )
+        val bcastOctets = listOf(
+            (bcastInt ushr 24) and 0xFF,
+            (bcastInt ushr 16) and 0xFF,
+            (bcastInt ushr 8) and 0xFF,
+            bcastInt and 0xFF,
+        )
+        if (!isAllowedPrivateIpv4(netOctets) || !isAllowedPrivateIpv4(bcastOctets)) return null
+        if (netOctets[0] != bcastOctets[0]) return null
+        return "${netOctets[0]}.${netOctets[1]}.${netOctets[2]}.${netOctets[3]}" to prefix
+    }
+
+    private fun establishTunAndBind(
+        virtualIp: String,
+        roomName: String,
+        acceptRoutes: List<String>,
+        myGen: Int,
+    ): Boolean {
         val cleanIp = virtualIp.substringBefore('/').trim()
         val parsed = cleanIp.split('.').mapNotNull { it.toIntOrNull() }
         if (!isAllowedPrivateIpv4(parsed)) {
@@ -268,6 +312,15 @@ class LanLinkVpnService : VpnService() {
                 .addAddress(cleanIp, 24)
                 .addRoute(subnet, 24)
                 .setMtu(1380)
+
+            val addedRoutes = hashSetOf("$subnet/24")
+            for (rawRoute in acceptRoutes.take(16)) {
+                val validated = parseAllowedPrivateCidr(rawRoute) ?: continue
+                val key = "${validated.first}/${validated.second}"
+                if (addedRoutes.add(key)) {
+                    builder.addRoute(validated.first, validated.second)
+                }
+            }
 
             // Note: Do NOT call `addDisallowedApplication(packageName)` here!
             // Because we strictly route ONLY the single private virtual /24 subnet (`addRoute(subnet, 24)`)

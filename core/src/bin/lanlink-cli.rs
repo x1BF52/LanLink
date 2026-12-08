@@ -16,8 +16,8 @@ use lanlink_core::config::decode_invite;
 use lanlink_core::models::{
     has_forbidden_control_or_format_chars, AddPortForwardRequest, AppSnapshot, GamePreset,
     GenerateInviteRequest, GenerateInviteResponse, NetworkMode, PokePeerRequest, PortProtocol,
-    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest, UserSettings,
-    WsEvent,
+    ProxyNetworkRule, RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
+    UserSettings, WakeWolRequest, WakeWolResponse, WolDevice, WsEvent,
 };
 #[cfg(all(unix, not(target_os = "android")))]
 use lanlink_core::network::is_elevated_admin;
@@ -175,6 +175,48 @@ enum Commands {
         /// 子动作: list（默认）/ ping（全节点测速）/ sync（同步最新社区节点）
         #[arg(default_value = "list")]
         action: String,
+    },
+
+    /// 局域网子网路由网关配置（分享本机物理网段 / 放行远端私有网段）
+    #[command(visible_aliases = ["route", "routes"])]
+    Subnet {
+        /// 分享本机物理局域网网段（例如 192.168.1.0/24）
+        #[arg(long)]
+        share: Option<String>,
+        /// 配合 --share 使用的防冲突映射网段（例如 10.200.1.0/24）
+        #[arg(long)]
+        map: Option<String>,
+        /// 显式放行远端私有局域网网段进入本机路由表（禁止 0.0.0.0/0）
+        #[arg(long)]
+        accept: Option<String>,
+        /// 清空当前房间的子网分享与远端放行路由
+        #[arg(long)]
+        clear: bool,
+        /// 指定房间 ID（不填则操作当前活跃/默认房间）
+        #[arg(long)]
+        room: Option<String>,
+    },
+
+    /// 签名远程唤醒（WoL 魔术包代发开关 / 远程唤醒主机 / 管理唤醒设备）
+    Wol {
+        /// 开启或关闭本机在当前房间的 WoL 代发服务（on / off）
+        #[arg(long, value_parser = ["on", "off"])]
+        relay: Option<String>,
+        /// 远程唤醒指定 MAC 地址（例如 AA:BB:CC:DD:EE:FF）
+        #[arg(long)]
+        wake: Option<String>,
+        /// 指定代发节点虚拟 IP（默认使用房主 IP；填本机 IP 则直接本机广播）
+        #[arg(long)]
+        via: Option<String>,
+        /// 保存一台常用唤醒设备（需同时提供 --mac）
+        #[arg(long)]
+        add: Option<String>,
+        /// 配合 --add 使用的设备 MAC 地址
+        #[arg(long)]
+        mac: Option<String>,
+        /// 指定房间 ID（不填则操作当前活跃/默认房间）
+        #[arg(long)]
+        room: Option<String>,
     },
 
     /// 查看或实时跟踪后台运行日志
@@ -580,6 +622,11 @@ fn has_systemd_unit() -> bool {
         && Path::new("/etc/systemd/system/lanlink.service").is_file()
 }
 
+#[cfg(all(unix, not(target_os = "android")))]
+fn has_procd_init() -> bool {
+    Path::new("/sbin/procd").exists() && Path::new("/etc/init.d/lanlink").is_file()
+}
+
 fn is_systemd_active() -> bool {
     #[cfg(all(unix, not(target_os = "android")))]
     {
@@ -588,6 +635,26 @@ fn is_systemd_active() -> bool {
         }
         Command::new("systemctl")
             .args(["is-active", "--quiet", "lanlink"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    {
+        false
+    }
+}
+
+fn is_procd_active() -> bool {
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if !has_procd_init() {
+            return false;
+        }
+        Command::new("/etc/init.d/lanlink")
+            .arg("running")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -660,20 +727,34 @@ impl DaemonClient {
         #[cfg(not(all(unix, not(target_os = "android"))))]
         let _ = pal;
 
-        // If root + systemd service is installed and managing /etc/lanlink, start via systemd
+        // If root + systemd or OpenWrt procd service is installed and managing /etc/lanlink, start via init
         #[cfg(all(unix, not(target_os = "android")))]
-        if is_unix_root() && has_systemd_unit() && data_dir == Path::new("/etc/lanlink") {
-            let _ = Command::new("systemctl")
-                .args(["start", "lanlink"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while Instant::now() < deadline {
-                if let Some(client) = Self::try_connect(data_dir) {
-                    return Ok(client);
+        if is_unix_root() && data_dir == Path::new("/etc/lanlink") {
+            let started_init = if has_systemd_unit() {
+                let _ = Command::new("systemctl")
+                    .args(["start", "lanlink"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                true
+            } else if has_procd_init() {
+                let _ = Command::new("/etc/init.d/lanlink")
+                    .arg("start")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                true
+            } else {
+                false
+            };
+            if started_init {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < deadline {
+                    if let Some(client) = Self::try_connect(data_dir) {
+                        return Ok(client);
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
                 }
-                std::thread::sleep(Duration::from_millis(150));
             }
         }
 
@@ -823,6 +904,29 @@ impl DaemonClient {
 
     fn create_room(&self, input: &RoomProfileInput) -> Result<RoomProfile, String> {
         self.post_json("/api/v1/rooms", input)
+    }
+
+    fn update_room(&self, id: &str, input: &RoomProfileInput) -> Result<RoomProfile, String> {
+        self.put_json(&format!("/api/v1/rooms/{id}"), input)
+    }
+
+    fn wake_wol(&self, req: &WakeWolRequest) -> Result<WakeWolResponse, String> {
+        self.post_json("/api/v1/wol/wake", req)
+    }
+
+    fn local_subnets(&self) -> Vec<String> {
+        self.get::<serde_json::Value>("/api/v1/network/local-subnets")
+            .ok()
+            .and_then(|v| {
+                v.get("subnets")?
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
     }
 
     fn create_quick_room(
@@ -1299,6 +1403,8 @@ fn print_status_card(snap: &AppSnapshot, daemon_pid: Option<u32>, pal: Palette) 
     let service_desc = if let Some(pid) = daemon_pid {
         if is_systemd_active() {
             format!("{}运行中{} (systemd · PID {pid})", pal.green, pal.reset)
+        } else if is_procd_active() {
+            format!("{}运行中{} (OpenWrt procd · PID {pid})", pal.green, pal.reset)
         } else {
             format!("{}运行中{} (后台常驻 · PID {pid})", pal.green, pal.reset)
         }
@@ -1666,6 +1772,10 @@ fn do_join_command(
                 game_presets: payload.game_presets.clone(),
                 host_virtual_ip: Some(payload.host_virtual_ip.clone()),
                 local_virtual_ip: None,
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
+                wol_devices: Vec::new(),
             })?;
             saved.id
         };
@@ -1694,6 +1804,9 @@ fn do_join_command(
             game_presets: payload.game_presets.clone(),
             use_public_relays: Some(payload.use_public_relays),
             custom_port_forwards: payload.custom_port_forwards.clone(),
+            proxy_networks: Vec::new(),
+            accept_routes: Vec::new(),
+            allow_wol_relay: false,
         })?;
     }
 
@@ -1708,6 +1821,282 @@ fn do_join_command(
     Ok(())
 }
 
+fn room_to_input(r: &RoomProfile) -> RoomProfileInput {
+    RoomProfileInput {
+        label: r.label.clone(),
+        role: r.role,
+        mode: r.mode,
+        room_name: r.room_name.clone(),
+        room_secret: r.room_secret.clone(),
+        peer_uris: r.peer_uris.clone(),
+        use_public_relays: r.use_public_relays,
+        civ6_addon: r.civ6_addon,
+        broadcast_relay: r.broadcast_relay,
+        broadcast_ports: r.broadcast_ports.clone(),
+        game_presets: r.game_presets.clone(),
+        host_virtual_ip: r.host_virtual_ip.clone(),
+        local_virtual_ip: r.local_virtual_ip.clone(),
+        proxy_networks: r.proxy_networks.clone(),
+        accept_routes: r.accept_routes.clone(),
+        allow_wol_relay: r.allow_wol_relay,
+        wol_devices: r.wol_devices.clone(),
+    }
+}
+
+fn find_target_room<'a>(snap: &'a AppSnapshot, room_arg: Option<&str>) -> Option<&'a RoomProfile> {
+    if let Some(q) = room_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(r) = snap
+            .rooms
+            .iter()
+            .find(|r| r.id == q || r.room_name == q || r.label == q)
+        {
+            return Some(r);
+        }
+        if let Ok(idx) = q.parse::<usize>() {
+            if idx >= 1 {
+                if let Some(r) = snap.rooms.get(idx - 1) {
+                    return Some(r);
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(ref rid) = snap.session.room_id {
+        if let Some(r) = snap.rooms.iter().find(|r| &r.id == rid) {
+            return Some(r);
+        }
+    }
+    if let Some(ref rid) = snap.active_room_id {
+        if let Some(r) = snap.rooms.iter().find(|r| &r.id == rid) {
+            return Some(r);
+        }
+    }
+    snap.rooms.first()
+}
+
+fn do_subnet_command(
+    client: &DaemonClient,
+    share: Option<String>,
+    map: Option<String>,
+    accept: Option<String>,
+    clear: bool,
+    room: Option<String>,
+    pal: Palette,
+) -> Result<(), String> {
+    let snap = client.snapshot()?;
+    let target = find_target_room(&snap, room.as_deref())
+        .ok_or_else(|| "暂无已保存的房间，请先执行 `lanlink host` 或 `lanlink join`".to_string())?
+        .clone();
+
+    if map.as_deref().is_some_and(|s| !s.trim().is_empty()) && share.is_none() {
+        return Err("`--map` 必须配合 `--share <物理网段>` 一起使用".to_string());
+    }
+    let mut modified = false;
+    let mut input = room_to_input(&target);
+    if clear {
+        input.proxy_networks.clear();
+        input.accept_routes.clear();
+        modified = true;
+    }
+    if let Some(cidr) = share {
+        let mapped = map.filter(|s| !s.trim().is_empty());
+        input.proxy_networks.push(ProxyNetworkRule {
+            cidr,
+            mapped_cidr: mapped,
+        });
+        modified = true;
+    }
+    if let Some(route_cidr) = accept {
+        input.accept_routes.push(route_cidr);
+        modified = true;
+    }
+
+    let final_room = if modified {
+        let updated = client.update_room(&target.id, &input)?;
+        pal.ok(&format!(
+            "已更新房间「{}」的子网路由配置",
+            sanitize_for_terminal(&updated.label)
+        ));
+        let is_live = snap.sessions.iter().any(|s| {
+            s.room_id.as_deref() == Some(updated.id.as_str())
+                && matches!(
+                    s.session.status,
+                    SessionStatus::Connected | SessionStatus::Starting
+                )
+        });
+        if is_live {
+            pal.info("正在平滑重连该房间以立即生效...");
+            let concurrent = snap.sessions.len() > 1;
+            client.start_active_room(Some(&updated.id), concurrent)?;
+            pal.ok("子网路由已生效");
+        }
+        updated
+    } else {
+        target
+    };
+
+    println!(
+        "\n{}[子网路由网关 · {}]{}",
+        pal.cyan,
+        sanitize_for_terminal(&final_room.label),
+        pal.reset
+    );
+    let local_nets = client.local_subnets();
+    if !local_nets.is_empty() {
+        println!("  本机物理私网段 : {}", local_nets.join(", "));
+    }
+    if final_room.proxy_networks.is_empty() {
+        println!("  分享本机网段   : (未开启)");
+    } else {
+        for r in &final_room.proxy_networks {
+            match &r.mapped_cidr {
+                Some(m) => println!("  分享本机网段   : {}  →  映射 {}", r.cidr, m),
+                None => println!("  分享本机网段   : {}", r.cidr),
+            }
+        }
+    }
+    if final_room.accept_routes.is_empty() {
+        println!("  放行远端网段   : (空 · 严格隔离本机默认上网路由)");
+    } else {
+        println!("  放行远端网段   : {}", final_room.accept_routes.join(", "));
+    }
+    println!(
+        "  {}示例: lanlink subnet --share 192.168.1.0/24 --map 10.200.1.0/24 | lanlink subnet --accept 10.200.1.0/24{}",
+        pal.dim, pal.reset
+    );
+    Ok(())
+}
+
+struct WolCmdOpts {
+    relay: Option<String>,
+    wake: Option<String>,
+    via: Option<String>,
+    add: Option<String>,
+    mac: Option<String>,
+    room: Option<String>,
+}
+
+fn do_wol_command(client: &DaemonClient, opts: WolCmdOpts, pal: Palette) -> Result<(), String> {
+    let WolCmdOpts {
+        relay,
+        wake,
+        via,
+        add,
+        mac,
+        room,
+    } = opts;
+    let snap = client.snapshot()?;
+    let target = find_target_room(&snap, room.as_deref());
+
+    let mut final_room: Option<RoomProfile> = target.cloned();
+    if relay.is_some() || add.is_some() {
+        let tgt = target
+            .ok_or_else(|| "未找到目标房间，请先执行 `lanlink host` 或 `lanlink join`".to_string())?
+            .clone();
+        let mut input = room_to_input(&tgt);
+        let mut modified = false;
+        let mut relay_changed = false;
+
+        if let Some(flag) = relay {
+            let enable = flag.eq_ignore_ascii_case("on");
+            if input.allow_wol_relay != enable {
+                input.allow_wol_relay = enable;
+                modified = true;
+                relay_changed = true;
+            }
+        }
+        if let Some(dev_name) = add {
+            let mac_str =
+                mac.ok_or_else(|| "添加唤醒设备需同时提供 `--mac AA:BB:CC:DD:EE:FF`".to_string())?;
+            input.wol_devices.push(WolDevice {
+                id: String::new(),
+                name: dev_name,
+                mac: mac_str,
+                relay_ip: via.clone(),
+            });
+            modified = true;
+        }
+        if modified {
+            let updated = client.update_room(&tgt.id, &input)?;
+            pal.ok(&format!(
+                "已更新房间「{}」的 WoL 唤醒配置",
+                sanitize_for_terminal(&updated.label)
+            ));
+            if relay_changed {
+                let is_live = snap.sessions.iter().any(|s| {
+                    s.room_id.as_deref() == Some(updated.id.as_str())
+                        && matches!(
+                            s.session.status,
+                            SessionStatus::Connected | SessionStatus::Starting
+                        )
+                });
+                if is_live {
+                    pal.info("正在平滑重连该房间以启停 WoL 代发监听...");
+                    let concurrent = snap.sessions.len() > 1;
+                    client.start_active_room(Some(&updated.id), concurrent)?;
+                }
+            }
+            final_room = Some(updated);
+        }
+    }
+
+    if let Some(wake_target) = wake {
+        // Allow waking either by MAC address or by saved device name
+        let (mac_to_wake, relay_ip) = if let Some(dev) = final_room.as_ref().and_then(|r| {
+            r.wol_devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(wake_target.trim()))
+        }) {
+            (dev.mac.clone(), via.or_else(|| dev.relay_ip.clone()))
+        } else {
+            (wake_target, via)
+        };
+        let resp = client.wake_wol(&WakeWolRequest {
+            session_id: None,
+            mac: mac_to_wake,
+            relay_ip,
+        })?;
+        pal.ok(&resp.message);
+        return Ok(());
+    }
+
+    let final_room = final_room
+        .ok_or_else(|| "暂无已保存的房间，请先执行 `lanlink host` 或 `lanlink join`".to_string())?;
+
+    println!(
+        "\n{}[签名远程唤醒 WoL · {}]{}",
+        pal.cyan,
+        sanitize_for_terminal(&final_room.label),
+        pal.reset
+    );
+    println!(
+        "  本机代发服务   : {}",
+        if final_room.allow_wol_relay {
+            format!("{}已开启{} (监听虚拟 IP UDP 17893 · HMAC-SHA256 验签)", pal.green, pal.reset)
+        } else {
+            format!("{}未开启{}（开启命令: `lanlink wol --relay on`）", pal.dim, pal.reset)
+        }
+    );
+    if final_room.wol_devices.is_empty() {
+        println!("  已保存设备     : (空)");
+    } else {
+        println!("  已保存设备     :");
+        for d in &final_room.wol_devices {
+            println!(
+                "    - {}  [{}]  代发节点: {}",
+                sanitize_for_terminal(&d.name),
+                d.mac,
+                d.relay_ip.as_deref().unwrap_or("默认房主")
+            );
+        }
+    }
+    println!(
+        "  {}示例: lanlink wol --relay on | lanlink wol --wake AA:BB:CC:DD:EE:FF --via 10.144.144.1{}",
+        pal.dim, pal.reset
+    );
+    Ok(())
+}
+
 fn do_log_command(data_dir: &Path, lines: usize, follow: bool, pal: Palette) -> Result<(), String> {
     if follow {
         #[cfg(all(unix, not(target_os = "android")))]
@@ -1715,6 +2104,12 @@ fn do_log_command(data_dir: &Path, lines: usize, follow: bool, pal: Palette) -> 
             pal.info("正在实时跟踪 systemd 日志（按 Ctrl+C 退出查看，后台服务不受影响）...");
             let _ = Command::new("journalctl")
                 .args(["-u", "lanlink", "-n", &lines.to_string(), "-f"])
+                .status();
+            return Ok(());
+        } else if is_procd_active() && data_dir == Path::new("/etc/lanlink") {
+            pal.info("正在实时跟踪 OpenWrt procd 日志（按 Ctrl+C 退出查看，后台服务不受影响）...");
+            let _ = Command::new("logread")
+                .args(["-f", "-e", "lanlink"])
                 .status();
             return Ok(());
         }
@@ -1859,7 +2254,7 @@ fn do_update_command(version: Option<String>, pal: Palette) -> Result<(), String
     {
         pal.info("正在拉取最新安装脚本并执行平滑升级（自动校验 SHA-256，保留全部房间配置）...");
         let script = fetch_install_script_to_temp()?;
-        let mut cmd = Command::new("bash");
+        let mut cmd = Command::new("sh");
         cmd.arg(&script).arg("--update");
         if let Some(v) = version {
             cmd.arg("--version").arg(v);
@@ -1890,7 +2285,7 @@ fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), String> {
             pal.info("本地未找到卸载脚本缓存，正在拉取卸载脚本...");
             (fetch_install_script_to_temp()?, true)
         };
-        let mut cmd = Command::new("bash");
+        let mut cmd = Command::new("sh");
         cmd.arg(&script).arg("--uninstall");
         if keep_data {
             cmd.arg("--keep-data");
@@ -1916,6 +2311,8 @@ fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), String> {
 fn print_panel_header(snap: &AppSnapshot, client: &DaemonClient, pal: Palette) {
     let svc = if is_systemd_active() {
         format!("{}运行中{} (systemd · PID {})", pal.green, pal.reset, client.pid)
+    } else if is_procd_active() {
+        format!("{}运行中{} (OpenWrt procd · PID {})", pal.green, pal.reset, client.pid)
     } else {
         format!("{}运行中{} (后台常驻 · PID {})", pal.green, pal.reset, client.pid)
     };
@@ -2340,6 +2737,10 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     game_presets: Vec::new(),
                     host_virtual_ip: None,
                     local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_devices: Vec::new(),
                 })
             };
             match created_res {
@@ -2792,10 +3193,17 @@ fn menu_update_uninstall(pal: Palette) -> io::Result<bool> {
 
 fn stop_daemon_service(data_dir: &Path, client: Option<&DaemonClient>, pal: Palette) {
     #[cfg(all(unix, not(target_os = "android")))]
-    if is_unix_root() && is_systemd_active() && data_dir == Path::new("/etc/lanlink") {
-        let _ = Command::new("systemctl").args(["stop", "lanlink"]).status();
-        pal.ok("已停止 systemd 后台服务 (lanlink.service)");
-        return;
+    if is_unix_root() && data_dir == Path::new("/etc/lanlink") {
+        if is_systemd_active() {
+            let _ = Command::new("systemctl").args(["stop", "lanlink"]).status();
+            pal.ok("已停止 systemd 后台服务 (lanlink.service)");
+            return;
+        }
+        if is_procd_active() {
+            let _ = Command::new("/etc/init.d/lanlink").arg("stop").status();
+            pal.ok("已停止 OpenWrt procd 后台服务 (/etc/init.d/lanlink)");
+            return;
+        }
     }
     if let Some(c) = client {
         let _ = c.shutdown_daemon();
@@ -2990,6 +3398,9 @@ async fn run_legacy_foreground(
                 game_presets: payload.game_presets.clone(),
                 use_public_relays: Some(payload.use_public_relays),
                 custom_port_forwards: payload.custom_port_forwards.clone(),
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
             })
             .await?;
         let after = state.snapshot().await;
@@ -3219,6 +3630,22 @@ fn main() {
                         Ok(_) => Err("systemctl restart lanlink 返回非零退出码".to_string()),
                         Err(e) => Err(e),
                     }
+                } else if is_unix_root()
+                    && has_procd_init()
+                    && data_dir == Path::new("/etc/lanlink")
+                {
+                    let st = Command::new("/etc/init.d/lanlink")
+                        .arg("restart")
+                        .status()
+                        .map_err(|e| format!("重启 OpenWrt procd 服务失败: {e}"));
+                    match st {
+                        Ok(s) if s.success() => {
+                            pal.ok("已重启 OpenWrt procd 后台服务 (/etc/init.d/lanlink)");
+                            Ok(())
+                        }
+                        Ok(_) => Err("/etc/init.d/lanlink restart 返回非零退出码".to_string()),
+                        Err(e) => Err(e),
+                    }
                 } else {
                     stop_daemon_service(&data_dir, None, pal);
                     std::thread::sleep(Duration::from_millis(400));
@@ -3282,6 +3709,38 @@ fn main() {
                 },
             )
         }
+        Some(Commands::Subnet {
+            share,
+            map,
+            accept,
+            clear,
+            room,
+        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+            |client| do_subnet_command(&client, share, map, accept, clear, room, pal),
+        ),
+        Some(Commands::Wol {
+            relay,
+            wake,
+            via,
+            add,
+            mac,
+            room,
+        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+            |client| {
+                do_wol_command(
+                    &client,
+                    WolCmdOpts {
+                        relay,
+                        wake,
+                        via,
+                        add,
+                        mac,
+                        room,
+                    },
+                    pal,
+                )
+            },
+        ),
         Some(Commands::Log { lines, follow }) => do_log_command(&data_dir, lines, follow, pal),
         Some(Commands::Update { version }) => do_update_command(version, pal),
         Some(Commands::Uninstall { keep_data }) => do_uninstall_command(keep_data, pal),

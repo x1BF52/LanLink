@@ -1,16 +1,16 @@
-#!/usr/bin/env bash
-# LanLink Linux 一键安装 / 更新 / 卸载脚本 (233boy 风格)
-# 支持架构: x86_64 / arm64 (aarch64)  ·  静态 musl 零依赖，兼容主流 Linux / NAS / 树莓派 / 软路由
+#!/bin/sh
+# LanLink Linux / OpenWrt 一键安装 / 更新 / 卸载脚本 (233boy 风格 · 严格 POSIX sh 兼容)
+# 支持架构: x86_64 / arm64 (aarch64)  ·  静态 musl 零依赖，兼容主流 Linux / NAS / 树莓派 / OpenWrt 软路由
 #
-# 一键安装:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
+# 一键安装（支持 bash 或 OpenWrt 默认 sh）:
+#   sh -c "$(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
 # 国内加速:
-#   bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
+#   sh -c "$(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
 # 指定版本 / 卸载:
-#   bash <(curl -fsSL ...) --version v0.9.1
-#   bash <(curl -fsSL ...) --uninstall
+#   sh -c "$(curl -fsSL ...)" -- --version v0.9.1
+#   sh -c "$(curl -fsSL ...)" -- --uninstall
 
-set -euo pipefail
+set -eu
 
 REPO="x1BF52/LanLink"
 SERVICE_NAME="lanlink"
@@ -20,14 +20,15 @@ NO_SERVICE=0
 KEEP_DATA=0
 
 # --- ANSI Colors (auto-disabled if not a TTY or NO_COLOR is set) ---
-if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-  C_RESET=$'\033[0m'
-  C_BOLD=$'\033[1m'
-  C_GREEN=$'\033[32m'
-  C_CYAN=$'\033[36m'
-  C_YELLOW=$'\033[33m'
-  C_RED=$'\033[31m'
-  C_GRAY=$'\033[90m'
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  ESC="$(printf '\033')"
+  C_RESET="${ESC}[0m"
+  C_BOLD="${ESC}[1m"
+  C_GREEN="${ESC}[32m"
+  C_CYAN="${ESC}[36m"
+  C_YELLOW="${ESC}[33m"
+  C_RED="${ESC}[31m"
+  C_GRAY="${ESC}[90m"
 else
   C_RESET="" C_BOLD="" C_GREEN="" C_CYAN="" C_YELLOW="" C_RED="" C_GRAY=""
 fi
@@ -39,17 +40,17 @@ err()  { printf '%s[ERR]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-LanLink Linux 安装/管理工具
+LanLink Linux / OpenWrt 安装与管理工具
 
 用法:
   install-linux.sh [选项]
 
 选项:
-  --version <TAG>   安装指定 Release 标签（如 v0.9.1 或 v0.9.1-rc3）
+  --version <TAG>   安装指定 Release 标签（如 v0.9.1 或 v0.9.1-rc7）
   --update          更新到最新版本（保留全部房间配置）
   --uninstall       卸载 LanLink（可配 --keep-data 保留配置）
   --keep-data       卸载时保留配置目录
-  --no-service      仅安装程序，不注册 systemd 服务
+  --no-service      仅安装程序，不注册 systemd / OpenWrt procd 服务
   -h, --help        显示本帮助
 
 环境变量:
@@ -57,10 +58,14 @@ LanLink Linux 安装/管理工具
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
+while [ $# -gt 0 ]; do
   case "$1" in
     --version|-v)
-      REQ_VERSION="${2:-}"
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        err "选项 $1 需要提供版本号参数（例如 --version v0.9.1）"
+        exit 1
+      fi
+      REQ_VERSION="$2"
       shift 2
       ;;
     --update|update)
@@ -92,28 +97,48 @@ while [[ $# -gt 0 ]]; do
 done
 
 IS_ROOT=0
-if [[ "$(id -u)" -eq 0 ]]; then
+if [ "$(id -u)" -eq 0 ]; then
   IS_ROOT=1
 fi
 
-if [[ "$IS_ROOT" -eq 1 ]]; then
-  BIN_DIR="/usr/local/bin"
-  LIB_DIR="/usr/local/lib/lanlink"
+if [ "$IS_ROOT" -eq 1 ]; then
+  if [ -d /usr/local/bin ] || mkdir -p /usr/local/bin 2>/dev/null; then
+    BIN_DIR="/usr/local/bin"
+    LIB_DIR="/usr/local/lib/lanlink"
+  else
+    BIN_DIR="/usr/bin"
+    LIB_DIR="/usr/lib/lanlink"
+  fi
   DATA_DIR="/etc/lanlink"
   UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+  PROCD_INIT="/etc/init.d/${SERVICE_NAME}"
 else
   BIN_DIR="${HOME}/.local/bin"
   LIB_DIR="${HOME}/.local/lib/lanlink"
   DATA_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/lanlink"
   UNIT_FILE=""
+  PROCD_INIT=""
 fi
 
 has_systemd() {
-  [[ "$IS_ROOT" -eq 1 && "$NO_SERVICE" -eq 0 && -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1
+  [ "$IS_ROOT" -eq 1 ] && [ "$NO_SERVICE" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+has_procd() {
+  [ "$IS_ROOT" -eq 1 ] && [ "$NO_SERVICE" -eq 0 ] && [ -x /sbin/procd ] && [ -f /etc/rc.common ]
+}
+
+install_exec() {
+  # Atomic & portable replacement for coreutils `install -m 755` (avoids ETXTBSY on OpenWrt overlayfs)
+  _src="$1"
+  _dst="$2"
+  _tmp="${_dst}.new.$$"
+  cp -f "$_src" "$_tmp"
+  chmod 755 "$_tmp"
+  mv -f "$_tmp" "$_dst"
 }
 
 detect_arch() {
-  local m
   m="$(uname -m)"
   case "$m" in
     x86_64|amd64) echo "x86_64" ;;
@@ -132,69 +157,77 @@ require_cmd() {
   fi
 }
 
+fetch_url() {
+  _url="$1"
+  _dest="$2"
+  _is_api="${3:-0}"
+  if command -v curl >/dev/null 2>&1; then
+    if [ "$_is_api" -eq 1 ]; then
+      curl -fsSL --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" -H "User-Agent: LanLink-Installer" -o "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+    else
+      curl -fsSL --connect-timeout 8 --max-time 180 -o "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if [ "$_is_api" -eq 1 ]; then
+      wget -q -T 15 -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+    else
+      wget -q -T 20 -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+    fi
+  else
+    return 1
+  fi
+}
+
 # Build candidate download URLs (respecting custom mirror + automatic CN mirror fallbacks)
 download_with_mirrors() {
-  local raw_url="$1"
-  local dest="$2"
-  local candidates=()
-  if [[ -n "${LANLINK_MIRROR:-}" ]]; then
-    local m="${LANLINK_MIRROR%/}"
-    candidates+=("${m}/${raw_url}")
+  _raw_url="$1"
+  _out_dest="$2"
+  if [ -n "${LANLINK_MIRROR:-}" ]; then
+    _m="${LANLINK_MIRROR%/}"
+    if fetch_url "${_m}/${_raw_url}" "$_out_dest" 0; then
+      return 0
+    fi
   fi
-  candidates+=(
-    "$raw_url"
-    "https://gh-proxy.com/${raw_url}"
-    "https://hk.gh-proxy.com/${raw_url}"
-    "https://ghfast.top/${raw_url}"
-  )
-
-  for url in "${candidates[@]}"; do
-    if command -v curl >/dev/null 2>&1; then
-      if curl -fsSL --connect-timeout 8 --max-time 180 -o "$dest" "$url" 2>/dev/null; then
-        if [[ -s "$dest" ]]; then
-          return 0
-        fi
-      fi
-    elif command -v wget >/dev/null 2>&1; then
-      if wget -q --timeout=15 -O "$dest" "$url" 2>/dev/null; then
-        if [[ -s "$dest" ]]; then
-          return 0
-        fi
-      fi
+  for _cand in \
+    "$_raw_url" \
+    "https://gh-proxy.com/${_raw_url}" \
+    "https://hk.gh-proxy.com/${_raw_url}" \
+    "https://ghfast.top/${_raw_url}"
+  do
+    if fetch_url "$_cand" "$_out_dest" 0; then
+      return 0
     fi
   done
   return 1
 }
 
 fetch_api_json() {
-  local api_url="$1"
-  local out="$2"
-  local candidates=("$api_url" "https://gh-proxy.com/${api_url}")
-  for url in "${candidates[@]}"; do
-    if command -v curl >/dev/null 2>&1; then
-      if curl -fsSL --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" -H "User-Agent: LanLink-Installer" -o "$out" "$url" 2>/dev/null; then
-        if [[ -s "$out" ]]; then return 0; fi
-      fi
-    elif command -v wget >/dev/null 2>&1; then
-      if wget -q --timeout=15 --header="Accept: application/vnd.github+json" -O "$out" "$url" 2>/dev/null; then
-        if [[ -s "$out" ]]; then return 0; fi
-      fi
+  api_url="$1"
+  out="$2"
+  if [ -n "${LANLINK_MIRROR:-}" ]; then
+    m="${LANLINK_MIRROR%/}"
+    if fetch_url "${m}/${api_url}" "$out" 1; then
+      return 0
+    fi
+  fi
+  for url in "$api_url" "https://gh-proxy.com/${api_url}"; do
+    if fetch_url "$url" "$out" 1; then
+      return 0
     fi
   done
   return 1
 }
 
 resolve_release_tag() {
-  local arch="$1"
-  if [[ -n "$REQ_VERSION" ]]; then
+  arch="$1"
+  if [ -n "$REQ_VERSION" ]; then
     echo "$REQ_VERSION"
     return 0
   fi
 
-  local tmp_json
   tmp_json="$(mktemp)"
-  local want_asset="LanLink-cli-linux-${arch}.tar.gz"
-  local tag=""
+  want_asset="LanLink-cli-linux-${arch}.tar.gz"
+  tag=""
 
   # Prefer latest stable release that actually contains Linux CLI; fall back to newest release with Linux CLI
   if fetch_api_json "https://api.github.com/repos/${REPO}/releases?per_page=10" "$tmp_json"; then
@@ -211,13 +244,13 @@ if picked:
 PY
       )"
     else
-      # Lightweight grep fallback when python3 is absent (e.g. Alpine / minimal NAS)
-      tag="$(grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' "$tmp_json" | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/')"
+      # Lightweight grep/sed fallback when python3 is absent (OpenWrt / Alpine / minimal NAS)
+      tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$tmp_json" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/')"
     fi
   fi
   rm -f "$tmp_json"
 
-  if [[ -z "$tag" ]]; then
+  if [ -z "$tag" ]; then
     err "无法自动获取最新版本信息，请使用 --version <标签> 指定版本，或设置 LANLINK_MIRROR"
     exit 1
   fi
@@ -225,12 +258,17 @@ PY
 }
 
 verify_sha256() {
-  local tar_path="$1"
-  local sha_path="$2"
-  local expected actual
+  tar_path="$1"
+  sha_path="$2"
   expected="$(awk '{print tolower($1)}' "$sha_path" | head -n 1)"
-  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-    err "SHA-256 校验文件格式无效"
+  case "$expected" in
+    *[!0-9a-f]*|"")
+      err "SHA-256 校验文件格式无效"
+      return 1
+      ;;
+  esac
+  if [ "${#expected}" -ne 64 ]; then
+    err "SHA-256 校验文件长度无效"
     return 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then
@@ -241,41 +279,51 @@ verify_sha256() {
     err "缺少 sha256sum / shasum，无法校验安装包完整性"
     return 1
   fi
-  if [[ "$actual" != "$expected" ]]; then
+  if [ "$actual" != "$expected" ]; then
     err "SHA-256 校验失败！预期: ${expected}，实际: ${actual}"
     return 1
   fi
-  ok "SHA-256 完整性校验通过 (${actual:0:16}...)"
+  short_hash="$(printf '%s' "$actual" | cut -c1-16)"
+  ok "SHA-256 完整性校验通过 (${short_hash}...)"
 }
 
 do_uninstall() {
   printf '\n%s============================================================%s\n' "$C_CYAN" "$C_RESET"
-  printf '%s  卸载 LanLink Linux CLI%s\n' "$C_BOLD" "$C_RESET"
+  printf '%s  卸载 LanLink Linux / OpenWrt CLI%s\n' "$C_BOLD" "$C_RESET"
   printf '%s============================================================%s\n' "$C_CYAN" "$C_RESET"
 
-  if [[ -x "${BIN_DIR}/lanlink" ]]; then
+  if [ -x "${BIN_DIR}/lanlink" ]; then
     "${BIN_DIR}/lanlink" stop --daemon >/dev/null 2>&1 || true
   fi
-  if has_systemd && [[ -f "$UNIT_FILE" ]]; then
+  if has_systemd && [ -f "$UNIT_FILE" ]; then
     info "停止并移除 systemd 服务 (${SERVICE_NAME}.service)..."
     systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
     rm -f "$UNIT_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
+  if [ -n "${PROCD_INIT:-}" ] && [ -f "$PROCD_INIT" ]; then
+    info "停止并移除 OpenWrt procd 服务 (${PROCD_INIT})..."
+    "$PROCD_INIT" stop >/dev/null 2>&1 || true
+    "$PROCD_INIT" disable >/dev/null 2>&1 || true
+    rm -f "$PROCD_INIT"
+  fi
 
   rm -f "${BIN_DIR}/lanlink" "${BIN_DIR}/lanlink-cli"
   rm -rf "$LIB_DIR"
 
-  if [[ "$KEEP_DATA" -eq 0 && -d "$DATA_DIR" ]]; then
-    if [[ -t 0 ]]; then
+  if [ "$KEEP_DATA" -eq 0 ] && [ -d "$DATA_DIR" ]; then
+    if [ -t 0 ]; then
       printf '是否同时删除配置与房间数据目录 %s ? [y/N]: ' "$DATA_DIR"
       read -r ans || ans=""
-      if [[ "$ans" =~ ^[Yy]$ ]]; then
-        rm -rf "$DATA_DIR"
-        ok "已删除配置目录: $DATA_DIR"
-      else
-        info "已保留配置目录: $DATA_DIR"
-      fi
+      case "$ans" in
+        [Yy]*)
+          rm -rf "$DATA_DIR"
+          ok "已删除配置目录: $DATA_DIR"
+          ;;
+        *)
+          info "已保留配置目录: $DATA_DIR"
+          ;;
+      esac
     else
       info "非交互卸载默认保留配置目录: $DATA_DIR"
     fi
@@ -291,10 +339,18 @@ do_install() {
     exit 1
   fi
 
-  local arch tag tar_name base_url tmp_dir
   arch="$(detect_arch)"
+  mode_label="用户级/免Root"
+  if has_systemd; then
+    mode_label="系统级/systemd"
+  elif has_procd; then
+    mode_label="OpenWrt/procd"
+  elif [ "$IS_ROOT" -eq 1 ]; then
+    mode_label="系统级/后台常驻"
+  fi
+
   printf '\n%s============================================================%s\n' "$C_CYAN" "$C_RESET"
-  printf '%s  LanLink Linux 一键安装程序 (架构: %s · %s)%s\n' "$C_BOLD" "$arch" "$([[ "$IS_ROOT" -eq 1 ]] && echo "系统级/systemd" || echo "用户级/免Root")" "$C_RESET"
+  printf '%s  LanLink Linux 一键安装程序 (架构: %s · %s)%s\n' "$C_BOLD" "$arch" "$mode_label" "$C_RESET"
   printf '%s============================================================%s\n' "$C_CYAN" "$C_RESET"
 
   info "正在检测最新可用版本..."
@@ -319,44 +375,60 @@ do_install() {
   verify_sha256 "${tmp_dir}/${tar_name}" "${tmp_dir}/${tar_name}.sha256"
 
   info "正在解压并安装..."
-  if tar -tzf "${tmp_dir}/${tar_name}" | grep -qE '(^/|^\.\./|/\.\./|/\.\.$)'; then
+  if ! tar -tzf "${tmp_dir}/${tar_name}" > "${tmp_dir}/tar.list"; then
+    err "压缩包已损坏，无法读取目录列表"
+    exit 1
+  fi
+  if grep -qE '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)' "${tmp_dir}/tar.list"; then
     err "压缩包包含非法路径，已拒绝解压"
     exit 1
   fi
   tar -xzf "${tmp_dir}/${tar_name}" -C "$tmp_dir"
-  local extracted="${tmp_dir}/lanlink-cli-linux-${arch}"
-  local src_bin=""
-  if [[ -f "${extracted}/lanlink" ]]; then
+  extracted="${tmp_dir}/lanlink-cli-linux-${arch}"
+  src_bin=""
+  if [ -f "${extracted}/lanlink" ]; then
     src_bin="${extracted}/lanlink"
-  elif [[ -f "${extracted}/lanlink-cli" ]]; then
+  elif [ -f "${extracted}/lanlink-cli" ]; then
     src_bin="${extracted}/lanlink-cli"
   else
     err "压缩包内未找到 lanlink 可执行文件"
     exit 1
   fi
+  if [ ! -f "${extracted}/bin/easytier-core" ] || [ ! -f "${extracted}/bin/easytier-cli" ]; then
+    err "压缩包内缺少 bin/easytier-core 或 bin/easytier-cli，已中止安装（旧服务未受影响）"
+    exit 1
+  fi
 
   # Gracefully stop running daemon before replacing binaries (preserve autostart_rooms.json!)
   if has_systemd && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-    info "正在停止旧版后台服务以执行平滑升级..."
+    info "正在停止旧版 systemd 服务以执行平滑升级..."
     systemctl stop "${SERVICE_NAME}" || true
-  elif [[ -x "${BIN_DIR}/lanlink" ]]; then
+  elif has_procd && [ -f "$PROCD_INIT" ]; then
+    info "正在停止旧版 OpenWrt procd 服务以执行平滑升级..."
+    "$PROCD_INIT" stop >/dev/null 2>&1 || true
+  elif [ -x "${BIN_DIR}/lanlink" ]; then
     "${BIN_DIR}/lanlink" stop --daemon >/dev/null 2>&1 || true
   fi
 
   mkdir -p "$BIN_DIR" "${LIB_DIR}/bin" "$DATA_DIR"
   chmod 700 "$DATA_DIR" 2>/dev/null || true
 
-  install -m 755 "$src_bin" "${BIN_DIR}/lanlink"
+  install_exec "$src_bin" "${BIN_DIR}/lanlink"
   ln -sf "${BIN_DIR}/lanlink" "${BIN_DIR}/lanlink-cli"
-  install -m 755 "${extracted}/bin/easytier-core" "${LIB_DIR}/bin/easytier-core"
-  install -m 755 "${extracted}/bin/easytier-cli" "${LIB_DIR}/bin/easytier-cli"
+  install_exec "${extracted}/bin/easytier-core" "${LIB_DIR}/bin/easytier-core"
+  install_exec "${extracted}/bin/easytier-cli" "${LIB_DIR}/bin/easytier-cli"
 
   # Cache a local copy of this installer for instant offline uninstall
-  if [[ -f "${extracted}/install-linux.sh" ]]; then
-    install -m 755 "${extracted}/install-linux.sh" "${LIB_DIR}/install-linux.sh"
-  elif [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/self/fd/* ]]; then
-    cp -f "$0" "${LIB_DIR}/install-linux.sh" 2>/dev/null || true
-    chmod 755 "${LIB_DIR}/install-linux.sh" 2>/dev/null || true
+  if [ -f "${extracted}/install-linux.sh" ]; then
+    install_exec "${extracted}/install-linux.sh" "${LIB_DIR}/install-linux.sh"
+  elif [ -f "$0" ]; then
+    case "$0" in
+      /dev/fd/*|/proc/self/fd/*) ;;
+      *)
+        cp -f "$0" "${LIB_DIR}/install-linux.sh" 2>/dev/null || true
+        chmod 755 "${LIB_DIR}/install-linux.sh" 2>/dev/null || true
+        ;;
+    esac
   fi
 
   if has_systemd; then
@@ -382,8 +454,45 @@ EOF
     systemctl daemon-reload
     systemctl enable --now "${SERVICE_NAME}"
     ok "systemd 后台服务已启动并设为开机自启"
+  elif has_procd; then
+    info "检测到 OpenWrt 环境，正在配置并启动 procd 常驻服务 (${PROCD_INIT})..."
+    cat > "$PROCD_INIT" <<EOF
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=15
+USE_PROCD=1
+
+start_service() {
+  mkdir -p "${DATA_DIR}"
+  chmod 700 "${DATA_DIR}" 2>/dev/null || true
+  procd_open_instance
+  procd_set_param command "${BIN_DIR}/lanlink" daemon --data-dir "${DATA_DIR}" --easytier-dir "${LIB_DIR}/bin" --auto-reconnect
+  procd_set_param respawn 3600 5 5
+  procd_set_param stdout 1
+  procd_set_param stderr 1
+  procd_set_param limits nofile="65536 65536"
+  procd_close_instance
+}
+
+reload_service() {
+  stop
+  start
+}
+
+service_triggers() {
+  procd_add_reload_trigger "network"
+}
+EOF
+    chmod 755 "$PROCD_INIT"
+    "$PROCD_INIT" enable
+    "$PROCD_INIT" start
+    ok "OpenWrt procd 后台服务已启动并设为开机自启"
+    if [ ! -e /dev/net/tun ]; then
+      warn "未检测到 /dev/net/tun 虚拟网卡设备；如需启用 TUN 子网网关请先安装：opkg update && opkg install kmod-tun"
+    fi
   else
-    if [[ "$IS_ROOT" -eq 0 ]]; then
+    if [ "$IS_ROOT" -eq 0 ]; then
       warn "当前为普通用户安装：TUN 模式需要 root/CAP_NET_ADMIN，免权限隧道 (No-TUN) 可直接后台常驻运行。"
       case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -392,7 +501,7 @@ EOF
           ;;
       esac
     else
-      info "未检测到 systemd，后续执行 lanlink 时将自动在后台拉起常驻守护进程。"
+      info "未检测到 systemd / procd，后续执行 lanlink 时将自动在后台拉起常驻守护进程。"
     fi
   fi
 
@@ -404,6 +513,8 @@ EOF
   printf '    %slanlink%s                 打开交互管理面板\n' "$C_CYAN" "$C_RESET"
   printf '    %slanlink host%s            后台一键开房并打印邀请口令\n' "$C_CYAN" "$C_RESET"
   printf '    %slanlink join <口令>%s      粘贴口令加入（自动保存+开机自连）\n' "$C_CYAN" "$C_RESET"
+  printf '    %slanlink subnet%s          配置局域网子网路由网关（支持防冲突映射）\n' "$C_CYAN" "$C_RESET"
+  printf '    %slanlink wol%s             开启 WoL 签名远程唤醒代发 / 一键唤醒主机\n' "$C_CYAN" "$C_RESET"
   printf '    %slanlink url%s             查看当前房间邀请口令\n' "$C_CYAN" "$C_RESET"
   printf '    %slanlink status%s          查看运行状态、虚拟 IP 与在线成员\n' "$C_CYAN" "$C_RESET"
   printf '    %slanlink peers%s           查看成员直连/中继延迟\n' "$C_CYAN" "$C_RESET"
@@ -413,7 +524,7 @@ EOF
   printf '%s============================================================%s\n\n' "$C_GRAY" "$C_RESET"
 }
 
-if [[ "$ACTION" == "uninstall" ]]; then
+if [ "$ACTION" = "uninstall" ]; then
   do_uninstall
 else
   do_install

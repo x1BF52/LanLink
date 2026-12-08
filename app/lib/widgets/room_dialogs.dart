@@ -182,12 +182,24 @@ Future<void> showRoomEditorDialog(
     text: existing?.localVirtualIp ?? '',
   );
   final broadcastPortCtrl = TextEditingController();
+  final proxyCidrCtrl = TextEditingController();
+  final proxyMapCtrl = TextEditingController();
+  final acceptRoutesCtrl = TextEditingController(
+    text: (existing?.acceptRoutes ?? const []).join(', '),
+  );
 
   var role = existing?.role ?? 'host';
   var mode = existing?.mode ?? 'tun';
   var usePublicRelays = existing?.usePublicRelays ?? true;
   var broadcastRelay = existing?.broadcastRelay ?? false;
   var civ6Addon = existing?.civ6Addon ?? false;
+  var allowWolRelay = existing?.allowWolRelay ?? false;
+  final proxyNetworks = List<ProxyNetworkRule>.from(
+    existing?.proxyNetworks ?? const [],
+  );
+  final localSubnetsFuture = controller.coreConnected
+      ? controller.fetchLocalSubnets()
+      : Future<List<String>>.value(const []);
   final broadcastPorts = <int>[
     if (existing != null && existing.broadcastPorts.isNotEmpty)
       ...existing.broadcastPorts
@@ -212,6 +224,9 @@ Future<void> showRoomEditorDialog(
         hostIpCtrl,
         localIpCtrl,
         broadcastPortCtrl,
+        proxyCidrCtrl,
+        proxyMapCtrl,
+        acceptRoutesCtrl,
       ],
       child: StatefulBuilder(
         builder: (ctx, setState) {
@@ -712,6 +727,196 @@ Future<void> showRoomEditorDialog(
                               ),
                             ),
                           ),
+                          const SizedBox(height: 14),
+                          Divider(
+                            height: 1,
+                            color: Theme.of(ctx)
+                                .colorScheme
+                                .outlineVariant
+                                .withValues(alpha: 0.6),
+                          ),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              s.t(
+                                '局域网子网网关与远程唤醒（进阶 · 仅私有内网）',
+                                'LAN Subnet Gateway & WoL (Private CIDRs Only)',
+                              ),
+                              style:
+                                  Theme.of(ctx).textTheme.titleSmall?.copyWith(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: Theme.of(ctx)
+                                            .colorScheme
+                                            .onSurface,
+                                      ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            s.t(
+                              '分享本机所在物理局域网给同房间设备访问（可配防冲突映射网段），或显式放行远端私有网段；严格禁止 0.0.0.0/0 劫持上网。',
+                              'Expose your physical LAN (with optional conflict-free mapped CIDR) or whitelist private remote CIDRs. Never hijacks internet (0.0.0.0/0 forbidden).',
+                            ),
+                            style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                                  fontSize: 12,
+                                  height: 1.4,
+                                  color: Theme.of(ctx)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                ),
+                          ),
+                          if (proxyNetworks.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (var i = 0; i < proxyNetworks.length; i++)
+                                  InputChip(
+                                    visualDensity: VisualDensity.compact,
+                                    label: Text(
+                                      proxyNetworks[i].mappedCidr != null
+                                          ? '${proxyNetworks[i].cidr} → ${proxyNetworks[i].mappedCidr}'
+                                          : proxyNetworks[i].cidr,
+                                      style: const TextStyle(
+                                        fontFamily: 'Cascadia Mono',
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                    onDeleted: () => setState(
+                                      () => proxyNetworks.removeAt(i),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: proxyCidrCtrl,
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    labelText: s.t('分享本机网段', 'Share LAN CIDR'),
+                                    hintText: '192.168.1.0/24',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: TextField(
+                                  controller: proxyMapCtrl,
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    labelText: s.t(
+                                      '映射网段（防冲突可选）',
+                                      'Mapped CIDR (Opt.)',
+                                    ),
+                                    hintText: '10.200.1.0/24',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              IconButton.filledTonal(
+                                tooltip: s.t('添加共享网段', 'Add Subnet'),
+                                onPressed: () {
+                                  final cidr = proxyCidrCtrl.text.trim();
+                                  if (cidr.isEmpty) return;
+                                  final mapped = proxyMapCtrl.text.trim();
+                                  setState(() {
+                                    proxyNetworks.add(
+                                      ProxyNetworkRule(
+                                        cidr: cidr,
+                                        mappedCidr:
+                                            mapped.isEmpty ? null : mapped,
+                                      ),
+                                    );
+                                    proxyCidrCtrl.clear();
+                                    proxyMapCtrl.clear();
+                                  });
+                                },
+                                icon: const Icon(Icons.add_rounded, size: 18),
+                              ),
+                            ],
+                          ),
+                          FutureBuilder<List<String>>(
+                            future: localSubnetsFuture,
+                            builder: (ctx, snap) {
+                              final detected = snap.data ?? const [];
+                              if (detected.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: detected.take(3).map((cidr) {
+                                    return ActionChip(
+                                      visualDensity: VisualDensity.compact,
+                                      avatar: const Icon(
+                                        Icons.add_circle_outline_rounded,
+                                        size: 15,
+                                      ),
+                                      label: Text(
+                                        s.t('填入本机 $cidr', 'Use $cidr'),
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      onPressed: () {
+                                        proxyCidrCtrl.text = cidr;
+                                        if (proxyMapCtrl.text.trim().isEmpty &&
+                                            cidr.startsWith('192.168.')) {
+                                          final parts = cidr.split('/');
+                                          final octs = parts.first.split('.');
+                                          if (octs.length == 4 &&
+                                              parts.length == 2) {
+                                            proxyMapCtrl.text =
+                                                '10.200.${octs[2]}.0/${parts[1]}';
+                                          }
+                                        }
+                                      },
+                                    );
+                                  }).toList(),
+                                ),
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: acceptRoutesCtrl,
+                            decoration: InputDecoration(
+                              labelText: s.t(
+                                '放行远端私有局域网网段（可选，逗号分隔）',
+                                'Accept Remote Private CIDRs (Comma-separated)',
+                              ),
+                              hintText: '10.200.1.0/24, 192.168.50.0/24',
+                              helperText: s.t(
+                                '留空默认不接收任何远端路由，保护本机上网与代理软件',
+                                'Leave blank to isolate host routing table (default)',
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.alt_route_rounded,
+                                size: 20,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          _buildDialogSwitchRow(
+                            ctx,
+                            value: allowWolRelay,
+                            onChanged: (v) => setState(() => allowWolRelay = v),
+                            title: s.t(
+                              '允许本机代发 WoL 远程唤醒（仅常驻主机/路由器）',
+                              'Allow WoL Relay on This Device',
+                            ),
+                            subtitle: s.t(
+                              '默认关闭；开启后仅接受同房间 HMAC 签名唤醒请求并向本机物理局域网广播魔术包',
+                              'Off by default; verifies room-secret HMAC signatures before broadcasting WoL locally',
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -744,6 +949,21 @@ Future<void> showRoomEditorDialog(
                           if (extraPeerCtrl.text.trim().isNotEmpty)
                             extraPeerCtrl.text.trim(),
                         ];
+                        final finalProxyNetworks = <ProxyNetworkRule>[
+                          ...proxyNetworks,
+                          if (proxyCidrCtrl.text.trim().isNotEmpty)
+                            ProxyNetworkRule(
+                              cidr: proxyCidrCtrl.text.trim(),
+                              mappedCidr: proxyMapCtrl.text.trim().isEmpty
+                                  ? null
+                                  : proxyMapCtrl.text.trim(),
+                            ),
+                        ];
+                        final finalAcceptRoutes = acceptRoutesCtrl.text
+                            .split(RegExp(r'[,，\s]+'))
+                            .map((e) => e.trim())
+                            .where((e) => e.isNotEmpty)
+                            .toList();
                         setState(() {
                           submitting = true;
                           submitError = null;
@@ -770,6 +990,10 @@ Future<void> showRoomEditorDialog(
                             localVirtualIp: localIpCtrl.text.trim().isEmpty
                                 ? null
                                 : localIpCtrl.text.trim(),
+                            proxyNetworks: finalProxyNetworks,
+                            acceptRoutes: finalAcceptRoutes,
+                            allowWolRelay: allowWolRelay,
+                            wolDevices: existing?.wolDevices ?? const [],
                           );
                           if (ctx.mounted) {
                             Navigator.pop(ctx, true);

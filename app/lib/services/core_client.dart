@@ -633,6 +633,10 @@ class CoreClient {
     List<String> gamePresets = const [],
     String? hostVirtualIp,
     String? localVirtualIp,
+    List<ProxyNetworkRule> proxyNetworks = const [],
+    List<String> acceptRoutes = const [],
+    bool allowWolRelay = false,
+    List<WolDevice> wolDevices = const [],
   }) async {
     final data = await _request('POST', '/api/v1/rooms', body: {
       'label': label,
@@ -650,6 +654,10 @@ class CoreClient {
         'host_virtual_ip': hostVirtualIp,
       if (localVirtualIp != null && localVirtualIp.isNotEmpty)
         'local_virtual_ip': localVirtualIp,
+      'proxy_networks': proxyNetworks.map((e) => e.toJson()).toList(),
+      'accept_routes': acceptRoutes,
+      'allow_wol_relay': allowWolRelay,
+      'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
     });
     return RoomProfile.fromJson(_expectMap(data, 'createRoom'));
   }
@@ -669,6 +677,10 @@ class CoreClient {
     List<String> gamePresets = const [],
     String? hostVirtualIp,
     String? localVirtualIp,
+    List<ProxyNetworkRule> proxyNetworks = const [],
+    List<String> acceptRoutes = const [],
+    bool allowWolRelay = false,
+    List<WolDevice> wolDevices = const [],
   }) async {
     final data = await _request('PUT', '/api/v1/rooms/$id', body: {
       'label': label,
@@ -686,6 +698,10 @@ class CoreClient {
         'host_virtual_ip': hostVirtualIp,
       if (localVirtualIp != null && localVirtualIp.isNotEmpty)
         'local_virtual_ip': localVirtualIp,
+      'proxy_networks': proxyNetworks.map((e) => e.toJson()).toList(),
+      'accept_routes': acceptRoutes,
+      'allow_wol_relay': allowWolRelay,
+      'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
     });
     return RoomProfile.fromJson(_expectMap(data, 'updateRoom'));
   }
@@ -794,6 +810,34 @@ class CoreClient {
     });
     final map = _expectMap(data, 'pokePeer');
     return (map['target'] as String?) ?? targetIp;
+  }
+
+  Future<String> wakeWolDevice({
+    required String mac,
+    String? relayIp,
+    String? sessionId,
+  }) async {
+    final data = await _request('POST', '/api/v1/wol/wake', body: {
+      'mac': mac,
+      if (relayIp != null && relayIp.trim().isNotEmpty)
+        'relay_ip': relayIp.trim(),
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+    });
+    final map = _expectMap(data, 'wakeWolDevice');
+    return (map['message'] as String?) ?? '已发送远程唤醒指令';
+  }
+
+  Future<List<String>> fetchLocalSubnets() async {
+    try {
+      final data = await _request('GET', '/api/v1/network/local-subnets');
+      if (data is Map<String, dynamic> && data['subnets'] is List) {
+        return (data['subnets'] as List)
+            .map((e) => e.toString())
+            .where((s) => s.isNotEmpty)
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
   }
 
   /// Switch active room mode (`tun` / `no_tun`), auto-restarting EasyTier if currently connected.

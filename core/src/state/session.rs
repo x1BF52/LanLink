@@ -18,8 +18,10 @@ use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
     ActiveSessionInfo, NetworkMode, PeerInfo, PokePeerRequest, PortForwardRule, PortProtocol,
     RelayNode, RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
+    WakeWolRequest, WakeWolResponse,
 };
 use crate::poke::{send_poke_udp, PokeListener, OUTGOING_PER_TARGET_COOLDOWN};
+use crate::wol::{parse_and_normalize_mac, send_signed_wol_via_peer, WolRelayListener};
 use crate::network::{
     cleanup_windows_virtual_lan_firewall_rule_for, detect_occupied_ipv4_networks,
     pick_non_conflicting_host_vip_cidr, suggest_room_host_vip, Ipv4Network,
@@ -125,6 +127,10 @@ impl AppState {
                 game_presets: stored.game_presets.clone(),
                 host_virtual_ip: stored.host_virtual_ip.clone(),
                 local_virtual_ip: stored.local_virtual_ip.clone(),
+                proxy_networks: stored.proxy_networks.clone(),
+                accept_routes: stored.accept_routes.clone(),
+                allow_wol_relay: stored.allow_wol_relay,
+                wol_devices: stored.wol_devices.clone(),
                 updated_at: stored.updated_at,
             };
 
@@ -166,6 +172,9 @@ impl AppState {
                 game_presets: profile.game_presets,
                 use_public_relays: Some(profile.use_public_relays),
                 custom_port_forwards: Vec::new(),
+                proxy_networks: profile.proxy_networks,
+                accept_routes: profile.accept_routes,
+                allow_wol_relay: profile.allow_wol_relay,
             },
             false,
             profile.civ6_addon,
@@ -499,6 +508,7 @@ impl AppState {
                         || cf.remote_port == 0
                         || cf.local_port == self.listen_port
                         || cf.local_port == crate::poke::POKE_UDP_PORT
+                        || cf.local_port == crate::wol::WOL_UDP_PORT
                         || cf.local_port == 1900
                         || cf.local_port == 5353
                     {
@@ -635,6 +645,10 @@ impl AppState {
             dev_name: dev_name.clone(),
             broadcast_relay: false,
             civ6_addon: false,
+            proxy_networks: normalized_req.proxy_networks.clone(),
+            accept_routes: normalized_req.accept_routes.clone(),
+            allow_wol_relay: normalized_req.allow_wol_relay
+                && normalized_req.mode == NetworkMode::Tun,
             status: SessionStatus::Starting,
             role: normalized_req.role,
             mode: normalized_req.mode,
@@ -673,6 +687,7 @@ impl AppState {
             runner: Mutex::new(None),
             poller_task: Mutex::new(None),
             poke_listener: Mutex::new(None),
+            wol_listener: Mutex::new(None),
             civ6_notun_tunnel_port: RwLock::new(civ6_tunnel_port),
             bound_notun_ports: RwLock::new(bound_notun_pairs),
             ephemeral_port_forwards: RwLock::new(ephemeral_rules),
@@ -850,6 +865,26 @@ impl AppState {
                 );
                 if let Some(old) = slot.poke_listener.lock().await.replace(listener) {
                     old.stop();
+                }
+
+                // Opt-in per-room authenticated WoL relay listener (strictly bound to virtual IP).
+                if normalized_req.allow_wol_relay {
+                    let (wol_log_tx, mut wol_log_rx) = mpsc::unbounded_channel::<(String, String)>();
+                    let state_wol = Arc::clone(self);
+                    tokio::spawn(async move {
+                        while let Some((lvl, msg)) = wol_log_rx.recv().await {
+                            state_wol.append_log(&lvl, "wol", msg).await;
+                        }
+                    });
+                    let wol_listener = WolRelayListener::start(
+                        local_v4,
+                        normalized_req.room_name.clone(),
+                        normalized_req.room_secret.clone(),
+                        wol_log_tx,
+                    );
+                    if let Some(old) = slot.wol_listener.lock().await.replace(wol_listener) {
+                        old.stop();
+                    }
                 }
             }
         }
@@ -1448,6 +1483,9 @@ impl AppState {
                 game_presets: Vec::new(),
                 use_public_relays: Some(true),
                 custom_port_forwards: Vec::new(),
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
             },
             true,
             false,
@@ -1536,6 +1574,10 @@ impl AppState {
                     host_virtual_ip: (!session.host_virtual_ip.is_empty())
                         .then_some(session.host_virtual_ip.clone()),
                     local_virtual_ip: None,
+                    proxy_networks: session.proxy_networks.clone(),
+                    accept_routes: session.accept_routes.clone(),
+                    allow_wol_relay: session.allow_wol_relay,
+                    wol_devices: Vec::new(),
                 },
             )
             .await?;
@@ -1672,6 +1714,9 @@ impl AppState {
         }
         if let Some(listener) = slot.poke_listener.lock().await.take() {
             listener.stop();
+        }
+        if let Some(wol) = slot.wol_listener.lock().await.take() {
+            wol.stop();
         }
         {
             let mut cds = self.poke_cooldowns.lock().await;
@@ -2004,5 +2049,83 @@ impl AppState {
 
         send_poke_udp(local_vip, target_ip, &room_name, &secret, &my_nick).await?;
         Ok(target_name)
+    }
+
+    /// Send an authenticated Wake-on-LAN request either directly onto the local LAN
+    /// (when `relay_ip` equals this device's virtual IP) or via an online virtual-LAN relay peer
+    /// (e.g. an always-on home OpenWrt router / NAS / PC with `allow_wol_relay == true`).
+    pub async fn wake_wol_device(&self, req: WakeWolRequest) -> Result<WakeWolResponse, String> {
+        let (_, mac_norm) = parse_and_normalize_mac(&req.mac)?;
+        let Some(slot) = self.find_slot(req.session_id.as_deref()).await else {
+            return Err("当前未在联机房间中，请先连接房间后再远程唤醒".into());
+        };
+        let (status, mode, local_vip_str, host_vip_str, room_name, my_nick) = {
+            let s = slot.info.read().await;
+            (
+                s.status,
+                s.mode,
+                s.virtual_ip.clone(),
+                s.host_virtual_ip.clone(),
+                s.room_name.clone(),
+                s.nickname.clone(),
+            )
+        };
+        if status != SessionStatus::Connected {
+            return Err("当前房间尚未连接就绪".into());
+        }
+        let local_vip: Ipv4Addr = local_vip_str
+            .parse()
+            .map_err(|_| "本机虚拟 IP 尚未就绪".to_string())?;
+        let relay_str = req
+            .relay_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&host_vip_str);
+        let relay_ip: Ipv4Addr = relay_str
+            .parse()
+            .map_err(|_| format!("代发节点虚拟 IP 无效：`{relay_str}`"))?;
+
+        if relay_ip != local_vip {
+            if mode != NetworkMode::Tun {
+                return Err("远程代发 WoL 需要本机使用虚拟局域网 (TUN) 模式".into());
+            }
+            let peer_online = {
+                let peers = slot.peers.read().await;
+                peers
+                    .iter()
+                    .any(|p| !p.is_self && p.virtual_ip == relay_ip.to_string())
+            };
+            if !peer_online {
+                return Err(format!(
+                    "代发节点 {relay_ip} 当前不在此房间在线列表中，请确认该路由器/常驻主机已上线"
+                ));
+            }
+        }
+
+        let secret = slot
+            .room_secret
+            .read()
+            .await
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "当前房间凭证不可用".to_string())?;
+
+        let msg = send_signed_wol_via_peer(
+            local_vip,
+            relay_ip,
+            &room_name,
+            &secret,
+            &my_nick,
+            &mac_norm,
+        )
+        .await?;
+        self.append_log("ok", "wol", msg.clone()).await;
+        Ok(WakeWolResponse {
+            ok: true,
+            mac: mac_norm,
+            relay_ip: relay_ip.to_string(),
+            message: msg,
+        })
     }
 }

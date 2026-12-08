@@ -14,6 +14,7 @@ import '../widgets/port_test_dialog.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 import '../widgets/update_dialog.dart';
+import '../widgets/wol_dialog.dart';
 
 /// Dedicated full-viewport Live Room page — appears dynamically in the nav bar ONLY while connected.
 /// Keeps a compact top session bar pinned while giving ~80% of the screen to a searchable,
@@ -641,6 +642,18 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       icon: const Icon(Icons.troubleshoot_rounded, size: 18),
     );
 
+    final wolBtn = IconButton.filledTonal(
+      tooltip: s.t('签名远程唤醒 (WoL)', 'Signed Wake-on-LAN'),
+      style: IconButton.styleFrom(
+        fixedSize: const Size(40, 40),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      onPressed: (!c.coreConnected || !session.isConnected)
+          ? null
+          : () => showWolWakeDialog(context, c),
+      icon: const Icon(Icons.power_settings_new_rounded, size: 18),
+    );
+
     final tunToggleRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -730,6 +743,33 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           backgroundColor: cs.tertiaryContainer,
           foregroundColor: cs.onTertiaryContainer,
           label: s.t('已避让冲突网段', 'Subnet adjusted'),
+        ),
+      if (session.proxyNetworks.isNotEmpty)
+        TonalBadge(
+          icon: Icons.hub_outlined,
+          backgroundColor: cs.secondaryContainer,
+          foregroundColor: cs.onSecondaryContainer,
+          label: s.t(
+            '共享子网 ×${session.proxyNetworks.length}',
+            'LAN GW ×${session.proxyNetworks.length}',
+          ),
+        ),
+      if (session.acceptRoutes.isNotEmpty)
+        TonalBadge(
+          icon: Icons.alt_route_rounded,
+          backgroundColor: cs.secondaryContainer,
+          foregroundColor: cs.onSecondaryContainer,
+          label: s.t(
+            '远端网段 ×${session.acceptRoutes.length}',
+            'Routes ×${session.acceptRoutes.length}',
+          ),
+        ),
+      if (session.allowWolRelay)
+        TonalBadge(
+          icon: Icons.power_settings_new_rounded,
+          backgroundColor: cs.tertiaryContainer,
+          foregroundColor: cs.onTertiaryContainer,
+          label: s.t('WoL 代发中', 'WoL Relay'),
         ),
     ];
 
@@ -824,6 +864,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   children: [
                     Expanded(child: metricsStrip),
                     const SizedBox(width: 10),
+                    wolBtn,
+                    const SizedBox(width: 6),
                     portTestBtn,
                     const SizedBox(width: 6),
                     tunToggleRow,
@@ -881,6 +923,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 children: [
                   Expanded(child: copyInviteBtn),
                   const SizedBox(width: 8),
+                  wolBtn,
+                  const SizedBox(width: 4),
                   portTestBtn,
                   const SizedBox(width: 2),
                   shareOptionsBtn,

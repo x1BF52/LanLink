@@ -333,7 +333,8 @@ class AppController extends ChangeNotifier {
           .where((e) => e.isNotEmpty)
           .join(' · ');
 
-      final vpnKey = '$vip|$roomCode|$isTun';
+      final routesKey = session.acceptRoutes.join(',');
+      final vpnKey = '$vip|$roomCode|$isTun|$routesKey';
       final notifKey = '$displayTitle|$subtitle|$isTun';
       if (_androidVpnFailedKey == vpnKey) {
         return;
@@ -347,6 +348,7 @@ class AppController extends ChangeNotifier {
             roomName: displayTitle,
             subtitle: subtitle,
             isTun: isTun,
+            acceptRoutes: session.acceptRoutes,
           );
           if (!ok && !_disposed) {
             _activeAndroidVpnKey = null;
@@ -1031,6 +1033,10 @@ class AppController extends ChangeNotifier {
     List<String> gamePresets = const [],
     String? hostVirtualIp,
     String? localVirtualIp,
+    List<ProxyNetworkRule> proxyNetworks = const [],
+    List<String> acceptRoutes = const [],
+    bool allowWolRelay = false,
+    List<WolDevice> wolDevices = const [],
   }) async {
     if (id != null && id.isNotEmpty) {
       return _client.updateRoom(
@@ -1048,6 +1054,10 @@ class AppController extends ChangeNotifier {
         gamePresets: gamePresets,
         hostVirtualIp: hostVirtualIp,
         localVirtualIp: localVirtualIp,
+        proxyNetworks: proxyNetworks,
+        acceptRoutes: acceptRoutes,
+        allowWolRelay: allowWolRelay,
+        wolDevices: wolDevices,
       );
     }
     return _client.createRoom(
@@ -1064,6 +1074,10 @@ class AppController extends ChangeNotifier {
       gamePresets: gamePresets,
       hostVirtualIp: hostVirtualIp,
       localVirtualIp: localVirtualIp,
+      proxyNetworks: proxyNetworks,
+      acceptRoutes: acceptRoutes,
+      allowWolRelay: allowWolRelay,
+      wolDevices: wolDevices,
     );
   }
 
@@ -1096,6 +1110,11 @@ class AppController extends ChangeNotifier {
       broadcastPorts: target.broadcastPorts,
       gamePresets: target.gamePresets,
       hostVirtualIp: target.hostVirtualIp,
+      localVirtualIp: target.localVirtualIp,
+      proxyNetworks: target.proxyNetworks,
+      acceptRoutes: target.acceptRoutes,
+      allowWolRelay: target.allowWolRelay,
+      wolDevices: target.wolDevices,
     );
   }
 
@@ -1260,6 +1279,20 @@ class AppController extends ChangeNotifier {
   }) {
     return _client.pokePeer(targetIp: targetIp, sessionId: sessionId);
   }
+
+  Future<String> wakeWolDevice({
+    required String mac,
+    String? relayIp,
+    String? sessionId,
+  }) {
+    return _client.wakeWolDevice(
+      mac: mac,
+      relayIp: relayIp,
+      sessionId: sessionId,
+    );
+  }
+
+  Future<List<String>> fetchLocalSubnets() => _client.fetchLocalSubnets();
 
   /// Joins an invite link directly as a temporary (ephemeral) session WITHOUT cluttering Saved Rooms.
   Future<void> joinInviteTemporary(

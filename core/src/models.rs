@@ -82,6 +82,46 @@ pub struct RelayNodeInput {
     pub notes: String,
 }
 
+/// A per-room physical LAN subnet exposed into this room via EasyTier `[[proxy_network]]`.
+/// Strictly restricted to RFC1918 private IPv4 ranges; optional `mapped_cidr` avoids IP collisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyNetworkRule {
+    pub cidr: String,
+    #[serde(default)]
+    pub mapped_cidr: Option<String>,
+}
+
+/// A saved Wake-on-LAN target device scoped to a room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WolDevice {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    /// Normalized MAC address (`AA:BB:CC:DD:EE:FF`).
+    pub mac: String,
+    /// Optional relay peer virtual IP (e.g. home router/NAS `10.144.144.1`); None = room host IP.
+    #[serde(default)]
+    pub relay_ip: Option<String>,
+}
+
+/// Request to trigger an authenticated remote Wake-on-LAN broadcast.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeWolRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub mac: String,
+    #[serde(default)]
+    pub relay_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeWolResponse {
+    pub ok: bool,
+    pub mac: String,
+    pub relay_ip: String,
+    pub message: String,
+}
+
 /// A saved Room Profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomProfile {
@@ -111,6 +151,18 @@ pub struct RoomProfile {
     /// Optional per-room pinned static virtual IPv4 for this device (e.g. `10.144.144.10`).
     #[serde(default)]
     pub local_virtual_ip: Option<String>,
+    /// Optional physical LAN subnets this device shares into this room (`[[proxy_network]]`).
+    #[serde(default)]
+    pub proxy_networks: Vec<ProxyNetworkRule>,
+    /// Optional explicit whitelist of remote RFC1918 LAN CIDRs accepted into this device's routing table.
+    #[serde(default)]
+    pub accept_routes: Vec<String>,
+    /// Opt-in per-room switch allowing this node to verify & relay signed WoL magic packets onto its local LAN.
+    #[serde(default)]
+    pub allow_wol_relay: bool,
+    /// Saved Wake-on-LAN target devices for this room.
+    #[serde(default)]
+    pub wol_devices: Vec<WolDevice>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -139,6 +191,14 @@ pub struct StoredRoomProfile {
     pub host_virtual_ip: Option<String>,
     #[serde(default)]
     pub local_virtual_ip: Option<String>,
+    #[serde(default)]
+    pub proxy_networks: Vec<ProxyNetworkRule>,
+    #[serde(default)]
+    pub accept_routes: Vec<String>,
+    #[serde(default)]
+    pub allow_wol_relay: bool,
+    #[serde(default)]
+    pub wol_devices: Vec<WolDevice>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -165,6 +225,14 @@ pub struct RoomProfileInput {
     pub host_virtual_ip: Option<String>,
     #[serde(default)]
     pub local_virtual_ip: Option<String>,
+    #[serde(default)]
+    pub proxy_networks: Vec<ProxyNetworkRule>,
+    #[serde(default)]
+    pub accept_routes: Vec<String>,
+    #[serde(default)]
+    pub allow_wol_relay: bool,
+    #[serde(default)]
+    pub wol_devices: Vec<WolDevice>,
 }
 
 /// Request to start a room session directly (or from an active RoomProfile).
@@ -213,6 +281,15 @@ pub struct StartSessionRequest {
     /// Optional custom port forwarding rules carried from an invite link into a temporary session.
     #[serde(default)]
     pub custom_port_forwards: Vec<InvitePortForward>,
+    /// Optional physical LAN subnets this device exposes into this room (`[[proxy_network]]`).
+    #[serde(default)]
+    pub proxy_networks: Vec<ProxyNetworkRule>,
+    /// Optional explicit whitelist of remote RFC1918 LAN CIDRs accepted into this device's routing table.
+    #[serde(default)]
+    pub accept_routes: Vec<String>,
+    /// Opt-in per-room WoL relay listener switch.
+    #[serde(default)]
+    pub allow_wol_relay: bool,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -726,6 +803,15 @@ pub struct ActiveSessionInfo {
     /// Per-room Civilization VI protocol adapter toggle state for this session.
     #[serde(default)]
     pub civ6_addon: bool,
+    /// Shared physical LAN subnets exposed by this device in this session (`[[proxy_network]]`).
+    #[serde(default)]
+    pub proxy_networks: Vec<ProxyNetworkRule>,
+    /// Explicitly whitelisted remote private LAN CIDRs accepted in this session.
+    #[serde(default)]
+    pub accept_routes: Vec<String>,
+    /// Whether this session is actively listening for signed WoL relay requests on its virtual IP.
+    #[serde(default)]
+    pub allow_wol_relay: bool,
     pub status: SessionStatus,
     pub role: RoomRole,
     pub mode: NetworkMode,

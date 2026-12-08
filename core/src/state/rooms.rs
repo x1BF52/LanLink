@@ -6,10 +6,13 @@ use crate::config::{encode_invite, generate_random_room_credentials, normalize_e
 use crate::easytier::HOST_DEFAULT_VIP;
 use crate::models::{
     GenerateInviteRequest, GenerateInviteResponse, InvitePayload, InvitePortForward, NetworkMode,
-    PortForwardRule, RelayNode, RoomProfile, RoomProfileInput, RoomRole, SessionStatus,
-    StoredRoomProfile,
+    PortForwardRule, ProxyNetworkRule, RelayNode, RoomProfile, RoomProfileInput, RoomRole,
+    SessionStatus, StoredRoomProfile, WolDevice,
 };
-use crate::network::{detect_occupied_ipv4_networks, suggest_room_host_vip};
+use crate::network::{
+    cidr_contains_ipv4, detect_occupied_ipv4_networks, suggest_room_host_vip,
+    validate_and_normalize_private_cidr,
+};
 
 use super::AppState;
 
@@ -43,6 +46,10 @@ impl AppState {
                 game_presets: Vec::new(),
                 host_virtual_ip: Some(suggested_vip),
                 local_virtual_ip: None,
+                proxy_networks: Vec::new(),
+                accept_routes: Vec::new(),
+                allow_wol_relay: false,
+                wol_devices: Vec::new(),
             },
         )
         .await
@@ -182,6 +189,138 @@ impl AppState {
         let clean_broadcast_ports =
             crate::config::sanitize_broadcast_ports(&input.broadcast_ports, self.listen_port);
 
+        let room_v4_candidates: Vec<std::net::Ipv4Addr> = host_virtual_ip
+            .iter()
+            .chain(local_virtual_ip.iter())
+            .filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            .collect();
+
+        let mut clean_proxy_networks: Vec<ProxyNetworkRule> = Vec::new();
+        for rule in &input.proxy_networks {
+            if clean_proxy_networks.len() >= 8 {
+                break;
+            }
+            let raw_cidr = rule.cidr.trim();
+            if raw_cidr.is_empty() {
+                continue;
+            }
+            let (cidr_net, cidr_prefix, norm_cidr) =
+                validate_and_normalize_private_cidr(raw_cidr, 16, 30)?;
+            if room_v4_candidates
+                .iter()
+                .any(|&vip| cidr_contains_ipv4(cidr_net, cidr_prefix, vip))
+            {
+                return Err(format!(
+                    "分享子网 `{norm_cidr}` 与本房间的虚拟网段冲突，请更换其他子网"
+                ));
+            }
+            let norm_mapped = match rule
+                .mapped_cidr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(raw_map) => {
+                    let (map_net, map_prefix, norm_map) =
+                        validate_and_normalize_private_cidr(raw_map, 16, 30)?;
+                    if map_prefix != cidr_prefix {
+                        return Err(format!(
+                            "映射网段 `{norm_map}` 的掩码长度（/{map_prefix}）必须与原始网段 `{norm_cidr}`（/{cidr_prefix}）一致"
+                        ));
+                    }
+                    if room_v4_candidates
+                        .iter()
+                        .any(|&vip| cidr_contains_ipv4(map_net, map_prefix, vip))
+                    {
+                        return Err(format!(
+                            "映射网段 `{norm_map}` 与本房间的虚拟网段冲突，请更换其他映射网段"
+                        ));
+                    }
+                    if norm_map == norm_cidr {
+                        None
+                    } else {
+                        Some(norm_map)
+                    }
+                }
+            };
+            if !clean_proxy_networks.iter().any(|x| x.cidr == norm_cidr) {
+                clean_proxy_networks.push(ProxyNetworkRule {
+                    cidr: norm_cidr,
+                    mapped_cidr: norm_mapped,
+                });
+            }
+        }
+
+        let mut clean_accept_routes: Vec<String> = Vec::new();
+        for raw_route in &input.accept_routes {
+            if clean_accept_routes.len() >= 16 {
+                break;
+            }
+            let trimmed = raw_route.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (route_net, route_prefix, norm_route) =
+                validate_and_normalize_private_cidr(trimmed, 12, 30)?;
+            if room_v4_candidates
+                .iter()
+                .any(|&vip| cidr_contains_ipv4(route_net, route_prefix, vip))
+            {
+                return Err(format!(
+                    "放行远端网段 `{norm_route}` 与本房间的虚拟网段冲突（请让远端配置防冲突映射网段）"
+                ));
+            }
+            if !clean_accept_routes.contains(&norm_route) {
+                clean_accept_routes.push(norm_route);
+            }
+        }
+
+        let mut clean_wol_devices: Vec<WolDevice> = Vec::new();
+        for dev in &input.wol_devices {
+            if clean_wol_devices.len() >= 16 {
+                break;
+            }
+            let raw_mac = dev.mac.trim();
+            if raw_mac.is_empty() {
+                continue;
+            }
+            let (_, norm_mac) = crate::wol::parse_and_normalize_mac(raw_mac)?;
+            let clean_name = dev.name.trim();
+            let name = if clean_name.is_empty() {
+                format!("设备 {}", &norm_mac[norm_mac.len().saturating_sub(5)..])
+            } else {
+                if clean_name.chars().count() > 48
+                    || crate::models::has_forbidden_control_or_format_chars(clean_name)
+                {
+                    return Err("唤醒设备名称最多 48 个字符且不能包含控制或隐藏格式字符".into());
+                }
+                clean_name.to_string()
+            };
+            let clean_relay_ip = match dev
+                .relay_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(raw_ip) => Some(parse_private_host_ipv4(raw_ip)?.to_string()),
+            };
+            let dev_id = if dev.id.trim().is_empty() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                dev.id.trim().to_string()
+            };
+            if !clean_wol_devices.iter().any(|x| x.mac == norm_mac) {
+                clean_wol_devices.push(WolDevice {
+                    id: dev_id,
+                    name,
+                    mac: norm_mac,
+                    relay_ip: clean_relay_ip,
+                });
+            }
+        }
+
         let stored = StoredRoomProfile {
             id: id.clone(),
             label: label.clone(),
@@ -197,6 +336,10 @@ impl AppState {
             game_presets: clean_presets.clone(),
             host_virtual_ip: host_virtual_ip.clone(),
             local_virtual_ip: local_virtual_ip.clone(),
+            proxy_networks: clean_proxy_networks.clone(),
+            accept_routes: clean_accept_routes.clone(),
+            allow_wol_relay: input.allow_wol_relay,
+            wol_devices: clean_wol_devices.clone(),
             updated_at: now,
         };
 
@@ -241,6 +384,10 @@ impl AppState {
             game_presets: clean_presets,
             host_virtual_ip,
             local_virtual_ip,
+            proxy_networks: clean_proxy_networks,
+            accept_routes: clean_accept_routes,
+            allow_wol_relay: input.allow_wol_relay,
+            wol_devices: clean_wol_devices,
             updated_at: now,
         })
     }
