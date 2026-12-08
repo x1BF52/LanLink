@@ -371,10 +371,12 @@ mod win_impl {
 
     fn decode_windows_output(bytes: &[u8]) -> String {
         if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            let units: Vec<u16> = bytes[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
+            let mut i = 2;
+            while i + 1 < bytes.len() {
+                units.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+                i += 2;
+            }
             return String::from_utf16_lossy(&units);
         }
         String::from_utf8_lossy(bytes).into_owned()
