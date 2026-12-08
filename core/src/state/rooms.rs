@@ -11,7 +11,7 @@ use crate::models::{
 };
 use crate::network::{
     cidr_contains_ipv4, detect_occupied_ipv4_networks, suggest_room_host_vip,
-    validate_and_normalize_private_cidr,
+    validate_private_cidr_or_host_ip,
 };
 
 use super::AppState;
@@ -49,6 +49,7 @@ impl AppState {
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_whitelist_only: false,
                 wol_devices: Vec::new(),
             },
         )
@@ -205,7 +206,7 @@ impl AppState {
                 continue;
             }
             let (cidr_net, cidr_prefix, norm_cidr) =
-                validate_and_normalize_private_cidr(raw_cidr, 16, 30)?;
+                validate_private_cidr_or_host_ip(raw_cidr, 16, 32)?;
             if room_v4_candidates
                 .iter()
                 .any(|&vip| cidr_contains_ipv4(cidr_net, cidr_prefix, vip))
@@ -223,7 +224,7 @@ impl AppState {
                 None => None,
                 Some(raw_map) => {
                     let (map_net, map_prefix, norm_map) =
-                        validate_and_normalize_private_cidr(raw_map, 16, 30)?;
+                        validate_private_cidr_or_host_ip(raw_map, 16, 32)?;
                     if map_prefix != cidr_prefix {
                         return Err(format!(
                             "映射网段 `{norm_map}` 的掩码长度（/{map_prefix}）必须与原始网段 `{norm_cidr}`（/{cidr_prefix}）一致"
@@ -262,7 +263,7 @@ impl AppState {
                 continue;
             }
             let (route_net, route_prefix, norm_route) =
-                validate_and_normalize_private_cidr(trimmed, 12, 30)?;
+                validate_private_cidr_or_host_ip(trimmed, 12, 32)?;
             if room_v4_candidates
                 .iter()
                 .any(|&vip| cidr_contains_ipv4(route_net, route_prefix, vip))
@@ -339,6 +340,7 @@ impl AppState {
             proxy_networks: clean_proxy_networks.clone(),
             accept_routes: clean_accept_routes.clone(),
             allow_wol_relay: input.allow_wol_relay,
+            wol_whitelist_only: input.wol_whitelist_only,
             wol_devices: clean_wol_devices.clone(),
             updated_at: now,
         };
@@ -387,6 +389,7 @@ impl AppState {
             proxy_networks: clean_proxy_networks,
             accept_routes: clean_accept_routes,
             allow_wol_relay: input.allow_wol_relay,
+            wol_whitelist_only: input.wol_whitelist_only,
             wol_devices: clean_wol_devices,
             updated_at: now,
         })

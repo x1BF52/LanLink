@@ -73,6 +73,7 @@ class _GamesPageState extends State<GamesPage> {
     final nameCtrl = TextEditingController();
     final localPortCtrl = TextEditingController();
     final remotePortCtrl = TextEditingController();
+    final remoteIpCtrl = TextEditingController();
     var proto = 'tcp';
     var submitting = false;
     String? errorMsg;
@@ -80,7 +81,7 @@ class _GamesPageState extends State<GamesPage> {
     final ok = await showMd3Dialog<bool>(
       context: context,
       builder: (ctx) => DialogControllerScope(
-        notifiers: [nameCtrl, localPortCtrl, remotePortCtrl],
+        notifiers: [nameCtrl, localPortCtrl, remotePortCtrl, remoteIpCtrl],
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
             icon: const Icon(Icons.add_road_rounded),
@@ -138,13 +139,38 @@ class _GamesPageState extends State<GamesPage> {
                             }
                           },
                           decoration: InputDecoration(
-                            labelText: s.t('房主端口', 'Host Port'),
+                            labelText: c.isProMode
+                                ? s.t('目标端口', 'Target Port')
+                                : s.t('房主端口', 'Host Port'),
                             hintText: '25565',
                           ),
                         ),
                       ),
                     ],
                   ),
+                  if (c.isProMode) ...[
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: remoteIpCtrl,
+                      onChanged: (_) {
+                        if (errorMsg != null) {
+                          setDialogState(() => errorMsg = null);
+                        }
+                      },
+                      decoration: InputDecoration(
+                        labelText: s.t(
+                          '目标设备 IP（可选，留空默认房主）',
+                          'Target IP (Optional, defaults to Host)',
+                        ),
+                        hintText: '10.144.144.10',
+                        helperText: s.t(
+                          '免 VPN / 免权限模式下可分别映射房间内多台主机或远端内网设备',
+                          'Forward to any room peer or routed LAN device in No-TUN mode',
+                        ),
+                        prefixIcon: const Icon(Icons.lan_outlined, size: 19),
+                      ),
+                    ),
+                  ],
                   if (errorMsg != null) ...[
                     const SizedBox(height: 8),
                     Text(
@@ -189,6 +215,10 @@ class _GamesPageState extends State<GamesPage> {
                             protocol: proto,
                             localPort: lp,
                             remotePort: rp,
+                            remoteIp: c.isProMode &&
+                                    remoteIpCtrl.text.trim().isNotEmpty
+                                ? remoteIpCtrl.text.trim()
+                                : null,
                           );
                           if (ctx.mounted) Navigator.pop(ctx, true);
                         } catch (e) {
@@ -1109,7 +1139,7 @@ class _GamesPageState extends State<GamesPage> {
                         ],
                       ),
                       subtitle: Text(
-                        '127.0.0.1:${r.localPort}  →  Host:${r.remotePort}',
+                        '127.0.0.1:${r.localPort}  →  ${(c.isProMode && r.remoteIp != null && r.remoteIp!.isNotEmpty) ? r.remoteIp : "Host"}:${r.remotePort}',
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
                           fontFeatures: kTabularFigures,

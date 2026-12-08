@@ -160,6 +160,9 @@ pub struct RoomProfile {
     /// Opt-in per-room switch allowing this node to verify & relay signed WoL magic packets onto its local LAN.
     #[serde(default)]
     pub allow_wol_relay: bool,
+    /// When true (and `allow_wol_relay` is enabled), only MACs saved in `wol_devices` are accepted by this relay.
+    #[serde(default)]
+    pub wol_whitelist_only: bool,
     /// Saved Wake-on-LAN target devices for this room.
     #[serde(default)]
     pub wol_devices: Vec<WolDevice>,
@@ -198,6 +201,8 @@ pub struct StoredRoomProfile {
     #[serde(default)]
     pub allow_wol_relay: bool,
     #[serde(default)]
+    pub wol_whitelist_only: bool,
+    #[serde(default)]
     pub wol_devices: Vec<WolDevice>,
     pub updated_at: DateTime<Utc>,
 }
@@ -231,6 +236,8 @@ pub struct RoomProfileInput {
     pub accept_routes: Vec<String>,
     #[serde(default)]
     pub allow_wol_relay: bool,
+    #[serde(default)]
+    pub wol_whitelist_only: bool,
     #[serde(default)]
     pub wol_devices: Vec<WolDevice>,
 }
@@ -290,6 +297,18 @@ pub struct StartSessionRequest {
     /// Opt-in per-room WoL relay listener switch.
     #[serde(default)]
     pub allow_wol_relay: bool,
+    /// Optional MAC allowlist enforced by the WoL relay listener (Pro mode).
+    #[serde(default)]
+    pub wol_allowed_macs: Option<Vec<String>>,
+    /// Optional Pro-mode transport flags (strictly ignored when `settings.pro_mode == false`).
+    #[serde(default)]
+    pub enable_quic_proxy: bool,
+    #[serde(default)]
+    pub latency_first: bool,
+    #[serde(default)]
+    pub use_smoltcp: bool,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -310,6 +329,37 @@ pub struct PeerInfo {
     /// True for EasyTier PublicServer_* relay nodes (not a game player).
     #[serde(default)]
     pub is_public_server: bool,
+    /// Valid private RFC1918 CIDRs (`/12..=/32`) advertised by this peer via `[[proxy_network]]`.
+    #[serde(default)]
+    pub proxy_cidrs: Vec<String>,
+}
+
+/// A remote private LAN subnet or `/32` single device advertised by an online peer in the room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredRoute {
+    pub cidr: String,
+    pub peer_hostname: String,
+    pub peer_ip: String,
+    /// True if this CIDR overlaps with one of this device's own local physical NIC subnets.
+    pub conflicts_local: bool,
+    /// True if this CIDR is currently whitelisted in the session's `accept_routes`.
+    pub accepted: bool,
+}
+
+/// Local OS ARP cache neighbor entry (zero-scan read-only helper for `/32` sharing & WoL MAC picking).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArpNeighbor {
+    pub ip: String,
+    pub mac: String,
+}
+
+/// Request to toggle a discovered remote route into the current session/room's `accept_routes`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToggleAcceptRouteRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub cidr: String,
+    pub accept: bool,
 }
 
 /// A game port-forwarding rule (used in No-TUN mode and shown as reference in TUN mode).
@@ -325,6 +375,9 @@ pub struct PortForwardRule {
     pub preset_id: Option<String>,
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Optional Pro-mode target IP inside the virtual LAN or routed subnet (None = room host IP).
+    #[serde(default)]
+    pub remote_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +390,8 @@ pub struct AddPortForwardRequest {
     pub preset_id: Option<String>,
     #[serde(default)]
     pub room_id: Option<String>,
+    #[serde(default)]
+    pub remote_ip: Option<String>,
 }
 
 /// Built-in or external JSON plugin preset for common LAN games.
@@ -401,6 +456,34 @@ pub struct PortTestRequest {
 pub struct PortTestResponse {
     pub reachable: bool,
     pub latency_ms: Option<f64>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContinuousPingRequest {
+    pub target_ip: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub count: Option<u8>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContinuousPingReport {
+    pub target_ip: String,
+    pub method: String,
+    pub samples_ms: Vec<Option<f64>>,
+    pub sent: u8,
+    pub received: u8,
+    pub loss_pct: f64,
+    pub min_ms: Option<f64>,
+    pub avg_ms: Option<f64>,
+    pub max_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub route_type: Option<String>,
+    pub tunnel_proto: Option<String>,
     pub detail: String,
 }
 
@@ -654,6 +737,22 @@ pub struct UserSettings {
     /// Saved room IDs (up to 4) to automatically connect on Windows boot auto-start.
     #[serde(default)]
     pub auto_start_room_ids: Vec<String>,
+    /// UI & runtime mode: `false` = Simple Multiplayer (ignores all Pro overrides for guaranteed clean defaults),
+    /// `true` = Pro Networking (enables subnet routing, WoL, Windows service, static IP, multi-target forwards, transport tuning).
+    #[serde(default)]
+    pub pro_mode: bool,
+    /// Pro-mode transport: enable EasyTier QUIC proxy (lower jitter on 5G/lossy networks).
+    #[serde(default)]
+    pub enable_quic_proxy: bool,
+    /// Pro-mode transport: prefer lowest-latency route (allows relay to beat slow/throttled cross-ISP P2P).
+    #[serde(default)]
+    pub latency_first: bool,
+    /// Pro-mode transport: force user-space TCP/IP stack (`use_smoltcp`); also auto-enabled when sharing `proxy_networks`.
+    #[serde(default)]
+    pub use_smoltcp: bool,
+    /// Pro-mode transport: optional fixed EasyTier listener port (1024..=65535) for direct IPv4/IPv6 port-forwarded anchor.
+    #[serde(default)]
+    pub listen_port: Option<u16>,
 }
 
 /// Real-time OS auto-start registration status (Windows Registry / Task Scheduler).
@@ -732,6 +831,11 @@ impl Default for UserSettings {
             auto_start_silent: true,
             auto_start_headless: false,
             auto_start_room_ids: Vec::new(),
+            pro_mode: false,
+            enable_quic_proxy: false,
+            latency_first: false,
+            use_smoltcp: false,
+            listen_port: None,
         }
     }
 }
@@ -812,6 +916,9 @@ pub struct ActiveSessionInfo {
     /// Whether this session is actively listening for signed WoL relay requests on its virtual IP.
     #[serde(default)]
     pub allow_wol_relay: bool,
+    /// Remote private LAN subnets / `/32` single devices currently advertised by online peers in this room.
+    #[serde(default)]
+    pub discovered_routes: Vec<DiscoveredRoute>,
     pub status: SessionStatus,
     pub role: RoomRole,
     pub mode: NetworkMode,

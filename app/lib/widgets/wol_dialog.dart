@@ -26,6 +26,9 @@ Future<void> showWolWakeDialog(
   var devices = List<WolDevice>.from(
     initialSnap.runningSavedRoom?.wolDevices ?? const [],
   );
+  final arpNeighborsFuture = controller.coreConnected
+      ? controller.fetchArpNeighbors()
+      : Future<List<ArpNeighbor>>.value(const []);
   String? wakingKey;
   String? statusMsg;
   var statusIsError = false;
@@ -106,6 +109,7 @@ Future<void> showWolWakeDialog(
                   proxyNetworks: curRoom.proxyNetworks,
                   acceptRoutes: curRoom.acceptRoutes,
                   allowWolRelay: curRoom.allowWolRelay,
+                  wolWhitelistOnly: curRoom.wolWhitelistOnly,
                   wolDevices: next,
                 );
                 if (ctx.mounted) {
@@ -264,6 +268,41 @@ Future<void> showWolWakeDialog(
                         hintText: 'AA:BB:CC:DD:EE:FF',
                         prefixIcon: const Icon(Icons.memory_rounded, size: 19),
                       ),
+                    ),
+                    FutureBuilder<List<ArpNeighbor>>(
+                      future: arpNeighborsFuture,
+                      builder: (ctx, snap) {
+                        final neighbors = snap.data ?? const [];
+                        if (neighbors.isEmpty) return const SizedBox.shrink();
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: neighbors.take(6).map((n) {
+                              return ActionChip(
+                                visualDensity: VisualDensity.compact,
+                                avatar: const Icon(
+                                  Icons.lan_outlined,
+                                  size: 14,
+                                ),
+                                label: Text(
+                                  '${n.ip} (${n.mac.length >= 5 ? n.mac.substring(n.mac.length - 5) : n.mac})',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    macCtrl.text = n.mac;
+                                    if (nameCtrl.text.trim().isEmpty) {
+                                      nameCtrl.text = n.ip;
+                                    }
+                                  });
+                                },
+                              );
+                            }).toList(),
+                          ),
+                        );
+                      },
                     ),
                     const SizedBox(height: 8),
                     TextField(

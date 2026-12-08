@@ -15,20 +15,57 @@ Future<void> showPortTestDialog(
   final s = controller.strings;
   final ipCtrl = TextEditingController(text: defaultIp);
   final portCtrl = TextEditingController(text: '25565');
+  final pingPortCtrl = TextEditingController();
+  var diagTab = 'port'; // 'port' | 'ping'
   var proto = 'tcp';
   bool testing = false;
   PortTestResult? result;
+  ContinuousPingReport? pingReport;
 
   await showMd3Dialog<void>(
     context: context,
     builder: (ctx) => DialogControllerScope(
-      notifiers: [ipCtrl, portCtrl],
+      notifiers: [ipCtrl, portCtrl, pingPortCtrl],
       child: StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
           final tt = Theme.of(ctx).textTheme;
 
           Future<void> runTest() async {
+            if (diagTab == 'ping') {
+              setDialogState(() {
+                testing = true;
+                pingReport = null;
+              });
+              try {
+                final optPort = int.tryParse(pingPortCtrl.text.trim());
+                final rep = await controller.runContinuousPing(
+                  targetIp: ipCtrl.text.trim(),
+                  port: (optPort != null && optPort > 0 && optPort <= 65535)
+                      ? optPort
+                      : null,
+                  count: 6,
+                );
+                if (!ctx.mounted) return;
+                setDialogState(() => pingReport = rep);
+              } catch (e) {
+                if (!ctx.mounted) return;
+                setDialogState(
+                  () => pingReport = ContinuousPingReport(
+                    targetIp: ipCtrl.text.trim(),
+                    method: 'error',
+                    lossPct: 100,
+                    detail: e.toString(),
+                  ),
+                );
+              } finally {
+                if (ctx.mounted) {
+                  setDialogState(() => testing = false);
+                }
+              }
+              return;
+            }
+
             final p = int.tryParse(portCtrl.text.trim()) ?? 0;
             if (p <= 0 || p > 65535) {
               setDialogState(
@@ -77,95 +114,224 @@ Future<void> showPortTestDialog(
 
           return AlertDialog(
             icon: const Icon(Icons.troubleshoot_rounded),
-            title: Text(s.t('端口连通性测试', 'Port Connectivity Test')),
+            title: Text(s.t('端口与延迟诊断', 'Port & Latency Diagnostics')),
             content: SizedBox(
-              width: responsiveDialogWidth(ctx, 520),
+              width: responsiveDialogWidth(ctx, 540),
               child: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      s.t(
-                        '快速排查“已连上但无法访问”：直接测试目标端口是否可达。',
-                        'Test if the target service or game port is reachable across the virtual LAN.',
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(
+                            value: 'port',
+                            label: Text(s.t('端口连通性', 'Port Test')),
+                          ),
+                          ButtonSegment(
+                            value: 'ping',
+                            label: Text(s.t('连续延迟 / 丢包', 'Continuous Ping')),
+                          ),
+                        ],
+                        selected: {diagTab},
+                        onSelectionChanged: testing
+                            ? null
+                            : (v) => setDialogState(() => diagTab = v.first),
                       ),
-                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                     const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final preset in quickPresets)
-                          ActionChip(
-                            label: Text('${preset.$1} (${preset.$2})'),
-                            onPressed: () {
-                              setDialogState(() {
-                                portCtrl.text = preset.$2;
-                                proto = preset.$3;
-                              });
-                            },
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 3,
-                          child: TextField(
-                            controller: ipCtrl,
-                            decoration: InputDecoration(
-                              labelText: s.t('目标虚拟 IP', 'Target IP'),
-                            ),
-                          ),
+                    if (diagTab == 'port') ...[
+                      Text(
+                        s.t(
+                          '快速排查“已连上但无法访问”：直接测试目标端口是否可达。',
+                          'Test if the target service or game port is reachable across the virtual LAN.',
                         ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          flex: 2,
-                          child: TextField(
-                            controller: portCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: InputDecoration(
-                              labelText: s.t('目标端口', 'Port'),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'tcp', label: Text('TCP')),
-                        ButtonSegment(value: 'udp', label: Text('UDP')),
-                        ButtonSegment(value: 'both', label: Text('TCP+UDP')),
-                      ],
-                      selected: {proto},
-                      onSelectionChanged: (v) =>
-                          setDialogState(() => proto = v.first),
-                    ),
-                    if (result != null) ...[
+                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      ),
                       const SizedBox(height: 12),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: result!.reachable
-                              ? cs.primaryContainer
-                              : cs.errorContainer,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Text(
-                          result!.detail,
-                          style: tt.bodySmall?.copyWith(
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final preset in quickPresets)
+                            ActionChip(
+                              label: Text('${preset.$1} (${preset.$2})'),
+                              onPressed: () {
+                                setDialogState(() {
+                                  portCtrl.text = preset.$2;
+                                  proto = preset.$3;
+                                });
+                              },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: TextField(
+                              controller: ipCtrl,
+                              decoration: InputDecoration(
+                                labelText: s.t('目标虚拟 IP', 'Target IP'),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            flex: 2,
+                            child: TextField(
+                              controller: portCtrl,
+                              keyboardType: TextInputType.number,
+                              decoration: InputDecoration(
+                                labelText: s.t('目标端口', 'Port'),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(value: 'tcp', label: Text('TCP')),
+                          ButtonSegment(value: 'udp', label: Text('UDP')),
+                          ButtonSegment(value: 'both', label: Text('TCP+UDP')),
+                        ],
+                        selected: {proto},
+                        onSelectionChanged: (v) =>
+                            setDialogState(() => proto = v.first),
+                      ),
+                      if (result != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
                             color: result!.reachable
-                                ? cs.onPrimaryContainer
-                                : cs.onErrorContainer,
-                            fontWeight: FontWeight.w500,
+                                ? cs.primaryContainer
+                                : cs.errorContainer,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            result!.detail,
+                            style: tt.bodySmall?.copyWith(
+                              color: result!.reachable
+                                  ? cs.onPrimaryContainer
+                                  : cs.onErrorContainer,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
+                      ],
+                    ] else ...[
+                      Text(
+                        s.t(
+                          '连续 6 次探测延迟抖动与丢包，快速排查游戏卡顿或串流掉帧原因。',
+                          'Runs 6 probes to measure RTT jitter, packet loss and live tunnel route.',
+                        ),
+                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: TextField(
+                              controller: ipCtrl,
+                              decoration: InputDecoration(
+                                labelText: s.t('目标虚拟/内网 IP', 'Target IP'),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            flex: 2,
+                            child: TextField(
+                              controller: pingPortCtrl,
+                              keyboardType: TextInputType.number,
+                              decoration: InputDecoration(
+                                labelText: s.t('TCP 端口（可选）', 'TCP Port (Opt)'),
+                                hintText: s.t('留空 ICMP', 'ICMP'),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (pingReport != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: pingReport!.received > 0
+                                ? cs.primaryContainer.withValues(alpha: 0.65)
+                                : cs.errorContainer,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                pingReport!.detail,
+                                style: tt.bodySmall?.copyWith(
+                                  color: pingReport!.received > 0
+                                      ? cs.onPrimaryContainer
+                                      : cs.onErrorContainer,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              if (pingReport!.routeType != null) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  s.t(
+                                    '当前通道：${pingReport!.routeType == "p2p" ? "P2P 直连" : "中继转发"} · 协议 ${pingReport!.tunnelProto ?? "-"} · 探测方式 ${pingReport!.method}',
+                                    'Route: ${pingReport!.routeType} · Proto: ${pingReport!.tunnelProto ?? "-"} · ${pingReport!.method}',
+                                  ),
+                                  style: tt.labelSmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                              if (pingReport!.samplesMs.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (var i = 0;
+                                        i < pingReport!.samplesMs.length;
+                                        i++)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: pingReport!.samplesMs[i] != null
+                                              ? cs.surface
+                                              : cs.errorContainer,
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          pingReport!.samplesMs[i] != null
+                                              ? '#${i + 1} ${pingReport!.samplesMs[i]!.toStringAsFixed(1)}ms'
+                                              : '#${i + 1} ${s.t("超时", "Timeout")}',
+                                          style: tt.labelSmall?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
                     ],
                   ],
                 ),
@@ -185,7 +351,11 @@ Future<void> showPortTestDialog(
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.radar_rounded, size: 17),
-                label: Text(s.t('开始测试', 'Test Port')),
+                label: Text(
+                  diagTab == 'ping'
+                      ? s.t('开始连续探测', 'Run Ping')
+                      : s.t('开始测试', 'Test Port'),
+                ),
               ),
             ],
           );

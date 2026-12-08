@@ -32,7 +32,10 @@ enum _LogFilterMode { all, errors, coreOnly }
 class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _nicknameCtrl;
   late final FocusNode _nickFocus;
+  late final TextEditingController _listenPortCtrl;
+  late final FocusNode _listenPortFocus;
   String _syncedNickname = '';
+  int? _syncedListenPort;
   bool _fixingFirewall = false;
   bool _exportingLog = false;
   bool _updatingAutoStart = false;
@@ -42,8 +45,13 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     _syncedNickname = widget.controller.settings.nickname;
+    _syncedListenPort = widget.controller.settings.listenPort;
     _nicknameCtrl = TextEditingController(text: _syncedNickname);
     _nickFocus = FocusNode();
+    _listenPortCtrl = TextEditingController(
+      text: _syncedListenPort?.toString() ?? '',
+    );
+    _listenPortFocus = FocusNode();
   }
 
   Future<void> _applySettings(UserSettings next) async {
@@ -204,6 +212,8 @@ class _SettingsPageState extends State<SettingsPage> {
   void dispose() {
     _nicknameCtrl.dispose();
     _nickFocus.dispose();
+    _listenPortCtrl.dispose();
+    _listenPortFocus.dispose();
     super.dispose();
   }
 
@@ -236,6 +246,10 @@ class _SettingsPageState extends State<SettingsPage> {
     if (settings.nickname != _syncedNickname && !_nickFocus.hasFocus) {
       _syncedNickname = settings.nickname;
       _nicknameCtrl.text = _syncedNickname;
+    }
+    if (settings.listenPort != _syncedListenPort && !_listenPortFocus.hasFocus) {
+      _syncedListenPort = settings.listenPort;
+      _listenPortCtrl.text = _syncedListenPort?.toString() ?? '';
     }
 
     return LayoutBuilder(
@@ -572,6 +586,63 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
                     const Divider(height: 1),
+                    _buildSettingControlRow(
+                      context,
+                      label: s.t('使用模式', 'App Mode'),
+                      minInlineWidth: 260,
+                      control: SegmentedButton<bool>(
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(
+                            value: false,
+                            label: Text(s.t('简洁联机', 'Simple')),
+                          ),
+                          ButtonSegment(
+                            value: true,
+                            label: Text(s.t('专业组网', 'Pro Network')),
+                          ),
+                        ],
+                        selected: {settings.proMode},
+                        onSelectionChanged: (v) async {
+                          final nextPro = v.first;
+                          await _applySettings(
+                            settings.copyWith(proMode: nextPro),
+                          );
+                          if (mounted) {
+                            context.showToast(
+                              nextPro
+                                  ? s.t(
+                                      '已切换至专业组网模式（解锁子网路由 / WoL / 系统服务 / 传输调优）',
+                                      'Switched to Pro Network mode',
+                                    )
+                                  : s.t(
+                                      '已切回简洁联机模式（专业参数已安全屏蔽但保留，互不干扰）',
+                                      'Switched to Simple mode (Pro overrides safely bypassed)',
+                                    ),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        settings.proMode
+                            ? s.t(
+                                '专业组网模式：开放单机 /32 与子网路由、WoL 唤醒、多目标转发、系统服务及传输调优；随时可切回简洁联机无损恢复默认网络配置。',
+                                'Pro mode unlocks subnet routing, WoL, Windows service & transport tuning; switch back anytime to restore clean defaults.',
+                              )
+                            : s.t(
+                                '简洁联机模式（默认）：隐藏专业组网项并在内核强制屏蔽一切专业覆写，确保开黑/远程零干扰；专业配置保留不丢失。',
+                                'Simple mode (default): hides Pro UI and enforces clean runtime defaults without deleting saved Pro configs.',
+                              ),
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          height: 1.4,
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 1),
                     _buildSettingSwitchRow(
                       context,
                       title: s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
@@ -584,6 +655,140 @@ class _SettingsPageState extends State<SettingsPage> {
                         settings.copyWith(enableKcp: v),
                       ),
                     ),
+                    if (settings.proMode) ...[
+                      const Divider(height: 1),
+                      _buildSettingSwitchRow(
+                        context,
+                        title: s.t(
+                          'QUIC 代理加速（弱网 / 5G 抗抖动）',
+                          'QUIC Proxy (Low Jitter)',
+                        ),
+                        subtitle: s.t(
+                          '在移动网络或校园网丢包场景下比 KCP 延迟波动更低',
+                          'Lower latency jitter than KCP on cellular / lossy networks',
+                        ),
+                        value: settings.enableQuicProxy,
+                        onChanged: (v) => _applySettings(
+                          settings.copyWith(enableQuicProxy: v),
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      _buildSettingSwitchRow(
+                        context,
+                        title: s.t(
+                          '延迟优先路由（跨网抗 UDP 限速）',
+                          'Latency-First Routing',
+                        ),
+                        subtitle: s.t(
+                          '直连绕路或被运营商限速时，自动优选更低延迟的节点通道',
+                          'Allows faster relays to beat slow/throttled cross-ISP P2P',
+                        ),
+                        value: settings.latencyFirst,
+                        onChanged: (v) => _applySettings(
+                          settings.copyWith(latencyFirst: v),
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      _buildSettingSwitchRow(
+                        context,
+                        title: s.t(
+                          '强制用户态协议栈 (use_smoltcp)',
+                          'Force User-Space Stack (smoltcp)',
+                        ),
+                        subtitle: s.t(
+                          '分享子网时已默认自动开启；如遇到特殊防火墙阻断转发可手动常开',
+                          'Auto-enabled when sharing subnets; toggle manually for tricky firewalls',
+                        ),
+                        value: settings.useSmoltcp,
+                        onChanged: (v) => _applySettings(
+                          settings.copyWith(useSmoltcp: v),
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _listenPortCtrl,
+                                focusNode: _listenPortFocus,
+                                keyboardType: TextInputType.number,
+                                decoration: InputDecoration(
+                                  labelText: s.t(
+                                    '固定监听端口（可选，留空自动随机）',
+                                    'Fixed Listener Port (Optional)',
+                                  ),
+                                  hintText: '11010',
+                                  helperText: s.t(
+                                    '有公网 IPv4/IPv6 或端口映射时可固定端口作直连锚点（1024~65535）',
+                                    'Pin UDP/TCP port for direct port-forwarded anchor (1024-65535)',
+                                  ),
+                                  prefixIcon: const Icon(
+                                    Icons.settings_ethernet_rounded,
+                                    size: 19,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton.tonal(
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size(0, 42),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                ),
+                              ),
+                              onPressed: !controller.coreConnected
+                                  ? null
+                                  : () async {
+                                      final raw = _listenPortCtrl.text.trim();
+                                      if (raw.isEmpty) {
+                                        await _applySettings(
+                                          settings.copyWith(
+                                            clearListenPort: true,
+                                          ),
+                                        );
+                                        if (mounted) {
+                                          context.showToast(
+                                            s.t(
+                                              '已恢复自动随机监听端口',
+                                              'Restored random listener port',
+                                            ),
+                                          );
+                                        }
+                                        return;
+                                      }
+                                      final p = int.tryParse(raw);
+                                      if (p == null || p < 1024 || p > 65535) {
+                                        if (mounted) {
+                                          context.showToast(
+                                            s.t(
+                                              '请输入 1024~65535 之间的有效端口',
+                                              'Port must be 1024-65535',
+                                            ),
+                                          );
+                                        }
+                                        return;
+                                      }
+                                      await _applySettings(
+                                        settings.copyWith(listenPort: p),
+                                      );
+                                      if (mounted) {
+                                        context.showToast(
+                                          s.t(
+                                            '已保存固定监听端口 $p',
+                                            'Saved listener port $p',
+                                          ),
+                                        );
+                                      }
+                                    },
+                              child: Text(s.t('应用', 'Apply')),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     if (Platform.isWindows) ...[
                       const Divider(height: 1),
                       _buildSettingSwitchRow(
@@ -970,7 +1175,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ),
                               ],
                             ],
-                            // Optional Windows Service Mode (Pre-logon unattended RDP/SSH host)
+                            // Optional Windows Service Mode (Pro mode, or always visible as escape hatch if already installed!)
+                            if (settings.proMode || svcStatus.installed) ...[
                             const Divider(height: 1),
                             Padding(
                               padding: const EdgeInsets.only(top: 12, bottom: 4),
@@ -1118,6 +1324,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ),
                               ),
                             ),
+                            ],
                           ],
                         ),
                       ),

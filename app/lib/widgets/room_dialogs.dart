@@ -194,12 +194,16 @@ Future<void> showRoomEditorDialog(
   var broadcastRelay = existing?.broadcastRelay ?? false;
   var civ6Addon = existing?.civ6Addon ?? false;
   var allowWolRelay = existing?.allowWolRelay ?? false;
+  var wolWhitelistOnly = existing?.wolWhitelistOnly ?? false;
   final proxyNetworks = List<ProxyNetworkRule>.from(
     existing?.proxyNetworks ?? const [],
   );
-  final localSubnetsFuture = controller.coreConnected
+  final localSubnetsFuture = (controller.coreConnected && controller.isProMode)
       ? controller.fetchLocalSubnets()
       : Future<List<String>>.value(const []);
+  final arpNeighborsFuture = (controller.coreConnected && controller.isProMode)
+      ? controller.fetchArpNeighbors()
+      : Future<List<ArpNeighbor>>.value(const []);
   final broadcastPorts = <int>[
     if (existing != null && existing.broadcastPorts.isNotEmpty)
       ...existing.broadcastPorts
@@ -706,6 +710,7 @@ Future<void> showRoomEditorDialog(
                                   const Icon(Icons.lan_outlined, size: 20),
                             ),
                           ),
+                          if (controller.isProMode) ...[
                           const SizedBox(height: 10),
                           TextField(
                             controller: localIpCtrl,
@@ -740,8 +745,8 @@ Future<void> showRoomEditorDialog(
                             alignment: Alignment.centerLeft,
                             child: Text(
                               s.t(
-                                '局域网子网网关与远程唤醒（进阶 · 仅私有内网）',
-                                'LAN Subnet Gateway & WoL (Private CIDRs Only)',
+                                '单机 / 子网网关与远程唤醒（专业组网 · 仅私网）',
+                                'Host / Subnet Gateway & WoL (Private Only)',
                               ),
                               style:
                                   Theme.of(ctx).textTheme.titleSmall?.copyWith(
@@ -756,8 +761,8 @@ Future<void> showRoomEditorDialog(
                           const SizedBox(height: 6),
                           Text(
                             s.t(
-                              '分享本机所在物理局域网给同房间设备访问（可配防冲突映射网段），或显式放行远端私有网段；严格禁止 0.0.0.0/0 劫持上网。',
-                              'Expose your physical LAN (with optional conflict-free mapped CIDR) or whitelist private remote CIDRs. Never hijacks internet (0.0.0.0/0 forbidden).',
+                              '支持只分享单台设备（直接填 IP 如 192.168.1.50 自动转为 /32 最小暴露）或整段子网（192.168.1.0/24）；分享时自动开启用户态 NAT，开箱即通。',
+                              'Expose a single LAN device (enter 192.168.1.50 -> /32) or subnet (/24) with optional conflict-free mapped CIDR. Auto-enables user-space NAT.',
                             ),
                             style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                                   fontSize: 12,
@@ -800,8 +805,11 @@ Future<void> showRoomEditorDialog(
                                   controller: proxyCidrCtrl,
                                   decoration: InputDecoration(
                                     isDense: true,
-                                    labelText: s.t('分享本机网段', 'Share LAN CIDR'),
-                                    hintText: '192.168.1.0/24',
+                                    labelText: s.t(
+                                      '分享设备 IP 或网段',
+                                      'Share IP or CIDR',
+                                    ),
+                                    hintText: '192.168.1.50 或 /24',
                                   ),
                                 ),
                               ),
@@ -812,16 +820,16 @@ Future<void> showRoomEditorDialog(
                                   decoration: InputDecoration(
                                     isDense: true,
                                     labelText: s.t(
-                                      '映射网段（防冲突可选）',
-                                      'Mapped CIDR (Opt.)',
+                                      '映射地址（防冲突可选）',
+                                      'Mapped IP/CIDR (Opt.)',
                                     ),
-                                    hintText: '10.200.1.0/24',
+                                    hintText: '10.200.1.50',
                                   ),
                                 ),
                               ),
                               const SizedBox(width: 6),
                               IconButton.filledTonal(
-                                tooltip: s.t('添加共享网段', 'Add Subnet'),
+                                tooltip: s.t('添加共享设备/网段', 'Add Host/Subnet'),
                                 onPressed: () {
                                   final cidr = proxyCidrCtrl.text.trim();
                                   if (cidr.isEmpty) return;
@@ -862,7 +870,7 @@ Future<void> showRoomEditorDialog(
                                         size: 15,
                                       ),
                                       label: Text(
-                                        s.t('填入本机 $cidr', 'Use $cidr'),
+                                        s.t('整段 $cidr', 'LAN $cidr'),
                                         style: const TextStyle(fontSize: 11.5),
                                       ),
                                       onPressed: () {
@@ -884,18 +892,58 @@ Future<void> showRoomEditorDialog(
                               );
                             },
                           ),
+                          FutureBuilder<List<ArpNeighbor>>(
+                            future: arpNeighborsFuture,
+                            builder: (ctx, snap) {
+                              final neighbors = snap.data ?? const [];
+                              if (neighbors.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: neighbors.take(6).map((n) {
+                                    return ActionChip(
+                                      visualDensity: VisualDensity.compact,
+                                      avatar: const Icon(
+                                        Icons.computer_rounded,
+                                        size: 14,
+                                      ),
+                                      label: Text(
+                                        s.t('单机 ${n.ip}', 'Host ${n.ip}'),
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      onPressed: () {
+                                        proxyCidrCtrl.text = '${n.ip}/32';
+                                        if (proxyMapCtrl.text.trim().isEmpty &&
+                                            n.ip.startsWith('192.168.')) {
+                                          final octs = n.ip.split('.');
+                                          if (octs.length == 4) {
+                                            proxyMapCtrl.text =
+                                                '10.200.${octs[2]}.${octs[3]}/32';
+                                          }
+                                        }
+                                      },
+                                    );
+                                  }).toList(),
+                                ),
+                              );
+                            },
+                          ),
                           const SizedBox(height: 10),
                           TextField(
                             controller: acceptRoutesCtrl,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '放行远端私有局域网网段（可选，逗号分隔）',
-                                'Accept Remote Private CIDRs (Comma-separated)',
+                                '放行远端私有设备 / 网段（可选，逗号分隔）',
+                                'Accept Remote Private IPs / CIDRs',
                               ),
-                              hintText: '10.200.1.0/24, 192.168.50.0/24',
+                              hintText: '10.200.1.50/32, 10.200.1.0/24',
                               helperText: s.t(
-                                '留空默认不接收任何远端路由，保护本机上网与代理软件',
-                                'Leave blank to isolate host routing table (default)',
+                                '留空默认不接收任何远端路由；连入后也可在联机页一键勾选远端共享项',
+                                'Leave blank to isolate host routes; you can also 1-click accept discovered routes live',
                               ),
                               prefixIcon: const Icon(
                                 Icons.alt_route_rounded,
@@ -917,6 +965,24 @@ Future<void> showRoomEditorDialog(
                               'Off by default; verifies room-secret HMAC signatures before broadcasting WoL locally',
                             ),
                           ),
+                          if (allowWolRelay) ...[
+                            const SizedBox(height: 8),
+                            _buildDialogSwitchRow(
+                              ctx,
+                              value: wolWhitelistOnly,
+                              onChanged: (v) =>
+                                  setState(() => wolWhitelistOnly = v),
+                              title: s.t(
+                                'WoL 仅允许唤醒已登记设备（MAC 白名单）',
+                                'Restrict WoL to Saved Devices Only',
+                              ),
+                              subtitle: s.t(
+                                '开启后拒绝唤醒未在本房间登记的任意 MAC，多人共享房间更安全',
+                                'Blocks arbitrary MACs not saved in this room’s WoL device list',
+                              ),
+                            ),
+                          ],
+                          ],
                         ],
                       ),
                     ),
@@ -993,6 +1059,7 @@ Future<void> showRoomEditorDialog(
                             proxyNetworks: finalProxyNetworks,
                             acceptRoutes: finalAcceptRoutes,
                             allowWolRelay: allowWolRelay,
+                            wolWhitelistOnly: wolWhitelistOnly,
                             wolDevices: existing?.wolDevices ?? const [],
                           );
                           if (ctx.mounted) {

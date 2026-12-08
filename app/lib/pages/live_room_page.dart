@@ -744,7 +744,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           foregroundColor: cs.onTertiaryContainer,
           label: s.t('已避让冲突网段', 'Subnet adjusted'),
         ),
-      if (session.proxyNetworks.isNotEmpty)
+      if (c.isProMode && session.proxyNetworks.isNotEmpty)
         TonalBadge(
           icon: Icons.hub_outlined,
           backgroundColor: cs.secondaryContainer,
@@ -754,7 +754,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             'LAN GW ×${session.proxyNetworks.length}',
           ),
         ),
-      if (session.acceptRoutes.isNotEmpty)
+      if (c.isProMode && session.acceptRoutes.isNotEmpty)
         TonalBadge(
           icon: Icons.alt_route_rounded,
           backgroundColor: cs.secondaryContainer,
@@ -764,7 +764,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             'Routes ×${session.acceptRoutes.length}',
           ),
         ),
-      if (session.allowWolRelay)
+      if (c.isProMode && session.allowWolRelay)
         TonalBadge(
           icon: Icons.power_settings_new_rounded,
           backgroundColor: cs.tertiaryContainer,
@@ -772,6 +772,89 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           label: s.t('WoL 代发中', 'WoL Relay'),
         ),
     ];
+
+    final discoveredRoutes =
+        c.isProMode ? session.discoveredRoutes : const <DiscoveredRoute>[];
+    final discoveredStrip = discoveredRoutes.isEmpty
+        ? null
+        : Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  s.t('远端共享：', 'Shared LAN:'),
+                  style: tt.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                for (final route in discoveredRoutes)
+                  FilterChip(
+                    showCheckmark: route.accepted,
+                    visualDensity: VisualDensity.compact,
+                    selected: route.accepted,
+                    avatar: route.conflictsLocal && !route.accepted
+                        ? Icon(
+                            Icons.warning_amber_rounded,
+                            size: 15,
+                            color: cs.error,
+                          )
+                        : Icon(
+                            route.isSingleHost
+                                ? Icons.computer_rounded
+                                : Icons.hub_outlined,
+                            size: 15,
+                          ),
+                    label: Text(
+                      '${route.displayTarget}${route.peerHostname.isNotEmpty ? " (${route.peerHostname})" : ""}${route.conflictsLocal && !route.accepted ? s.t(" · 冲突", " · Conflict") : ""}',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onSelected: (!c.coreConnected || c.busy)
+                        ? null
+                        : (sel) async {
+                            if (sel && route.conflictsLocal) {
+                              context.showToast(
+                                s.t(
+                                  '${route.cidr} 与你本机局域网冲突，请让分享端配置防冲突映射网段（如 10.200.x.x）',
+                                  '${route.cidr} overlaps your local LAN; ask host to configure mapped_cidr',
+                                ),
+                              );
+                              return;
+                            }
+                            try {
+                              await c.toggleAcceptRoute(
+                                cidr: route.cidr,
+                                accept: sel,
+                                sessionId: session.sessionId.isNotEmpty
+                                    ? session.sessionId
+                                    : null,
+                              );
+                              if (context.mounted) {
+                                context.showToast(
+                                  sel
+                                      ? s.t(
+                                          '已一键放行 ${route.displayTarget}',
+                                          'Accepted route ${route.displayTarget}',
+                                        )
+                                      : s.t(
+                                          '已取消放行 ${route.displayTarget}',
+                                          'Removed route ${route.displayTarget}',
+                                        ),
+                                );
+                              }
+                            } catch (e) {
+                              if (context.mounted) {
+                                context.showToast(e.toString());
+                              }
+                            }
+                          },
+                  ),
+              ],
+            ),
+          );
 
     final metricsStrip = SingleChildScrollView(
       scrollDirection: Axis.horizontal,
@@ -864,13 +947,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   children: [
                     Expanded(child: metricsStrip),
                     const SizedBox(width: 10),
-                    wolBtn,
-                    const SizedBox(width: 6),
+                    if (c.isProMode) ...[
+                      wolBtn,
+                      const SizedBox(width: 6),
+                    ],
                     portTestBtn,
                     const SizedBox(width: 6),
                     tunToggleRow,
                   ],
                 ),
+                if (discoveredStrip != null) discoveredStrip,
               ],
             );
           }
@@ -923,8 +1009,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 children: [
                   Expanded(child: copyInviteBtn),
                   const SizedBox(width: 8),
-                  wolBtn,
-                  const SizedBox(width: 4),
+                  if (c.isProMode) ...[
+                    wolBtn,
+                    const SizedBox(width: 4),
+                  ],
                   portTestBtn,
                   const SizedBox(width: 2),
                   shareOptionsBtn,
@@ -933,6 +1021,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               const SizedBox(height: 10),
               // Row 4: Wrapped metrics badges (zero horizontal clipping on phones)
               metricsWrap,
+              if (discoveredStrip != null) discoveredStrip,
             ],
           );
         },

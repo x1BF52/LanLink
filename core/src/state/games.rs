@@ -85,6 +85,7 @@ impl AppState {
                                 enabled: true,
                                 preset_id: Some(preset.id.clone()),
                                 room_id: None,
+                                remote_ip: None,
                             });
                             changed = true;
                         }
@@ -155,6 +156,7 @@ impl AppState {
                                 enabled: true,
                                 preset_id: Some(preset.id.clone()),
                                 room_id: effective_room_id.clone(),
+                                remote_ip: None,
                             });
                             added = true;
                         }
@@ -342,6 +344,24 @@ impl AppState {
             return Err("映射名称最多 64 个字符且不能包含控制或隐藏格式字符".into());
         }
 
+        let clean_remote_ip = match req
+            .remote_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw_ip) => {
+                let parsed: std::net::Ipv4Addr = raw_ip
+                    .parse()
+                    .map_err(|_| format!("目标设备 IP `{raw_ip}` 格式无效（请填写内网 IPv4，如 10.144.144.10）"))?;
+                if !parsed.is_private() || crate::network::is_proxy_fake_ipv4(parsed) {
+                    return Err(format!("目标设备 IP `{raw_ip}` 必须是私有内网 IPv4 地址"));
+                }
+                Some(parsed.to_string())
+            }
+        };
+
         let explicit_room_id = req
             .room_id
             .as_deref()
@@ -365,6 +385,7 @@ impl AppState {
                 enabled: true,
                 preset_id: req.preset_id,
                 room_id: None,
+                remote_ip: clean_remote_ip.clone(),
             };
             {
                 let mut rules = slot.ephemeral_port_forwards.write().await;
@@ -442,6 +463,7 @@ impl AppState {
                 enabled: true,
                 preset_id: req.preset_id.clone(),
                 room_id: effective_room_id.clone(),
+                remote_ip: clean_remote_ip,
             };
             cfg.port_forwards.push(rule.clone());
             if let (Some(ref rid), Some(ref pid)) = (&effective_room_id, &req.preset_id) {
@@ -512,6 +534,9 @@ impl AppState {
                 .iter()
                 .position(|r| r.id == id)
                 .map(|pos| cfg.port_forwards.remove(pos));
+            if removed_rule.is_none() {
+                return Err("未找到对应的端口映射规则".into());
+            }
             let affected_room_id = removed_rule.as_ref().and_then(|r| r.room_id.clone());
             if let Some(ref rule) = removed_rule {
                 if let (Some(ref rid), Some(ref pid)) = (&rule.room_id, &rule.preset_id) {

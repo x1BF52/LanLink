@@ -92,6 +92,7 @@ class AppController extends ChangeNotifier {
   String? _activeAndroidVpnKey;
   String? _activeAndroidNotifKey;
   String? _androidVpnFailedKey;
+  Future<void> _androidVpnOp = Future<void>.value();
   UpdateProgress? _updateProgress;
   String? _connectionBannerError;
   Timer? _reconnectTimer;
@@ -126,6 +127,7 @@ class AppController extends ChangeNotifier {
   Map<String, String> _knownRemotePeers = const {};
 
   AppSnapshot get snapshot => _snapshot;
+  bool get isProMode => _snapshot.settings.proMode;
   List<GamePreset> get presets => _presets;
 
   void _invalidateMergedLogs() {
@@ -342,7 +344,8 @@ class AppController extends ChangeNotifier {
       if (_activeAndroidVpnKey != vpnKey) {
         _activeAndroidVpnKey = vpnKey;
         _activeAndroidNotifKey = notifKey;
-        unawaited(() async {
+        _androidVpnOp = _androidVpnOp.then((_) async {
+          if (_disposed || _activeAndroidVpnKey != vpnKey) return;
           final ok = await AndroidBridge.instance.startVpn(
             virtualIp: vip,
             roomName: displayTitle,
@@ -350,7 +353,7 @@ class AppController extends ChangeNotifier {
             isTun: isTun,
             acceptRoutes: session.acceptRoutes,
           );
-          if (!ok && !_disposed) {
+          if (!ok && !_disposed && _activeAndroidVpnKey == vpnKey) {
             _activeAndroidVpnKey = null;
             _activeAndroidNotifKey = null;
             _androidVpnFailedKey = vpnKey;
@@ -364,24 +367,28 @@ class AppController extends ChangeNotifier {
               await stopSession();
             }
           }
-        }());
+        });
       } else if (_activeAndroidNotifKey != notifKey) {
         _activeAndroidNotifKey = notifKey;
-        unawaited(
-          AndroidBridge.instance.updateVpnNotification(
+        _androidVpnOp = _androidVpnOp.then((_) async {
+          if (_disposed || _activeAndroidNotifKey != notifKey) return;
+          await AndroidBridge.instance.updateVpnNotification(
             virtualIp: vip,
             roomName: displayTitle,
             subtitle: subtitle,
             isTun: isTun,
-          ),
-        );
+          );
+        });
       }
     } else if (!session.isActive) {
       _androidVpnFailedKey = null;
       if (_activeAndroidVpnKey != null) {
         _activeAndroidVpnKey = null;
         _activeAndroidNotifKey = null;
-        unawaited(AndroidBridge.instance.stopVpn());
+        _androidVpnOp = _androidVpnOp.then((_) async {
+          if (_activeAndroidVpnKey != null) return;
+          await AndroidBridge.instance.stopVpn();
+        });
       }
     }
   }
@@ -1036,6 +1043,7 @@ class AppController extends ChangeNotifier {
     List<ProxyNetworkRule> proxyNetworks = const [],
     List<String> acceptRoutes = const [],
     bool allowWolRelay = false,
+    bool wolWhitelistOnly = false,
     List<WolDevice> wolDevices = const [],
   }) async {
     if (id != null && id.isNotEmpty) {
@@ -1057,6 +1065,7 @@ class AppController extends ChangeNotifier {
         proxyNetworks: proxyNetworks,
         acceptRoutes: acceptRoutes,
         allowWolRelay: allowWolRelay,
+        wolWhitelistOnly: wolWhitelistOnly,
         wolDevices: wolDevices,
       );
     }
@@ -1077,6 +1086,7 @@ class AppController extends ChangeNotifier {
       proxyNetworks: proxyNetworks,
       acceptRoutes: acceptRoutes,
       allowWolRelay: allowWolRelay,
+      wolWhitelistOnly: wolWhitelistOnly,
       wolDevices: wolDevices,
     );
   }
@@ -1114,6 +1124,7 @@ class AppController extends ChangeNotifier {
       proxyNetworks: target.proxyNetworks,
       acceptRoutes: target.acceptRoutes,
       allowWolRelay: target.allowWolRelay,
+      wolWhitelistOnly: target.wolWhitelistOnly,
       wolDevices: target.wolDevices,
     );
   }
@@ -1294,6 +1305,32 @@ class AppController extends ChangeNotifier {
 
   Future<List<String>> fetchLocalSubnets() => _client.fetchLocalSubnets();
 
+  Future<List<ArpNeighbor>> fetchArpNeighbors() => _client.fetchArpNeighbors();
+
+  Future<void> toggleAcceptRoute({
+    required String cidr,
+    required bool accept,
+    String? sessionId,
+  }) =>
+      _client.toggleAcceptRoute(
+        cidr: cidr,
+        accept: accept,
+        sessionId: sessionId,
+      );
+
+  Future<ContinuousPingReport> runContinuousPing({
+    required String targetIp,
+    int? port,
+    int count = 5,
+    String? sessionId,
+  }) =>
+      _client.runContinuousPing(
+        targetIp: targetIp,
+        port: port,
+        count: count,
+        sessionId: sessionId,
+      );
+
   /// Joins an invite link directly as a temporary (ephemeral) session WITHOUT cluttering Saved Rooms.
   Future<void> joinInviteTemporary(
     InvitePayload payload, {
@@ -1472,6 +1509,7 @@ class AppController extends ChangeNotifier {
     required int localPort,
     required int remotePort,
     String? presetId,
+    String? remoteIp,
   }) =>
       _client.addPortForward(
         name: name,
@@ -1479,6 +1517,7 @@ class AppController extends ChangeNotifier {
         localPort: localPort,
         remotePort: remotePort,
         presetId: presetId,
+        remoteIp: remoteIp,
       );
 
   Future<void> removePortForward(String id) => _client.removePortForward(id);

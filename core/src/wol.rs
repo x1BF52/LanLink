@@ -471,6 +471,7 @@ impl WolRelayListener {
         bind_ip: Ipv4Addr,
         room_name: String,
         room_secret: String,
+        allowed_macs: Option<std::collections::HashSet<String>>,
         log_tx: mpsc::UnboundedSender<(String, String)>,
     ) -> Self {
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -575,6 +576,27 @@ impl WolRelayListener {
                         }
                         seen_nonces.insert(nonce.clone(), now_inst);
                         sender_cooldowns.insert(sender_ip, now_inst);
+
+                        // 2b. Optional per-room MAC allowlist guard (minimum-privilege mode).
+                        if let Some(ref wl) = allowed_macs {
+                            if !wl.contains(&mac_norm) {
+                                let _ = log_tx.send((
+                                    "warn".to_string(),
+                                    format!("已拦截「{from_nick}」({sender_ip}) 对未登记 MAC {mac_norm} 的唤醒请求（白名单保护）"),
+                                ));
+                                if let Some(ack_bytes) = encode_wol_ack(
+                                    &room_name,
+                                    &room_secret,
+                                    &mac_norm,
+                                    &nonce,
+                                    false,
+                                    "代发节点已开启白名单保护，仅允许唤醒已登记的设备 MAC",
+                                ) {
+                                    let _ = sock.send_to(&ack_bytes, src).await;
+                                }
+                                continue;
+                            }
+                        }
 
                         // 3. Bound concurrent blocking broadcasts so the Tokio blocking pool cannot be saturated.
                         let Ok(permit) = Arc::clone(&send_sem).try_acquire_owned() else {

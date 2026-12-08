@@ -14,9 +14,10 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::config::decode_invite;
 use crate::models::{
-    AddPortForwardRequest, GenerateInviteRequest, InstallServiceRequest, NetworkMode,
-    ParseInviteRequest, PortTestRequest, RelayNodeInput, RoomProfileInput, StartSessionRequest,
-    UpdateAutoStartRequest, UserSettings, WakeWolRequest, WsEvent,
+    AddPortForwardRequest, ContinuousPingRequest, GenerateInviteRequest, InstallServiceRequest,
+    NetworkMode, ParseInviteRequest, PortTestRequest, RelayNodeInput, RoomProfileInput,
+    StartSessionRequest, ToggleAcceptRouteRequest, UpdateAutoStartRequest, UserSettings,
+    WakeWolRequest, WsEvent,
 };
 use crate::network::test_remote_port;
 use crate::state::AppState;
@@ -198,8 +199,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/session/stop", post(stop_session))
         .route("/api/v1/session/focus", post(focus_session))
         .route("/api/v1/session/poke", post(poke_peer))
+        .route("/api/v1/session/accept-route", post(toggle_accept_route_handler))
         .route("/api/v1/wol/wake", post(wake_wol_handler))
         .route("/api/v1/network/local-subnets", get(local_subnets_handler))
+        .route("/api/v1/network/arp-neighbors", get(arp_neighbors_handler))
         .route("/api/v1/session/mode", post(switch_session_mode))
         .route("/api/v1/session/switch-to-client", post(switch_to_client))
         .route("/api/v1/invite/generate", post(generate_invite))
@@ -229,6 +232,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(fix_firewall_handler),
         )
         .route("/api/v1/diagnostics/test-port", post(test_port_handler))
+        .route("/api/v1/diagnostics/ping", post(continuous_ping_handler))
         .route("/api/v1/update/check", get(check_update_handler))
         .route("/api/v1/update/apply", post(apply_update_handler))
         .route("/api/v1/autostart", post(configure_autostart_handler))
@@ -510,6 +514,35 @@ async fn local_subnets_handler() -> impl IntoResponse {
         .await
         .unwrap_or_default();
     Json(serde_json::json!({ "subnets": cidrs }))
+}
+
+async fn arp_neighbors_handler() -> impl IntoResponse {
+    let neighbors = tokio::task::spawn_blocking(crate::network::detect_arp_neighbors)
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "neighbors": neighbors }))
+}
+
+async fn toggle_accept_route_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ToggleAcceptRouteRequest>,
+) -> impl IntoResponse {
+    match state.toggle_accept_route(req).await {
+        Ok(routes) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "accept_routes": routes })),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn continuous_ping_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ContinuousPingRequest>,
+) -> impl IntoResponse {
+    let report = state.ping_target(req).await;
+    Json(report)
 }
 
 async fn generate_invite(
@@ -1047,6 +1080,7 @@ mod tests {
                 remote_port: 25565,
                 preset_id: Some("minecraft_java".into()),
                 room_id: None,
+                remote_ip: None,
             })
             .await
             .unwrap();
@@ -1069,6 +1103,7 @@ mod tests {
                 remote_port: 25565,
                 preset_id: None,
                 room_id: None,
+                remote_ip: Some("10.144.144.10".into()),
             })
             .await
             .unwrap();
@@ -1179,6 +1214,7 @@ mod tests {
                     proxy_networks: Vec::new(),
                     accept_routes: Vec::new(),
                     allow_wol_relay: false,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 },
             )
@@ -1223,6 +1259,7 @@ mod tests {
                     proxy_networks: Vec::new(),
                     accept_routes: Vec::new(),
                     allow_wol_relay: false,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 },
             )
@@ -1248,6 +1285,7 @@ mod tests {
                     proxy_networks: Vec::new(),
                     accept_routes: Vec::new(),
                     allow_wol_relay: false,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 },
             )
@@ -1270,12 +1308,19 @@ mod tests {
                     game_presets: Vec::new(),
                     host_virtual_ip: Some("10.144.144.1".into()),
                     local_virtual_ip: Some("10.144.144.10".into()),
-                    proxy_networks: vec![crate::models::ProxyNetworkRule {
-                        cidr: "192.168.1.9/24".into(),
-                        mapped_cidr: Some("10.200.1.77/24".into()),
-                    }],
-                    accept_routes: vec!["10.200.2.5/24".into()],
+                    proxy_networks: vec![
+                        crate::models::ProxyNetworkRule {
+                            cidr: "192.168.1.9/24".into(),
+                            mapped_cidr: Some("10.200.1.77/24".into()),
+                        },
+                        crate::models::ProxyNetworkRule {
+                            cidr: "192.168.2.50".into(),
+                            mapped_cidr: Some("10.200.2.50/32".into()),
+                        },
+                    ],
+                    accept_routes: vec!["10.200.2.5/24".into(), "10.200.3.10".into()],
                     allow_wol_relay: true,
+                    wol_whitelist_only: true,
                     wol_devices: vec![crate::models::WolDevice {
                         id: String::new(),
                         name: "书房主机".into(),
@@ -1292,8 +1337,17 @@ mod tests {
             pinned.proxy_networks[0].mapped_cidr.as_deref(),
             Some("10.200.1.0/24")
         );
-        assert_eq!(pinned.accept_routes, vec!["10.200.2.0/24"]);
+        assert_eq!(pinned.proxy_networks[1].cidr, "192.168.2.50/32");
+        assert_eq!(
+            pinned.proxy_networks[1].mapped_cidr.as_deref(),
+            Some("10.200.2.50/32")
+        );
+        assert_eq!(
+            pinned.accept_routes,
+            vec!["10.200.2.0/24", "10.200.3.10/32"]
+        );
         assert!(pinned.allow_wol_relay);
+        assert!(pinned.wol_whitelist_only);
         assert_eq!(pinned.wol_devices[0].mac, "AA:BB:CC:DD:EE:FF");
         // Reject unsafe 0.0.0.0/0 accept_routes and mismatched mapped_cidr prefix
         assert!(state
@@ -1316,6 +1370,7 @@ mod tests {
                     proxy_networks: Vec::new(),
                     accept_routes: vec!["0.0.0.0/0".into()],
                     allow_wol_relay: false,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 },
             )
@@ -1344,6 +1399,7 @@ mod tests {
                     }],
                     accept_routes: Vec::new(),
                     allow_wol_relay: false,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 },
             )
@@ -1423,6 +1479,11 @@ mod tests {
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_allowed_macs: None,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
             };
             Arc::new(crate::state::SessionSlot {
                 session_id: sid.into(),
@@ -1492,6 +1553,11 @@ mod tests {
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_allowed_macs: None,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
             })
             .await
             .unwrap_err();
@@ -1521,6 +1587,11 @@ mod tests {
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_allowed_macs: None,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
             })
             .await
             .unwrap_err();

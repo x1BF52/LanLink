@@ -16,8 +16,9 @@ use crate::easytier::{
 };
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
-    ActiveSessionInfo, NetworkMode, PeerInfo, PokePeerRequest, PortForwardRule, PortProtocol,
-    RelayNode, RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
+    ActiveSessionInfo, ContinuousPingReport, ContinuousPingRequest, DiscoveredRoute, NetworkMode,
+    PeerInfo, PokePeerRequest, PortForwardRule, PortProtocol, RelayNode, RoomProfile,
+    RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest, ToggleAcceptRouteRequest,
     WakeWolRequest, WakeWolResponse,
 };
 use crate::poke::{send_poke_udp, PokeListener, OUTGOING_PER_TARGET_COOLDOWN};
@@ -130,6 +131,7 @@ impl AppState {
                 proxy_networks: stored.proxy_networks.clone(),
                 accept_routes: stored.accept_routes.clone(),
                 allow_wol_relay: stored.allow_wol_relay,
+                wol_whitelist_only: stored.wol_whitelist_only,
                 wol_devices: stored.wol_devices.clone(),
                 updated_at: stored.updated_at,
             };
@@ -150,6 +152,18 @@ impl AppState {
                 peer_uris.push(u);
             }
         }
+
+        let wol_allowed_macs = if profile.allow_wol_relay && profile.wol_whitelist_only {
+            Some(
+                profile
+                    .wol_devices
+                    .iter()
+                    .map(|d| d.mac.clone())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
 
         let _op_guard = self.session_op_lock.lock().await;
         self.start_session_locked(
@@ -175,6 +189,11 @@ impl AppState {
                 proxy_networks: profile.proxy_networks,
                 accept_routes: profile.accept_routes,
                 allow_wol_relay: profile.allow_wol_relay,
+                wol_allowed_macs,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
             },
             false,
             profile.civ6_addon,
@@ -251,11 +270,81 @@ impl AppState {
     /// - Otherwise: tears down existing active slots first (single-room behavior).
     async fn start_session_locked(
         self: &Arc<Self>,
-        req: StartSessionRequest,
+        mut req: StartSessionRequest,
         is_ephemeral: bool,
         force_civ6_addon: bool,
         replace_slot_id: Option<String>,
     ) -> Result<(), String> {
+        // Strict Simple <-> Pro mode runtime isolation:
+        // In Simple Mode (`pro_mode == false`), all Pro overrides are ignored at runtime without
+        // deleting saved room config, so switching back to Simple Mode guarantees clean defaults!
+        let (pro_mode, cfg_quic, cfg_latency_first, cfg_smoltcp, cfg_listen_port) = {
+            let s = &self.persisted.read().await.settings;
+            (
+                s.pro_mode,
+                s.enable_quic_proxy,
+                s.latency_first,
+                s.use_smoltcp,
+                s.listen_port,
+            )
+        };
+        if !pro_mode {
+            req.virtual_ip_override = None;
+            req.proxy_networks.clear();
+            req.accept_routes.clear();
+            req.allow_wol_relay = false;
+            req.wol_allowed_macs = None;
+            req.enable_quic_proxy = false;
+            req.latency_first = false;
+            req.use_smoltcp = false;
+            req.listen_port = None;
+        } else {
+            // Re-hydrate saved room Pro fields on reload/reconnect (e.g. after switching Simple -> Pro)
+            if replace_slot_id.is_some() {
+                if let Some(ref rid) = req.room_id {
+                    let cfg = self.persisted.read().await;
+                    if let Some(room) = cfg.rooms.iter().find(|r| &r.id == rid) {
+                        if req.virtual_ip_override.is_none() {
+                            req.virtual_ip_override = room.local_virtual_ip.clone();
+                        }
+                        if req.proxy_networks.is_empty() && !room.proxy_networks.is_empty() {
+                            req.proxy_networks = room.proxy_networks.clone();
+                        }
+                        if req.accept_routes.is_empty() && !room.accept_routes.is_empty() {
+                            req.accept_routes = room.accept_routes.clone();
+                        }
+                        if !req.allow_wol_relay && room.allow_wol_relay {
+                            req.allow_wol_relay = true;
+                        }
+                        if req.allow_wol_relay && room.wol_whitelist_only && req.wol_allowed_macs.is_none() {
+                            req.wol_allowed_macs = Some(
+                                room.wol_devices.iter().map(|d| d.mac.clone()).collect(),
+                            );
+                        }
+                    }
+                }
+            }
+            req.enable_quic_proxy = req.enable_quic_proxy || cfg_quic;
+            req.latency_first = req.latency_first || cfg_latency_first;
+            req.use_smoltcp = req.use_smoltcp || cfg_smoltcp;
+            // Only apply global fixed listen_port when no other concurrent room is already running,
+            // preventing guaranteed bind collisions in multi-room concurrent mode.
+            let has_other_live = if req.concurrent && replace_slot_id.is_none() {
+                !self.sessions.read().await.is_empty()
+            } else if let Some(ref repl_id) = replace_slot_id {
+                self.sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id != *repl_id)
+            } else {
+                false
+            };
+            if !has_other_live && req.listen_port.is_none() {
+                req.listen_port = cfg_listen_port;
+            }
+        }
+
         let trimmed_room_name = req.room_name.trim().to_string();
         if trimmed_room_name.is_empty() {
             return Err("房间名称不能为空".into());
@@ -354,7 +443,7 @@ impl AppState {
                     Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24),
                     s.label.clone(),
                 ));
-            } else if info.role == RoomRole::Client {
+            } else if info.mode == NetworkMode::NoTun {
                 for &(proto, port) in s.bound_notun_ports.read().await.iter() {
                     other_notun_binds.insert((proto, port), s.label.clone());
                 }
@@ -535,6 +624,7 @@ impl AppState {
                             enabled: true,
                             preset_id: None,
                             room_id: None,
+                            remote_ip: None,
                         });
                     }
                 }
@@ -544,11 +634,13 @@ impl AppState {
             Vec::new()
         };
 
-        // Determine strictly per-room No-TUN port forwards & filter out runtime bind conflicts with other concurrent rooms
-        let (effective_port_forwards, mut bound_notun_pairs) = if req.mode == NetworkMode::NoTun
-            && req.role == RoomRole::Client
-        {
-            let room_rules: Vec<PortForwardRule> = if let Some(ref rid) = req.room_id {
+        // Determine strictly per-room No-TUN port forwards & filter out runtime bind conflicts with other concurrent rooms.
+        // In Simple Mode, classic Client-only forwards target `host_virtual_ip`;
+        // in Pro Mode, No-TUN forwards work for any role and respect per-rule `remote_ip`.
+        let enable_notun_forwards = req.mode == NetworkMode::NoTun
+            && (req.role == RoomRole::Client || pro_mode);
+        let (effective_port_forwards, mut bound_notun_pairs) = if enable_notun_forwards {
+            let mut room_rules: Vec<PortForwardRule> = if let Some(ref rid) = req.room_id {
                 let mut rules: Vec<PortForwardRule> = self
                     .persisted
                     .read()
@@ -581,6 +673,11 @@ impl AppState {
                     .cloned()
                     .collect()
             };
+            if !pro_mode {
+                for r in &mut room_rules {
+                    r.remote_ip = None;
+                }
+            }
             let mut filtered: Vec<PortForwardRule> = Vec::new();
             let mut bound: Vec<(PortProtocol, u16)> = Vec::new();
             for rule in room_rules {
@@ -649,6 +746,7 @@ impl AppState {
             accept_routes: normalized_req.accept_routes.clone(),
             allow_wol_relay: normalized_req.allow_wol_relay
                 && normalized_req.mode == NetworkMode::Tun,
+            discovered_routes: Vec::new(),
             status: SessionStatus::Starting,
             role: normalized_req.role,
             mode: normalized_req.mode,
@@ -876,10 +974,16 @@ impl AppState {
                             state_wol.append_log(&lvl, "wol", msg).await;
                         }
                     });
+                    let allowed_set = normalized_req.wol_allowed_macs.as_ref().map(|list| {
+                        list.iter()
+                            .filter_map(|m| parse_and_normalize_mac(m).ok().map(|(_, n)| n))
+                            .collect::<std::collections::HashSet<String>>()
+                    });
                     let wol_listener = WolRelayListener::start(
                         local_v4,
                         normalized_req.room_name.clone(),
                         normalized_req.room_secret.clone(),
+                        allowed_set,
                         wol_log_tx,
                     );
                     if let Some(old) = slot.wol_listener.lock().await.replace(wol_listener) {
@@ -1368,6 +1472,7 @@ impl AppState {
                         && a.nat_type == b.nat_type
                         && a.is_self == b.is_self
                         && a.is_public_server == b.is_public_server
+                        && a.proxy_cidrs == b.proxy_cidrs
                 });
             let map = prev
                 .iter()
@@ -1427,6 +1532,52 @@ impl AppState {
         }
 
         if peers_changed {
+            // Recompute remote advertised private subnets / `/32` single devices for 1-click acceptance in Pro mode.
+            let pro_mode = self.persisted.read().await.settings.pro_mode;
+            let next_discovered = if pro_mode {
+                let (accepted_list, local_vip) = {
+                    let s = slot.info.read().await;
+                    (s.accept_routes.clone(), s.virtual_ip.parse::<Ipv4Addr>().ok())
+                };
+                let mut seen_cidrs: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut found: Vec<DiscoveredRoute> = Vec::new();
+                for p in peers.iter().filter(|p| !p.is_self && !p.is_public_server) {
+                    for cidr in &p.proxy_cidrs {
+                        if let Ok((net, prefix, norm)) =
+                            crate::network::validate_private_cidr_or_host_ip(cidr, 12, 32)
+                        {
+                            if local_vip.is_some_and(|vip| {
+                                crate::network::cidr_contains_ipv4(net, prefix, vip)
+                            }) {
+                                continue;
+                            }
+                            if seen_cidrs.insert(norm.clone()) {
+                                let conflicts_local =
+                                    crate::network::cidr_overlaps_local_physical_lan(&norm);
+                                let accepted = accepted_list.contains(&norm);
+                                found.push(DiscoveredRoute {
+                                    cidr: norm,
+                                    peer_hostname: p.hostname.clone(),
+                                    peer_ip: p.virtual_ip.clone(),
+                                    conflicts_local,
+                                    accepted,
+                                });
+                            }
+                        }
+                    }
+                }
+                found
+            } else {
+                Vec::new()
+            };
+            {
+                let mut info = slot.info.write().await;
+                if info.discovered_routes != next_discovered {
+                    info.discovered_routes = next_discovered;
+                    session_changed = true;
+                }
+            }
             *slot.peers.write().await = peers;
         }
         let has_events = !peer_events.is_empty();
@@ -1486,6 +1637,11 @@ impl AppState {
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_allowed_macs: None,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
             },
             true,
             false,
@@ -1577,6 +1733,7 @@ impl AppState {
                     proxy_networks: session.proxy_networks.clone(),
                     accept_routes: session.accept_routes.clone(),
                     allow_wol_relay: session.allow_wol_relay,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 },
             )
@@ -1946,10 +2103,13 @@ impl AppState {
             let Some(slot) = self.find_slot(Some(session_id)).await else {
                 return;
             };
+            let pro_mode = self.persisted.read().await.settings.pro_mode;
             let should_reload = {
                 let s = slot.info.read().await;
                 s.status == SessionStatus::Connected
-                    && (!only_if_notun || (s.mode == NetworkMode::NoTun && s.role == RoomRole::Client))
+                    && (!only_if_notun
+                        || (s.mode == NetworkMode::NoTun
+                            && (s.role == RoomRole::Client || pro_mode)))
             };
             if !should_reload {
                 return;
@@ -2127,5 +2287,133 @@ impl AppState {
             relay_ip: relay_ip.to_string(),
             message: msg,
         })
+    }
+
+    /// One-click toggle of a discovered remote private CIDR (`/12..=/32`) into the active room's `accept_routes`,
+    /// persisting to the saved room profile (if backed by one) and smoothly hot-reloading the session.
+    pub async fn toggle_accept_route(
+        self: &Arc<Self>,
+        req: ToggleAcceptRouteRequest,
+    ) -> Result<Vec<String>, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        let pro_mode = self.persisted.read().await.settings.pro_mode;
+        if !pro_mode {
+            return Err("请先在「设置」中开启「专业组网模式」后再管理远端共享网段".into());
+        }
+        let (net, prefix, norm_cidr) =
+            crate::network::validate_private_cidr_or_host_ip(&req.cidr, 12, 32)?;
+        let Some(slot) = self.find_slot(req.session_id.as_deref()).await else {
+            return Err("当前未在联机房间中".into());
+        };
+        let (local_vip, room_id, is_connected) = {
+            let info = slot.info.read().await;
+            (
+                info.virtual_ip.parse::<Ipv4Addr>().ok(),
+                slot.room_id.clone(),
+                info.status == SessionStatus::Connected,
+            )
+        };
+        if req.accept {
+            let advertised = {
+                let peers = slot.peers.read().await;
+                peers
+                    .iter()
+                    .filter(|p| !p.is_self && !p.is_public_server)
+                    .any(|p| p.proxy_cidrs.iter().any(|c| c == &norm_cidr))
+            };
+            if !advertised {
+                return Err(format!(
+                    "远端在线成员当前未广播网段 `{norm_cidr}`，请在房间编辑中手动配置或等待分享端上线"
+                ));
+            }
+            if local_vip.is_some_and(|vip| crate::network::cidr_contains_ipv4(net, prefix, vip)) {
+                return Err(format!(
+                    "远端网段 `{norm_cidr}` 与本房间虚拟网段冲突，无法放行"
+                ));
+            }
+            if crate::network::cidr_overlaps_local_physical_lan(&norm_cidr) {
+                return Err(format!(
+                    "远端网段 `{norm_cidr}` 与你本机物理局域网冲突，为防止本地断网已拒绝放行（请让分享端配置防冲突映射网段）"
+                ));
+            }
+        }
+
+        let (updated_routes, reload_req) = {
+            let mut lr = slot.last_req.write().await;
+            if req.accept {
+                if !lr.accept_routes.contains(&norm_cidr) {
+                    if lr.accept_routes.len() >= 16 {
+                        return Err("单房间最多放行 16 条远端网段".into());
+                    }
+                    lr.accept_routes.push(norm_cidr.clone());
+                }
+            } else {
+                lr.accept_routes.retain(|c| c != &norm_cidr);
+            }
+            (lr.accept_routes.clone(), lr.clone())
+        };
+
+        if let Some(rid) = room_id {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid) {
+                    room.accept_routes = updated_routes.clone();
+                    room.updated_at = Utc::now();
+                }
+                cfg.clone()
+            };
+            let _ = self.save_config_snapshot(cfg_clone).await;
+        }
+
+        if is_connected {
+            let reason = if req.accept {
+                "已一键放行远端共享网段"
+            } else {
+                "已取消放行远端共享网段"
+            };
+            self.append_log(
+                "info",
+                "session",
+                format!("检测到{reason}，正在热重载房间「{}」使其立即生效...", slot.label),
+            )
+            .await;
+            if let Err(e) = self
+                .start_session_locked(
+                    reload_req,
+                    slot.is_ephemeral,
+                    false,
+                    Some(slot.session_id.clone()),
+                )
+                .await
+            {
+                self.append_log("warn", "session", format!("热重载失败: {e}"))
+                    .await;
+            }
+        }
+        Ok(updated_routes)
+    }
+
+    /// Run continuous latency/jitter/loss diagnostics against a private LAN IP, enriching the report
+    /// with live EasyTier peer route/protocol metadata if the target is in the active room.
+    pub async fn ping_target(&self, req: ContinuousPingRequest) -> ContinuousPingReport {
+        let trimmed = req.target_ip.trim();
+        let (route_type, tunnel_proto) = if let Some(slot) = self.find_slot(req.session_id.as_deref()).await {
+            let peers = slot.peers.read().await;
+            peers
+                .iter()
+                .find(|p| p.virtual_ip == trimmed)
+                .map(|p| (Some(p.route_type.clone()), Some(p.tunnel_proto.clone())))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        crate::network::run_continuous_ping(
+            trimmed,
+            req.port,
+            req.count.unwrap_or(5),
+            route_type,
+            tunnel_proto,
+        )
+        .await
     }
 }

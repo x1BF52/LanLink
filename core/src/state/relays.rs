@@ -131,6 +131,7 @@ impl AppState {
     }
 
     pub async fn ping_all_relays(&self) -> Vec<RelayNode> {
+        let _sync_guard = self.relay_sync_lock.lock().await;
         let targets: Vec<(String, String)> = {
             let cfg = self.persisted.read().await;
             cfg.relays

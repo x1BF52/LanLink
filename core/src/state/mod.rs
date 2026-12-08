@@ -92,6 +92,7 @@ pub(crate) fn build_preset_port_forwards(
                         enabled: true,
                         preset_id: Some(preset.id.clone()),
                         room_id: room_id.clone(),
+                        remote_ip: None,
                     });
                 }
             }
@@ -141,6 +142,7 @@ pub(crate) fn sync_preset_port_forwards_for_room(
                         enabled: true,
                         preset_id: Some(preset.id.clone()),
                         room_id: room_id.map(str::to_string),
+                        remote_ip: None,
                     });
                     changed = true;
                 }
@@ -1211,13 +1213,40 @@ impl AppState {
             new_settings.ui_scale = 1.0;
         }
         new_settings.ui_scale = new_settings.ui_scale.clamp(0.85, 1.25);
+        if let Some(lp) = new_settings.listen_port {
+            if lp < 1024
+                || lp == self.listen_port
+                || lp == 1900
+                || lp == 5353
+                || lp == crate::poke::POKE_UDP_PORT
+                || lp == crate::wol::WOL_UDP_PORT
+            {
+                return Err(format!(
+                    "固定监听端口 {lp} 不可用（请选择 1024~65535 且避开系统与 LanLink 保留端口）"
+                ));
+            }
+        }
+        let switched_to_simple = !new_settings.pro_mode;
         let (dirty_reason, cfg_clone) = {
             let mut cfg = self.persisted.write().await;
             let mut reason: Option<&str> = None;
-            if cfg.settings.nickname != new_settings.nickname {
+            if cfg.settings.pro_mode != new_settings.pro_mode {
+                reason = Some(if new_settings.pro_mode {
+                    "已切换为专业组网模式，点击重连立即启用专业配置"
+                } else {
+                    "已切回简洁联机模式，点击重连恢复纯净默认配置"
+                });
+            } else if cfg.settings.nickname != new_settings.nickname {
                 reason = Some("联机昵称已修改");
             } else if cfg.settings.enable_kcp != new_settings.enable_kcp {
                 reason = Some("KCP 弱网加速设置已变更");
+            } else if new_settings.pro_mode
+                && (cfg.settings.enable_quic_proxy != new_settings.enable_quic_proxy
+                    || cfg.settings.latency_first != new_settings.latency_first
+                    || cfg.settings.use_smoltcp != new_settings.use_smoltcp
+                    || cfg.settings.listen_port != new_settings.listen_port)
+            {
+                reason = Some("专业网络传输参数已变更");
             }
             // Preserve OS-managed autostart state when generic settings (nickname/theme/scale) are saved
             new_settings.auto_start_on_boot = cfg.settings.auto_start_on_boot;
@@ -1227,6 +1256,12 @@ impl AppState {
             cfg.settings = new_settings;
             (reason, cfg.clone())
         };
+        if switched_to_simple {
+            let slots = self.sessions.read().await.clone();
+            for slot in slots {
+                slot.info.write().await.discovered_routes.clear();
+            }
+        }
         self.save_config_snapshot(cfg_clone).await?;
         if let Some(r) = dirty_reason {
             self.mark_config_dirty_if_connected(r).await;
@@ -1328,6 +1363,7 @@ mod tests {
             nat_type: "FullCone".to_string(),
             is_self,
             is_public_server: false,
+            proxy_cidrs: Vec::new(),
         }
     }
 

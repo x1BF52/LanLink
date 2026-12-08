@@ -207,9 +207,11 @@ void main() {
       'local_virtual_ip': '10.144.144.10',
       'proxy_networks': [
         {'cidr': '192.168.1.0/24', 'mapped_cidr': '10.200.1.0/24'},
+        {'cidr': '192.168.2.50/32', 'mapped_cidr': '10.200.2.50/32'},
       ],
-      'accept_routes': ['10.200.2.0/24'],
+      'accept_routes': ['10.200.2.0/24', '10.200.3.10/32'],
       'allow_wol_relay': true,
+      'wol_whitelist_only': true,
       'wol_devices': [
         {
           'id': 'w1',
@@ -220,11 +222,28 @@ void main() {
       ],
     });
     expect(pinnedRoom.localVirtualIp, '10.144.144.10');
-    expect(pinnedRoom.proxyNetworks.single.cidr, '192.168.1.0/24');
-    expect(pinnedRoom.proxyNetworks.single.mappedCidr, '10.200.1.0/24');
-    expect(pinnedRoom.acceptRoutes, ['10.200.2.0/24']);
+    expect(pinnedRoom.proxyNetworks.first.cidr, '192.168.1.0/24');
+    expect(pinnedRoom.proxyNetworks.first.mappedCidr, '10.200.1.0/24');
+    expect(pinnedRoom.proxyNetworks.last.cidr, '192.168.2.50/32');
+    expect(pinnedRoom.acceptRoutes, ['10.200.2.0/24', '10.200.3.10/32']);
     expect(pinnedRoom.allowWolRelay, isTrue);
+    expect(pinnedRoom.wolWhitelistOnly, isTrue);
     expect(pinnedRoom.wolDevices.single.mac, 'AA:BB:CC:DD:EE:FF');
+
+    final proSettings = UserSettings.fromJson(const {
+      'pro_mode': true,
+      'enable_quic_proxy': true,
+      'latency_first': true,
+      'use_smoltcp': true,
+      'listen_port': 11010,
+    });
+    expect(proSettings.proMode, isTrue);
+    expect(proSettings.enableQuicProxy, isTrue);
+    expect(proSettings.latencyFirst, isTrue);
+    expect(proSettings.useSmoltcp, isTrue);
+    expect(proSettings.listenPort, 11010);
+    expect(proSettings.copyWith(clearListenPort: true).listenPort, isNull);
+    expect(UserSettings.fromJson(const {}).proMode, isFalse);
 
     final liveSession = ActiveSessionInfo.fromJson(const {
       'status': 'connected',
@@ -233,10 +252,46 @@ void main() {
       ],
       'accept_routes': ['10.200.1.0/24'],
       'allow_wol_relay': true,
+      'discovered_routes': [
+        {
+          'cidr': '10.200.2.50/32',
+          'peer_hostname': 'Router',
+          'peer_ip': '10.144.144.1',
+          'conflicts_local': false,
+          'accepted': false,
+        },
+      ],
     });
     expect(liveSession.proxyNetworks.single.cidr, '192.168.1.0/24');
     expect(liveSession.acceptRoutes, ['10.200.1.0/24']);
     expect(liveSession.allowWolRelay, isTrue);
+    expect(liveSession.discoveredRoutes.single.isSingleHost, isTrue);
+    expect(liveSession.discoveredRoutes.single.displayTarget, '10.200.2.50');
+
+    final pf = PortForwardRule.fromJson(const {
+      'id': 'p1',
+      'name': 'NAS',
+      'protocol': 'tcp',
+      'local_port': 15000,
+      'remote_port': 5000,
+      'remote_ip': '10.144.144.20',
+    });
+    expect(pf.remoteIp, '10.144.144.20');
+
+    final pingRep = ContinuousPingReport.fromJson(const {
+      'target_ip': '10.144.144.1',
+      'method': 'ICMP Ping',
+      'samples_ms': [12.3, 14.1, null],
+      'sent': 3,
+      'received': 2,
+      'loss_pct': 33.3,
+      'avg_ms': 13.2,
+      'jitter_ms': 1.8,
+      'route_type': 'p2p',
+      'tunnel_proto': 'udp',
+    });
+    expect(pingRep.samplesMs.length, 3);
+    expect(pingRep.jitterMs, 1.8);
 
     final br = BroadcastRelayStatus.fromJson(const {
       'enabled': true,

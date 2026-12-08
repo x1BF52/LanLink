@@ -236,6 +236,44 @@ impl ConfigStore {
 
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
+        // Atomic create_new directly on key_path when missing so two simultaneous processes
+        // never race and overwrite each other's newly generated key.
+        if !self.key_path.exists() {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&self.key_path) {
+                Ok(mut f) => {
+                    f.write_all(&key)?;
+                    let _ = f.sync_all();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
+                    }
+                    *cache = Some(key);
+                    return Ok(key);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    for _ in 0..5 {
+                        if let Ok(raw) = fs::read(&self.key_path) {
+                            if raw.len() == 32 {
+                                let mut existing = [0u8; 32];
+                                existing.copy_from_slice(&raw);
+                                *cache = Some(existing);
+                                return Ok(existing);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         let tmp_path = self
             .data_dir
             .join(format!(".secret.key.{}.tmp", uuid::Uuid::new_v4()));
@@ -375,6 +413,7 @@ impl ConfigStore {
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_whitelist_only: false,
                 wol_devices: Vec::new(),
                 updated_at: Utc::now(),
             });
@@ -437,6 +476,7 @@ impl ConfigStore {
                 proxy_networks: r.proxy_networks.clone(),
                 accept_routes: r.accept_routes.clone(),
                 allow_wol_relay: r.allow_wol_relay,
+                wol_whitelist_only: r.wol_whitelist_only,
                 wol_devices: r.wol_devices.clone(),
                 updated_at: r.updated_at,
             })

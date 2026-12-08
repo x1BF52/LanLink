@@ -57,6 +57,104 @@ class WolDevice {
   }
 }
 
+class DiscoveredRoute {
+  const DiscoveredRoute({
+    required this.cidr,
+    required this.peerHostname,
+    required this.peerIp,
+    this.conflictsLocal = false,
+    this.accepted = false,
+  });
+
+  final String cidr;
+  final String peerHostname;
+  final String peerIp;
+  final bool conflictsLocal;
+  final bool accepted;
+
+  bool get isSingleHost => cidr.endsWith('/32');
+  String get displayTarget => isSingleHost ? cidr.substring(0, cidr.length - 3) : cidr;
+
+  factory DiscoveredRoute.fromJson(Map<String, dynamic> json) {
+    return DiscoveredRoute(
+      cidr: (json['cidr'] as String?) ?? '',
+      peerHostname: (json['peer_hostname'] as String?) ?? '',
+      peerIp: (json['peer_ip'] as String?) ?? '',
+      conflictsLocal: (json['conflicts_local'] as bool?) ?? false,
+      accepted: (json['accepted'] as bool?) ?? false,
+    );
+  }
+}
+
+class ArpNeighbor {
+  const ArpNeighbor({
+    required this.ip,
+    required this.mac,
+  });
+
+  final String ip;
+  final String mac;
+
+  factory ArpNeighbor.fromJson(Map<String, dynamic> json) {
+    return ArpNeighbor(
+      ip: (json['ip'] as String?) ?? '',
+      mac: (json['mac'] as String?) ?? '',
+    );
+  }
+}
+
+class ContinuousPingReport {
+  const ContinuousPingReport({
+    required this.targetIp,
+    required this.method,
+    this.samplesMs = const [],
+    this.sent = 0,
+    this.received = 0,
+    this.lossPct = 0,
+    this.minMs,
+    this.avgMs,
+    this.maxMs,
+    this.jitterMs,
+    this.routeType,
+    this.tunnelProto,
+    this.detail = '',
+  });
+
+  final String targetIp;
+  final String method;
+  final List<double?> samplesMs;
+  final int sent;
+  final int received;
+  final double lossPct;
+  final double? minMs;
+  final double? avgMs;
+  final double? maxMs;
+  final double? jitterMs;
+  final String? routeType;
+  final String? tunnelProto;
+  final String detail;
+
+  factory ContinuousPingReport.fromJson(Map<String, dynamic> json) {
+    return ContinuousPingReport(
+      targetIp: (json['target_ip'] as String?) ?? '',
+      method: (json['method'] as String?) ?? '',
+      samplesMs: ((json['samples_ms'] as List?) ?? const [])
+          .map((e) => (e as num?)?.toDouble())
+          .toList(),
+      sent: (json['sent'] as num?)?.toInt() ?? 0,
+      received: (json['received'] as num?)?.toInt() ?? 0,
+      lossPct: (json['loss_pct'] as num?)?.toDouble() ?? 0.0,
+      minMs: (json['min_ms'] as num?)?.toDouble(),
+      avgMs: (json['avg_ms'] as num?)?.toDouble(),
+      maxMs: (json['max_ms'] as num?)?.toDouble(),
+      jitterMs: (json['jitter_ms'] as num?)?.toDouble(),
+      routeType: json['route_type'] as String?,
+      tunnelProto: json['tunnel_proto'] as String?,
+      detail: (json['detail'] as String?) ?? '',
+    );
+  }
+}
+
 class ActiveSessionInfo {
   const ActiveSessionInfo({
     this.sessionId = '',
@@ -68,6 +166,7 @@ class ActiveSessionInfo {
     this.proxyNetworks = const [],
     this.acceptRoutes = const [],
     this.allowWolRelay = false,
+    this.discoveredRoutes = const [],
     this.status = 'disconnected',
     this.role = 'host',
     this.mode = 'tun',
@@ -97,6 +196,7 @@ class ActiveSessionInfo {
   final List<ProxyNetworkRule> proxyNetworks;
   final List<String> acceptRoutes;
   final bool allowWolRelay;
+  final List<DiscoveredRoute> discoveredRoutes;
   final String status;
   final String role;
   final String mode;
@@ -138,6 +238,11 @@ class ActiveSessionInfo {
           .where((s) => s.isNotEmpty)
           .toList(),
       allowWolRelay: (json['allow_wol_relay'] as bool?) ?? false,
+      discoveredRoutes: ((json['discovered_routes'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(DiscoveredRoute.fromJson)
+          .where((r) => r.cidr.isNotEmpty)
+          .toList(),
       status: (json['status'] as String?) ?? 'disconnected',
       role: (json['role'] as String?) ?? 'host',
       mode: (json['mode'] as String?) ?? 'tun',
@@ -219,6 +324,7 @@ class RoomProfile {
     this.proxyNetworks = const [],
     this.acceptRoutes = const [],
     this.allowWolRelay = false,
+    this.wolWhitelistOnly = false,
     this.wolDevices = const [],
     this.updatedAt = '',
   });
@@ -240,6 +346,7 @@ class RoomProfile {
   final List<ProxyNetworkRule> proxyNetworks;
   final List<String> acceptRoutes;
   final bool allowWolRelay;
+  final bool wolWhitelistOnly;
   final List<WolDevice> wolDevices;
   final String updatedAt;
 
@@ -251,6 +358,7 @@ class RoomProfile {
     List<ProxyNetworkRule>? proxyNetworks,
     List<String>? acceptRoutes,
     bool? allowWolRelay,
+    bool? wolWhitelistOnly,
     List<WolDevice>? wolDevices,
   }) {
     return RoomProfile(
@@ -271,6 +379,7 @@ class RoomProfile {
       proxyNetworks: proxyNetworks ?? this.proxyNetworks,
       acceptRoutes: acceptRoutes ?? this.acceptRoutes,
       allowWolRelay: allowWolRelay ?? this.allowWolRelay,
+      wolWhitelistOnly: wolWhitelistOnly ?? this.wolWhitelistOnly,
       wolDevices: wolDevices ?? this.wolDevices,
       updatedAt: updatedAt,
     );
@@ -309,6 +418,7 @@ class RoomProfile {
           .where((s) => s.isNotEmpty)
           .toList(),
       allowWolRelay: (json['allow_wol_relay'] as bool?) ?? false,
+      wolWhitelistOnly: (json['wol_whitelist_only'] as bool?) ?? false,
       wolDevices: ((json['wol_devices'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(WolDevice.fromJson)
@@ -332,6 +442,7 @@ class PeerInfo {
     this.natType = 'Unknown',
     this.isSelf = false,
     this.isPublicServer = false,
+    this.proxyCidrs = const [],
   });
 
   final String id;
@@ -346,6 +457,7 @@ class PeerInfo {
   final String natType;
   final bool isSelf;
   final bool isPublicServer;
+  final List<String> proxyCidrs;
 
   factory PeerInfo.fromJson(Map<String, dynamic> json) {
     return PeerInfo(
@@ -361,6 +473,10 @@ class PeerInfo {
       natType: (json['nat_type'] as String?) ?? 'Unknown',
       isSelf: (json['is_self'] as bool?) ?? false,
       isPublicServer: (json['is_public_server'] as bool?) ?? false,
+      proxyCidrs: ((json['proxy_cidrs'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .where((s) => s.isNotEmpty)
+          .toList(),
     );
   }
 }
@@ -438,6 +554,7 @@ class PortForwardRule {
     this.enabled = true,
     this.presetId,
     this.roomId,
+    this.remoteIp,
   });
 
   final String id;
@@ -448,8 +565,10 @@ class PortForwardRule {
   final bool enabled;
   final String? presetId;
   final String? roomId;
+  final String? remoteIp;
 
   factory PortForwardRule.fromJson(Map<String, dynamic> json) {
+    final rip = json['remote_ip'] as String?;
     return PortForwardRule(
       id: (json['id'] as String?) ?? '',
       name: (json['name'] as String?) ?? '',
@@ -459,6 +578,7 @@ class PortForwardRule {
       enabled: (json['enabled'] as bool?) ?? true,
       presetId: json['preset_id'] as String?,
       roomId: json['room_id'] as String?,
+      remoteIp: rip != null && rip.trim().isNotEmpty ? rip.trim() : null,
     );
   }
 }
@@ -1077,6 +1197,11 @@ class UserSettings {
     this.autoStartSilent = true,
     this.autoStartHeadless = false,
     this.autoStartRoomIds = const [],
+    this.proMode = false,
+    this.enableQuicProxy = false,
+    this.latencyFirst = false,
+    this.useSmoltcp = false,
+    this.listenPort,
   });
 
   final String nickname;
@@ -1094,6 +1219,11 @@ class UserSettings {
   final bool autoStartSilent;
   final bool autoStartHeadless;
   final List<String> autoStartRoomIds;
+  final bool proMode;
+  final bool enableQuicProxy;
+  final bool latencyFirst;
+  final bool useSmoltcp;
+  final int? listenPort;
 
   UserSettings copyWith({
     String? nickname,
@@ -1111,6 +1241,12 @@ class UserSettings {
     bool? autoStartSilent,
     bool? autoStartHeadless,
     List<String>? autoStartRoomIds,
+    bool? proMode,
+    bool? enableQuicProxy,
+    bool? latencyFirst,
+    bool? useSmoltcp,
+    int? listenPort,
+    bool clearListenPort = false,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -1129,6 +1265,11 @@ class UserSettings {
       autoStartSilent: autoStartSilent ?? this.autoStartSilent,
       autoStartHeadless: autoStartHeadless ?? this.autoStartHeadless,
       autoStartRoomIds: autoStartRoomIds ?? this.autoStartRoomIds,
+      proMode: proMode ?? this.proMode,
+      enableQuicProxy: enableQuicProxy ?? this.enableQuicProxy,
+      latencyFirst: latencyFirst ?? this.latencyFirst,
+      useSmoltcp: useSmoltcp ?? this.useSmoltcp,
+      listenPort: clearListenPort ? null : (listenPort ?? this.listenPort),
     );
   }
 
@@ -1148,6 +1289,11 @@ class UserSettings {
         'auto_start_silent': autoStartSilent,
         'auto_start_headless': autoStartHeadless,
         'auto_start_room_ids': autoStartRoomIds,
+        'pro_mode': proMode,
+        'enable_quic_proxy': enableQuicProxy,
+        'latency_first': latencyFirst,
+        'use_smoltcp': useSmoltcp,
+        if (listenPort != null) 'listen_port': listenPort,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -1171,6 +1317,11 @@ class UserSettings {
           .map((e) => e.toString())
           .where((e) => e.trim().isNotEmpty)
           .toList(),
+      proMode: (json['pro_mode'] as bool?) ?? false,
+      enableQuicProxy: (json['enable_quic_proxy'] as bool?) ?? false,
+      latencyFirst: (json['latency_first'] as bool?) ?? false,
+      useSmoltcp: (json['use_smoltcp'] as bool?) ?? false,
+      listenPort: (json['listen_port'] as num?)?.toInt(),
     );
   }
 }

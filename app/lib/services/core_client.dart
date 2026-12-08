@@ -636,6 +636,7 @@ class CoreClient {
     List<ProxyNetworkRule> proxyNetworks = const [],
     List<String> acceptRoutes = const [],
     bool allowWolRelay = false,
+    bool wolWhitelistOnly = false,
     List<WolDevice> wolDevices = const [],
   }) async {
     final data = await _request('POST', '/api/v1/rooms', body: {
@@ -657,6 +658,7 @@ class CoreClient {
       'proxy_networks': proxyNetworks.map((e) => e.toJson()).toList(),
       'accept_routes': acceptRoutes,
       'allow_wol_relay': allowWolRelay,
+      'wol_whitelist_only': wolWhitelistOnly,
       'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
     });
     return RoomProfile.fromJson(_expectMap(data, 'createRoom'));
@@ -680,6 +682,7 @@ class CoreClient {
     List<ProxyNetworkRule> proxyNetworks = const [],
     List<String> acceptRoutes = const [],
     bool allowWolRelay = false,
+    bool wolWhitelistOnly = false,
     List<WolDevice> wolDevices = const [],
   }) async {
     final data = await _request('PUT', '/api/v1/rooms/$id', body: {
@@ -701,6 +704,7 @@ class CoreClient {
       'proxy_networks': proxyNetworks.map((e) => e.toJson()).toList(),
       'accept_routes': acceptRoutes,
       'allow_wol_relay': allowWolRelay,
+      'wol_whitelist_only': wolWhitelistOnly,
       'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
     });
     return RoomProfile.fromJson(_expectMap(data, 'updateRoom'));
@@ -838,6 +842,54 @@ class CoreClient {
       }
     } catch (_) {}
     return const [];
+  }
+
+  Future<List<ArpNeighbor>> fetchArpNeighbors() async {
+    try {
+      final data = await _request('GET', '/api/v1/network/arp-neighbors');
+      if (data is Map<String, dynamic> && data['neighbors'] is List) {
+        return (data['neighbors'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map(ArpNeighbor.fromJson)
+            .where((n) => n.ip.isNotEmpty && n.mac.isNotEmpty)
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> toggleAcceptRoute({
+    required String cidr,
+    required bool accept,
+    String? sessionId,
+  }) async {
+    await _request('POST', '/api/v1/session/accept-route', body: {
+      'cidr': cidr,
+      'accept': accept,
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+    });
+  }
+
+  Future<ContinuousPingReport> runContinuousPing({
+    required String targetIp,
+    int? port,
+    int count = 5,
+    String? sessionId,
+  }) async {
+    final data = await _request(
+      'POST',
+      '/api/v1/diagnostics/ping',
+      body: {
+        'target_ip': targetIp,
+        if (port != null && port > 0) 'port': port,
+        'count': count,
+        if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+      },
+      timeout: const Duration(seconds: 20),
+    );
+    return ContinuousPingReport.fromJson(
+      _expectMap(data, 'runContinuousPing'),
+    );
   }
 
   /// Switch active room mode (`tun` / `no_tun`), auto-restarting EasyTier if currently connected.
@@ -987,6 +1039,7 @@ class CoreClient {
     required int remotePort,
     String? presetId,
     String? roomId,
+    String? remoteIp,
   }) async {
     await _request('POST', '/api/v1/games/forwards', body: {
       'name': name,
@@ -995,6 +1048,8 @@ class CoreClient {
       'remote_port': remotePort,
       'preset_id': presetId,
       if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
+      if (remoteIp != null && remoteIp.trim().isNotEmpty)
+        'remote_ip': remoteIp.trim(),
     });
   }
 

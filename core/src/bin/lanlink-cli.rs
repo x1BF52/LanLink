@@ -1775,6 +1775,7 @@ fn do_join_command(
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_whitelist_only: false,
                 wol_devices: Vec::new(),
             })?;
             saved.id
@@ -1807,6 +1808,11 @@ fn do_join_command(
             proxy_networks: Vec::new(),
             accept_routes: Vec::new(),
             allow_wol_relay: false,
+            wol_allowed_macs: None,
+            enable_quic_proxy: false,
+            latency_first: false,
+            use_smoltcp: false,
+            listen_port: None,
         })?;
     }
 
@@ -1839,6 +1845,7 @@ fn room_to_input(r: &RoomProfile) -> RoomProfileInput {
         proxy_networks: r.proxy_networks.clone(),
         accept_routes: r.accept_routes.clone(),
         allow_wol_relay: r.allow_wol_relay,
+        wol_whitelist_only: r.wol_whitelist_only,
         wol_devices: r.wol_devices.clone(),
     }
 }
@@ -1912,6 +1919,11 @@ fn do_subnet_command(
     }
 
     let final_room = if modified {
+        if !snap.settings.pro_mode {
+            let mut next_settings = snap.settings.clone();
+            next_settings.pro_mode = true;
+            let _ = client.update_settings(&next_settings);
+        }
         let updated = client.update_room(&target.id, &input)?;
         pal.ok(&format!(
             "已更新房间「{}」的子网路由配置",
@@ -1960,8 +1972,27 @@ fn do_subnet_command(
     } else {
         println!("  放行远端网段   : {}", final_room.accept_routes.join(", "));
     }
+    if !snap.session.discovered_routes.is_empty() {
+        println!("  远端发现网段   :");
+        for d in &snap.session.discovered_routes {
+            let tag = if d.accepted {
+                format!("{}[已放行]{}", pal.green, pal.reset)
+            } else if d.conflicts_local {
+                format!("{}[本地冲突]{}", pal.yellow, pal.reset)
+            } else {
+                format!("{}[可放行]{}", pal.cyan, pal.reset)
+            };
+            println!(
+                "    - {}  (来自 {} · {})  {}",
+                d.cidr,
+                sanitize_for_terminal(&d.peer_hostname),
+                d.peer_ip,
+                tag
+            );
+        }
+    }
     println!(
-        "  {}示例: lanlink subnet --share 192.168.1.0/24 --map 10.200.1.0/24 | lanlink subnet --accept 10.200.1.0/24{}",
+        "  {}示例: lanlink subnet --share 192.168.1.50/32 --map 10.200.1.50/32 | lanlink subnet --accept 10.200.1.50/32{}",
         pal.dim, pal.reset
     );
     Ok(())
@@ -2017,6 +2048,11 @@ fn do_wol_command(client: &DaemonClient, opts: WolCmdOpts, pal: Palette) -> Resu
             modified = true;
         }
         if modified {
+            if !snap.settings.pro_mode {
+                let mut next_settings = snap.settings.clone();
+                next_settings.pro_mode = true;
+                let _ = client.update_settings(&next_settings);
+            }
             let updated = client.update_room(&tgt.id, &input)?;
             pal.ok(&format!(
                 "已更新房间「{}」的 WoL 唤醒配置",
@@ -2740,6 +2776,7 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     proxy_networks: Vec::new(),
                     accept_routes: Vec::new(),
                     allow_wol_relay: false,
+                    wol_whitelist_only: false,
                     wol_devices: Vec::new(),
                 })
             };
@@ -2943,6 +2980,7 @@ fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     remote_port: port,
                     preset_id: None,
                     room_id: None,
+                    remote_ip: None,
                 }) {
                     Ok(()) => pal.ok("已添加端口转发规则"),
                     Err(e) => pal.err(&format_cli_error(&e)),
@@ -3401,6 +3439,11 @@ async fn run_legacy_foreground(
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
+                wol_allowed_macs: None,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
             })
             .await?;
         let after = state.snapshot().await;

@@ -422,11 +422,24 @@ pub fn build_easytier_toml(
     lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
     lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
     lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
-    lines.push("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]".to_string());
+    if let Some(lp) = req.listen_port.filter(|&p| {
+        p >= 1024
+            && p != 1900
+            && p != 5353
+            && p != 17890
+            && p != crate::poke::POKE_UDP_PORT
+            && p != crate::wol::WOL_UDP_PORT
+    }) {
+        lines.push(format!(
+            "listeners = [\"tcp://0.0.0.0:{lp}\", \"udp://0.0.0.0:{lp}\"]"
+        ));
+    } else {
+        lines.push("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]".to_string());
+    }
     // Hard network-isolation guard: ALWAYS emit an explicit `routes = [...]` whitelist.
     // By default (`accept_routes` empty) this is `routes = []`, so EasyTier's ProxyCidrsMonitor
     // NEVER injects remote peers' advertised subnet/exit routes into the host OS routing table.
-    // When the user explicitly approves private RFC1918 remote LAN CIDRs (`accept_routes`),
+    // When the user explicitly approves private RFC1918 remote LAN CIDRs or `/32` host routes,
     // only those strictly validated private CIDRs are whitelisted (never `0.0.0.0/0` or public IPs).
     let virtual_v4 = virtual_ip.parse::<std::net::Ipv4Addr>().ok();
     let mut safe_routes: Vec<String> = Vec::new();
@@ -435,7 +448,7 @@ pub fn build_easytier_toml(
             break;
         }
         if let Ok((net, prefix, norm)) =
-            crate::network::validate_and_normalize_private_cidr(raw, 12, 30)
+            crate::network::validate_private_cidr_or_host_ip(raw, 12, 32)
         {
             if virtual_v4.is_some_and(|vip| crate::network::cidr_contains_ipv4(net, prefix, vip)) {
                 continue;
@@ -473,15 +486,15 @@ pub fn build_easytier_toml(
         }
     }
 
-    // Opt-in per-room LAN subnet routing (`[[proxy_network]]` + optional `mapped_cidr`).
-    // Strictly filtered to RFC1918 private IPv4 subnets (/16../30).
+    // Opt-in per-room LAN subnet / single-device (`/32`) routing (`[[proxy_network]]` + optional `mapped_cidr`).
+    // Strictly filtered to RFC1918 private IPv4 subnets/hosts (`/16..=/32`).
     let mut seen_proxy_cidrs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for rule in &req.proxy_networks {
         if seen_proxy_cidrs.len() >= 8 {
             break;
         }
         let Ok((_, cidr_prefix, norm_cidr)) =
-            crate::network::validate_and_normalize_private_cidr(&rule.cidr, 16, 30)
+            crate::network::validate_private_cidr_or_host_ip(&rule.cidr, 16, 32)
         else {
             continue;
         };
@@ -492,7 +505,7 @@ pub fn build_easytier_toml(
         lines.push(format!("cidr = \"{}\"", esc(&norm_cidr)));
         if let Some(ref raw_mapped) = rule.mapped_cidr {
             if let Ok((_, map_prefix, norm_map)) =
-                crate::network::validate_and_normalize_private_cidr(raw_mapped, 16, 30)
+                crate::network::validate_private_cidr_or_host_ip(raw_mapped, 16, 32)
             {
                 if map_prefix == cidr_prefix && norm_map != norm_cidr {
                     lines.push(format!("mapped_cidr = \"{}\"", esc(&norm_map)));
@@ -502,11 +515,21 @@ pub fn build_easytier_toml(
         lines.push(String::new());
     }
 
-    // In No-TUN mode, register EasyTier native port forwards for clients
-    if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client {
+    // In No-TUN mode, register EasyTier native port forwards.
+    // Callers strip rules/remote_ip in Simple Mode; in Pro Mode forwards work for any role & arbitrary private target IP.
+    if req.mode == NetworkMode::NoTun {
         let mut seen_binds: std::collections::HashSet<(&str, u16)> =
             std::collections::HashSet::new();
         for rule in port_forwards.iter().filter(|r| r.enabled) {
+            let target_ip = rule
+                .remote_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| ip.is_private())
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| host_virtual_ip.to_string());
             let protos: &[&str] = match rule.protocol {
                 PortProtocol::Tcp => &["tcp"],
                 PortProtocol::Udp => &["udp"],
@@ -519,23 +542,22 @@ pub fn build_easytier_toml(
                 lines.push("[[port_forward]]".to_string());
                 lines.push(format!("proto = \"{proto}\""));
                 lines.push(format!("bind_addr = \"127.0.0.1:{}\"", rule.local_port));
-                lines.push(format!(
-                    "dst_addr = \"{host_virtual_ip}:{}\"",
-                    rule.remote_port
-                ));
+                lines.push(format!("dst_addr = \"{target_ip}:{}\"", rule.remote_port));
                 lines.push(String::new());
             }
         }
 
-        if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
-            if seen_binds.insert(("udp", local_civ6_port)) {
-                lines.push("[[port_forward]]".to_string());
-                lines.push("proto = \"udp\"".to_string());
-                lines.push(format!("bind_addr = \"127.0.0.1:{local_civ6_port}\""));
-                lines.push(format!(
-                    "dst_addr = \"{host_virtual_ip}:{CIV6_TUNNEL_PORT}\""
-                ));
-                lines.push(String::new());
+        if req.role == RoomRole::Client {
+            if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
+                if seen_binds.insert(("udp", local_civ6_port)) {
+                    lines.push("[[port_forward]]".to_string());
+                    lines.push("proto = \"udp\"".to_string());
+                    lines.push(format!("bind_addr = \"127.0.0.1:{local_civ6_port}\""));
+                    lines.push(format!(
+                        "dst_addr = \"{host_virtual_ip}:{CIV6_TUNNEL_PORT}\""
+                    ));
+                    lines.push(String::new());
+                }
             }
         }
     }
@@ -544,6 +566,18 @@ pub fn build_easytier_toml(
     lines.push(format!("dev_name = \"{}\"", esc(effective_dev)));
     lines.push(format!("no_tun = {}", req.mode == NetworkMode::NoTun));
     lines.push(format!("enable_kcp_proxy = {}", req.enable_kcp));
+    if req.enable_quic_proxy {
+        lines.push("enable_quic_proxy = true".to_string());
+    }
+    if req.latency_first {
+        lines.push("latency_first = true".to_string());
+    }
+    // Auto-enable user-space TCP/IP stack (`use_smoltcp`) whenever this node shares physical LAN
+    // `proxy_networks` (or when manually enabled in Pro mode), so subnet/single-device forwarding
+    // works out-of-the-box on Windows/Docker/Linux without kernel IP forwarding or router static routes.
+    if !seen_proxy_cidrs.is_empty() || req.use_smoltcp {
+        lines.push("use_smoltcp = true".to_string());
+    }
     lines.push("enable_encryption = true".to_string());
     lines.push("enable_ipv6 = true".to_string());
     lines.push("enable_exit_node = false".to_string());
@@ -905,7 +939,34 @@ pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<Pee
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_easytier_cli_peers(&stdout)
+    let mut peers = parse_easytier_cli_peers(&stdout)?;
+
+    // Also query `easytier-cli -o json route` to enrich peers with remote advertised `proxy_cidrs`.
+    let mut route_cmd = Command::new(cli_path);
+    route_cmd
+        .arg("-p")
+        .arg(format!("127.0.0.1:{}", target.rpc_port))
+        .arg("-o")
+        .arg("json")
+        .arg("route")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        route_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(Ok(route_out)) =
+        tokio::time::timeout(Duration::from_millis(1200), route_cmd.output()).await
+    {
+        if route_out.status.success() {
+            let r_stdout = String::from_utf8_lossy(&route_out.stdout);
+            merge_cli_route_proxy_cidrs(&mut peers, &r_stdout);
+        }
+    }
+
+    Some(peers)
     }
 }
 
@@ -1229,10 +1290,89 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             nat_type,
             is_self,
             is_public_server,
+            proxy_cidrs: Vec::new(),
         });
     }
 
     Some(dedupe_player_peers(peers))
+}
+
+fn parse_safe_proxy_cidrs_value(v: Option<&serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(v) = v else {
+        return out;
+    };
+    let mut raw_items: Vec<String> = Vec::new();
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                raw_items.push(s.to_string());
+            }
+        }
+    } else if let Some(s) = v.as_str() {
+        for part in s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let t = part.trim();
+            if !t.is_empty() && t != "-" {
+                raw_items.push(t.to_string());
+            }
+        }
+    }
+    for raw in raw_items {
+        if out.len() >= 16 {
+            break;
+        }
+        // Strictly allow only private RFC1918 CIDRs (/12..=/32); drop 0.0.0.0/0 & public CIDRs.
+        if let Ok((_, _, norm)) =
+            crate::network::validate_private_cidr_or_host_ip(&raw, 12, 32)
+        {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Merge `proxy_cidrs` from `easytier-cli -o json route` into matching `PeerInfo` entries.
+pub fn merge_cli_route_proxy_cidrs(peers: &mut [PeerInfo], raw_route_json: &str) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_route_json.trim()) else {
+        return;
+    };
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    for item in arr {
+        let cidrs = parse_safe_proxy_cidrs_value(
+            item.get("proxy_cidrs").or_else(|| item.get("proxyCidrs")),
+        );
+        if cidrs.is_empty() {
+            continue;
+        }
+        let ipv4 = item
+            .get("ipv4")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let hostname = item
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        for peer in peers.iter_mut() {
+            let ip_match = !ipv4.is_empty() && peer.virtual_ip == ipv4;
+            let host_match = ipv4.is_empty() && !hostname.is_empty() && peer.hostname == hostname;
+            if ip_match || host_match {
+                for c in &cidrs {
+                    if !peer.proxy_cidrs.contains(c) && peer.proxy_cidrs.len() < 16 {
+                        peer.proxy_cidrs.push(c.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn json_get_any<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a serde_json::Value> {
@@ -1356,6 +1496,7 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
                 nat_type,
                 is_self: true,
                 is_public_server: false,
+                proxy_cidrs: Vec::new(),
             });
         }
     }
@@ -1468,6 +1609,10 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
                 || hostname.starts_with("PublicServer_")
                 || ipv4.is_empty();
 
+            let proxy_cidrs = parse_safe_proxy_cidrs_value(
+                route.and_then(|r| json_get_any(r, &["proxy_cidrs", "proxyCidrs"])),
+            );
+
             peers.push(PeerInfo {
                 id: peer_id,
                 hostname,
@@ -1481,6 +1626,7 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
                 nat_type,
                 is_self: false,
                 is_public_server,
+                proxy_cidrs,
             });
         }
     }
@@ -1604,6 +1750,11 @@ mod tests {
             proxy_networks: Vec::new(),
             accept_routes: Vec::new(),
             allow_wol_relay: false,
+            wol_allowed_macs: None,
+            enable_quic_proxy: false,
+            latency_first: false,
+            use_smoltcp: false,
+            listen_port: None,
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
@@ -1614,6 +1765,7 @@ mod tests {
             enabled: true,
             preset_id: Some("minecraft".into()),
             room_id: None,
+            remote_ip: None,
         }];
         let toml_str = build_easytier_toml(
             &req,
@@ -1711,6 +1863,11 @@ mod tests {
             proxy_networks: Vec::new(),
             accept_routes: Vec::new(),
             allow_wol_relay: false,
+            wol_allowed_macs: None,
+            enable_quic_proxy: false,
+            latency_first: false,
+            use_smoltcp: false,
+            listen_port: None,
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -1753,6 +1910,10 @@ mod tests {
                     cidr: "192.168.1.55/24".into(),
                     mapped_cidr: Some("10.200.1.99/24".into()),
                 },
+                crate::models::ProxyNetworkRule {
+                    cidr: "192.168.2.50".into(),
+                    mapped_cidr: Some("10.200.2.50/32".into()),
+                },
                 // Unsafe public / default CIDRs MUST be silently dropped
                 crate::models::ProxyNetworkRule {
                     cidr: "0.0.0.0/0".into(),
@@ -1761,11 +1922,17 @@ mod tests {
             ],
             accept_routes: vec![
                 "10.200.2.1/24".into(),
+                "10.200.3.10".into(),
                 "0.0.0.0/0".into(),
                 "8.8.8.0/24".into(),
                 "198.18.0.0/16".into(),
             ],
             allow_wol_relay: true,
+            wol_allowed_macs: None,
+            enable_quic_proxy: true,
+            latency_first: true,
+            use_smoltcp: false,
+            listen_port: Some(11010),
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -1778,13 +1945,24 @@ mod tests {
         );
         let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
         let routes = parsed["routes"].as_array().unwrap();
-        assert_eq!(routes.len(), 1);
+        assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].as_str(), Some("10.200.2.0/24"));
+        assert_eq!(routes[1].as_str(), Some("10.200.3.10/32"));
 
         let pn = parsed["proxy_network"].as_array().unwrap();
-        assert_eq!(pn.len(), 1);
+        assert_eq!(pn.len(), 2);
         assert_eq!(pn[0]["cidr"].as_str(), Some("192.168.1.0/24"));
         assert_eq!(pn[0]["mapped_cidr"].as_str(), Some("10.200.1.0/24"));
+        assert_eq!(pn[1]["cidr"].as_str(), Some("192.168.2.50/32"));
+        assert_eq!(pn[1]["mapped_cidr"].as_str(), Some("10.200.2.50/32"));
+        // Auto-enables use_smoltcp when sharing proxy_networks + Pro transport flags
+        assert_eq!(parsed["flags"]["use_smoltcp"].as_bool(), Some(true));
+        assert_eq!(parsed["flags"]["enable_quic_proxy"].as_bool(), Some(true));
+        assert_eq!(parsed["flags"]["latency_first"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["listeners"][0].as_str(),
+            Some("tcp://0.0.0.0:11010")
+        );
         assert_eq!(parsed["flags"]["enable_exit_node"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["accept_dns"].as_bool(), Some(false));
     }

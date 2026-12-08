@@ -13,6 +13,8 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
@@ -213,27 +215,33 @@ class LanLinkVpnService : VpnService() {
         sessionGen.incrementAndGet()
         foregroundActive = false
         vpnExecutor.shutdownNow()
-        // If TUN interface is still open (e.g. abrupt system destroy bypassed teardownLocked),
-        // stop EasyTier FIRST before closing the TUN fd so EasyTier never reads a closed/reused fd.
-        var canCloseTun = true
-        if (vpnInterface != null) {
+        // Detach the TUN fd reference immediately and perform JNI stopSession() + fd close off the
+        // main thread so abrupt system destroy can never cause a main-thread ANR while still ensuring
+        // EasyTier stops before the fd is closed.
+        val fdToClose = vpnInterface
+        vpnInterface = null
+        if (fdToClose != null) {
             MainActivity.emitAndroidEvent("vpn_stopped")
-            try {
-                if (LanLinkCoreJni.ensureLoaded()) {
-                    val rc = LanLinkCoreJni.stopSession()
-                    if (rc == -3) {
-                        Log.w(TAG, "stopSession JNI timed out in onDestroy; skipping TUN fd close to prevent EBADF/reuse race")
-                        canCloseTun = false
+            Thread({
+                var canCloseTun = true
+                try {
+                    if (LanLinkCoreJni.ensureLoaded()) {
+                        val rc = LanLinkCoreJni.stopSession()
+                        if (rc == -3) {
+                            Log.w(TAG, "stopSession JNI timed out in onDestroy; skipping TUN fd close")
+                            canCloseTun = false
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "stopSession JNI warning in onDestroy: ${t.message}")
+                }
+                if (canCloseTun) {
+                    try {
+                        fdToClose.close()
+                    } catch (_: Throwable) {
                     }
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "stopSession JNI warning in onDestroy: ${t.message}")
-            }
-        }
-        if (canCloseTun) {
-            closeTunInterface()
-        } else {
-            vpnInterface = null
+            }, "lanlink-vpn-destroy").start()
         }
         releaseMulticastLock()
         if (activeInstance === this) {
@@ -261,11 +269,13 @@ class LanLinkVpnService : VpnService() {
         return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
     }
 
-    private fun parseAllowedPrivateCidr(raw: String): Pair<String, Int>? {
-        val parts = raw.trim().split('/')
+    private fun parseAllowedPrivateCidr(raw: String): Triple<String, Int, Int>? {
+        val trimmed = raw.trim()
+        val normalized = if (!trimmed.contains('/')) "$trimmed/32" else trimmed
+        val parts = normalized.split('/')
         if (parts.size != 2) return null
         val prefix = parts[1].toIntOrNull() ?: return null
-        if (prefix !in 12..30) return null
+        if (prefix !in 12..32) return null
         val octets = parts[0].split('.').mapNotNull { it.toIntOrNull() }
         if (octets.size != 4 || octets.any { it !in 0..255 }) return null
         val ipInt = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
@@ -286,7 +296,57 @@ class LanLinkVpnService : VpnService() {
         )
         if (!isAllowedPrivateIpv4(netOctets) || !isAllowedPrivateIpv4(bcastOctets)) return null
         if (netOctets[0] != bcastOctets[0]) return null
-        return "${netOctets[0]}.${netOctets[1]}.${netOctets[2]}.${netOctets[3]}" to prefix
+        return Triple("${netOctets[0]}.${netOctets[1]}.${netOctets[2]}.${netOctets[3]}", prefix, netInt)
+    }
+
+    private fun cidrsOverlap(net1: Int, p1: Int, net2: Int, p2: Int): Boolean {
+        val minP = minOf(p1, p2)
+        val mask = if (minP >= 32) -1 else (-1) shl (32 - minP)
+        return (net1 and mask) == (net2 and mask)
+    }
+
+    private fun detectLocalPhysicalPrivateCidrs(virtualSubnet: List<Int>): List<Pair<Int, Int>> {
+        val out = mutableListOf<Pair<Int, Int>>()
+        val ifaces = try {
+            NetworkInterface.getNetworkInterfaces()
+        } catch (_: Throwable) {
+            null
+        } ?: return out
+        while (ifaces.hasMoreElements()) {
+            try {
+                val iface = ifaces.nextElement()
+                val name = iface.name?.lowercase() ?: continue
+                if (!iface.isUp || iface.isLoopback || name.startsWith("tun") || name.startsWith("utun")) {
+                    continue
+                }
+                for (ia in iface.interfaceAddresses) {
+                    val addr = ia.address as? Inet4Address ?: continue
+                    val p = ia.networkPrefixLength.toInt()
+                    if (p !in 16..30) continue
+                    val bytes = addr.address
+                    val octets = listOf(
+                        bytes[0].toInt() and 0xFF,
+                        bytes[1].toInt() and 0xFF,
+                        bytes[2].toInt() and 0xFF,
+                        bytes[3].toInt() and 0xFF,
+                    )
+                    if (!isAllowedPrivateIpv4(octets)) continue
+                    if (p == 24 && virtualSubnet.size >= 3 &&
+                        octets[0] == virtualSubnet[0] &&
+                        octets[1] == virtualSubnet[1] &&
+                        octets[2] == virtualSubnet[2]
+                    ) {
+                        continue
+                    }
+                    val ipInt = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
+                    val mask = (-1) shl (32 - p)
+                    out.add((ipInt and mask) to p)
+                }
+            } catch (_: Throwable) {
+                // Skip individual unreadable interfaces without aborting remaining NICs (e.g. wlan0)
+            }
+        }
+        return out
     }
 
     private fun establishTunAndBind(
@@ -302,6 +362,7 @@ class LanLinkVpnService : VpnService() {
             return false
         }
         val subnet = "${parsed[0]}.${parsed[1]}.${parsed[2]}.0"
+        val localPhysicalCidrs = detectLocalPhysicalPrivateCidrs(parsed)
 
         closeTunInterface()
 
@@ -316,9 +377,14 @@ class LanLinkVpnService : VpnService() {
             val addedRoutes = hashSetOf("$subnet/24")
             for (rawRoute in acceptRoutes.take(16)) {
                 val validated = parseAllowedPrivateCidr(rawRoute) ?: continue
-                val key = "${validated.first}/${validated.second}"
+                val (routeNetStr, routePrefix, routeNetInt) = validated
+                if (localPhysicalCidrs.any { (lNet, lP) -> cidrsOverlap(routeNetInt, routePrefix, lNet, lP) }) {
+                    Log.w(TAG, "Skipping acceptRoute $routeNetStr/$routePrefix overlapping local Wi-Fi/LAN subnet")
+                    continue
+                }
+                val key = "$routeNetStr/$routePrefix"
                 if (addedRoutes.add(key)) {
-                    builder.addRoute(validated.first, validated.second)
+                    builder.addRoute(routeNetStr, routePrefix)
                 }
             }
 

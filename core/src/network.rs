@@ -1195,6 +1195,22 @@ pub fn validate_and_normalize_private_cidr(
     Ok((net, prefix, format!("{net}/{prefix}")))
 }
 
+/// Accepts either a full RFC1918 CIDR (`192.168.1.0/24` or `192.168.1.50/32`) or,
+/// when `max_prefix == 32`, a bare private IPv4 host address (`192.168.1.50` -> `192.168.1.50/32`).
+pub fn validate_private_cidr_or_host_ip(
+    raw: &str,
+    min_prefix: u8,
+    max_prefix: u8,
+) -> Result<(Ipv4Addr, u8, String), String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains('/') && max_prefix == 32 {
+        if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+            return validate_and_normalize_private_cidr(&format!("{ip}/32"), min_prefix, 32);
+        }
+    }
+    validate_and_normalize_private_cidr(trimmed, min_prefix, max_prefix)
+}
+
 /// Returns true if `ip` falls inside the IPv4 CIDR `net/prefix` (safe for any `prefix` in `1..=32`).
 pub fn cidr_contains_ipv4(net: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
     if prefix == 0 || prefix > 32 {
@@ -1206,6 +1222,328 @@ pub fn cidr_contains_ipv4(net: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
         u32::MAX << (32 - prefix)
     };
     (u32::from(net) & mask) == (u32::from(ip) & mask)
+}
+
+/// Returns true if two IPv4 CIDRs overlap at all (e.g., `/32` inside `/24`, or two identical `/24`s).
+pub fn cidrs_overlap(net1: Ipv4Addr, p1: u8, net2: Ipv4Addr, p2: u8) -> bool {
+    if p1 == 0 || p1 > 32 || p2 == 0 || p2 > 32 {
+        return false;
+    }
+    let min_p = p1.min(p2);
+    let mask = if min_p == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - min_p)
+    };
+    (u32::from(net1) & mask) == (u32::from(net2) & mask)
+}
+
+/// Returns true if the given private CIDR overlaps any active local physical private LAN adapter
+/// (excluding LanLink's own `10.144..220.144.0/24` virtual subnets).
+pub fn cidr_overlaps_local_physical_lan(cidr: &str) -> bool {
+    let Ok((net, prefix, _)) = validate_private_cidr_or_host_ip(cidr, 12, 32) else {
+        return false;
+    };
+    for local_cidr in detect_physical_private_lan_cidrs() {
+        if let Ok((lnet, lp, _)) = validate_and_normalize_private_cidr(&local_cidr, 12, 30) {
+            if cidrs_overlap(net, prefix, lnet, lp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-scan read-only lookup of local OS ARP neighbor cache (RFC1918 private IPv4 + unicast MAC).
+/// Used as a convenience picker for `/32` single-device sharing and WoL target MAC selection.
+#[cfg(any(target_os = "linux", windows))]
+pub fn detect_arp_neighbors() -> Vec<crate::models::ArpNeighbor> {
+    let mut out: Vec<crate::models::ArpNeighbor> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
+            parse_proc_net_arp(&content, &mut out, &mut seen);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(output) = std::process::Command::new("arp")
+            .arg("-a")
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            parse_windows_arp_output(&text, &mut out, &mut seen);
+        }
+    }
+
+    out.sort_by(|a, b| a.ip.cmp(&b.ip));
+    out.truncate(64);
+    out
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn detect_arp_neighbors() -> Vec<crate::models::ArpNeighbor> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_arp(
+    content: &str,
+    out: &mut Vec<crate::models::ArpNeighbor>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let ip_str = cols[0];
+        let flags = cols[2];
+        let mac_str = cols[3];
+        // Skip incomplete (`0x0`) entries
+        if flags == "0x0" {
+            continue;
+        }
+        let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !ip.is_private() || is_proxy_fake_ipv4(ip) {
+            continue;
+        }
+        let o = ip.octets();
+        if o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            continue;
+        }
+        let Ok((_, norm_mac)) = crate::wol::parse_and_normalize_mac(mac_str) else {
+            continue;
+        };
+        if seen.insert(ip.to_string()) {
+            out.push(crate::models::ArpNeighbor {
+                ip: ip.to_string(),
+                mac: norm_mac,
+            });
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_arp_output(
+    text: &str,
+    out: &mut Vec<crate::models::ArpNeighbor>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !ip.is_private() || is_proxy_fake_ipv4(ip) {
+            continue;
+        }
+        let o = ip.octets();
+        if o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            continue;
+        }
+        let Ok((_, norm_mac)) = crate::wol::parse_and_normalize_mac(cols[1]) else {
+            continue;
+        };
+        if seen.insert(ip.to_string()) {
+            out.push(crate::models::ArpNeighbor {
+                ip: ip.to_string(),
+                mac: norm_mac,
+            });
+        }
+    }
+}
+
+/// Run a bounded continuous latency/jitter/loss probe against a private LAN or loopback IPv4.
+/// - When `port` is `Some(p)` (`1..=65535`), runs `count` TCP connect probes against `target_ip:p`.
+/// - When `port` is `None`, runs `count` OS ICMP pings (single-packet per probe, hidden window on Windows).
+pub async fn run_continuous_ping(
+    target_ip: &str,
+    port: Option<u16>,
+    count: u8,
+    route_type: Option<String>,
+    tunnel_proto: Option<String>,
+) -> crate::models::ContinuousPingReport {
+    let trimmed = target_ip.trim();
+    let count = count.clamp(3, 10);
+    let parsed_ip: Option<Ipv4Addr> = trimmed.parse().ok();
+    let allowed = parsed_ip.is_some_and(|ip| ip.is_private() || ip.is_loopback());
+    if !allowed {
+        return crate::models::ContinuousPingReport {
+            target_ip: trimmed.to_string(),
+            method: "rejected".to_string(),
+            samples_ms: Vec::new(),
+            sent: 0,
+            received: 0,
+            loss_pct: 100.0,
+            min_ms: None,
+            avg_ms: None,
+            max_ms: None,
+            jitter_ms: None,
+            route_type,
+            tunnel_proto,
+            detail: "出于安全考虑，连续诊断仅允许探测内网私网地址或 127.0.0.1（已拒绝公网地址）"
+                .to_string(),
+        };
+    }
+    let ip = parsed_ip.unwrap();
+    let mut samples: Vec<Option<f64>> = Vec::with_capacity(count as usize);
+    let method = if let Some(p) = port.filter(|&p| p > 0) {
+        for i in 0..count {
+            let start = std::time::Instant::now();
+            let addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, p));
+            let res = tokio::time::timeout(
+                Duration::from_millis(1200),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await;
+            match res {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    let ms = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                    samples.push(Some(ms));
+                }
+                _ => samples.push(None),
+            }
+            if i + 1 < count {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+        }
+        format!("TCP :{p}")
+    } else {
+        for i in 0..count {
+            let ip_s = ip.to_string();
+            let sample = tokio::task::spawn_blocking(move || run_single_icmp_ping(&ip_s))
+                .await
+                .ok()
+                .flatten();
+            samples.push(sample);
+            if i + 1 < count {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+        }
+        "ICMP Ping".to_string()
+    };
+
+    let received_vals: Vec<f64> = samples.iter().filter_map(|x| *x).collect();
+    let received = received_vals.len() as u8;
+    let loss_pct = (((count - received) as f64 / count as f64) * 100.0 * 10.0).round() / 10.0;
+    let min_ms = received_vals.iter().copied().reduce(f64::min);
+    let max_ms = received_vals.iter().copied().reduce(f64::max);
+    let avg_ms = if received > 0 {
+        Some((received_vals.iter().sum::<f64>() / received as f64 * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+    // RFC 3550-style mean absolute consecutive difference as jitter
+    let jitter_ms = if received_vals.len() >= 2 {
+        let mut diffs = 0.0;
+        for pair in received_vals.windows(2) {
+            diffs += (pair[1] - pair[0]).abs();
+        }
+        Some((diffs / (received_vals.len() - 1) as f64 * 10.0).round() / 10.0)
+    } else if received_vals.len() == 1 {
+        Some(0.0)
+    } else {
+        None
+    };
+
+    let detail = if received == 0 {
+        format!("连续 {count} 次 {method} 全部超时（目标可能关闭了 ICMP/端口或防火墙拦截）")
+    } else if loss_pct > 0.0 {
+        format!(
+            "收到 {received}/{count}（丢包 {loss_pct:.0}%），平均 {:.1} ms，抖动 {:.1} ms",
+            avg_ms.unwrap_or(0.0),
+            jitter_ms.unwrap_or(0.0)
+        )
+    } else {
+        format!(
+            "连续 {count} 次全部连通，平均 {:.1} ms（{:.1}~{:.1} ms），抖动 {:.1} ms",
+            avg_ms.unwrap_or(0.0),
+            min_ms.unwrap_or(0.0),
+            max_ms.unwrap_or(0.0),
+            jitter_ms.unwrap_or(0.0)
+        )
+    };
+
+    crate::models::ContinuousPingReport {
+        target_ip: ip.to_string(),
+        method,
+        samples_ms: samples,
+        sent: count,
+        received,
+        loss_pct,
+        min_ms,
+        avg_ms,
+        max_ms,
+        jitter_ms,
+        route_type,
+        tunnel_proto,
+        detail,
+    }
+}
+
+fn run_single_icmp_ping(ip: &str) -> Option<f64> {
+    let start = std::time::Instant::now();
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("ping")
+            .args(["-n", "1", "-w", "1200", ip])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let output = {
+        std::process::Command::new("ping")
+            .args(["-c", "1", "-W", "1", ip])
+            .output()
+            .ok()?
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if let Some(ms) = parse_ping_time_ms(&text) {
+        return Some((ms * 10.0).round() / 10.0);
+    }
+    Some((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)
+}
+
+fn parse_ping_time_ms(text: &str) -> Option<f64> {
+    // Handles `time=12.3 ms`, `time<1ms`, `时间=12ms`, `时间<1ms`
+    for token in text.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let val_part = if let Some(rest) = lower.strip_prefix("time=") {
+            Some(rest)
+        } else if let Some(rest) = lower.strip_prefix("time<") {
+            Some(rest)
+        } else if let Some(rest) = token.strip_prefix("时间=") {
+            Some(rest)
+        } else {
+            token.strip_prefix("时间<")
+        };
+        if let Some(raw) = val_part {
+            let num = raw
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+                .trim();
+            if let Ok(v) = num.parse::<f64>() {
+                return Some(v.max(0.1));
+            }
+        }
+    }
+    None
 }
 
 /// Detect local physical RFC1918 LAN CIDRs (sorted with `192.168.x.x` first for home/office routers).
@@ -2004,5 +2342,55 @@ mod tests {
         assert!(validate_and_normalize_private_cidr("192.168.0.0/15", 12, 30).is_err());
         assert!(validate_and_normalize_private_cidr("172.16.0.0/11", 12, 30).is_err());
         assert!(validate_and_normalize_private_cidr("127.0.0.0/24", 12, 30).is_err());
+
+        // /32 single-device host route & bare IP normalization
+        assert_eq!(
+            validate_private_cidr_or_host_ip("192.168.1.50", 16, 32)
+                .unwrap()
+                .2,
+            "192.168.1.50/32"
+        );
+        assert_eq!(
+            validate_private_cidr_or_host_ip("10.200.1.50/32", 12, 32)
+                .unwrap()
+                .2,
+            "10.200.1.50/32"
+        );
+        assert!(validate_private_cidr_or_host_ip("8.8.8.8", 16, 32).is_err());
+        assert!(cidrs_overlap(
+            Ipv4Addr::new(192, 168, 1, 0),
+            24,
+            Ipv4Addr::new(192, 168, 1, 50),
+            32
+        ));
+        assert!(!cidrs_overlap(
+            Ipv4Addr::new(192, 168, 1, 0),
+            24,
+            Ipv4Addr::new(10, 200, 1, 50),
+            32
+        ));
+        assert_eq!(parse_ping_time_ms("64 bytes from 10.144.144.1: icmp_seq=1 ttl=64 time=12.4 ms"), Some(12.4));
+        assert_eq!(parse_ping_time_ms("来自 10.144.144.1 的回复: 字节=32 时间<1ms TTL=128"), Some(1.0));
+        let mut arp_out = Vec::new();
+        let mut arp_seen = std::collections::HashSet::new();
+        parse_proc_net_arp(
+            "IP address HW type Flags HW address Mask Device\n192.168.1.50 0x1 0x2 aa:bb:cc:dd:ee:ff * br-lan\n192.168.1.51 0x1 0x0 00:00:00:00:00:00 * br-lan\n",
+            &mut arp_out,
+            &mut arp_seen,
+        );
+        assert_eq!(arp_out.len(), 1);
+        assert_eq!(arp_out[0].ip, "192.168.1.50");
+        assert_eq!(arp_out[0].mac, "AA:BB:CC:DD:EE:FF");
+
+        let mut win_out = Vec::new();
+        let mut win_seen = std::collections::HashSet::new();
+        parse_windows_arp_output(
+            "接口: 192.168.1.10 --- 0x5\n  Internet 地址         物理地址              类型\n  192.168.1.60          aa-bb-cc-dd-ee-02     动态\n  224.0.0.22            01-00-5e-00-00-16     静态\n",
+            &mut win_out,
+            &mut win_seen,
+        );
+        assert_eq!(win_out.len(), 1);
+        assert_eq!(win_out[0].ip, "192.168.1.60");
+        assert_eq!(win_out[0].mac, "AA:BB:CC:DD:EE:02");
     }
 }
