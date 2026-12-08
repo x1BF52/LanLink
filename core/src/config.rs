@@ -379,6 +379,17 @@ impl ConfigStore {
             dirty = true;
         }
 
+        // One-time migration: bind legacy unscoped port forwards (`room_id == None`)
+        // to the active saved room so every room has isolated port forwarding rules.
+        if let Some(ref active_rid) = cfg.active_room_id {
+            for rule in &mut cfg.port_forwards {
+                if rule.room_id.is_none() {
+                    rule.room_id = Some(active_rid.clone());
+                    dirty = true;
+                }
+            }
+        }
+
         if dirty {
             if let Err(e) = self.save(&cfg) {
                 tracing::warn!("failed to persist initial config: {e}");

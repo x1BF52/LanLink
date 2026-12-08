@@ -141,6 +141,7 @@ impl AppState {
             updated_at: now,
         };
 
+        let all_presets = self.all_game_presets();
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
             if let Some(slot) = cfg.rooms.iter_mut().find(|r| r.id == id) {
@@ -155,6 +156,12 @@ impl AppState {
                 cfg.rooms.push(stored);
                 cfg.active_room_id = Some(id.clone());
             }
+            super::sync_preset_port_forwards_for_room(
+                &mut cfg.port_forwards,
+                Some(id.as_str()),
+                &clean_presets,
+                &all_presets,
+            );
             cfg.clone()
         };
         self.save_config_snapshot(cfg_clone).await?;
@@ -187,31 +194,14 @@ impl AppState {
             };
             cfg.active_room_id = Some(id.to_string());
 
-            // Sync preset-managed port forwards to this room's optional bound presets
-            // (preserving any custom user-added rules where preset_id is None).
-            cfg.port_forwards.retain(|r| r.preset_id.is_none());
-            for pid in &room.game_presets {
-                if let Some(preset) = all_presets.iter().find(|p| &p.id == pid) {
-                    for port in &preset.ports {
-                        let exists = cfg.port_forwards.iter().any(|r| {
-                            r.preset_id.as_deref() == Some(pid.as_str())
-                                && r.remote_port == port.port
-                                && r.protocol == port.protocol
-                        });
-                        if !exists {
-                            cfg.port_forwards.push(crate::models::PortForwardRule {
-                                id: uuid::Uuid::new_v4().to_string(),
-                                name: format!("{} ({})", preset.name_zh, port.label),
-                                protocol: port.protocol,
-                                local_port: port.port,
-                                remote_port: port.port,
-                                enabled: true,
-                                preset_id: Some(preset.id.clone()),
-                            });
-                        }
-                    }
-                }
-            }
+            // Ensure this room's preset-managed rules exist under its own `room_id`
+            // without touching any other room's rules.
+            super::sync_preset_port_forwards_for_room(
+                &mut cfg.port_forwards,
+                Some(id),
+                &room.game_presets,
+                &all_presets,
+            );
             cfg.clone()
         };
         self.save_config_snapshot(cfg_clone).await?;
@@ -245,6 +235,8 @@ impl AppState {
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
             cfg.rooms.retain(|r| r.id != id);
+            cfg.port_forwards
+                .retain(|r| r.room_id.as_deref() != Some(id));
             if cfg.active_room_id.as_deref() == Some(id) {
                 cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
             }
@@ -269,22 +261,7 @@ impl AppState {
             crate::models::ActiveSessionInfo::default()
         };
         let is_ephemeral = focused_slot.as_ref().is_some_and(|s| s.is_ephemeral);
-
-        let active_presets = {
-            let cfg = self.persisted.read().await;
-            let all_presets = self.all_game_presets();
-            let active_ids: HashSet<String> = cfg
-                .port_forwards
-                .iter()
-                .filter(|r| r.enabled)
-                .filter_map(|r| r.preset_id.clone())
-                .collect();
-            all_presets
-                .into_iter()
-                .filter(|p| !p.requires_special_adapter && active_ids.contains(&p.id))
-                .map(|p| p.id)
-                .collect::<Vec<_>>()
-        };
+        let all_presets = self.all_game_presets();
 
         let use_live_session = req.room_id.is_none()
             && focused_slot.is_some()
@@ -312,11 +289,43 @@ impl AppState {
             let is_civ6_owner =
                 self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
             let civ6_for_slot = is_civ6_owner && self.civ6.lock().await.is_enabled();
-            let (presets_for_slot, bports_for_slot) = {
-                let req_guard = slot.last_req.read().await;
-                let sp = req_guard.game_presets.clone();
-                let bp = req_guard.broadcast_ports.clone();
-                (if !sp.is_empty() { sp } else { active_presets }, bp)
+            let bports_for_slot = slot.last_req.read().await.broadcast_ports.clone();
+            // Strictly scope invite presets to THIS room / ephemeral session.
+            let presets_for_slot = if let Some(ref rid) = slot.room_id {
+                let cfg = self.persisted.read().await;
+                let mut ids: HashSet<String> = cfg
+                    .port_forwards
+                    .iter()
+                    .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
+                    .filter_map(|r| r.preset_id.clone())
+                    .collect();
+                if let Some(stored) = cfg.rooms.iter().find(|r| &r.id == rid) {
+                    for pid in &stored.game_presets {
+                        ids.insert(pid.clone());
+                    }
+                }
+                all_presets
+                    .iter()
+                    .filter(|p| !p.requires_special_adapter && ids.contains(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                let mut ids: HashSet<String> = slot
+                    .ephemeral_port_forwards
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .filter_map(|r| r.preset_id.clone())
+                    .collect();
+                for pid in &slot.last_req.read().await.game_presets {
+                    ids.insert(pid.clone());
+                }
+                all_presets
+                    .iter()
+                    .filter(|p| !p.requires_special_adapter && ids.contains(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect::<Vec<_>>()
             };
             let live_bports = if session.broadcast_relay && session.mode == NetworkMode::Tun {
                 let bound = self
@@ -422,13 +431,20 @@ impl AppState {
                     }
                 }
             }
-            let presets = if !stored.game_presets.is_empty() {
-                stored.game_presets.clone()
-            } else if cfg.active_room_id.as_deref() == Some(stored.id.as_str()) {
-                active_presets
-            } else {
-                Vec::new()
-            };
+            let mut preset_ids: HashSet<String> = cfg
+                .port_forwards
+                .iter()
+                .filter(|r| r.enabled && r.room_id.as_deref() == Some(stored.id.as_str()))
+                .filter_map(|r| r.preset_id.clone())
+                .collect();
+            for pid in &stored.game_presets {
+                preset_ids.insert(pid.clone());
+            }
+            let presets = all_presets
+                .iter()
+                .filter(|p| !p.requires_special_adapter && preset_ids.contains(&p.id))
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>();
             (
                 stored.room_name.clone(),
                 sec,

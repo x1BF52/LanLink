@@ -1100,7 +1100,6 @@ Future<void> _executeImportAction(
       final room = await controller.importInviteAsRoom(
         payload,
         secretOverride: secretOverride,
-        syncAddons: !isConnecting,
       );
       var started = false;
       if (isConnecting && context.mounted) {
@@ -1111,7 +1110,6 @@ Future<void> _executeImportAction(
           expectedMode: room.mode,
         );
         if (!ready) return;
-        await controller.syncInviteAddons(payload);
         await controller.startActiveRoom(
           roomId: room.id,
           concurrent: concurrent,

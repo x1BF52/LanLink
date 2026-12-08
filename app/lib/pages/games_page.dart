@@ -369,6 +369,13 @@ class _GamesPageState extends State<GamesPage> {
       return true;
     }).toList();
 
+    final snap = c.snapshot;
+    final targetRoomLabel = snap.session.isActive
+        ? (snap.session.label.isNotEmpty
+            ? snap.session.label
+            : snap.session.roomName)
+        : (snap.activeRoom?.label ?? '');
+
     return CommonCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -381,6 +388,8 @@ class _GamesPageState extends State<GamesPage> {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
+                if (targetRoomLabel.isNotEmpty)
+                  TonalBadge(label: targetRoomLabel),
                 if (!Platform.isAndroid)
                   TextButton.icon(
                     onPressed: c.coreConnected
@@ -429,8 +438,8 @@ class _GamesPageState extends State<GamesPage> {
           const SizedBox(height: 6),
           Text(
             s.t(
-              '涵盖局域网游戏与远程桌面 / 串流 / SSH / SMB，开启后自动配置对应端口映射与分享打包。',
-              'Covers LAN games, Remote Desktop, Streaming, SSH & SMB; toggling links ports automatically.',
+              '涵盖局域网游戏与远程桌面 / 串流 / SSH / SMB，按当前房间独立生效，切换房间自动隔离。',
+              'Covers LAN games, RDP, Streaming, SSH & SMB; scoped per room automatically.',
             ),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
@@ -983,6 +992,13 @@ class _GamesPageState extends State<GamesPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
+    final snap = c.snapshot;
+    final targetRoomLabel = snap.session.isActive
+        ? (snap.session.label.isNotEmpty
+            ? snap.session.label
+            : snap.session.roomName)
+        : (snap.activeRoom?.label ?? '');
+
     return CommonCard(
       child: LayoutBuilder(
         builder: (ctx, cardBox) {
@@ -993,41 +1009,63 @@ class _GamesPageState extends State<GamesPage> {
               CardHeader(
                 icon: Icons.swap_horiz_rounded,
                 title: isNarrow
-                    ? s.t('端口转发规则', 'Port Forwarding')
+                    ? s.t('当前房间端口转发', 'Room Port Forwarding')
                     : (Platform.isAndroid
-                        ? s.t('端口转发规则（仅免 VPN 模式）', 'Port Forwarding Rules')
-                        : s.t('端口转发规则（仅免权限模式）', 'Port Forwarding Rules')),
-                trailing: FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 40),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 0,
+                        ? s.t('当前房间端口转发（仅免 VPN）', 'Room Port Forwarding')
+                        : s.t('当前房间端口转发（仅免权限）', 'Room Port Forwarding')),
+                trailing: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (!isNarrow && targetRoomLabel.isNotEmpty)
+                      TonalBadge(label: targetRoomLabel),
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(0, 40),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 0,
+                        ),
+                      ),
+                      onPressed: c.coreConnected ? _showAddPortDialog : null,
+                      icon: const Icon(Icons.add_rounded, size: 18),
+                      label: Text(
+                        s.t('自定义端口', 'Add Port'),
+                        maxLines: 1,
+                        softWrap: false,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
-                  ),
-                  onPressed: c.coreConnected ? _showAddPortDialog : null,
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: Text(
-                    s.t('自定义端口', 'Add Port'),
-                    maxLines: 1,
-                    softWrap: false,
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  ],
                 ),
               ),
-              if (isNarrow) ...[
-                const SizedBox(height: 4),
-                Text(
-                  Platform.isAndroid
-                      ? s.t('仅免 VPN 模式生效', 'Applies in No-TUN mode only')
-                      : s.t('仅免权限模式生效', 'Applies in No-TUN mode only'),
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                ),
-              ],
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (isNarrow && targetRoomLabel.isNotEmpty)
+                    TonalBadge(label: targetRoomLabel),
+                  Text(
+                    Platform.isAndroid
+                        ? s.t(
+                            '绑定到当前房间，切换房间互不干扰（仅免 VPN 模式生效）',
+                            'Bound to this room (No-TUN mode only)',
+                          )
+                        : s.t(
+                            '绑定到当前房间，多连与切换房间互不干扰（仅免权限模式生效）',
+                            'Bound to this room (No-TUN mode only)',
+                          ),
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
               const SizedBox(height: 10),
               if (rules.isEmpty)
                 Text(

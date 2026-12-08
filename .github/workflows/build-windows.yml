@@ -212,7 +212,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/easytier-android
-          key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-v1
+          key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-v2
           save-always: true
 
       - name: Setup protoc (for EasyTier FFI build)
@@ -229,6 +229,62 @@ jobs:
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git /tmp/easytier-src
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Patch 1: Skip SO_BINDTODEVICE for loopback addresses (127.0.0.1 / ::1).
+          # EasyTier v2.6.4 socks5/port_forward uses BindDev::Auto on `127.0.0.1:<port>`,
+          # which resolves `lo` and invokes setsockopt(SO_BINDTODEVICE, "lo") -> EPERM on Android!
+          common_rs = Path("/tmp/easytier-src/easytier/src/tunnel/common.rs")
+          src = common_rs.read_text(encoding="utf-8")
+          old1 = "if local_ip.is_unspecified() || local_ip.is_multicast() {"
+          new1 = "if local_ip.is_unspecified() || local_ip.is_multicast() || local_ip.is_loopback() {"
+          assert old1 in src, "Failed to locate get_interface_name_by_ip guard in EasyTier"
+          src = src.replace(old1, new1, 1)
+
+          old2 = "if bind_addr.ip().is_unspecified() {\n        return Ok(());\n    }"
+          new2 = "if bind_addr.ip().is_unspecified() || bind_addr.ip().is_loopback() {\n        return Ok(());\n    }"
+          assert old2 in src, "Failed to locate setup_socket2_ext guard in EasyTier"
+          src = src.replace(old2, new2, 1)
+          common_rs.write_text(src, encoding="utf-8")
+
+          # Patch 2: Surface startup errors from `instance.get_latest_error_msg()` in
+          # `collect_network_infos()` when `instance.run()` fails before `api_service` is ready.
+          im_rs = Path("/tmp/easytier-src/easytier/src/instance_manager.rs")
+          im_src = im_rs.read_text(encoding="utf-8")
+          old3 = (
+              "        for instance in self.instance_map.iter() {\n"
+              "            if let Ok(info) = instance.get_running_info().await {\n"
+              "                ret.insert(*instance.key(), info);\n"
+              "            }\n"
+              "        }"
+          )
+          new3 = (
+              "        for instance in self.instance_map.iter() {\n"
+              "            match instance.get_running_info().await {\n"
+              "                Ok(info) => {\n"
+              "                    ret.insert(*instance.key(), info);\n"
+              "                }\n"
+              "                Err(_) => {\n"
+              "                    if let Some(err_msg) = instance.get_latest_error_msg() {\n"
+              "                        ret.insert(\n"
+              "                            *instance.key(),\n"
+              "                            NetworkInstanceRunningInfo {\n"
+              "                                running: false,\n"
+              "                                error_msg: Some(err_msg),\n"
+              "                                ..Default::default()\n"
+              "                            },\n"
+              "                        );\n"
+              "                    }\n"
+              "                }\n"
+              "            }\n"
+              "        }"
+          )
+          assert old3 in im_src, "Failed to locate collect_network_infos loop in EasyTier"
+          im_src = im_src.replace(old3, new3, 1)
+          im_rs.write_text(im_src, encoding="utf-8")
+          print("Successfully patched EasyTier v2.6.4 for Android No-TUN loopback & FFI error reporting")
+          PY
           cd /tmp/easytier-src/easytier-contrib/easytier-ffi
           rustup target add aarch64-linux-android
           cargo ndk -t arm64-v8a -p 24 build --release

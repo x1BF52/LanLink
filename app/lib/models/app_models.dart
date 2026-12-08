@@ -331,6 +331,7 @@ class PortForwardRule {
     required this.remotePort,
     this.enabled = true,
     this.presetId,
+    this.roomId,
   });
 
   final String id;
@@ -340,6 +341,7 @@ class PortForwardRule {
   final int remotePort;
   final bool enabled;
   final String? presetId;
+  final String? roomId;
 
   factory PortForwardRule.fromJson(Map<String, dynamic> json) {
     return PortForwardRule(
@@ -350,6 +352,7 @@ class PortForwardRule {
       remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
       enabled: (json['enabled'] as bool?) ?? true,
       presetId: json['preset_id'] as String?,
+      roomId: json['room_id'] as String?,
     );
   }
 }

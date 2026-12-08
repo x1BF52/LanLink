@@ -777,8 +777,11 @@ impl EasyTierRunner {
         }
         let raw = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME)?;
         if let Some(info) = parse_easytier_ffi_running_info(&raw) {
-            if !info.running {
-                return Some(info.error_msg.unwrap_or_else(|| "EasyTier 实例已停止运行".to_string()));
+            if !info.running || info.error_msg.is_some() {
+                return Some(
+                    info.error_msg
+                        .unwrap_or_else(|| "EasyTier 实例已停止运行".to_string()),
+                );
             }
         }
         None
@@ -1240,14 +1243,14 @@ pub struct EasyTierFfiRunningInfo {
 /// Accepts both `snake_case` and `camelCase` prost/serde field names.
 pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunningInfo> {
     let root: serde_json::Value = serde_json::from_str(raw_json.trim()).ok()?;
-    let running = root
-        .get("running")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
     let error_msg = json_get_any(&root, &["error_msg", "errorMsg"])
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    let running = root
+        .get("running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(error_msg.is_none());
     let events: Vec<String> = root
         .get("events")
         .and_then(|v| v.as_array())
@@ -1541,6 +1544,7 @@ mod tests {
             remote_port: 25565,
             enabled: true,
             preset_id: Some("minecraft".into()),
+            room_id: None,
         }];
         let toml_str = build_easytier_toml(
             &req,
@@ -1792,5 +1796,14 @@ mod tests {
             .find(|p| p.hostname == "PublicServer_CN")
             .unwrap();
         assert!(relay.is_public_server);
+
+        // Verify startup error JSON without explicit `running` field is treated as not running
+        let err_sample = r#"{"error_msg": "Operation not permitted (os error 1)"}"#;
+        let err_info = parse_easytier_ffi_running_info(err_sample).unwrap();
+        assert!(!err_info.running);
+        assert_eq!(
+            err_info.error_msg.as_deref(),
+            Some("Operation not permitted (os error 1)")
+        );
     }
 }

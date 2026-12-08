@@ -2485,6 +2485,7 @@ fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     local_port: port,
                     remote_port: port,
                     preset_id: None,
+                    room_id: None,
                 }) {
                     Ok(()) => pal.ok("已添加端口转发规则"),
                     Err(e) => pal.err(&format_cli_error(&e)),

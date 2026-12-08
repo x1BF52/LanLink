@@ -25,8 +25,8 @@ use crate::easytier::{
 use crate::lan_broadcast::{LanBroadcastRelay, DEFAULT_BROADCAST_PORTS};
 use crate::models::{
     ActiveSessionEntry, ActiveSessionInfo, AdapterActionSpec, AdapterSummary, AppSnapshot,
-    BroadcastRelayStatus, DiagnosticReport, GamePreset, LogEntry, PeerInfo, PortProtocol,
-    SessionStatus, StartSessionRequest, UpdateInfo, UserSettings, WsEvent,
+    BroadcastRelayStatus, DiagnosticReport, GamePreset, LogEntry, PeerInfo, PortForwardRule,
+    PortProtocol, SessionStatus, StartSessionRequest, UpdateInfo, UserSettings, WsEvent,
 };
 use crate::network::{
     fix_windows_firewall_for_lanlink_adapter, is_elevated_admin, run_diagnostics,
@@ -60,6 +60,91 @@ pub(crate) struct SessionSlot {
     pub poke_listener: Mutex<Option<PokeListener>>,
     pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
     pub bound_notun_ports: RwLock<Vec<(PortProtocol, u16)>>,
+    /// Per-session port forwarding rules when running an ephemeral (unsaved) room.
+    pub ephemeral_port_forwards: RwLock<Vec<PortForwardRule>>,
+}
+
+/// Build preset-managed `PortForwardRule` entries for a list of preset IDs.
+pub(crate) fn build_preset_port_forwards(
+    game_presets: &[String],
+    all_presets: &[GamePreset],
+    room_id: Option<String>,
+) -> Vec<PortForwardRule> {
+    let mut rules = Vec::new();
+    for pid in game_presets {
+        if let Some(preset) = all_presets.iter().find(|p| &p.id == pid) {
+            for port in &preset.ports {
+                let exists = rules.iter().any(|r: &PortForwardRule| {
+                    r.preset_id.as_deref() == Some(pid.as_str())
+                        && r.remote_port == port.port
+                        && r.protocol == port.protocol
+                });
+                if !exists {
+                    rules.push(PortForwardRule {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: format!("{} ({})", preset.name_zh, port.label),
+                        protocol: port.protocol,
+                        local_port: port.port,
+                        remote_port: port.port,
+                        enabled: true,
+                        preset_id: Some(preset.id.clone()),
+                        room_id: room_id.clone(),
+                    });
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// Synchronize preset-managed port forwards for ONE specific room (`room_id`),
+/// preserving all custom rules (`preset_id.is_none()`) and NEVER touching other rooms' rules.
+pub(crate) fn sync_preset_port_forwards_for_room(
+    port_forwards: &mut Vec<PortForwardRule>,
+    room_id: Option<&str>,
+    game_presets: &[String],
+    all_presets: &[GamePreset],
+) -> bool {
+    let desired_set: std::collections::HashSet<&str> =
+        game_presets.iter().map(|s| s.as_str()).collect();
+    let before = port_forwards.len();
+    port_forwards.retain(|r| {
+        if r.room_id.as_deref() != room_id {
+            return true;
+        }
+        match r.preset_id.as_deref() {
+            Some(pid) => desired_set.contains(pid),
+            None => true,
+        }
+    });
+    let mut changed = port_forwards.len() != before;
+
+    for pid in game_presets {
+        if let Some(preset) = all_presets.iter().find(|p| &p.id == pid) {
+            for port in &preset.ports {
+                let exists = port_forwards.iter().any(|r| {
+                    r.room_id.as_deref() == room_id
+                        && r.preset_id.as_deref() == Some(pid.as_str())
+                        && r.remote_port == port.port
+                        && r.protocol == port.protocol
+                });
+                if !exists {
+                    port_forwards.push(PortForwardRule {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: format!("{} ({})", preset.name_zh, port.label),
+                        protocol: port.protocol,
+                        local_port: port.port,
+                        remote_port: port.port,
+                        enabled: true,
+                        preset_id: Some(preset.id.clone()),
+                        room_id: room_id.map(str::to_string),
+                    });
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Monotonic per-session traffic accumulator: keeps session totals monotonically increasing
@@ -581,6 +666,36 @@ impl AppState {
             owner_session_id: civ6_owner_id,
         }];
 
+        let focused_slot_ref = focused_id
+            .as_deref()
+            .and_then(|fid| slots.iter().find(|s| s.session_id == fid));
+        let scoped_port_forwards = if let Some(slot) = focused_slot_ref {
+            if let Some(ref rid) = slot.room_id {
+                persisted
+                    .port_forwards
+                    .iter()
+                    .filter(|r| r.room_id.as_deref() == Some(rid.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                slot.ephemeral_port_forwards.read().await.clone()
+            }
+        } else if let Some(ref active_rid) = persisted.active_room_id {
+            persisted
+                .port_forwards
+                .iter()
+                .filter(|r| r.room_id.as_deref() == Some(active_rid.as_str()))
+                .cloned()
+                .collect()
+        } else {
+            persisted
+                .port_forwards
+                .iter()
+                .filter(|r| r.room_id.is_none())
+                .cloned()
+                .collect()
+        };
+
         AppSnapshot {
             core_version: env!("CARGO_PKG_VERSION").to_string(),
             session,
@@ -591,7 +706,7 @@ impl AppState {
             relays: persisted.relays,
             rooms,
             active_room_id: persisted.active_room_id,
-            port_forwards: persisted.port_forwards,
+            port_forwards: scoped_port_forwards,
             broadcast_relay,
             civ6,
             adapters,

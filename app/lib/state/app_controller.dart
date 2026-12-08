@@ -1123,23 +1123,12 @@ class AppController extends ChangeNotifier {
 
   Future<InvitePayload> parseInvite(String code) => _client.parseInvite(code);
 
-  /// Syncs bundled game presets for No-TUN port forwarding from an invite payload.
-  /// Per-room broadcast relay and Civ6 add-on are stored directly on the imported room or
-  /// passed into `startSession` so they NEVER leak onto unrelated active rooms!
-  Future<void> syncInviteAddons(InvitePayload payload) async {
-    for (final presetId in payload.gamePresets) {
-      try {
-        await _client.toggleGamePreset(presetId: presetId, enable: true);
-      } catch (_) {}
-    }
-  }
-
   /// Imports a rich invite link: deduplicates by `roomName` (updating existing client room
-  /// instead of piling up duplicates) and optionally syncs bundled add-ons.
+  /// instead of piling up duplicates). Presets, broadcast relay, and Civ6 are stored
+  /// directly on the imported room so they NEVER leak onto unrelated active rooms.
   Future<RoomProfile> importInviteAsRoom(
     InvitePayload payload, {
     required String secretOverride,
-    bool syncAddons = true,
   }) async {
     final secret = (payload.roomSecret?.isNotEmpty ?? false)
         ? payload.roomSecret!
@@ -1188,10 +1177,8 @@ class AppController extends ChangeNotifier {
       );
     }
 
-    if (syncAddons) {
-      await syncInviteAddons(payload);
-    }
-
+    // Preset port forwards are now bound strictly per-room on the backend via `gamePresets`
+    // inside `createRoom`/`updateRoom` — never mutate unrelated active rooms here.
     return room;
   }
 
@@ -1246,8 +1233,8 @@ class AppController extends ChangeNotifier {
         : secretOverride;
     final effectiveMode = modeOverride ?? payload.recommendedMode;
 
-    await syncInviteAddons(payload);
-
+    // Temporary session presets/port-forwards are scoped strictly inside `startTemporarySession`
+    // via `gamePresets` so joining an invite never pollutes saved rooms' port forwards.
     _busy = true;
     _busyAction = BusyAction.starting;
     notifyListeners();

@@ -608,13 +608,18 @@ async fn switch_session_mode(
 struct TogglePresetRequest {
     preset_id: String,
     enable: bool,
+    #[serde(default)]
+    room_id: Option<String>,
 }
 
 async fn toggle_game_preset(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TogglePresetRequest>,
 ) -> impl IntoResponse {
-    match state.toggle_game_preset(&req.preset_id, req.enable).await {
+    match state
+        .toggle_game_preset_for_room(&req.preset_id, req.enable, req.room_id.as_deref())
+        .await
+    {
         Ok(changed) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "changed": changed})),
@@ -932,7 +937,7 @@ mod tests {
         let toggled = state.toggle_relay_enabled(&relay.id, false).await.unwrap();
         assert!(!toggled.enabled);
 
-        // 3. Add a generic game port forward (Minecraft)
+        // 3. Add a generic game port forward (Minecraft) — scoped to active room
         let rule = state
             .add_port_forward(AddPortForwardRequest {
                 name: "Minecraft".into(),
@@ -940,10 +945,46 @@ mod tests {
                 local_port: 25565,
                 remote_port: 25565,
                 preset_id: Some("minecraft_java".into()),
+                room_id: None,
             })
             .await
             .unwrap();
         assert_eq!(rule.remote_port, 25565);
+        assert_eq!(rule.room_id.as_deref(), Some(quick.id.as_str()));
+
+        // 3b. Verify strict per-room port-forward & preset isolation across rooms
+        let room_b = state
+            .create_random_room(Some("Room B".into()), None)
+            .await
+            .unwrap();
+        // Switching to Room B must NOT inherit Room A's Minecraft rule
+        assert!(state.snapshot().await.port_forwards.is_empty());
+        // Room B can independently bind the same local port 25565 without conflicting with Room A
+        let rule_b = state
+            .add_port_forward(AddPortForwardRequest {
+                name: "Room B Custom".into(),
+                protocol: PortProtocol::Tcp,
+                local_port: 25565,
+                remote_port: 25565,
+                preset_id: None,
+                room_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rule_b.room_id.as_deref(), Some(room_b.id.as_str()));
+        assert_eq!(state.snapshot().await.port_forwards.len(), 1);
+        // Deleting Room B cleans up Room B's rules and leaves Room A's rule intact
+        state.select_room(&quick.id).await.unwrap();
+        assert_eq!(state.snapshot().await.port_forwards.len(), 1);
+        assert_eq!(state.snapshot().await.port_forwards[0].id, rule.id);
+        state.delete_room(&room_b.id).await.unwrap();
+        assert!(!state
+            .persisted
+            .read()
+            .await
+            .port_forwards
+            .iter()
+            .any(|r| r.id == rule_b.id));
 
         // 4. Toggle game preset atomically & verify invite packs active presets + broadcast relay
         assert!(state.toggle_game_preset("terraria", true).await.unwrap());
@@ -1154,6 +1195,7 @@ mod tests {
                 poke_listener: tokio::sync::Mutex::new(None),
                 civ6_notun_tunnel_port: tokio::sync::RwLock::new(None),
                 bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
+                ephemeral_port_forwards: tokio::sync::RwLock::new(Vec::new()),
             })
         };
 

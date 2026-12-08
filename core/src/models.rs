@@ -223,6 +223,7 @@ pub struct PeerInfo {
 }
 
 /// A game port-forwarding rule (used in No-TUN mode and shown as reference in TUN mode).
+/// Scoped to a specific saved room via `room_id` (or ephemeral session in memory).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortForwardRule {
     pub id: String,
@@ -232,6 +233,8 @@ pub struct PortForwardRule {
     pub remote_port: u16,
     pub enabled: bool,
     pub preset_id: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,7 +243,10 @@ pub struct AddPortForwardRequest {
     pub protocol: PortProtocol,
     pub local_port: u16,
     pub remote_port: u16,
+    #[serde(default)]
     pub preset_id: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
 }
 
 /// Built-in or external JSON plugin preset for common LAN games.

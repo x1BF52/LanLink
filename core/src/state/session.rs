@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -265,10 +265,11 @@ impl AppState {
             *self.last_error_session.write().await = None;
         }
 
-        // Preserve Civ6 & broadcast ports when replacing an existing slot (inspected BEFORE teardown!)
+        // Preserve Civ6, broadcast ports, and ephemeral port forwards when replacing an existing slot (inspected BEFORE teardown!)
         let mut was_civ6_enabled = force_civ6_addon;
         #[allow(unused_variables)]
         let mut was_broadcast_ports: Option<Vec<u16>> = None;
+        let mut was_ephemeral_port_forwards: Option<Vec<PortForwardRule>> = None;
         let mut preserve_session_id: Option<String> = None;
 
         if let Some(ref repl_id) = replace_slot_id {
@@ -282,6 +283,12 @@ impl AppState {
                     .await
                     .as_ref()
                     .map(|r| r.ports.clone());
+            }
+            if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
+                if old_slot.room_id.is_none() {
+                    was_ephemeral_port_forwards =
+                        Some(old_slot.ephemeral_port_forwards.read().await.clone());
+                }
             }
             preserve_session_id = Some(repl_id.clone());
         } else if effective_concurrent {
@@ -473,24 +480,55 @@ impl AppState {
         }
 
         let civ6_enabled = was_civ6_enabled;
-        // Determine per-session No-TUN port forwards & filter out local bind conflicts with other rooms
+        let all_presets = self.all_game_presets();
+        let ephemeral_rules: Vec<PortForwardRule> = if req.room_id.is_none() {
+            was_ephemeral_port_forwards.unwrap_or_else(|| {
+                super::build_preset_port_forwards(&req.game_presets, &all_presets, None)
+            })
+        } else {
+            Vec::new()
+        };
+
+        // Determine strictly per-room No-TUN port forwards & filter out runtime bind conflicts with other concurrent rooms
         let (effective_port_forwards, mut bound_notun_pairs) = if req.mode == NetworkMode::NoTun
             && req.role == RoomRole::Client
         {
-            let all_rules = self.persisted.read().await.port_forwards.clone();
-            let room_preset_set: HashSet<&str> =
-                req.game_presets.iter().map(|s| s.as_str()).collect();
-            let filter_by_room_presets = !room_preset_set.is_empty() && !other_slots.is_empty();
-            let mut filtered: Vec<PortForwardRule> = Vec::new();
-            let mut bound: Vec<(PortProtocol, u16)> = Vec::new();
-            for rule in all_rules.into_iter().filter(|r| r.enabled) {
-                if filter_by_room_presets {
-                    if let Some(ref pid) = rule.preset_id {
-                        if !room_preset_set.contains(pid.as_str()) {
-                            continue;
-                        }
+            let room_rules: Vec<PortForwardRule> = if let Some(ref rid) = req.room_id {
+                let mut rules: Vec<PortForwardRule> = self
+                    .persisted
+                    .read()
+                    .await
+                    .port_forwards
+                    .iter()
+                    .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
+                    .cloned()
+                    .collect();
+                // Ensure any presets requested on the room are materialized even if not yet stored
+                for extra in super::build_preset_port_forwards(
+                    &req.game_presets,
+                    &all_presets,
+                    Some(rid.clone()),
+                ) {
+                    let exists = rules.iter().any(|r| {
+                        r.preset_id == extra.preset_id
+                            && r.remote_port == extra.remote_port
+                            && r.protocol == extra.protocol
+                    });
+                    if !exists {
+                        rules.push(extra);
                     }
                 }
+                rules
+            } else {
+                ephemeral_rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .cloned()
+                    .collect()
+            };
+            let mut filtered: Vec<PortForwardRule> = Vec::new();
+            let mut bound: Vec<(PortProtocol, u16)> = Vec::new();
+            for rule in room_rules {
                 let mut conflict_owner: Option<String> = None;
                 for &p in expand_protocols(rule.protocol) {
                     if let Some(owner) = other_notun_binds.get(&(p, rule.local_port)) {
@@ -592,6 +630,7 @@ impl AppState {
             poke_listener: Mutex::new(None),
             civ6_notun_tunnel_port: RwLock::new(civ6_tunnel_port),
             bound_notun_ports: RwLock::new(bound_notun_pairs),
+            ephemeral_port_forwards: RwLock::new(ephemeral_rules),
         });
 
         *self.last_error_session.write().await = None;
@@ -1453,6 +1492,27 @@ impl AppState {
                 },
             )
             .await?;
+        // Migrate any custom ephemeral port forwards onto the newly saved room.
+        let custom_ephemeral: Vec<PortForwardRule> = slot
+            .ephemeral_port_forwards
+            .read()
+            .await
+            .iter()
+            .filter(|r| r.preset_id.is_none())
+            .cloned()
+            .collect();
+        if !custom_ephemeral.is_empty() {
+            let cfg_clone = {
+                let mut cfg = self.persisted.write().await;
+                for mut rule in custom_ephemeral {
+                    rule.room_id = Some(saved.id.clone());
+                    cfg.port_forwards.push(rule);
+                }
+                cfg.clone()
+            };
+            let _ = self.save_config_snapshot(cfg_clone).await;
+            self.broadcast_snapshot().await;
+        }
         self.append_log(
             "ok",
             "room",
