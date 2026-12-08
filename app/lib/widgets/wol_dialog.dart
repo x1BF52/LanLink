@@ -42,6 +42,7 @@ Future<void> showWolWakeDialog(
             final cs = Theme.of(ctx).colorScheme;
             final tt = Theme.of(ctx).textTheme;
             final liveSnap = controller.snapshot;
+            final session = liveSnap.session;
             final savedRoom = liveSnap.runningSavedRoom;
             final livePeers = liveSnap.playerPeers
                 .where((p) => p.virtualIp.trim().isNotEmpty)
