@@ -348,12 +348,16 @@ class _SettingsPageState extends State<SettingsPage> {
                         scrollDirection: Axis.horizontal,
                         child: SegmentedButton<String>(
                           showSelectedIcon: false,
-                          style: ButtonStyle(
-                            visualDensity: isCompact
-                                ? VisualDensity.compact
-                                : VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
+                          style: isCompact
+                              ? ButtonStyle(
+                                  padding: WidgetStateProperty.all(
+                                    const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 0,
+                                    ),
+                                  ),
+                                )
+                              : null,
                           segments: [
                             ButtonSegment(
                               value: 'system',
@@ -396,12 +400,16 @@ class _SettingsPageState extends State<SettingsPage> {
                         scrollDirection: Axis.horizontal,
                         child: SegmentedButton<String>(
                           showSelectedIcon: false,
-                          style: ButtonStyle(
-                            visualDensity: isCompact
-                                ? VisualDensity.compact
-                                : VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
+                          style: isCompact
+                              ? ButtonStyle(
+                                  padding: WidgetStateProperty.all(
+                                    const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 0,
+                                    ),
+                                  ),
+                                )
+                              : null,
                           segments: const [
                             ButtonSegment(value: 'zh', label: Text('简体中文')),
                             ButtonSegment(value: 'en', label: Text('English')),
@@ -422,7 +430,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         control: OutlinedButton.icon(
                           style: OutlinedButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            minimumSize: const Size(0, 40),
+                            minimumSize: const Size(0, 38),
                             padding: const EdgeInsets.symmetric(
                               horizontal: 14,
                               vertical: 0,
@@ -461,12 +469,16 @@ class _SettingsPageState extends State<SettingsPage> {
                         scrollDirection: Axis.horizontal,
                         child: SegmentedButton<double>(
                           showSelectedIcon: false,
-                          style: ButtonStyle(
-                            visualDensity: isCompact
-                                ? VisualDensity.compact
-                                : VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
+                          style: isCompact
+                              ? ButtonStyle(
+                                  padding: WidgetStateProperty.all(
+                                    const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 0,
+                                    ),
+                                  ),
+                                )
+                              : null,
                           segments: const [
                             ButtonSegment(value: 0.9, label: Text('90%')),
                             ButtonSegment(value: 1.0, label: Text('100%')),
@@ -508,56 +520,60 @@ class _SettingsPageState extends State<SettingsPage> {
                           _buildSettingControlRow(
                             context,
                             label: s.t('功能层级', 'Experience'),
-                            minInlineWidth: 260,
-                            control: SegmentedButton<bool>(
-                              showSelectedIcon: false,
-                              segments: [
-                                ButtonSegment(
-                                  value: false,
-                                  label: Text(s.t('简洁联机', 'Simple')),
-                                ),
-                                ButtonSegment(
-                                  value: true,
-                                  label: Text(s.t('专业组网', 'Pro Network')),
-                                ),
-                              ],
-                              selected: {settings.proMode},
-                              onSelectionChanged: (v) async {
-                                final nextPro = v.first;
-                                await _applySettings(
-                                  settings.copyWith(proMode: nextPro),
-                                );
-                                if (mounted) {
-                                  context.showToast(
-                                    nextPro
-                                        ? s.t(
-                                            '已切换至专业组网模式',
-                                            'Switched to Pro Network mode',
-                                          )
-                                        : s.t(
-                                            '已切换至简洁联机模式',
-                                            'Switched to Simple mode',
+                            subtitle: settings.proMode
+                                ? s.t(
+                                    '开放子网路由、远程唤醒、系统服务与网络传输调优，随时可切回简洁联机',
+                                    'Unlocks subnet routing, Wake-on-LAN, system service, and transport tuning',
+                                  )
+                                : s.t(
+                                    '隐藏高级组网选项并使用默认网络配置，已保存的专业配置会保留',
+                                    'Hides advanced networking options while preserving saved Pro configs',
+                                  ),
+                            minInlineWidth: 420,
+                            control: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: SegmentedButton<bool>(
+                                showSelectedIcon: false,
+                                style: isCompact
+                                    ? ButtonStyle(
+                                        padding: WidgetStateProperty.all(
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 0,
                                           ),
+                                        ),
+                                      )
+                                    : null,
+                                segments: [
+                                  ButtonSegment(
+                                    value: false,
+                                    label: Text(s.t('简洁联机', 'Simple')),
+                                  ),
+                                  ButtonSegment(
+                                    value: true,
+                                    label: Text(s.t('专业组网', 'Pro Network')),
+                                  ),
+                                ],
+                                selected: {settings.proMode},
+                                onSelectionChanged: (v) async {
+                                  final nextPro = v.first;
+                                  await _applySettings(
+                                    settings.copyWith(proMode: nextPro),
                                   );
-                                }
-                              },
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(
-                              settings.proMode
-                                  ? s.t(
-                                      '开放子网路由、远程唤醒、系统服务与网络传输调优；随时可切回简洁联机。',
-                                      'Unlocks subnet routing, Wake-on-LAN, system service, and transport tuning. Switch back anytime.',
-                                    )
-                                  : s.t(
-                                      '隐藏高级组网选项并使用默认网络配置；已保存的专业配置会保留。',
-                                      'Hides advanced networking options and uses clean defaults without deleting saved Pro configs.',
-                                    ),
-                              style: tt.bodySmall?.copyWith(
-                                color: cs.onSurfaceVariant,
-                                height: 1.4,
+                                  if (mounted) {
+                                    context.showToast(
+                                      nextPro
+                                          ? s.t(
+                                              '已切换至专业组网模式',
+                                              'Switched to Pro Network mode',
+                                            )
+                                          : s.t(
+                                              '已切换至简洁联机模式',
+                                              'Switched to Simple mode',
+                                            ),
+                                    );
+                                  }
+                                },
                               ),
                             ),
                           ),
@@ -577,7 +593,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       icon: Icons.tune_rounded,
                       title: s.t('昵称与网络', 'Profile & Network'),
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
                     Padding(
                       padding: EdgeInsets.only(left: subIndent, right: 2),
                       child: Column(
@@ -619,7 +635,8 @@ class _SettingsPageState extends State<SettingsPage> {
                         const SizedBox(width: 8),
                         FilledButton.tonal(
                           style: FilledButton.styleFrom(
-                            minimumSize: const Size(0, 44),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(0, 42),
                             padding: const EdgeInsets.symmetric(horizontal: 16),
                           ),
                           onPressed: !controller.coreConnected
@@ -668,49 +685,53 @@ class _SettingsPageState extends State<SettingsPage> {
                     _buildSettingControlRow(
                       context,
                       label: s.t('弱网加速', 'TCP Acceleration'),
-                      minInlineWidth: 260,
-                      control: SegmentedButton<String>(
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(
-                            value: 'off',
-                            label: Text(s.t('关闭', 'Off')),
-                          ),
-                          const ButtonSegment(
-                            value: 'kcp',
-                            label: Text('KCP'),
-                          ),
-                          const ButtonSegment(
-                            value: 'quic',
-                            label: Text('QUIC'),
-                          ),
-                        ],
-                        selected: {
-                          settings.enableQuicProxy
-                              ? 'quic'
-                              : (settings.enableKcp ? 'kcp' : 'off'),
-                        },
-                        onSelectionChanged: (v) {
-                          final mode = v.first;
-                          _applySettings(
-                            settings.copyWith(
-                              enableKcp: mode == 'kcp',
-                              enableQuicProxy: mode == 'quic',
-                            ),
-                          );
-                        },
+                      subtitle: s.t(
+                        '仅加速隧道内 TCP 流量（MC、远程桌面、文件传输）；KCP 偏低延迟，QUIC 偏高带宽抗抖动',
+                        'Accelerates TCP over lossy links. KCP favors low latency; QUIC favors higher throughput',
                       ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Text(
-                        s.t(
-                          '仅加速隧道内 TCP 流量（MC、远程桌面、文件传输等）；KCP 偏低延迟，QUIC 偏高带宽抗抖动。',
-                          'Accelerates TCP over lossy links (Minecraft, RDP, file transfers). KCP favors low latency; QUIC (BBR) favors higher throughput and lower jitter.',
-                        ),
-                        style: tt.bodySmall?.copyWith(
-                          color: cs.onSurfaceVariant,
-                          height: 1.4,
+                      minInlineWidth: 420,
+                      control: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SegmentedButton<String>(
+                          showSelectedIcon: false,
+                          style: isCompact
+                              ? ButtonStyle(
+                                  padding: WidgetStateProperty.all(
+                                    const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 0,
+                                    ),
+                                  ),
+                                )
+                              : null,
+                          segments: [
+                            ButtonSegment(
+                              value: 'off',
+                              label: Text(s.t('关闭', 'Off')),
+                            ),
+                            const ButtonSegment(
+                              value: 'kcp',
+                              label: Text('KCP'),
+                            ),
+                            const ButtonSegment(
+                              value: 'quic',
+                              label: Text('QUIC'),
+                            ),
+                          ],
+                          selected: {
+                            settings.enableQuicProxy
+                                ? 'quic'
+                                : (settings.enableKcp ? 'kcp' : 'off'),
+                          },
+                          onSelectionChanged: (v) {
+                            final mode = v.first;
+                            _applySettings(
+                              settings.copyWith(
+                                enableKcp: mode == 'kcp',
+                                enableQuicProxy: mode == 'quic',
+                              ),
+                            );
+                          },
                         ),
                       ),
                     ),
@@ -776,9 +797,10 @@ class _SettingsPageState extends State<SettingsPage> {
                             const SizedBox(width: 8),
                             FilledButton.tonal(
                               style: FilledButton.styleFrom(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                 minimumSize: const Size(0, 42),
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
+                                  horizontal: 16,
                                 ),
                               ),
                               onPressed: !controller.coreConnected
@@ -897,7 +919,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       )
                                     : null)),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 6),
                       Padding(
                         padding: EdgeInsets.only(left: subIndent, right: 2),
                         child: Column(
@@ -1253,8 +1275,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                               'Windows Service',
                                             ),
                                             style: tt.titleSmall?.copyWith(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w700,
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w600,
                                             ),
                                           ),
                                         ),
@@ -1272,6 +1294,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                               'Connects at the Windows lock screen before sign-in. Ideal for unattended hosts.',
                                             ),
                                       style: tt.bodySmall?.copyWith(
+                                        fontSize: 12.5,
                                         color: cs.onSurfaceVariant,
                                         height: 1.4,
                                       ),
@@ -1393,7 +1416,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             OutlinedButton.icon(
                               style: OutlinedButton.styleFrom(
                                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                minimumSize: const Size(0, 40),
+                                minimumSize: const Size(0, 38),
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 14,
                                   vertical: 0,
@@ -1431,7 +1454,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             OutlinedButton.icon(
                               style: OutlinedButton.styleFrom(
                                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                minimumSize: const Size(0, 40),
+                                minimumSize: const Size(0, 38),
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 14,
                                   vertical: 0,
@@ -1476,7 +1499,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           FilledButton.tonalIcon(
                             style: FilledButton.styleFrom(
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              minimumSize: const Size(0, 40),
+                              minimumSize: const Size(0, 38),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 14,
                                 vertical: 0,
@@ -1490,10 +1513,6 @@ class _SettingsPageState extends State<SettingsPage> {
                               s.t('重新检测', 'Re-check'),
                               maxLines: 1,
                               softWrap: false,
-                              style: const TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                              ),
                             ),
                           ),
                         ],
@@ -1639,7 +1658,9 @@ class _SettingsPageState extends State<SettingsPage> {
 
                   final copyLogsBtn = OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size(0, 38),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
                     ),
                     onPressed: () async {
                       final report = controller.buildSanitizedDiagnosticLog(
@@ -1668,7 +1689,9 @@ class _SettingsPageState extends State<SettingsPage> {
 
                   final exportLogsBtn = OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size(0, 38),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
                     ),
                     onPressed: _exportingLog
                         ? null
@@ -1802,8 +1825,14 @@ class _SettingsPageState extends State<SettingsPage> {
                                             diag.logFilePath != null)
                                           OutlinedButton.icon(
                                             style: OutlinedButton.styleFrom(
-                                              visualDensity:
-                                                  VisualDensity.compact,
+                                              tapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                              minimumSize: const Size(0, 38),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 12,
+                                              ),
                                             ),
                                             onPressed: () =>
                                                 controller.openLogsDirectory(),
@@ -2003,13 +2032,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? null
                       : () => showBackupImportDialog(context, c),
                   icon: const Icon(Icons.restore_rounded, size: 17),
-                  label: Text(
-                    s.t('导入恢复', 'Import'),
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  label: Text(s.t('导入恢复', 'Import')),
                 ),
                 FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
@@ -2021,13 +2044,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       ? null
                       : () => showBackupExportDialog(context, c),
                   icon: const Icon(Icons.lock_outline_rounded, size: 17),
-                  label: Text(
-                    s.t('导出加密备份', 'Export Backup'),
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  label: Text(s.t('导出加密备份', 'Export Backup')),
                 ),
               ],
             ),
@@ -2041,8 +2058,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 'Encrypt rooms, secrets, custom relays, and port rules with a passphrase for cross-device migration.',
               ),
               style: tt.bodySmall?.copyWith(
+                fontSize: 12.5,
                 color: cs.onSurfaceVariant,
-                height: 1.45,
+                height: 1.4,
               ),
             ),
           ),
@@ -2269,10 +2287,6 @@ class _SettingsPageState extends State<SettingsPage> {
                         : s.t('检查更新', 'Check Update'),
                     maxLines: 1,
                     softWrap: false,
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                    ),
                   ),
                 ),
                 if (info != null && info.hasUpdate)
@@ -2298,10 +2312,6 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                       maxLines: 1,
                       softWrap: false,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                      ),
                     ),
                   ),
               ],
@@ -2313,6 +2323,8 @@ class _SettingsPageState extends State<SettingsPage> {
             child: Text(
               statusDesc,
               style: tt.bodySmall?.copyWith(
+                fontSize: 12.5,
+                height: 1.4,
                 color: hasUpdate ? cs.primary : cs.onSurfaceVariant,
                 fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.w400,
               ),
@@ -2323,29 +2335,47 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  /// Balanced setting row: keeps label + control optically centered on ONE horizontal row
-  /// with uniform 40px minimum height; if too narrow, drops control cleanly to row 2 right-aligned.
+  /// Balanced setting row: keeps title (+ optional subtitle) + control optically centered
+  /// with uniform 38px minimum height and identical typography to `_buildSettingSwitchRow`.
   Widget _buildSettingControlRow(
     BuildContext context, {
     required String label,
+    String? subtitle,
     required Widget control,
     double minInlineWidth = 340,
   }) {
+    final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final labelStyle = tt.bodyMedium?.copyWith(
-      fontSize: 15.5,
-      height: 1.2,
+      fontSize: 14.5,
+      height: 1.25,
       fontWeight: FontWeight.w600,
     );
+    final subtitleStyle = tt.bodySmall?.copyWith(
+      fontSize: 12.5,
+      height: 1.4,
+      color: cs.onSurfaceVariant,
+    );
+    final textBlock = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: labelStyle),
+        if (subtitle != null && subtitle.isNotEmpty) ...[
+          const SizedBox(height: 3),
+          Text(subtitle, style: subtitleStyle),
+        ],
+      ],
+    );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
+      padding: const EdgeInsets.symmetric(vertical: 11),
       child: LayoutBuilder(
         builder: (ctx, box) {
           if (box.maxWidth < minInlineWidth) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(label, style: labelStyle),
+                textBlock,
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerRight,
@@ -2355,21 +2385,27 @@ class _SettingsPageState extends State<SettingsPage> {
             );
           }
           return ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40),
+            constraints: const BoxConstraints(minHeight: 38),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Text(label, style: labelStyle),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Flexible(child: control),
-                    ],
+                if (subtitle != null && subtitle.isNotEmpty) ...[
+                  Expanded(child: textBlock),
+                  const SizedBox(width: 16),
+                  control,
+                ] else ...[
+                  Text(label, style: labelStyle),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Flexible(child: control),
+                      ],
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           );
@@ -2378,8 +2414,7 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  /// Symmetrically centered two-line switch setting row (replaces SwitchListTile whose
-  /// built-in ListTile baseline padding shifts title+subtitle visually downward).
+  /// Symmetrically centered two-line switch setting row aligned flush with `_buildSettingControlRow`.
   Widget _buildSettingSwitchRow(
     BuildContext context, {
     required String title,
@@ -2389,51 +2424,49 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(12),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onChanged == null ? null : () => onChanged(!value),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        style: tt.bodyMedium?.copyWith(
-                          fontSize: 15.5,
-                          height: 1.25,
-                          fontWeight: FontWeight.w600,
-                        ),
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(10),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onChanged == null ? null : () => onChanged(!value),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 11),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: tt.bodyMedium?.copyWith(
+                        fontSize: 14.5,
+                        height: 1.25,
+                        fontWeight: FontWeight.w600,
                       ),
-                      const SizedBox(height: 3),
-                      Text(
-                        subtitle,
-                        style: tt.bodySmall?.copyWith(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: cs.onSurfaceVariant,
-                        ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: tt.bodySmall?.copyWith(
+                        fontSize: 12.5,
+                        height: 1.4,
+                        color: cs.onSurfaceVariant,
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 14),
-                Switch(
-                  value: value,
-                  onChanged: onChanged,
-                ),
-              ],
-            ),
+              ),
+              const SizedBox(width: 16),
+              Switch(
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                value: value,
+                onChanged: onChanged,
+              ),
+            ],
           ),
         ),
       ),
@@ -2451,8 +2484,19 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final titleStyle = tt.bodySmall?.copyWith(
+      fontSize: 13,
+      height: 1.3,
+      fontWeight: FontWeight.w600,
+    );
+    final valueStyle = tt.bodySmall?.copyWith(
+      fontSize: 13,
+      height: 1.35,
+      color: cs.onSurfaceVariant,
+      fontFeatures: kTabularFigures,
+    );
     return Padding(
-      padding: EdgeInsets.fromLTRB(indent, 7, 2, 7),
+      padding: EdgeInsets.fromLTRB(indent, 8, 2, 8),
       child: LayoutBuilder(
         builder: (ctx, box) {
           final isNarrow = box.maxWidth < 440;
@@ -2473,7 +2517,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                        style: titleStyle,
                       ),
                     ),
                     if (titleBadge != null) ...[
@@ -2490,13 +2534,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 if (value.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(left: 25, top: 3),
-                    child: Text(
-                      value,
-                      style: tt.bodySmall?.copyWith(
-                        color: cs.onSurfaceVariant,
-                        fontFeatures: kTabularFigures,
-                      ),
-                    ),
+                    child: Text(value, style: valueStyle),
                   ),
               ],
             );
@@ -2510,7 +2548,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               const SizedBox(width: 10),
               SizedBox(
-                width: 155,
+                width: 162,
                 child: Row(
                   children: [
                     Flexible(
@@ -2518,7 +2556,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                        style: titleStyle,
                       ),
                     ),
                     if (titleBadge != null) ...[
@@ -2529,13 +2567,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ),
               Expanded(
-                child: Text(
-                  value,
-                  style: tt.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                    fontFeatures: kTabularFigures,
-                  ),
-                ),
+                child: Text(value, style: valueStyle),
               ),
               if (trailing != null) ...[
                 const SizedBox(width: 8),

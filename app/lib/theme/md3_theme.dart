@@ -225,19 +225,89 @@ ThemeData buildLanLinkTheme({
       ),
     ),
     // Override MD3's asymmetric 16/24 icon-button padding (which pulls CJK icon+label visually left)
-    // with a subtle 2px optical compensation (16/18) and 8px vertical padding so compact buttons stay 36px.
+    // with a subtle 2px optical compensation (16/18), and tighten CJK label line-height to 1.15
+    // with even leading distribution so Windows Microsoft YaHei UI sits dead-center in all buttons.
     filledButtonTheme: FilledButtonThemeData(
       style: ButtonStyle(
+        alignment: Alignment.center,
         padding: WidgetStateProperty.all(
           const EdgeInsets.fromLTRB(16, 8, 18, 8),
+        ),
+        textStyle: WidgetStateProperty.all(
+          const TextStyle(
+            fontFamily: kLanLinkFontFamily,
+            fontFamilyFallback: kLanLinkFontFallback,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+            height: 1.15,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
         ),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: ButtonStyle(
+        alignment: Alignment.center,
         padding: WidgetStateProperty.all(
           const EdgeInsets.fromLTRB(16, 8, 18, 8),
         ),
+        textStyle: WidgetStateProperty.all(
+          const TextStyle(
+            fontFamily: kLanLinkFontFamily,
+            fontFamilyFallback: kLanLinkFontFallback,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+            height: 1.15,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
+        ),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: ButtonStyle(
+        alignment: Alignment.center,
+        textStyle: WidgetStateProperty.all(
+          const TextStyle(
+            fontFamily: kLanLinkFontFamily,
+            fontFamilyFallback: kLanLinkFontFallback,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+            height: 1.15,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
+        ),
+      ),
+    ),
+    // Unified 38px pill height & optically centered CJK typography for all SegmentedButtons
+    // (eliminates desktop VisualDensity.compact 32px vs 40px mismatch and YaHei baseline drift).
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: ButtonStyle(
+        visualDensity: VisualDensity.standard,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        alignment: Alignment.center,
+        minimumSize: WidgetStateProperty.all(const Size(0, 38)),
+        padding: WidgetStateProperty.all(
+          const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+        ),
+        textStyle: WidgetStateProperty.all(
+          const TextStyle(
+            fontFamily: kLanLinkFontFamily,
+            fontFamilyFallback: kLanLinkFontFallback,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
+            height: 1.15,
+            leadingDistribution: TextLeadingDistribution.even,
+          ),
+        ),
+      ),
+    ),
+    chipTheme: const ChipThemeData(
+      labelStyle: TextStyle(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
+        fontSize: 12.5,
+        height: 1.15,
+        leadingDistribution: TextLeadingDistribution.even,
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
