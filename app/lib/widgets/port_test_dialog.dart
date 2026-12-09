@@ -232,7 +232,7 @@ Future<void> showPortTestDialog(
                     ] else ...[
                       Text(
                         s.t(
-                          '连续 6 次探测延迟抖动与丢包，快速排查游戏卡顿或串流掉帧原因。',
+                          '连续 6 次探测延迟抖动与丢包。',
                           'Runs 6 probes to measure RTT jitter, packet loss and live tunnel route.',
                         ),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -256,7 +256,7 @@ Future<void> showPortTestDialog(
                               controller: pingPortCtrl,
                               keyboardType: TextInputType.number,
                               decoration: InputDecoration(
-                                labelText: s.t('TCP 端口（可选）', 'TCP Port (Opt)'),
+                                labelText: s.t('TCP 端口', 'TCP Port'),
                                 hintText: s.t('留空 ICMP', 'ICMP'),
                               ),
                             ),

@@ -1068,7 +1068,7 @@ class DashboardPage extends StatelessWidget {
                       width: responsiveDialogWidth(ctx, 460),
                       child: Text(
                         s.t(
-                          '你可以保留当前房间并同时多连一个临时房间，或断开当前房间再切换。',
+                          '保留当前房间并多连一个临时房间，或断开后切换？',
                           'Keep current room(s) and add a temporary room concurrently, or disconnect and switch.',
                         ),
                       ),
@@ -1360,7 +1360,7 @@ class DashboardPage extends StatelessWidget {
               child: Text(
                 canMultiConnect
                     ? s.t(
-                        '你可以保留当前房间并同时多连「${r.label}」，或断开当前房间再切换。',
+                        '保留当前房间并多连「${r.label}」，或断开后切换？',
                         'Keep current room(s) and connect "${r.label}" concurrently, or disconnect and switch.',
                       )
                     : s.t(

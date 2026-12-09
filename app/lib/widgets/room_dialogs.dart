@@ -285,23 +285,35 @@ Future<void> showRoomEditorDialog(
                           segments: [
                             ButtonSegment(
                               value: 'host',
-                              icon: box.maxWidth >= 280
-                                  ? const Icon(
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (box.maxWidth >= 280) ...[
+                                    const Icon(
                                       Icons.star_outline_rounded,
                                       size: 17,
-                                    )
-                                  : null,
-                              label: Text(s.t('我是房主', 'Host')),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  Text(s.t('我是房主', 'Host')),
+                                ],
+                              ),
                             ),
                             ButtonSegment(
                               value: 'client',
-                              icon: box.maxWidth >= 280
-                                  ? const Icon(
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (box.maxWidth >= 280) ...[
+                                    const Icon(
                                       Icons.person_outline_rounded,
                                       size: 17,
-                                    )
-                                  : null,
-                              label: Text(s.t('我是加入者', 'Client')),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  Text(s.t('我是加入者', 'Client')),
+                                ],
+                              ),
                             ),
                           ],
                           selected: {role},
@@ -330,7 +342,7 @@ Future<void> showRoomEditorDialog(
                     ),
                     const SizedBox(height: 16),
                     Text(
-                      s.t('房间扩展功能（按房间独立生效）', 'Room Add-ons (Per-Room)'),
+                      s.t('房间扩展功能', 'Room Add-ons'),
                       style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
                             fontSize: 14.5,
                             fontWeight: FontWeight.w700,
@@ -353,8 +365,8 @@ Future<void> showRoomEditorDialog(
                       ),
                       subtitle: s.t(
                         mode == 'tun'
-                            ? '默认关闭；仅转发本房间勾选的 UDP 端口，多连互不干扰'
-                            : '仅 TUN 模式生效；切换到 TUN 后自动应用下方勾选端口',
+                            ? '转发所选 UDP 端口，支持局域网自动搜房'
+                            : '仅 TUN 模式生效',
                         mode == 'tun'
                             ? 'Off by default; forwards only selected UDP ports for this room'
                             : 'Applies in TUN mode only',
@@ -416,7 +428,7 @@ Future<void> showRoomEditorDialog(
                                         decoration: InputDecoration(
                                           isDense: true,
                                           hintText: s.t(
-                                            '添加 UDP 端口（1024-65535）',
+                                            '添加 UDP 端口',
                                             'Add UDP port (1024-65535)',
                                           ),
                                         ),
@@ -476,11 +488,11 @@ Future<void> showRoomEditorDialog(
                       value: civ6Addon,
                       onChanged: (v) => setState(() => civ6Addon = v),
                       title: s.t(
-                        '文明 6 局域网适配插件（可选）',
+                        '文明 6 局域网适配插件',
                         'Civilization VI LAN Plugin (Optional)',
                       ),
                       subtitle: s.t(
-                        '仅在游玩《文明 6》且跨网段搜不到房间时开启（随本房间生效）',
+                        '游玩《文明 6》搜不到房间时开启',
                         'Enable only for Civilization VI rooms; scoped to this room',
                       ),
                     ),
@@ -643,7 +655,7 @@ Future<void> showRoomEditorDialog(
                                 setState(() => usePublicRelays = v),
                             title: s.t('自动使用已启用的社区公共节点', 'Use enabled public nodes'),
                             subtitle: s.t(
-                              '推荐开启，自动并联低延迟可用节点协助打洞或中继',
+                              '自动并联低延迟节点协助打洞或中继',
                               'Recommended; connects to fastest enabled public nodes',
                             ),
                           ),
@@ -652,7 +664,7 @@ Future<void> showRoomEditorDialog(
                             Align(
                               alignment: Alignment.centerLeft,
                               child: Text(
-                                s.t('附加指定节点（可选）', 'Extra Custom Nodes'),
+                                s.t('附加指定节点', 'Extra Custom Nodes'),
                                 style: Theme.of(ctx)
                                     .textTheme
                                     .titleSmall
@@ -691,7 +703,7 @@ Future<void> showRoomEditorDialog(
                           TextField(
                             controller: extraPeerCtrl,
                             decoration: InputDecoration(
-                              labelText: s.t('临时节点地址（可选）', 'Ad-hoc Node URI'),
+                              labelText: s.t('临时节点地址', 'Ad-hoc Node URI'),
                               hintText: 'tcp://example.com:11010',
                               prefixIcon:
                                   const Icon(Icons.dns_outlined, size: 20),
@@ -702,7 +714,7 @@ Future<void> showRoomEditorDialog(
                             controller: hostIpCtrl,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '自定义房主虚拟 IP（可选，留空自动分配独立网段）',
+                                '自定义房主虚拟 IP',
                                 'Custom Host Virtual IP (Optional)',
                               ),
                               hintText: '10.144.144.1',
@@ -716,7 +728,7 @@ Future<void> showRoomEditorDialog(
                             controller: localIpCtrl,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '本机固定虚拟 IP（可选，改昵称不漂移）',
+                                '本机固定虚拟 IP',
                                 'Pinned Local Virtual IP (Optional)',
                               ),
                               hintText: role == 'host'
@@ -745,7 +757,7 @@ Future<void> showRoomEditorDialog(
                             alignment: Alignment.centerLeft,
                             child: Text(
                               s.t(
-                                '单机 / 子网网关与远程唤醒（专业组网 · 仅私网）',
+                                '单机 / 子网网关与远程唤醒',
                                 'Host / Subnet Gateway & WoL (Private Only)',
                               ),
                               style:
@@ -761,7 +773,7 @@ Future<void> showRoomEditorDialog(
                           const SizedBox(height: 6),
                           Text(
                             s.t(
-                              '支持只分享单台设备（直接填 IP 如 192.168.1.50 自动转为 /32 最小暴露）或整段子网（192.168.1.0/24）；分享时自动开启用户态 NAT，开箱即通。',
+                              '可填单机 IP（如 192.168.1.50）或整段子网（如 192.168.1.0/24）。',
                               'Expose a single LAN device (enter 192.168.1.50 -> /32) or subnet (/24) with optional conflict-free mapped CIDR. Auto-enables user-space NAT.',
                             ),
                             style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
@@ -820,7 +832,7 @@ Future<void> showRoomEditorDialog(
                                   decoration: InputDecoration(
                                     isDense: true,
                                     labelText: s.t(
-                                      '映射地址（防冲突可选）',
+                                      '防冲突映射地址',
                                       'Mapped IP/CIDR (Opt.)',
                                     ),
                                     hintText: '10.200.1.50',
@@ -937,12 +949,12 @@ Future<void> showRoomEditorDialog(
                             controller: acceptRoutesCtrl,
                             decoration: InputDecoration(
                               labelText: s.t(
-                                '放行远端私有设备 / 网段（可选，逗号分隔）',
+                                '放行远端私有设备 / 网段',
                                 'Accept Remote Private IPs / CIDRs',
                               ),
                               hintText: '10.200.1.50/32, 10.200.1.0/24',
                               helperText: s.t(
-                                '留空默认不接收任何远端路由；连入后也可在联机页一键勾选远端共享项',
+                                '留空不自动接收，联机后可在房间页按需开启',
                                 'Leave blank to isolate host routes; you can also 1-click accept discovered routes live',
                               ),
                               prefixIcon: const Icon(
@@ -957,11 +969,11 @@ Future<void> showRoomEditorDialog(
                             value: allowWolRelay,
                             onChanged: (v) => setState(() => allowWolRelay = v),
                             title: s.t(
-                              '允许本机代发 WoL 远程唤醒（仅常驻主机/路由器）',
+                              '允许本机代发 WoL 远程唤醒',
                               'Allow WoL Relay on This Device',
                             ),
                             subtitle: s.t(
-                              '默认关闭；开启后仅接受同房间 HMAC 签名唤醒请求并向本机物理局域网广播魔术包',
+                              '允许同房间成员通过本机唤醒局域网设备',
                               'Off by default; verifies room-secret HMAC signatures before broadcasting WoL locally',
                             ),
                           ),
@@ -973,11 +985,11 @@ Future<void> showRoomEditorDialog(
                               onChanged: (v) =>
                                   setState(() => wolWhitelistOnly = v),
                               title: s.t(
-                                'WoL 仅允许唤醒已登记设备（MAC 白名单）',
+                                '仅允许唤醒已登记设备',
                                 'Restrict WoL to Saved Devices Only',
                               ),
                               subtitle: s.t(
-                                '开启后拒绝唤醒未在本房间登记的任意 MAC，多人共享房间更安全',
+                                '拒绝唤醒未登记的 MAC 地址，多人房间更安全',
                                 'Blocks arbitrary MACs not saved in this room’s WoL device list',
                               ),
                             ),
@@ -1397,7 +1409,7 @@ Future<void> _executeImportAction(
           content: Text(
             canMulti
                 ? s.t(
-                    '你可以保留当前房间并同时多连「${payload.roomName}」，或断开当前房间再切换。',
+                    '保留当前房间并多连「${payload.roomName}」，或断开后切换？',
                     'Keep current room(s) and join "${payload.roomName}" concurrently, or disconnect and switch.',
                   )
                 : s.t(
@@ -1518,7 +1530,7 @@ Future<void> showClipboardInvitePromptDialog(
                 children: [
                   Text(
                     s.t(
-                      '默认以临时房间直接加入（不占用首页常用房间），也可按需勾选保存：',
+                      '默认以临时房间加入，可按需收藏：',
                       'Joins as a temporary room by default without cluttering Saved Rooms:',
                     ),
                     style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
@@ -1888,7 +1900,7 @@ Future<void> showShareInviteDialog(
               children: [
                 Text(
                   s.t(
-                    '链接会自动打包当前联机配置，好友复制后打开 LanLink 即可弹窗一键对齐加入：',
+                    '复制口令发给好友，打开 LanLink 即可加入：',
                     'Friends just copy this link — LanLink auto-detects it and syncs your setup in one click:',
                   ),
                   style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),

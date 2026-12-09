@@ -224,14 +224,12 @@ ThemeData buildLanLinkTheme({
         borderRadius: BorderRadius.circular(12),
       ),
     ),
-    // Override MD3's asymmetric 16/24 icon-button padding (which pulls CJK icon+label visually left)
-    // with a subtle 2px optical compensation (16/18), and tighten CJK label line-height to 1.15
-    // with even leading distribution so Windows Microsoft YaHei UI sits dead-center in all buttons.
+    // Symmetric horizontal padding + optical CJK centering across all buttons.
     filledButtonTheme: FilledButtonThemeData(
       style: ButtonStyle(
         alignment: Alignment.center,
         padding: WidgetStateProperty.all(
-          const EdgeInsets.fromLTRB(16, 8, 18, 8),
+          const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -249,7 +247,7 @@ ThemeData buildLanLinkTheme({
       style: ButtonStyle(
         alignment: Alignment.center,
         padding: WidgetStateProperty.all(
-          const EdgeInsets.fromLTRB(16, 8, 18, 8),
+          const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -278,14 +276,17 @@ ThemeData buildLanLinkTheme({
         ),
       ),
     ),
-    // Unified 38px pill height & optically centered CJK typography for all SegmentedButtons
-    // (eliminates desktop VisualDensity.compact 32px vs 40px mismatch and YaHei baseline drift).
+    // Unified 38px height (40 + (-0.5 * 4) = 38px natively without clipping),
+    // 10px rounded corners (eliminating StadiumBorder end-segment optical crowding),
+    // and optically centered CJK typography for all SegmentedButtons.
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
-        visualDensity: VisualDensity.standard,
+        visualDensity: const VisualDensity(vertical: -0.5),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         alignment: Alignment.center,
-        minimumSize: WidgetStateProperty.all(const Size(0, 38)),
+        shape: WidgetStateProperty.all(
+          RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
         padding: WidgetStateProperty.all(
           const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
         ),
@@ -301,14 +302,47 @@ ThemeData buildLanLinkTheme({
         ),
       ),
     ),
-    chipTheme: const ChipThemeData(
-      labelStyle: TextStyle(
-        fontFamily: kLanLinkFontFamily,
-        fontFamilyFallback: kLanLinkFontFallback,
-        fontSize: 12.5,
-        height: 1.15,
-        leadingDistribution: TextLeadingDistribution.even,
-      ),
+    // Preserve theme-aware foreground colors on ChoiceChip/FilterChip/ActionChip while
+    // applying unified CJK typography.
+    chipTheme: ChipThemeData(
+      labelStyle: WidgetStateTextStyle.resolveWith((states) {
+        final Color fg;
+        if (states.contains(WidgetState.disabled)) {
+          fg = colorScheme.onSurface.withValues(alpha: 0.38);
+        } else if (states.contains(WidgetState.selected)) {
+          fg = colorScheme.onSecondaryContainer;
+        } else {
+          fg = colorScheme.onSurfaceVariant;
+        }
+        return TextStyle(
+          fontFamily: kLanLinkFontFamily,
+          fontFamilyFallback: kLanLinkFontFallback,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+          height: 1.15,
+          leadingDistribution: TextLeadingDistribution.even,
+          color: fg,
+        );
+      }),
+    ),
+    // Tame M3's oversized 20px-radius hover halo around the 16px unselected Switch thumb.
+    switchTheme: SwitchThemeData(
+      splashRadius: 15,
+      overlayColor: WidgetStateProperty.resolveWith((states) {
+        final base = states.contains(WidgetState.selected)
+            ? colorScheme.primary
+            : colorScheme.onSurface;
+        if (states.contains(WidgetState.pressed)) {
+          return base.withValues(alpha: 0.12);
+        }
+        if (states.contains(WidgetState.hovered)) {
+          return base.withValues(alpha: 0.08);
+        }
+        if (states.contains(WidgetState.focused)) {
+          return base.withValues(alpha: 0.10);
+        }
+        return Colors.transparent;
+      }),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,

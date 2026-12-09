@@ -138,7 +138,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
           width: responsiveDialogWidth(ctx, 480),
           child: Text(
             s.t(
-              '虚拟局域网 (TUN) 需要 Android 系统 VPN 授权（仅路由虚拟局域网段，不影响正常上网）。也可改用免 VPN 模式连接。',
+              '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
               'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also join in No-TUN mode.',
             ),
           ),
@@ -191,7 +191,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
         width: responsiveDialogWidth(ctx, 480),
         child: Text(
           s.t(
-            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分应用需在「应用」页开端口）。',
+            '未获取到管理员权限。可改用「免权限模式」直接连接。',
             'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
           ),
         ),
@@ -265,7 +265,7 @@ Future<bool> ensureCoreElevatedForRoom(
           width: responsiveDialogWidth(ctx, 480),
           child: Text(
             s.t(
-              '虚拟局域网 (TUN) 需要 Android 系统 VPN 授权（仅路由虚拟局域网段，不影响正常上网）。也可改用免 VPN 模式连接。',
+              '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
               'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also connect in No-TUN mode.',
             ),
           ),
@@ -324,7 +324,7 @@ Future<bool> ensureCoreElevatedForRoom(
         width: responsiveDialogWidth(ctx, 480),
         child: Text(
           s.t(
-            '未获取到管理员权限或已取消授权。可改用「免权限模式」直接连接（无需管理员，部分应用需在「应用」页开端口）。',
+            '未获取到管理员权限。可改用「免权限模式」直接连接。',
             'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
           ),
         ),

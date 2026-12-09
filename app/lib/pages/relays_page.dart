@@ -117,7 +117,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     TextField(
                       controller: notesCtrl,
                       decoration: InputDecoration(
-                        labelText: s.t('备注（可选）', 'Notes (Optional)'),
+                        labelText: s.t('备注', 'Notes'),
                         hintText: s.t('地区或线路说明', 'Region / ISP notes'),
                       ),
                     ),
@@ -156,7 +156,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           if (!allowed.contains(scheme)) {
                             setDialogState(
                               () => uriError = s.t(
-                                '不支持的协议 $scheme://（仅支持 tcp/udp/ws/wss/wg/quic）',
+                                '不支持 $scheme://，仅支持 tcp/udp/ws/wss/wg/quic',
                                 'Unsupported scheme $scheme://',
                               ),
                             );
@@ -858,10 +858,15 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     : failed
                         ? cs.error
                         : cs.onSurfaceVariant.withValues(alpha: 0.45);
-            return ListTile(
-              visualDensity: const VisualDensity(vertical: -2),
-              contentPadding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
-              title: Row(
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                visualDensity: const VisualDensity(vertical: -2),
+                contentPadding: const EdgeInsets.fromLTRB(12, 2, 10, 2),
+                title: Row(
                 children: [
                   Container(
                     width: 8,
@@ -927,6 +932,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     ),
                   toggleSwitch,
                 ],
+              ),
               ),
             );
           },

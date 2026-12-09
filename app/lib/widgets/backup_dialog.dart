@@ -87,7 +87,7 @@ Future<void> showBackupExportDialog(
                   children: [
                     Text(
                       s.t(
-                        '使用你设定的口令（PBKDF2-SHA256 + ChaCha20-Poly1305）加密打包全部房间、密码、自定义节点与端口规则，可直接迁移到电脑、手机、Linux 或 Docker。',
+                        '用口令加密导出房间、节点与规则，便于跨设备迁移。',
                         'Encrypts saved rooms, secrets, custom relays, and port rules with your passphrase for cross-device migration.',
                       ),
                       style: tt.bodySmall?.copyWith(
@@ -106,7 +106,8 @@ Future<void> showBackupExportDialog(
                           }
                         },
                         decoration: InputDecoration(
-                          labelText: s.t('设置备份口令（至少 6 位）', 'Backup Passphrase'),
+                          labelText: s.t('备份口令', 'Backup Passphrase'),
+                          hintText: s.t('至少 6 位', 'At least 6 characters'),
                           prefixIcon: const Icon(Icons.key_rounded, size: 19),
                           suffixIcon: IconButton(
                             tooltip: obscure
@@ -214,7 +215,7 @@ Future<void> showBackupExportDialog(
                                     if (ctx.mounted) {
                                       ctx.showToast(
                                         s.t(
-                                          '已复制加密备份密文（可粘贴到其他设备导入）',
+                                          '已复制加密备份密文',
                                           'Encrypted backup copied',
                                         ),
                                       );
@@ -427,7 +428,7 @@ Future<void> showBackupImportDialog(
                 context: ctx,
                 title: s.t('确认覆盖现有配置？', 'Replace Existing Configuration?'),
                 message: s.t(
-                  '覆盖模式将替换当前设备的全部已保存房间、自定义节点、转发规则以及主题/昵称/专业模式偏好（本地开机自启设置不受影响）。确定继续吗？',
+                  '覆盖模式将替换当前设备的房间、节点、规则及偏好，不影响本地开机自启。确定继续吗？',
                   'Replace mode overwrites all saved rooms, custom relays, port forwards, and portable preferences on this device (local boot settings are kept). Continue?',
                 ),
                 confirmLabel: s.t('确认覆盖', 'Replace'),
@@ -518,7 +519,7 @@ Future<void> showBackupImportDialog(
                               decoration: InputDecoration(
                                 isDense: true,
                                 labelText: s.t(
-                                  '本地 .llbak 文件路径（可选）',
+                                  '本地 .llbak 文件路径',
                                   'Local .llbak file path (optional)',
                                 ),
                                 hintText: r'C:\Users\...\LanLink-backup.llbak',
@@ -599,7 +600,7 @@ Future<void> showBackupImportDialog(
                       segments: [
                         ButtonSegment(
                           value: 'merge',
-                          label: Text(s.t('合并导入（推荐）', 'Merge (Safe)')),
+                          label: Text(s.t('合并导入', 'Merge')),
                         ),
                         ButtonSegment(
                           value: 'replace',
@@ -614,11 +615,11 @@ Future<void> showBackupImportDialog(
                     Text(
                       mode == 'merge'
                           ? s.t(
-                              '保留当前设备现有房间与节点，自动跳过重复房间，安全无损。',
+                              '保留现有房间与节点，自动跳过重复项。',
                               'Keeps existing rooms & relays, deduplicating matching entries.',
                             )
                           : s.t(
-                              '将替换当前设备的已保存房间、自定义节点、转发规则及外观/昵称/专业模式偏好（不影响本地开机自启设置）。',
+                              '替换当前设备的房间、节点、规则与偏好，不影响开机自启。',
                               'Replaces saved rooms, custom relays, forwards & portable preferences (keeps local boot settings).',
                             ),
                       style: tt.bodySmall?.copyWith(
@@ -627,19 +628,28 @@ Future<void> showBackupImportDialog(
                       ),
                     ),
                     if (mode == 'merge')
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        dense: true,
-                        controlAffinity: ListTileControlAffinity.leading,
-                        value: applySettings,
-                        onChanged: (v) =>
-                            setDialogState(() => applySettings = v ?? false),
-                        title: Text(
-                          s.t(
-                            '同时同步备份中的外观主题、昵称与专业组网偏好',
-                            'Also restore theme, nickname & Pro mode preferences',
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: CheckboxListTile(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
                           ),
-                          style: tt.bodySmall,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 2,
+                          ),
+                          dense: true,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: applySettings,
+                          onChanged: (v) =>
+                              setDialogState(() => applySettings = v ?? false),
+                          title: Text(
+                            s.t(
+                              '同时同步外观主题、昵称与模式偏好',
+                              'Also restore theme, nickname & Pro mode preferences',
+                            ),
+                            style: tt.bodySmall,
+                          ),
                         ),
                       ),
                     if (errorMsg != null) ...[

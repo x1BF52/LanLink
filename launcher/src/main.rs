@@ -238,6 +238,7 @@ fn is_bundle_intact(target_dir: &Path) -> bool {
             && target_dir.join("flutter_windows.dll").is_file()
             && target_dir.join("data").join("icudtl.dat").is_file()
             && target_dir.join("bin").join("easytier-core.exe").is_file()
+            && target_dir.join("bin").join("Packet.dll").is_file()
             && target_dir.join("bin").join("wintun.dll").is_file()
     }
     #[cfg(not(windows))]

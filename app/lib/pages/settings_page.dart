@@ -80,7 +80,7 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!ok) {
           if (mounted) {
             context.showToast(
-              s.t('未获取到管理员权限（已取消或被拦截）', 'Elevation cancelled or denied'),
+              s.t('未获取到管理员权限', 'Elevation cancelled or denied'),
             );
           }
           return;
@@ -100,7 +100,7 @@ class _SettingsPageState extends State<SettingsPage> {
           context.showToast(s.t('已关闭开机自启', 'Auto-start disabled'));
         } else if (preferElevated && status.isTaskScheduler) {
           context.showToast(
-            s.t('已配置管理员计划任务开机自启（开机免 UAC 弹窗）', 'Scheduled Task auto-start ready'),
+            s.t('已配置管理员计划任务自启', 'Scheduled Task auto-start ready'),
           );
         } else {
           context.showToast(s.t('开机自启配置已更新', 'Auto-start updated'));
@@ -161,7 +161,7 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!ok) {
           if (mounted) {
             context.showToast(
-              s.t('安装系统服务需要管理员权限（已取消或被拦截）', 'Admin permission required'),
+              s.t('安装系统服务需要管理员权限', 'Admin permission required'),
             );
           }
           return;
@@ -192,7 +192,7 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!ok) {
           if (mounted) {
             context.showToast(
-              s.t('卸载系统服务需要管理员权限（已取消或被拦截）', 'Admin permission required'),
+              s.t('卸载系统服务需要管理员权限', 'Admin permission required'),
             );
           }
           return;
@@ -276,9 +276,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           title: s.t('外观与语言', 'Appearance & Language'),
                         ),
                         const SizedBox(height: 6),
-                        Padding(
-                          padding: EdgeInsets.only(left: subIndent, right: 2),
-                      child: Column(
+                        Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           _buildSettingControlRow(
@@ -361,27 +359,45 @@ class _SettingsPageState extends State<SettingsPage> {
                           segments: [
                             ButtonSegment(
                               value: 'system',
-                              icon: const Icon(
-                                Icons.brightness_auto_rounded,
-                                size: 16,
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.brightness_auto_rounded,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(s.t('自动', 'Auto')),
+                                ],
                               ),
-                              label: Text(s.t('自动', 'Auto')),
                             ),
                             ButtonSegment(
                               value: 'light',
-                              icon: const Icon(
-                                Icons.light_mode_outlined,
-                                size: 16,
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.light_mode_outlined,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(s.t('浅色', 'Light')),
+                                ],
                               ),
-                              label: Text(s.t('浅色', 'Light')),
                             ),
                             ButtonSegment(
                               value: 'dark',
-                              icon: const Icon(
-                                Icons.dark_mode_outlined,
-                                size: 16,
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.dark_mode_outlined,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(s.t('深色', 'Dark')),
+                                ],
                               ),
-                              label: Text(s.t('深色', 'Dark')),
                             ),
                           ],
                           selected: {settings.themeMode},
@@ -496,7 +512,6 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                         ],
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -512,23 +527,21 @@ class _SettingsPageState extends State<SettingsPage> {
                       title: s.t('使用模式', 'App Mode'),
                     ),
                     const SizedBox(height: 6),
-                    Padding(
-                      padding: EdgeInsets.only(left: subIndent, right: 2),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _buildSettingControlRow(
-                            context,
-                            label: s.t('功能层级', 'Experience'),
-                            subtitle: settings.proMode
-                                ? s.t(
-                                    '开放子网路由、远程唤醒、系统服务与网络传输调优，随时可切回简洁联机',
-                                    'Unlocks subnet routing, Wake-on-LAN, system service, and transport tuning',
-                                  )
-                                : s.t(
-                                    '隐藏高级组网选项并使用默认网络配置，已保存的专业配置会保留',
-                                    'Hides advanced networking options while preserving saved Pro configs',
-                                  ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _buildSettingControlRow(
+                          context,
+                          label: s.t('功能层级', 'Experience'),
+                          subtitle: settings.proMode
+                              ? s.t(
+                                  '显示子网路由、远程唤醒、系统服务等高级选项',
+                                  'Unlocks subnet routing, Wake-on-LAN, system service, and transport tuning',
+                                )
+                              : s.t(
+                                  '隐藏高级选项，已保存的配置会保留',
+                                  'Hides advanced networking options while preserving saved Pro configs',
+                                ),
                             minInlineWidth: 420,
                             control: SingleChildScrollView(
                               scrollDirection: Axis.horizontal,
@@ -579,7 +592,6 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ],
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -594,11 +606,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       title: s.t('昵称与网络', 'Profile & Network'),
                     ),
                     const SizedBox(height: 14),
-                    Padding(
-                      padding: EdgeInsets.only(left: subIndent, right: 2),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                           Row(
                       children: [
                         Expanded(
@@ -661,7 +671,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       context.showToast(
                                         snap.session.isActive
                                             ? s.t(
-                                                '昵称已保存为「$name」（下次重连生效）',
+                                                '昵称已保存为「$name」，重连后生效',
                                                 'Saved "$name" (applies on reconnect)',
                                               )
                                             : s.t(
@@ -686,7 +696,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       context,
                       label: s.t('弱网加速', 'TCP Acceleration'),
                       subtitle: s.t(
-                        '仅加速隧道内 TCP 流量（MC、远程桌面、文件传输）；KCP 偏低延迟，QUIC 偏高带宽抗抖动',
+                        '优化 TCP 联机与串流，KCP 偏低延迟、QUIC 偏高带宽',
                         'Accelerates TCP over lossy links. KCP favors low latency; QUIC favors higher throughput',
                       ),
                       minInlineWidth: 420,
@@ -760,7 +770,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           'User-Space Stack',
                         ),
                         subtitle: s.t(
-                          '分享子网时已自动启用；遇系统防火墙阻断转发可手动常开',
+                          '遇防火墙拦截转发时可手动开启',
                           'Auto-enabled for subnet sharing; toggle manually for strict firewalls',
                         ),
                         value: settings.useSmoltcp,
@@ -873,7 +883,6 @@ class _SettingsPageState extends State<SettingsPage> {
                     ],
                         ],
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -920,11 +929,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                     : null)),
                       ),
                       const SizedBox(height: 6),
-                      Padding(
-                        padding: EdgeInsets.only(left: subIndent, right: 2),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                             if (!svcStatus.installed) ...[
                               _buildSettingSwitchRow(
                                 context,
@@ -1026,7 +1033,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                         Expanded(
                                           child: Text(
                                             s.t(
-                                              '开机自动连接的房间（最多 4 个）',
+                                              '开机自动连接的房间 · 最多 4 个',
                                               'Rooms to auto-connect (up to 4)',
                                             ),
                                             style: tt.bodyMedium?.copyWith(
@@ -1286,11 +1293,11 @@ class _SettingsPageState extends State<SettingsPage> {
                                     Text(
                                       svcStatus.installed
                                           ? s.t(
-                                              '已安装 LanLinkService${svcStatus.installedVersion != null ? " (v${svcStatus.installedVersion})" : ""}。锁屏前自动连接，关闭窗口保持在线。',
+                                              '已安装 LanLinkService${svcStatus.installedVersion != null ? " v${svcStatus.installedVersion}" : ""}，锁屏前自动连接',
                                               'LanLinkService is installed. Connects before sign-in and stays online when closed.',
                                             )
                                           : s.t(
-                                              '开机停在锁屏界面即可自动组网，适合远程桌面或无人值守主机。',
+                                              '锁屏界面即可自动组网，适合远程桌面或无人值守主机',
                                               'Connects at the Windows lock screen before sign-in. Ideal for unattended hosts.',
                                             ),
                                       style: tt.bodySmall?.copyWith(
@@ -1392,7 +1399,6 @@ class _SettingsPageState extends State<SettingsPage> {
                             ],
                           ],
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -1546,7 +1552,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         s.t('TUN 授权状态', 'TUN Authorization'),
                         diag.isElevatedAdmin
                             ? s.t('已授权', 'Authorized')
-                            : s.t('标准权限（开启 TUN 时授权）', 'Standard (authorize on TUN)'),
+                            : s.t('标准权限', 'Standard'),
                         ok: diag.isElevatedAdmin,
                         indent: subIndent,
                       ),
@@ -2054,7 +2060,7 @@ class _SettingsPageState extends State<SettingsPage> {
             padding: EdgeInsets.only(left: subIndent, right: 2),
             child: Text(
               s.t(
-                '用自定义口令加密导出房间、密码、节点与转发规则，便于跨设备恢复。',
+                '用口令加密导出房间、节点与规则，便于跨设备迁移。',
                 'Encrypt rooms, secrets, custom relays, and port rules with a passphrase for cross-device migration.',
               ),
               style: tt.bodySmall?.copyWith(
@@ -2217,7 +2223,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     'Update available: v${info.latestVersion}',
                   )
                 : s.t(
-                    '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）',
+                    '发现新版本 v${info.latestVersion} · 当前 v${info.currentVersion}',
                     'Update available: v${info.latestVersion} (current v${info.currentVersion})',
                   ))
             : s.t(
@@ -2368,7 +2374,7 @@ class _SettingsPageState extends State<SettingsPage> {
       ],
     );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 11),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
       child: LayoutBuilder(
         builder: (ctx, box) {
           if (box.maxWidth < minInlineWidth) {
@@ -2424,15 +2430,17 @@ class _SettingsPageState extends State<SettingsPage> {
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    return Material(
-      color: Colors.transparent,
-      borderRadius: BorderRadius.circular(10),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onChanged == null ? null : () => onChanged(!value),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 11),
-          child: Row(
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onChanged == null ? null : () => onChanged(!value),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            child: Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(
@@ -2469,6 +2477,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
           ),
         ),
+      ),
       ),
     );
   }

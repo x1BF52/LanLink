@@ -183,7 +183,7 @@ class _GamesPageState extends State<GamesPage> {
                       },
                       decoration: InputDecoration(
                         labelText: s.t(
-                          '目标设备 IP（可选，留空默认房主）',
+                          '目标设备 IP',
                           'Target IP (Optional, defaults to Host)',
                         ),
                         hintText: '10.144.144.10',
@@ -267,8 +267,8 @@ class _GamesPageState extends State<GamesPage> {
     if (ok == true && mounted) {
       context.showToast(
         Platform.isAndroid
-            ? s.t('端口映射已添加（免 VPN 模式热生效）', 'Port rule added')
-            : s.t('端口映射已添加（免权限模式自动热生效）', 'Port rule added'),
+            ? s.t('端口映射已添加', 'Port rule added')
+            : s.t('端口映射已添加', 'Port rule added'),
       );
     }
   }
@@ -415,7 +415,7 @@ class _GamesPageState extends State<GamesPage> {
                     Text(
                       tunOn
                           ? s.t(
-                              '所有端口均可直接连接房主 IP（$hostIp），无需配置转发；需自动搜房可开启下方广播转发。',
+                              '直连房主 IP $hostIp 即可；需自动搜房可开启下方广播转发。',
                               'All ports work directly over $hostIp — no port forwarding needed. Enable broadcast relay below for LAN discovery.',
                             )
                           : s.t(
@@ -626,7 +626,7 @@ class _GamesPageState extends State<GamesPage> {
           const SizedBox(height: 6),
           Text(
             s.t(
-              '开启后自动添加对应端口的 127.0.0.1 映射规则（按当前房间独立隔离）；含广播的游戏在 TUN 下会同步联动广播端口。',
+              '一键配置常用应用端口与局域网广播。',
               'Auto-adds 127.0.0.1 port forwards per room; LAN-discovery games also link broadcast ports in TUN.',
             ),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -1015,18 +1015,18 @@ class _GamesPageState extends State<GamesPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    s.t('局域网广播转发（自动刷房）', 'LAN Broadcast Relay'),
+                    s.t('局域网广播转发', 'LAN Broadcast Relay'),
                     style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 2),
                   Text(
                     Platform.isAndroid
                         ? s.t(
-                            '仅在虚拟局域网 (TUN) 模式下可用（Minecraft / 求生之路等自动发现）。',
+                            '仅 TUN 模式可用，用于局域网自动搜房。',
                             'Available in Virtual LAN (TUN) mode only.',
                           )
                         : s.t(
-                            '仅在虚拟局域网 (TUN) 模式下可用（Minecraft / 魔兽3 等局域网自动刷房）。',
+                            '仅 TUN 模式可用，用于局域网自动搜房。',
                             'Available in Virtual LAN (TUN) mode only.',
                           ),
                     style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -1137,7 +1137,7 @@ class _GamesPageState extends State<GamesPage> {
                                   'Enabled; starts on connect.',
                                 ))
                           : s.t(
-                              '适用于 Minecraft 等自动搜房游戏；直接输入 IP 连接的应用无需开启。',
+                              '用于局域网自动搜房，直连 IP 无需开启。',
                               'For LAN-discovery games like Minecraft; direct-IP apps do not need it.',
                             ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -1292,7 +1292,7 @@ class _GamesPageState extends State<GamesPage> {
               Text(
                 liveNoTun
                     ? s.t(
-                        '规则已生效，复制本地地址（127.0.0.1:端口）即可连接。',
+                        '规则已生效，复制本地地址 127.0.0.1:端口 即可连接。',
                         'Active — copy 127.0.0.1:<port> to connect.',
                       )
                     : (Platform.isAndroid
@@ -1332,10 +1332,13 @@ class _GamesPageState extends State<GamesPage> {
                             ? snap.session.hostVirtualIp
                             : 'Host');
                     return ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                       visualDensity: const VisualDensity(vertical: -2),
                       contentPadding: EdgeInsets.symmetric(
-                        horizontal: isNarrow ? 2 : 6,
-                        vertical: 2,
+                        horizontal: isNarrow ? 8 : 12,
+                        vertical: 4,
                       ),
                       leading: TonalBadge(
                         label: r.protocol.toUpperCase(),
@@ -1733,7 +1736,7 @@ class _GamesPageState extends State<GamesPage> {
                                 decoration: InputDecoration(
                                   isDense: true,
                                   labelText: s.t(
-                                    '手动覆盖房主虚拟 IP（留空自动跟随 $effectiveHostIp）',
+                                    '手动覆盖房主 IP，留空自动跟随 $effectiveHostIp',
                                     'Override Host IP (blank = $effectiveHostIp)',
                                   ),
                                   hintText: effectiveHostIp,

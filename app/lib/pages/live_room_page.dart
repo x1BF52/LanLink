@@ -851,7 +851,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                             if (sel && route.conflictsLocal) {
                               context.showToast(
                                 s.t(
-                                  '${route.cidr} 与你本机局域网冲突，请让分享端配置防冲突映射网段（如 10.200.x.x）',
+                                  '${route.cidr} 与本机局域网冲突，请让分享端配置防冲突映射网段',
                                   '${route.cidr} overlaps your local LAN; ask host to configure mapped_cidr',
                                 ),
                               );
@@ -1710,7 +1710,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 isHost
                     ? s.t(
                         '1. 复制邀请口令发送给好友，打开 LanLink 即可加入；\n'
-                        '2. 在游戏或远程工具中连接房主 IP（$gameIp），需要自动发现可在「应用」页开启广播转发。',
+                        '2. 在游戏或应用中连接房主 IP：$gameIp',
                         '1. Share the invite link — friends join automatically in LanLink;\n'
                         '2. Connect to host IP ($gameIp) in games or remote tools, or enable broadcast relay in Apps.',
                       )
@@ -2221,7 +2221,7 @@ Future<void> showAddConcurrentRoomDialog(
             children: [
               Text(
                 s.t(
-                  '保留当前房间不断开，直接多连另一个房间（最多同时连接 4 个）：',
+                  '保留当前房间，多连另一个房间（最多 4 个）：',
                   'Keep current room(s) live and add another concurrently (up to 4):',
                 ),
                 style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),

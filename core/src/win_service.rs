@@ -513,16 +513,36 @@ mod win_impl {
         fs::create_dir_all(&svc_data)
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
-        // Copy core + EasyTier binaries (skip self-copy if already running from svc_dir)
+        // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.)
+        // (skip self-copy if already running from svc_dir)
         let target_core = svc_dir.join("lanlink-core.exe");
         if active_run_mode != "service" {
             fs::copy(&cur_exe, &target_core)
                 .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
-            for fname in ["easytier-core.exe", "easytier-cli.exe", "wintun.dll"] {
-                let src_f = et_dir.join(fname);
-                if src_f.is_file() {
+            let entries = fs::read_dir(&et_dir)
+                .map_err(|e| format!("读取 EasyTier 目录 {} 失败: {e}", et_dir.display()))?;
+            for entry in entries.flatten() {
+                let src_f = entry.path();
+                if !src_f.is_file() {
+                    continue;
+                }
+                let Some(fname) = src_f.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                let should_copy = lower == "easytier-core.exe"
+                    || lower == "easytier-cli.exe"
+                    || lower.ends_with(".dll");
+                if should_copy {
                     fs::copy(&src_f, svc_et_dir.join(fname))
                         .map_err(|e| format!("复制 {fname} 到服务目录失败: {e}"))?;
+                }
+            }
+            for required in ["easytier-core.exe", "Packet.dll", "wintun.dll"] {
+                if !svc_et_dir.join(required).is_file() {
+                    return Err(format!(
+                        "服务目录缺少必需组件 {required}（请确认 EasyTier bin/ 目录完整）"
+                    ));
                 }
             }
         }

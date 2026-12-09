@@ -534,7 +534,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                           )
                         : Text(
                             t(
-                              '将自动并发测速优选国内高速镜像，通过 Ed25519 官方数字签名校验后自动替换并重启。',
+                              '自动择优下载并校验签名，完成后重启生效。',
                               'Races mirrors automatically, verifies the official Ed25519 signature, and restarts cleanly.',
                             ),
                             style: tt.bodySmall?.copyWith(
@@ -633,7 +633,7 @@ Future<void> showProxyTunGuideDialog(
                 ),
                 child: Text(
                   s.t(
-                    '多数情况下无需任何配置，在规则模式（Rule）下即可直接联机。',
+                    '多数情况下在规则模式下即可直接联机，无需额外配置。',
                     'No changes are needed in most setups — LanLink works directly under Rule mode.',
                   ),
                   style: tt.bodySmall?.copyWith(
@@ -654,7 +654,7 @@ Future<void> showProxyTunGuideDialog(
               const SizedBox(height: 8),
               Text(
                 s.t(
-                  '1. 确认代理客户端处于规则模式（非全局模式），或联机时临时关闭代理 TUN。',
+                  '1. 确认代理处于规则模式，或联机时临时关闭代理 TUN。',
                   '1. Ensure your proxy client is in Rule mode (not Global), or temporarily pause proxy TUN.',
                 ),
                 style: tt.bodySmall?.copyWith(height: 1.5),
@@ -662,7 +662,7 @@ Future<void> showProxyTunGuideDialog(
               const SizedBox(height: 8),
               Text(
                 s.t(
-                  '2. 可选：在 FlClash / Clash Verge 的覆写规则中追加以下 2 行（更新订阅时不会覆盖）：',
+                  '2. 可在 FlClash / Clash Verge 覆写规则中追加以下 2 行：',
                   '2. Optional: Add these 2 rules to FlClash / Clash Verge override rules:',
                 ),
                 style: tt.bodySmall?.copyWith(height: 1.5),

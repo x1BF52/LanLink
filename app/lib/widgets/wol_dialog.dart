@@ -148,7 +148,7 @@ Future<void> showWolWakeDialog(
                   children: [
                     Text(
                       s.t(
-                        '通过房间密钥 HMAC-SHA256 签名，请求家中常驻的路由器 / NAS / 主机向目标物理局域网广播 WoL 魔术包。',
+                        '通过房内常驻设备唤醒目标局域网主机。',
                         'Sends an HMAC-SHA256 signed wake request to an always-on peer (router/NAS/PC) with WoL relay enabled.',
                       ),
                       style: tt.bodySmall?.copyWith(
@@ -310,7 +310,7 @@ Future<void> showWolWakeDialog(
                       onChanged: (_) => setState(() {}),
                       decoration: InputDecoration(
                         labelText: s.t(
-                          '代发节点虚拟 IP（留空默认房主；填本机 IP 直接本机广播）',
+                          '代发节点虚拟 IP',
                           'Relay Peer Virtual IP (blank = host)',
                         ),
                         hintText: session.hostVirtualIp.isNotEmpty
@@ -350,7 +350,7 @@ Future<void> showWolWakeDialog(
                         controller: nameCtrl,
                         decoration: InputDecoration(
                           labelText: s.t(
-                            '设备备注名（保存到本房间时可选）',
+                            '设备备注名',
                             'Device Name (optional for saving)',
                           ),
                           hintText: s.t('例如：书房台式机 / 家里 NAS', 'e.g. Home PC'),

@@ -429,6 +429,14 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
                 ),
               );
             }
+            content = DefaultTextHeightBehavior(
+              textHeightBehavior: const TextHeightBehavior(
+                applyHeightToFirstAscent: false,
+                applyHeightToLastDescent: false,
+                leadingDistribution: TextLeadingDistribution.even,
+              ),
+              child: content,
+            );
             if (!DesktopWindowService.instance.isDesktopWindowActive) {
               return content;
             }
