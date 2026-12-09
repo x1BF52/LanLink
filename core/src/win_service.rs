@@ -519,7 +519,7 @@ mod win_impl {
         if active_run_mode != "service" {
             fs::copy(&cur_exe, &target_core)
                 .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
-            let entries = fs::read_dir(&et_dir)
+            let entries = fs::read_dir(et_dir)
                 .map_err(|e| format!("读取 EasyTier 目录 {} 失败: {e}", et_dir.display()))?;
             for entry in entries.flatten() {
                 let src_f = entry.path();
