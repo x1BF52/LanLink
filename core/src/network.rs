@@ -722,7 +722,62 @@ pub fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
     out
 }
 
+/// Returns true if an RFC 1035 DNS A response packet contains at least one Fake-IP (`198.18.0.0/15`),
+/// indicating that UDP:53 itself is being intercepted by an upstream router/proxy.
+fn dns_response_has_fake_ipv4(buf: &[u8], expected_tx_id: u16) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if tx_id != expected_tx_id || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            return false;
+        };
+        if next + 4 > buf.len() {
+            return false;
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, pos) else {
+            break;
+        };
+        if next + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start.saturating_add(rdlen);
+        if rdata_end > buf.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                buf[rdata_start],
+                buf[rdata_start + 1],
+                buf[rdata_start + 2],
+                buf[rdata_start + 3],
+            );
+            if is_proxy_fake_ipv4(ip) {
+                return true;
+            }
+        }
+        pos = rdata_end;
+    }
+    false
+}
+
 /// Resolve a domain's real IPv4 A records directly via AliDNS / DNSPod over UDP (bypassing Clash Fake-IP).
+/// Immediately aborts if the router hijacks UDP:53 and replies with a Fake-IP so DoH runs without a 1.5s stall!
 async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4Addr> {
     const DNS_SERVERS: &[SocketAddr] = &[
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53),
@@ -741,7 +796,7 @@ async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4
     for &srv in DNS_SERVERS {
         let _ = sock.send_to(&query, srv).await;
     }
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + Duration::from_millis(1200);
     let mut buf = [0u8; 512];
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
         if rem.is_zero() {
@@ -752,6 +807,10 @@ async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4
                 let ips = parse_dns_a_response(&buf[..n], tx_id);
                 if !ips.is_empty() {
                     return ips;
+                }
+                if dns_response_has_fake_ipv4(&buf[..n], tx_id) {
+                    // Upstream router is intercepting UDP:53 itself; fall back to HTTPS DoH immediately!
+                    break;
                 }
             }
             _ => break,
@@ -1095,12 +1154,12 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
         {
             addrs = iter.collect();
         }
-        // If system DNS returned only Clash Fake-IPs (`198.18.0.0/15`) or failed, retry direct DNS + DoH
-        let all_fake = addrs.is_empty()
+        // If system DNS returned any Clash Fake-IP (`198.18.0.0/15`) or failed, bypass via direct DNS + DoH
+        let has_fake = addrs.is_empty()
             || addrs
                 .iter()
-                .all(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
-        if all_fake {
+                .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+        if has_fake {
             if let Some((host, port)) = split_host_and_port(host_port) {
                 let direct_v4 = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
                 if !direct_v4.is_empty() {
@@ -1148,9 +1207,10 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
             return (false, None);
         };
 
-        // Never report a bogus `1ms` local TUN ACK when target resolved only to a Fake-IP
+        // A TCP SYN-ACK from a Fake-IP (`198.18.0.0/15`) is a local/router proxy fake handshake
+        // that blackholes EasyTier traffic — never report it as reachable!
         if matches!(chosen.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)) {
-            return (true, None);
+            return (false, None);
         }
 
         // Take 2 more quick samples against the winning address and return the median
@@ -2605,7 +2665,16 @@ mod tests {
             parse_dns_a_response(&resp, 0x1234),
             vec![Ipv4Addr::new(183, 66, 27, 22)]
         );
+        assert!(!dns_response_has_fake_ipv4(&resp, 0x1234));
         assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
+
+        // Fake-IP response (e.g. 198.19.128.52 from router UDP:53 hijack) must be rejected by
+        // parse_dns_a_response and immediately flagged by dns_response_has_fake_ipv4.
+        let mut fake_resp = resp.clone();
+        let tail = fake_resp.len() - 4;
+        fake_resp[tail..].copy_from_slice(&[198, 19, 128, 52]);
+        assert!(parse_dns_a_response(&fake_resp, 0x1234).is_empty());
+        assert!(dns_response_has_fake_ipv4(&fake_resp, 0x1234));
     }
 
     #[test]

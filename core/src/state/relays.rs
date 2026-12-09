@@ -132,6 +132,10 @@ impl AppState {
 
     pub async fn ping_all_relays(&self) -> Vec<RelayNode> {
         let _sync_guard = self.relay_sync_lock.lock().await;
+        self.ping_all_relays_locked().await
+    }
+
+    async fn ping_all_relays_locked(&self) -> Vec<RelayNode> {
         let targets: Vec<(String, String)> = {
             let cfg = self.persisted.read().await;
             cfg.relays
@@ -316,7 +320,7 @@ impl AppState {
         )
         .await;
 
-        Ok(self.ping_all_relays().await)
+        Ok(self.ping_all_relays_locked().await)
     }
 }
 

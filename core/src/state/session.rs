@@ -320,24 +320,38 @@ impl AppState {
         // Strict Simple <-> Pro mode runtime isolation:
         // In Simple Mode (`pro_mode == false`), all Pro overrides are ignored at runtime without
         // deleting saved room config, so switching back to Simple Mode guarantees clean defaults!
-        let (pro_mode, cfg_quic, cfg_latency_first, cfg_smoltcp, cfg_listen_port) = {
+        let (pro_mode, cfg_kcp, cfg_quic, cfg_latency_first, cfg_smoltcp, cfg_listen_port) = {
             let s = &self.persisted.read().await.settings;
             (
                 s.pro_mode,
+                s.enable_kcp,
                 s.enable_quic_proxy,
                 s.latency_first,
                 s.use_smoltcp,
                 s.listen_port,
             )
         };
+        // TCP acceleration (KCP / QUIC) and Latency-First routing benefit regular multiplayer too!
+        // On hot-reload/mode-switch (`replace_slot_id.is_some()`), always re-sync from latest
+        // global settings so disabling QUIC / latency_first / use_smoltcp takes effect cleanly.
+        if replace_slot_id.is_some() {
+            req.enable_quic_proxy = cfg_quic;
+            req.enable_kcp = cfg_kcp && !cfg_quic;
+            req.latency_first = cfg_latency_first;
+        } else {
+            req.enable_quic_proxy = req.enable_quic_proxy || cfg_quic;
+            if req.enable_quic_proxy {
+                req.enable_kcp = false;
+            }
+            req.latency_first = req.latency_first || cfg_latency_first;
+        }
+
         if !pro_mode {
             req.virtual_ip_override = None;
             req.proxy_networks.clear();
             req.accept_routes.clear();
             req.allow_wol_relay = false;
             req.wol_allowed_macs = None;
-            req.enable_quic_proxy = false;
-            req.latency_first = false;
             req.use_smoltcp = false;
             req.listen_port = None;
         } else {
@@ -366,9 +380,11 @@ impl AppState {
                     }
                 }
             }
-            req.enable_quic_proxy = req.enable_quic_proxy || cfg_quic;
-            req.latency_first = req.latency_first || cfg_latency_first;
-            req.use_smoltcp = req.use_smoltcp || cfg_smoltcp;
+            req.use_smoltcp = if replace_slot_id.is_some() {
+                cfg_smoltcp
+            } else {
+                req.use_smoltcp || cfg_smoltcp
+            };
             // Only apply global fixed listen_port when no other concurrent room is already running,
             // preventing guaranteed bind collisions in multi-room concurrent mode.
             let has_other_live = if req.concurrent && replace_slot_id.is_none() {
@@ -382,7 +398,9 @@ impl AppState {
             } else {
                 false
             };
-            if !has_other_live && req.listen_port.is_none() {
+            if replace_slot_id.is_some() {
+                req.listen_port = if has_other_live { None } else { cfg_listen_port };
+            } else if !has_other_live && req.listen_port.is_none() {
                 req.listen_port = cfg_listen_port;
             }
         }

@@ -1217,6 +1217,10 @@ impl AppState {
             new_settings.ui_scale = 1.0;
         }
         new_settings.ui_scale = new_settings.ui_scale.clamp(0.85, 1.25);
+        // Keep KCP and QUIC mutually exclusive in persisted config (QUIC takes precedence).
+        if new_settings.enable_quic_proxy {
+            new_settings.enable_kcp = false;
+        }
         if let Some(lp) = new_settings.listen_port {
             if lp < 1024
                 || lp == self.listen_port
@@ -1242,12 +1246,14 @@ impl AppState {
                 });
             } else if cfg.settings.nickname != new_settings.nickname {
                 reason = Some("联机昵称已修改");
-            } else if cfg.settings.enable_kcp != new_settings.enable_kcp {
-                reason = Some("KCP 弱网加速设置已变更");
+            } else if cfg.settings.enable_kcp != new_settings.enable_kcp
+                || cfg.settings.enable_quic_proxy != new_settings.enable_quic_proxy
+            {
+                reason = Some("弱网加速协议已变更");
+            } else if cfg.settings.latency_first != new_settings.latency_first {
+                reason = Some("延迟优先路由设置已变更");
             } else if new_settings.pro_mode
-                && (cfg.settings.enable_quic_proxy != new_settings.enable_quic_proxy
-                    || cfg.settings.latency_first != new_settings.latency_first
-                    || cfg.settings.use_smoltcp != new_settings.use_smoltcp
+                && (cfg.settings.use_smoltcp != new_settings.use_smoltcp
                     || cfg.settings.listen_port != new_settings.listen_port)
             {
                 reason = Some("专业网络传输参数已变更");
@@ -1771,6 +1777,9 @@ impl AppState {
                 }
                 cfg.settings.pro_mode = ps.pro_mode;
                 cfg.settings.enable_quic_proxy = ps.enable_quic_proxy;
+                if cfg.settings.enable_quic_proxy {
+                    cfg.settings.enable_kcp = false;
+                }
                 cfg.settings.latency_first = ps.latency_first;
                 cfg.settings.use_smoltcp = ps.use_smoltcp;
                 cfg.settings.listen_port = ps.listen_port.filter(|&lp| {

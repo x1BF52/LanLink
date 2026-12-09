@@ -665,51 +665,72 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
                     const Divider(height: 1),
+                    _buildSettingControlRow(
+                      context,
+                      label: s.t('弱网加速', 'TCP Acceleration'),
+                      minInlineWidth: 260,
+                      control: SegmentedButton<String>(
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(
+                            value: 'off',
+                            label: Text(s.t('关闭', 'Off')),
+                          ),
+                          const ButtonSegment(
+                            value: 'kcp',
+                            label: Text('KCP'),
+                          ),
+                          const ButtonSegment(
+                            value: 'quic',
+                            label: Text('QUIC'),
+                          ),
+                        ],
+                        selected: {
+                          settings.enableQuicProxy
+                              ? 'quic'
+                              : (settings.enableKcp ? 'kcp' : 'off'),
+                        },
+                        onSelectionChanged: (v) {
+                          final mode = v.first;
+                          _applySettings(
+                            settings.copyWith(
+                              enableKcp: mode == 'kcp',
+                              enableQuicProxy: mode == 'quic',
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        s.t(
+                          '仅加速隧道内 TCP 流量（MC、远程桌面、文件传输等）；KCP 偏低延迟，QUIC 偏高带宽抗抖动。',
+                          'Accelerates TCP over lossy links (Minecraft, RDP, file transfers). KCP favors low latency; QUIC (BBR) favors higher throughput and lower jitter.',
+                        ),
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          height: 1.4,
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 1),
                     _buildSettingSwitchRow(
                       context,
-                      title: s.t('KCP 弱网加速', 'KCP Acceleration'),
-                      subtitle: s.t(
-                        '丢包或跨网环境下减少卡顿与掉线',
-                        'Reduces stalls over lossy or cross-ISP links',
+                      title: s.t(
+                        '延迟优先路由',
+                        'Latency-First Routing',
                       ),
-                      value: settings.enableKcp,
+                      subtitle: s.t(
+                        '直连绕路或被限速时优先走低延迟中继',
+                        'Allows faster relays to beat slow or throttled P2P links',
+                      ),
+                      value: settings.latencyFirst,
                       onChanged: (v) => _applySettings(
-                        settings.copyWith(enableKcp: v),
+                        settings.copyWith(latencyFirst: v),
                       ),
                     ),
                     if (settings.proMode) ...[
-                      const Divider(height: 1),
-                      _buildSettingSwitchRow(
-                        context,
-                        title: s.t(
-                          'QUIC 代理加速',
-                          'QUIC Proxy',
-                        ),
-                        subtitle: s.t(
-                          '移动网络或丢包场景下降低延迟抖动',
-                          'Lowers latency jitter on cellular or lossy networks',
-                        ),
-                        value: settings.enableQuicProxy,
-                        onChanged: (v) => _applySettings(
-                          settings.copyWith(enableQuicProxy: v),
-                        ),
-                      ),
-                      const Divider(height: 1),
-                      _buildSettingSwitchRow(
-                        context,
-                        title: s.t(
-                          '延迟优先路由',
-                          'Latency-First Routing',
-                        ),
-                        subtitle: s.t(
-                          '直连绕路或被限速时优先走低延迟中继',
-                          'Allows faster relays to beat slow or throttled P2P links',
-                        ),
-                        value: settings.latencyFirst,
-                        onChanged: (v) => _applySettings(
-                          settings.copyWith(latencyFirst: v),
-                        ),
-                      ),
                       const Divider(height: 1),
                       _buildSettingSwitchRow(
                         context,
