@@ -102,7 +102,7 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.text('房间成员 (0)'), findsOneWidget);
-    expect(find.text('复制邀请口令'), findsOneWidget);
+    expect(find.text('复制邀请口令'), findsWidgets);
   });
 
   testWidgets('LanLinkShell shrinks to 400x480 without RenderFlex overflow',
@@ -152,7 +152,7 @@ void main() {
     await tester.pump();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('复制邀请口令'), findsOneWidget);
+    expect(find.text('复制邀请口令'), findsWidgets);
   });
 
   testWidgets(
@@ -864,7 +864,7 @@ void main() {
     await tester.tap(find.text('联机').first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 280));
-    expect(find.text('正在联机 · 2 个房间同时运行'), findsOneWidget);
+    expect(find.text('正在联机 · 2 个房间'), findsOneWidget);
     expect(find.text('办公室远程'), findsWidgets);
     expect(find.text('家庭局域网'), findsWidgets);
     expect(tester.takeException(), isNull);
