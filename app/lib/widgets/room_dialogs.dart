@@ -100,8 +100,8 @@ Future<void> copyFriendlyInviteMessage(
     if (context.mounted) {
       context.showToast(
         s.t(
-          '已复制邀请口令！直接粘贴发给微信/QQ 好友即可',
-          'Invite copied! Paste directly into chat for friends',
+          '已复制邀请口令',
+          'Invite link copied',
         ),
       );
     }
@@ -1937,9 +1937,9 @@ Future<void> showShareInviteDialog(
                           setState(() => includeSecret = v);
                           await regen();
                         },
-                  title: s.t('包含房间密码（免手动输入）', 'Include room password'),
+                  title: s.t('包含房间密码', 'Include room password'),
                   subtitle: s.t(
-                    '关闭后仅分享房间号，密码可语音告知好友',
+                    '关闭后仅分享房间号，密码可另行告知',
                     'Disable to share password separately',
                   ),
                 ),
@@ -1953,10 +1953,10 @@ Future<void> showShareInviteDialog(
                           setState(() => includeRelays = v);
                           await regen();
                         },
-                  title: s.t('同步最优可用节点（推荐）', 'Sync fastest nodes'),
+                  title: s.t('同步可用节点', 'Sync available nodes'),
                   subtitle: s.t(
-                    '确保双方连入相同节点以便快速发现与打洞',
-                    'Ensures both sides share common nodes for fast discovery',
+                    '帮助双方连入相同中继以加速发现',
+                    'Helps peers connect through shared relays',
                   ),
                 ),
                 const SizedBox(height: 10),

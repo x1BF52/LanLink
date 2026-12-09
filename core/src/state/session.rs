@@ -1530,7 +1530,7 @@ impl AppState {
 
         // Automatic Direct-UDP Packet Loss Guard:
         // EasyTier defaults to hop-count routing (`cost = 1` P2P always beats `cost = 2` relay),
-        // so when ISP QoS throttles direct UDP P2P (sustained >= 15% loss for ~10s) while a relay
+        // so when ISP QoS throttles direct UDP P2P (sustained >= 8% loss for ~10s) while a relay
         // node is online, automatically switch this session to reliable TCP relay (`disable_p2p` +
         // `disable_udp_hole_punching`). Triggered at most once per session; user can restore P2P anytime.
         if allow_auto_reload
@@ -1547,7 +1547,7 @@ impl AppState {
                     let proto = p.tunnel_proto.to_ascii_lowercase();
                     let is_udp_family =
                         proto.contains("udp") || proto.contains("wg") || proto.contains("quic");
-                    is_udp_family && p.loss_rate.is_some_and(|lr| lr >= 15.0)
+                    is_udp_family && p.loss_rate.is_some_and(|lr| lr >= 8.0)
                 })
                 .max_by(|a, b| {
                     a.loss_rate
@@ -1566,7 +1566,7 @@ impl AppState {
                             .auto_relay_fallback_triggered
                             .swap(true, Ordering::SeqCst)
                     {
-                        let loss_pct = bad_peer.loss_rate.unwrap_or(15.0).round() as u32;
+                        let loss_pct = bad_peer.loss_rate.unwrap_or(8.0).round() as u32;
                         let peer_name = bad_peer.hostname.clone();
                         let reason = format!(
                             "检测到与「{peer_name}」UDP 直连持续高丢包 ({loss_pct}%)，已自动回退至稳定中继"

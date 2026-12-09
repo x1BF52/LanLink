@@ -1,3 +1,5 @@
+import 'dart:io';
+
 /// Lightweight bilingual localization helper (Chinese & English).
 class S {
   const S(this.lang);
@@ -9,7 +11,7 @@ class S {
 
   String get appTitle => 'LanLink';
   String get appSubtitle =>
-      t('通用局域网互联与联机工具 · EasyTier', 'Universal LAN & Multiplayer · EasyTier');
+      t('局域网联机工具 · EasyTier', 'LAN Networking · EasyTier');
 
   // Streamlined navigation destinations (+ dynamic live Room tab when connected)
   String get navConnect => t('联机', 'Connect');
@@ -27,6 +29,10 @@ class S {
   // Modes
   String get modeTun => t('虚拟局域网 (TUN)', 'Virtual LAN (TUN)');
   String get modeTunShort => t('TUN 虚拟网卡', 'TUN Virtual LAN');
-  String get modeNoTun => t('免权限端口隧道', 'Driver-free Tunnel');
-  String get modeNoTunShort => t('免权限隧道', 'No-TUN Tunnel');
+  String get modeNoTun => Platform.isAndroid
+      ? t('免 VPN 模式', 'No-VPN Mode')
+      : t('免权限端口隧道', 'Driver-free Tunnel');
+  String get modeNoTunShort => Platform.isAndroid
+      ? t('免 VPN', 'No-VPN')
+      : t('免权限隧道', 'No-TUN Tunnel');
 }

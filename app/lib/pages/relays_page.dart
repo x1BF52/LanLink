@@ -374,8 +374,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                             Flexible(
                               child: Text(
                                 s.t(
-                                  '已启用 $enabledCount 个节点 · 优先 P2P，自动择优中继',
-                                  '$enabledCount nodes enabled · Auto-P2P & failover',
+                                  '已启用 $enabledCount 个节点',
+                                  '$enabledCount nodes enabled',
                                 ),
                                 style: tt.bodySmall?.copyWith(
                                   color: cs.onSurfaceVariant,
@@ -445,8 +445,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     Text(
                       customFeed.isEmpty
                           ? s.t(
-                              '内置社区公共节点，点上方「同步社区节点」可自动拉取最新可用节点。',
-                              'Built-in community nodes; tap Sync Public above to fetch the latest list.',
+                              '内置社区公共节点，可同步获取最新可用列表。',
+                              'Built-in community nodes; sync to fetch the latest list.',
                             )
                           : s.t('订阅源：$customFeed', 'Feed: $customFeed'),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -502,8 +502,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     if (customRelays.isEmpty)
                       Text(
                         s.t(
-                          '暂无自定义节点，点「添加节点」加入自有中继。',
-                          'No custom nodes yet. Tap "Add Node" to add one.',
+                          '暂无自定义节点',
+                          'No custom nodes',
                         ),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       )
@@ -543,25 +543,23 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     subtitle: Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
-                        s.t('有云服务器时可快速部署独享低延迟节点', 'Optional 30s Docker command'),
+                        s.t('使用 Docker 部署自有中继节点', 'Deploy a private relay with Docker'),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
                     ),
                     children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              s.t(
-                                '在放行 TCP/UDP 11010 端口的 Linux 服务器运行（已默认附带房间前缀白名单防蹭流量，请将 myteam-* 改为你的专属前缀）：',
-                                'Run on a Linux server with TCP/UDP 11010 open (includes room-prefix whitelist; replace myteam-* with your prefix):',
-                              ),
-                              style: tt.bodySmall?.copyWith(
-                                color: cs.onSurfaceVariant,
-                              ),
+                      LayoutBuilder(
+                        builder: (ctx, dockBox) {
+                          final descText = Text(
+                            s.t(
+                              '在开放 TCP/UDP 11010 端口的 Linux 服务器上运行，并将 myteam-* 替换为你的房间前缀白名单：',
+                              'Run on a Linux server with TCP/UDP 11010 open and replace myteam-* with your room prefix:',
                             ),
-                          ),
-                          FilledButton.tonalIcon(
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          );
+                          final copyCmdBtn = FilledButton.tonalIcon(
                             onPressed: () async {
                               await Clipboard.setData(
                                 const ClipboardData(text: _dockerWhitelistCmd),
@@ -574,8 +572,28 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                             },
                             icon: const Icon(Icons.copy_rounded, size: 16),
                             label: Text(s.t('复制命令', 'Copy')),
-                          ),
-                        ],
+                          );
+                          if (dockBox.maxWidth < 460) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                descText,
+                                const SizedBox(height: 8),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: copyCmdBtn,
+                                ),
+                              ],
+                            );
+                          }
+                          return Row(
+                            children: [
+                              Expanded(child: descText),
+                              const SizedBox(width: 10),
+                              copyCmdBtn,
+                            ],
+                          );
+                        },
                       ),
                       const SizedBox(height: 10),
                       Container(

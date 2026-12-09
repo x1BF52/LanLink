@@ -415,12 +415,12 @@ class _GamesPageState extends State<GamesPage> {
                     Text(
                       tunOn
                           ? s.t(
-                              '所有游戏和远程工具直接连房主 IP（$hostIp）即可，无需配端口转发；自动搜房请开「广播转发」。',
-                              'All ports work directly over host IP ($hostIp) — no port forwarding needed. Enable broadcast relay for LAN auto-discovery.',
+                              '所有端口均可直接连接房主 IP（$hostIp），无需配置转发；需自动搜房可开启下方广播转发。',
+                              'All ports work directly over $hostIp — no port forwarding needed. Enable broadcast relay below for LAN discovery.',
                             )
                           : s.t(
-                              '打开下方应用开关或添加规则后，在游戏/软件里连接 127.0.0.1:端口 即可；或一键切到 TUN 免配端口。',
-                              'Toggle presets or add rules below and connect to 127.0.0.1:<port>, or switch to TUN for zero-config LAN.',
+                              '开启预设或添加规则后，在应用中连接 127.0.0.1:端口。',
+                              'Enable a preset or add a rule below, then connect to 127.0.0.1:<port>.',
                             ),
                       style: tt.bodySmall?.copyWith(
                         color: cs.onSurfaceVariant,
@@ -515,10 +515,15 @@ class _GamesPageState extends State<GamesPage> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      s.t(
-                        '当前 TUN 模式已全端口直通；如需为免权限好友预配邀请端口，可展开设置。',
-                        'TUN already passes all ports directly. Expand only to pre-configure ports for No-TUN peers.',
-                      ),
+                      Platform.isAndroid
+                          ? s.t(
+                              '当前 TUN 模式已全端口直通；如需为免 VPN 成员预配邀请端口，可展开设置。',
+                              'TUN already passes all ports directly. Expand only to pre-configure ports for No-VPN peers.',
+                            )
+                          : s.t(
+                              '当前 TUN 模式已全端口直通；如需为免权限成员预配邀请端口，可展开设置。',
+                              'TUN already passes all ports directly. Expand only to pre-configure ports for No-TUN peers.',
+                            ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                   ],
@@ -1098,7 +1103,7 @@ class _GamesPageState extends State<GamesPage> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
-                          s.t('局域网广播转发（自动刷房）', 'LAN Broadcast Relay'),
+                          s.t('局域网广播转发', 'LAN Broadcast Relay'),
                           style: tt.titleSmall
                               ?.copyWith(fontWeight: FontWeight.w700),
                         ),
@@ -1124,16 +1129,16 @@ class _GamesPageState extends State<GamesPage> {
                       effectiveEnabled
                           ? (isSessionActive
                               ? s.t(
-                                  '正在跨虚拟局域网转发下方 UDP 广播，游戏内「局域网列表」自动出现房间。',
-                                  'Relaying UDP discovery broadcasts across the room automatically.',
+                                  '正在转发下方 UDP 广播，支持自动发现的游戏将在局域网列表中显示房间。',
+                                  'Relaying UDP discovery broadcasts across the room.',
                                 )
                               : s.t(
-                                  '已为当前房间开启，TUN 联机后自动开始监听下方广播端口。',
-                                  'Enabled for this room; auto-starts once connected in TUN mode.',
+                                  '已开启，联机后自动生效。',
+                                  'Enabled; starts on connect.',
                                 ))
                           : s.t(
-                              '玩 Minecraft「对局域网开放」等自动搜房游戏时打开；直接填 IP 连接的游戏无需开启。',
-                              'Turn on for LAN-discovery games (e.g. Minecraft Open to LAN); direct-IP games do not need it.',
+                              '适用于 Minecraft 等自动搜房游戏；直接输入 IP 连接的应用无需开启。',
+                              'For LAN-discovery games like Minecraft; direct-IP apps do not need it.',
                             ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
@@ -1287,16 +1292,16 @@ class _GamesPageState extends State<GamesPage> {
               Text(
                 liveNoTun
                     ? s.t(
-                        '以下映射已热生效：点击右侧复制按钮，直接在游戏或远程工具里粘贴 127.0.0.1:端口 连接。',
-                        'Active now — copy 127.0.0.1:<port> into your game or remote app.',
+                        '规则已生效，复制本地地址（127.0.0.1:端口）即可连接。',
+                        'Active — copy 127.0.0.1:<port> to connect.',
                       )
                     : (Platform.isAndroid
                         ? s.t(
-                            '仅在免 VPN 模式下生效；按当前房间独立保存。',
-                            'Active in No-TUN mode; saved per room.',
+                            '仅在免 VPN 模式下生效，按房间独立保存。',
+                            'Active in No-VPN mode; saved per room.',
                           )
                         : s.t(
-                            '仅在免权限模式下生效；按当前房间独立保存。',
+                            '仅在免权限模式下生效，按房间独立保存。',
                             'Active in No-TUN mode; saved per room.',
                           )),
                 style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
@@ -1305,8 +1310,8 @@ class _GamesPageState extends State<GamesPage> {
               if (rules.isEmpty)
                 Text(
                   s.t(
-                    '暂无端口规则。打开上方应用预设或点「自定义端口」添加。',
-                    'No port rules yet. Toggle a preset above or tap Add Port.',
+                    '暂无端口规则',
+                    'No port rules',
                   ),
                   style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 )
@@ -1365,6 +1370,8 @@ class _GamesPageState extends State<GamesPage> {
                       ),
                       subtitle: Text(
                         '$localEndpoint  →  $targetHost:${r.remotePort}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
                           fontFeatures: kTabularFigures,
@@ -1544,17 +1551,17 @@ class _GamesPageState extends State<GamesPage> {
                                 enabledForRoom
                                     ? (!isSessionActive
                                         ? s.t(
-                                            '已为当前房间开启 · 连接房间后自动接管 UDP 62900 / 62056 搜房与联机。',
-                                            'Enabled for this room; auto-starts UDP 62900/62056 bridge on connect.',
+                                            '已开启，联机后自动启动 UDP 62900 / 62056 桥接。',
+                                            'Enabled; starts UDP 62900/62056 bridge on connect.',
                                           )
                                         : isHost
                                             ? s.t(
-                                                '房主监听已就绪 · 在文明 6 中点「多人游戏 → 局域网 → 创建游戏」即可被好友刷出。',
-                                                'Host bridge ready — create a LAN game in Civ VI and friends will see it.',
+                                                '房主桥接已就绪，在文明 6 中创建局域网游戏即可。',
+                                                'Host bridge ready. Create a LAN game in Civ VI.',
                                               )
                                             : s.t(
-                                                '正在桥接至房主 $effectiveHostIp · 在文明 6「局域网」列表即可刷出房间。',
-                                                'Bridging to host $effectiveHostIp — open LAN lobby in Civ VI.',
+                                                '正在桥接至房主 $effectiveHostIp，打开文明 6 局域网列表即可加入。',
+                                                'Bridging to $effectiveHostIp. Open the Civ VI LAN lobby.',
                                               ))
                                     : (s.isZh
                                         ? adapter.descriptionZh

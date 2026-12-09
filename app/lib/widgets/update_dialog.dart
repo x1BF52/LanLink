@@ -615,7 +615,7 @@ Future<void> showProxyTunGuideDialog(
     builder: (ctx) => AlertDialog(
       icon: const Icon(Icons.alt_route_rounded),
       title: Text(
-        s.t('梯子 (FlClash / Clash) 联机共存指南', 'Proxy TUN Coexistence Tips'),
+        s.t('代理 TUN 共存建议', 'Proxy TUN Coexistence'),
       ),
       content: SizedBox(
         width: responsiveDialogWidth(ctx, 540),
@@ -633,8 +633,8 @@ Future<void> showProxyTunGuideDialog(
                 ),
                 child: Text(
                   s.t(
-                    '✅ 绝大多数情况下你什么都不用改！在「规则模式 (Rule)」下，通常可以直接正常开黑，完全不需要去翻改机场下载的 YAML 配置文件。',
-                    'In most cases no changes are needed! Under Rule mode, LanLink usually works out of the box without editing subscription YAML files.',
+                    '多数情况下无需任何配置，在规则模式（Rule）下即可直接联机。',
+                    'No changes are needed in most setups — LanLink works directly under Rule mode.',
                   ),
                   style: tt.bodySmall?.copyWith(
                     color: cs.onPrimaryContainer,
@@ -646,24 +646,24 @@ Future<void> showProxyTunGuideDialog(
               const SizedBox(height: 14),
               Text(
                 s.t(
-                  '仅当你发现房间里队友一直显示「中继」或延迟偏高时，任选其一即可：',
-                  'Only if peers stay stuck on Relay or have unusually high ping, pick one:',
+                  '如果成员持续显示「中继」或延迟偏高，可任选以下方式排查：',
+                  'If peers stay on Relay or latency is elevated, try one of the following:',
                 ),
                 style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 8),
               Text(
                 s.t(
-                  '1. 最省事：确认梯子不是「全局模式」，或打联机游戏时随手把梯子的 TUN 开关关掉，打完再开。',
-                  '1. Easiest: Make sure your proxy is in Rule mode (not Global), or temporarily pause proxy TUN while gaming.',
+                  '1. 确认代理客户端处于规则模式（非全局模式），或联机时临时关闭代理 TUN。',
+                  '1. Ensure your proxy client is in Rule mode (not Global), or temporarily pause proxy TUN.',
                 ),
                 style: tt.bodySmall?.copyWith(height: 1.5),
               ),
               const SizedBox(height: 8),
               Text(
                 s.t(
-                  '2. 进阶一劳永逸：在 FlClash / Clash Verge 的「覆写 / 自定义规则」里追加以下 2 行（点订阅更新也不会被冲掉）：',
-                  '2. Permanent (optional): Paste these 2 rules into FlClash / Clash Verge Override rules (never overwritten by subscription updates):',
+                  '2. 可选：在 FlClash / Clash Verge 的覆写规则中追加以下 2 行（更新订阅时不会覆盖）：',
+                  '2. Optional: Add these 2 rules to FlClash / Clash Verge override rules:',
                 ),
                 style: tt.bodySmall?.copyWith(height: 1.5),
               ),

@@ -254,11 +254,11 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
       context: ctx,
       builder: (dCtx) => AlertDialog(
         icon: const Icon(Icons.power_settings_new_rounded),
-        title: Text(s.t('正在联机中，如何处理窗口？', 'Active Room — Close or Hide?')),
+        title: Text(s.t('正在联机，关闭窗口？', 'Close while connected?')),
         content: Text(
           s.t(
-            '你可以将 LanLink 最小化到右下角系统托盘继续后台联机，或断开连接并彻底退出。',
-            'Hide LanLink to the system tray to stay connected in the background, or disconnect and exit.',
+            '可缩至系统托盘保持后台联机，或断开连接并退出。',
+            'Hide to the system tray to stay connected, or disconnect and exit.',
           ),
         ),
         actions: [

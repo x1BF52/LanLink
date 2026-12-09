@@ -146,8 +146,8 @@ Future<void> showPortTestDialog(
                     if (diagTab == 'port') ...[
                       Text(
                         s.t(
-                          '快速排查“已连上但无法访问”：直接测试目标端口是否可达。',
-                          'Test if the target service or game port is reachable across the virtual LAN.',
+                          '检测目标虚拟 IP 的指定端口是否可达。',
+                          'Check whether the target port is reachable over the virtual LAN.',
                         ),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
@@ -159,12 +159,14 @@ Future<void> showPortTestDialog(
                           for (final preset in quickPresets)
                             ActionChip(
                               label: Text('${preset.$1} (${preset.$2})'),
-                              onPressed: () {
-                                setDialogState(() {
-                                  portCtrl.text = preset.$2;
-                                  proto = preset.$3;
-                                });
-                              },
+                              onPressed: testing
+                                  ? null
+                                  : () {
+                                      setDialogState(() {
+                                        portCtrl.text = preset.$2;
+                                        proto = preset.$3;
+                                      });
+                                    },
                             ),
                         ],
                       ),
@@ -201,8 +203,9 @@ Future<void> showPortTestDialog(
                           ButtonSegment(value: 'both', label: Text('TCP+UDP')),
                         ],
                         selected: {proto},
-                        onSelectionChanged: (v) =>
-                            setDialogState(() => proto = v.first),
+                        onSelectionChanged: testing
+                            ? null
+                            : (v) => setDialogState(() => proto = v.first),
                       ),
                       if (result != null) ...[
                         const SizedBox(height: 12),

@@ -490,14 +490,92 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               const SizedBox(height: 14),
 
-              // 2. Profile, Engine & Node Feed Preferences
+              // 2. App Mode (Standalone card — global capability switch across pages)
+              CommonCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    CardHeader(
+                      icon: Icons.layers_outlined,
+                      title: s.t('使用模式', 'App Mode'),
+                    ),
+                    const SizedBox(height: 6),
+                    Padding(
+                      padding: EdgeInsets.only(left: subIndent, right: 2),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildSettingControlRow(
+                            context,
+                            label: s.t('功能层级', 'Experience'),
+                            minInlineWidth: 260,
+                            control: SegmentedButton<bool>(
+                              showSelectedIcon: false,
+                              segments: [
+                                ButtonSegment(
+                                  value: false,
+                                  label: Text(s.t('简洁联机', 'Simple')),
+                                ),
+                                ButtonSegment(
+                                  value: true,
+                                  label: Text(s.t('专业组网', 'Pro Network')),
+                                ),
+                              ],
+                              selected: {settings.proMode},
+                              onSelectionChanged: (v) async {
+                                final nextPro = v.first;
+                                await _applySettings(
+                                  settings.copyWith(proMode: nextPro),
+                                );
+                                if (mounted) {
+                                  context.showToast(
+                                    nextPro
+                                        ? s.t(
+                                            '已切换至专业组网模式',
+                                            'Switched to Pro Network mode',
+                                          )
+                                        : s.t(
+                                            '已切换至简洁联机模式',
+                                            'Switched to Simple mode',
+                                          ),
+                                  );
+                                }
+                              },
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              settings.proMode
+                                  ? s.t(
+                                      '开放子网路由、远程唤醒、系统服务与网络传输调优；随时可切回简洁联机。',
+                                      'Unlocks subnet routing, Wake-on-LAN, system service, and transport tuning. Switch back anytime.',
+                                    )
+                                  : s.t(
+                                      '隐藏高级组网选项并使用默认网络配置；已保存的专业配置会保留。',
+                                      'Hides advanced networking options and uses clean defaults without deleting saved Pro configs.',
+                                    ),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                height: 1.4,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              // 3. Profile & Network Transport Preferences
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     CardHeader(
                       icon: Icons.tune_rounded,
-                      title: s.t('昵称与联机偏好', 'Profile & Network'),
+                      title: s.t('昵称与网络', 'Profile & Network'),
                     ),
                     const SizedBox(height: 12),
                     Padding(
@@ -587,69 +665,12 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const SizedBox(height: 14),
                     const Divider(height: 1),
-                    _buildSettingControlRow(
-                      context,
-                      label: s.t('使用模式', 'App Mode'),
-                      minInlineWidth: 260,
-                      control: SegmentedButton<bool>(
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(
-                            value: false,
-                            label: Text(s.t('简洁联机', 'Simple')),
-                          ),
-                          ButtonSegment(
-                            value: true,
-                            label: Text(s.t('专业组网', 'Pro Network')),
-                          ),
-                        ],
-                        selected: {settings.proMode},
-                        onSelectionChanged: (v) async {
-                          final nextPro = v.first;
-                          await _applySettings(
-                            settings.copyWith(proMode: nextPro),
-                          );
-                          if (mounted) {
-                            context.showToast(
-                              nextPro
-                                  ? s.t(
-                                      '已切换至专业组网模式（解锁子网路由 / WoL / 系统服务 / 传输调优）',
-                                      'Switched to Pro Network mode',
-                                    )
-                                  : s.t(
-                                      '已切回简洁联机模式（专业参数已安全屏蔽但保留，互不干扰）',
-                                      'Switched to Simple mode (Pro overrides safely bypassed)',
-                                    ),
-                            );
-                          }
-                        },
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Text(
-                        settings.proMode
-                            ? s.t(
-                                '专业组网模式：开放单机 /32 与子网路由、WoL 唤醒、多目标转发、系统服务及传输调优；随时可切回简洁联机无损恢复默认网络配置。',
-                                'Pro mode unlocks subnet routing, WoL, Windows service & transport tuning; switch back anytime to restore clean defaults.',
-                              )
-                            : s.t(
-                                '简洁联机模式（默认）：隐藏专业组网项并在内核强制屏蔽一切专业覆写，确保开黑/远程零干扰；专业配置保留不丢失。',
-                                'Simple mode (default): hides Pro UI and enforces clean runtime defaults without deleting saved Pro configs.',
-                              ),
-                        style: tt.bodySmall?.copyWith(
-                          color: cs.onSurfaceVariant,
-                          height: 1.4,
-                        ),
-                      ),
-                    ),
-                    const Divider(height: 1),
                     _buildSettingSwitchRow(
                       context,
-                      title: s.t('KCP 弱网加速（推荐）', 'KCP Low-Latency Proxy'),
+                      title: s.t('KCP 弱网加速', 'KCP Acceleration'),
                       subtitle: s.t(
-                        '弱网或跨运营商丢包时自动加速，减少卡顿掉线',
-                        'Accelerates TCP over lossy links',
+                        '丢包或跨网环境下减少卡顿与掉线',
+                        'Reduces stalls over lossy or cross-ISP links',
                       ),
                       value: settings.enableKcp,
                       onChanged: (v) => _applySettings(
@@ -661,12 +682,12 @@ class _SettingsPageState extends State<SettingsPage> {
                       _buildSettingSwitchRow(
                         context,
                         title: s.t(
-                          'QUIC 代理加速（弱网 / 5G 抗抖动）',
-                          'QUIC Proxy (Low Jitter)',
+                          'QUIC 代理加速',
+                          'QUIC Proxy',
                         ),
                         subtitle: s.t(
-                          '在移动网络或校园网丢包场景下比 KCP 延迟波动更低',
-                          'Lower latency jitter than KCP on cellular / lossy networks',
+                          '移动网络或丢包场景下降低延迟抖动',
+                          'Lowers latency jitter on cellular or lossy networks',
                         ),
                         value: settings.enableQuicProxy,
                         onChanged: (v) => _applySettings(
@@ -677,12 +698,12 @@ class _SettingsPageState extends State<SettingsPage> {
                       _buildSettingSwitchRow(
                         context,
                         title: s.t(
-                          '延迟优先路由（跨网抗 UDP 限速）',
+                          '延迟优先路由',
                           'Latency-First Routing',
                         ),
                         subtitle: s.t(
-                          '直连绕路或被运营商限速时，自动优选更低延迟的节点通道',
-                          'Allows faster relays to beat slow/throttled cross-ISP P2P',
+                          '直连绕路或被限速时优先走低延迟中继',
+                          'Allows faster relays to beat slow or throttled P2P links',
                         ),
                         value: settings.latencyFirst,
                         onChanged: (v) => _applySettings(
@@ -693,12 +714,12 @@ class _SettingsPageState extends State<SettingsPage> {
                       _buildSettingSwitchRow(
                         context,
                         title: s.t(
-                          '强制用户态协议栈 (use_smoltcp)',
-                          'Force User-Space Stack (smoltcp)',
+                          '用户态协议栈',
+                          'User-Space Stack',
                         ),
                         subtitle: s.t(
-                          '分享子网时已默认自动开启；如遇到特殊防火墙阻断转发可手动常开',
-                          'Auto-enabled when sharing subnets; toggle manually for tricky firewalls',
+                          '分享子网时已自动启用；遇系统防火墙阻断转发可手动常开',
+                          'Auto-enabled for subnet sharing; toggle manually for strict firewalls',
                         ),
                         value: settings.useSmoltcp,
                         onChanged: (v) => _applySettings(
@@ -717,13 +738,12 @@ class _SettingsPageState extends State<SettingsPage> {
                                 keyboardType: TextInputType.number,
                                 decoration: InputDecoration(
                                   labelText: s.t(
-                                    '固定监听端口（可选，留空自动随机）',
-                                    'Fixed Listener Port (Optional)',
+                                    '固定监听端口',
+                                    'Listener Port',
                                   ),
-                                  hintText: '11010',
-                                  helperText: s.t(
-                                    '有公网 IPv4/IPv6 或端口映射时可固定端口作直连锚点（1024~65535）',
-                                    'Pin UDP/TCP port for direct port-forwarded anchor (1024-65535)',
+                                  hintText: s.t(
+                                    '留空自动分配 (1024-65535)',
+                                    'Auto (1024-65535)',
                                   ),
                                   prefixIcon: const Icon(
                                     Icons.settings_ethernet_rounded,
@@ -866,12 +886,12 @@ class _SettingsPageState extends State<SettingsPage> {
                               _buildSettingSwitchRow(
                                 context,
                                 title: s.t(
-                                  '开机自动启动 LanLink（绿色便携）',
-                                  'Launch LanLink on Windows sign-in',
+                                  '开机自启',
+                                  'Launch at sign-in',
                                 ),
                                 subtitle: s.t(
-                                  '登录桌面后自动运行，支持静默托盘或纯无头后台省内存模式',
-                                  'Starts after logon in tray or pure headless mode (~15 MB RAM)',
+                                  '登录系统后自动启动并连接所选房间',
+                                  'Starts after sign-in and connects selected rooms',
                                 ),
                                 value: autoStart.enabled,
                                 onChanged:
@@ -901,12 +921,12 @@ class _SettingsPageState extends State<SettingsPage> {
                                 _buildSettingSwitchRow(
                                   context,
                                   title: s.t(
-                                    '纯无头后台启动（省内存，关闭界面不断连）',
-                                    'Pure Headless Boot (~15 MB RAM)',
+                                    '无头后台启动',
+                                    'Headless Boot',
                                   ),
                                   subtitle: s.t(
-                                    '开机仅启动核心引擎而不拉起窗口进程，随时双击 LanLink 即可热挂载管理',
-                                    'Starts only lanlink-core on boot; opening GUI hot-attaches cleanly',
+                                    '仅启动核心服务，不打开主窗口，关闭界面不断连',
+                                    'Starts only lanlink-core; closing the window keeps rooms online',
                                   ),
                                   value: autoStart.headless || settings.autoStartHeadless,
                                   onChanged: (!controller.coreConnected ||
@@ -927,12 +947,12 @@ class _SettingsPageState extends State<SettingsPage> {
                                   _buildSettingSwitchRow(
                                     context,
                                     title: s.t(
-                                      '静默启动到系统托盘',
-                                      'Start silently in system tray',
+                                      '启动到托盘',
+                                      'Start in Tray',
                                     ),
                                     subtitle: s.t(
-                                      '开机时不弹出主窗口，可在右下角托盘随时打开',
-                                      'Keep main window hidden on boot; open anytime from tray',
+                                      '开机时不显示主窗口',
+                                      'Keep the main window hidden on startup',
                                     ),
                                     value: settings.autoStartSilent,
                                     onChanged: (!controller.coreConnected ||
@@ -1079,8 +1099,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                       Expanded(
                                         child: Text(
                                           s.t(
-                                            '所选房间包含 TUN 模式，建议升级为「计划任务」自启，开机免 UAC 弹窗即可无感建网。',
-                                            'Selected TUN rooms need Task Scheduler auto-start to connect silently without UAC prompts.',
+                                            '所选房间包含 TUN 模式，建议升级为计划任务，开机免 UAC 提示。',
+                                            'Selected TUN rooms need Task Scheduler auto-start to avoid UAC prompts on boot.',
                                           ),
                                           style: tt.bodySmall?.copyWith(
                                             color: cs.onTertiaryContainer,
@@ -1208,8 +1228,8 @@ class _SettingsPageState extends State<SettingsPage> {
                                         Expanded(
                                           child: Text(
                                             s.t(
-                                              '无人值守 Windows 系统服务（锁屏前自连）',
-                                              'Unattended Windows Service (Pre-Logon)',
+                                              'Windows 系统服务',
+                                              'Windows Service',
                                             ),
                                             style: tt.titleSmall?.copyWith(
                                               fontSize: 13.5,
@@ -1223,12 +1243,12 @@ class _SettingsPageState extends State<SettingsPage> {
                                     Text(
                                       svcStatus.installed
                                           ? s.t(
-                                              '已安装 LanLinkService${svcStatus.installedVersion != null ? " (v${svcStatus.installedVersion})" : ""}。电脑重启停在锁屏界面即可直接 RDP/SSH 连入，关闭窗口后台持续在线（仅 ~15 MB 内存）。',
-                                              'LanLinkService is installed. Rooms connect before Windows sign-in; closing this window keeps the service running.',
+                                              '已安装 LanLinkService${svcStatus.installedVersion != null ? " (v${svcStatus.installedVersion})" : ""}。锁屏前自动连接，关闭窗口保持在线。',
+                                              'LanLinkService is installed. Connects before sign-in and stays online when closed.',
                                             )
                                           : s.t(
-                                              '适合远程桌面 / 家庭主机：开机停在 Windows 锁屏界面（未输密码）即可自动建网，纯无头运行约 15 MB 内存，关闭界面不断连。',
-                                              'Ideal for unattended RDP/SSH hosts: connects at the Windows lock screen before sign-in with ~15 MB RAM.',
+                                              '开机停在锁屏界面即可自动组网，适合远程桌面或无人值守主机。',
+                                              'Connects at the Windows lock screen before sign-in. Ideal for unattended hosts.',
                                             ),
                                       style: tt.bodySmall?.copyWith(
                                         color: cs.onSurfaceVariant,
@@ -1313,7 +1333,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                             ),
                                             label: Text(
                                               s.t(
-                                                '卸载服务（切回绿色便携版）',
+                                                '卸载服务',
                                                 'Uninstall Service',
                                               ),
                                             ),
@@ -1372,7 +1392,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                                     'TUN elevated successfully',
                                                   )
                                                 : s.t(
-                                                    '未获取到管理员权限（已取消或被拦截）',
+                                                    '未获取到管理员权限',
                                                     'Elevation cancelled or denied',
                                                   ),
                                           );
@@ -1384,7 +1404,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       }
                                     },
                               icon: const Icon(Icons.shield_outlined, size: 17),
-                              label: Text(s.t('授权 TUN 权限', 'Authorize TUN')),
+                              label: Text(s.t('授权 TUN', 'Authorize TUN')),
                             ),
                           if (Platform.isWindows && diag.isElevatedAdmin)
                             OutlinedButton.icon(
@@ -1430,7 +1450,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       Icons.security_rounded,
                                       size: 17,
                                     ),
-                              label: Text(s.t('一键修复防火墙', 'Fix Firewall')),
+                              label: Text(s.t('修复防火墙', 'Fix Firewall')),
                             ),
                           FilledButton.tonalIcon(
                             style: FilledButton.styleFrom(
@@ -1446,7 +1466,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                 : () => controller.runDiagnostics(),
                             icon: const Icon(Icons.refresh_rounded, size: 17),
                             label: Text(
-                              s.t('重新体检', 'Run Check'),
+                              s.t('重新检测', 'Re-check'),
                               maxLines: 1,
                               softWrap: false,
                               style: const TextStyle(
@@ -1485,8 +1505,8 @@ class _SettingsPageState extends State<SettingsPage> {
                         context,
                         s.t('TUN 授权状态', 'TUN Authorization'),
                         diag.isElevatedAdmin
-                            ? s.t('已授权（TUN 与免权限双模式可用）', 'Authorized (TUN + No-TUN ready)')
-                            : s.t('标准权限（开启 TUN 时可一键授权）', 'Standard (toggle TUN to authorize)'),
+                            ? s.t('已授权', 'Authorized')
+                            : s.t('标准权限（开启 TUN 时授权）', 'Standard (authorize on TUN)'),
                         ok: diag.isElevatedAdmin,
                         indent: subIndent,
                       ),
@@ -1497,7 +1517,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       s.t('公网 IPv6', 'Public IPv6'),
                       diag.hasPublicIpv6 && diag.localIpv6s.isNotEmpty
                           ? diag.localIpv6s.first
-                          : s.t('未检测到（自动走 IPv4 联机）', 'Not detected (using IPv4)'),
+                          : s.t('未检测到，使用 IPv4', 'Not detected, using IPv4'),
                       ok: diag.hasPublicIpv6,
                       indent: subIndent,
                       titleBadge: diag.hasPublicIpv6
@@ -1533,18 +1553,23 @@ class _SettingsPageState extends State<SettingsPage> {
                             : s.t('代理 TUN 与网段检测', 'Proxy TUN & Subnets'),
                         diag.proxyTunDetected && !Platform.isAndroid
                             ? s.t(
-                                '检测到代理 TUN（规则模式下通常可直接联机，若持续中继可看建议）',
-                                'Proxy TUN detected (usually works in Rule mode)',
+                                '检测到代理 TUN，规则模式下通常可直接联机',
+                                'Proxy TUN detected — usually works in Rule mode',
                               )
-                            : diag.occupiedSubnets.contains('10.144.144.0/24')
+                            : diag.routerFakeIpDetected
                                 ? s.t(
-                                    '10.144.144.0/24 已被占用，开房时自动避让',
-                                    '10.144.144.0/24 in use — will auto-avoid',
+                                    '检测到路由器 Fake-IP，已启用直连解析绕过',
+                                    'Router Fake-IP detected — direct DNS bypass active',
                                   )
-                                : s.t(
-                                    '未检测到代理 TUN 或网段冲突',
-                                    'No proxy TUN or subnet conflicts detected',
-                                  ),
+                                : diag.occupiedSubnets.contains('10.144.144.0/24')
+                                    ? s.t(
+                                        '10.144.144.0/24 已被占用，将自动避让',
+                                        '10.144.144.0/24 in use — auto-avoid enabled',
+                                      )
+                                    : s.t(
+                                        '未检测到冲突',
+                                        'No conflicts detected',
+                                      ),
                         ok: !(diag.proxyTunDetected && !Platform.isAndroid),
                         indent: subIndent,
                         trailing: (diag.proxyTunDetected && !Platform.isAndroid)
@@ -1991,8 +2016,8 @@ class _SettingsPageState extends State<SettingsPage> {
             padding: EdgeInsets.only(left: subIndent, right: 2),
             child: Text(
               s.t(
-                '用自定义口令将全部房间、密码、自定义节点与转发规则加密打包为密文或 .llbak 文件，支持 Windows / Android / Linux / Docker 跨平台无损迁移。',
-                'Encrypt rooms, secrets, custom relays, and forwards with a passphrase to migrate across Windows, Android, Linux, and Docker.',
+                '用自定义口令加密导出房间、密码、节点与转发规则，便于跨设备恢复。',
+                'Encrypt rooms, secrets, custom relays, and port rules with a passphrase for cross-device migration.',
               ),
               style: tt.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant,
@@ -2090,12 +2115,12 @@ class _SettingsPageState extends State<SettingsPage> {
                         Text(
                           isNarrow
                               ? s.t(
-                                  '开源免费的通用局域网联机工具\n基于 EasyTier',
-                                  'Open-source universal LAN tool\nPowered by EasyTier',
+                                  '开源局域网联机工具\n基于 EasyTier',
+                                  'Open-source LAN networking\nPowered by EasyTier',
                                 )
                               : s.t(
-                                  '开源免费的通用局域网联机工具 · 基于 EasyTier',
-                                  'Open-source universal LAN multiplayer tool powered by EasyTier',
+                                  '开源局域网联机工具 · 基于 EasyTier',
+                                  'Open-source LAN networking · Powered by EasyTier',
                                 ),
                           style: tt.bodySmall?.copyWith(
                             color: cs.onSurfaceVariant,
@@ -2145,12 +2170,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
     final isMobileCompact = Platform.isAndroid;
     final statusDesc = info == null
-        ? (isMobileCompact
-            ? s.t('当前版本 v${snap.coreVersion}', 'Current v${snap.coreVersion}')
-            : s.t(
-                '当前版本 v${snap.coreVersion}（支持国内加速镜像更新）',
-                'Current v${snap.coreVersion} (mirror-accelerated updates)',
-              ))
+        ? s.t('当前版本 v${snap.coreVersion}', 'Current v${snap.coreVersion}')
         : hasUpdate
             ? (isMobileCompact
                 ? s.t(
@@ -2158,18 +2178,13 @@ class _SettingsPageState extends State<SettingsPage> {
                     'Update available: v${info.latestVersion}',
                   )
                 : s.t(
-                    '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}，源：${info.checkedVia}）',
-                    'Update available: v${info.latestVersion} (current v${info.currentVersion}, via ${info.checkedVia})',
+                    '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）',
+                    'Update available: v${info.latestVersion} (current v${info.currentVersion})',
                   ))
-            : (isMobileCompact
-                ? s.t(
-                    '已是最新版本 v${info.currentVersion}',
-                    'Up to date: v${info.currentVersion}',
-                  )
-                : s.t(
-                    '已是最新版本 v${info.currentVersion}（检测源：${info.checkedVia}）',
-                    'Up to date: v${info.currentVersion} (via ${info.checkedVia})',
-                  ));
+            : s.t(
+                '已是最新版本 v${info.currentVersion}',
+                'Up to date: v${info.currentVersion}',
+              );
 
     return CommonCard(
       selected: hasUpdate,

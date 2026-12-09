@@ -1037,20 +1037,34 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ],
               ),
               const SizedBox(height: 10),
-              // Row 3: Full-width Invite CTA + compact Port Test & Share buttons
-              Row(
-                children: [
-                  Expanded(child: copyInviteBtn),
-                  const SizedBox(width: 8),
-                  if (c.isProMode) ...[
+              // Row 3: Full-width Invite CTA + compact action buttons (stack cleanly on narrow Pro mode)
+              if (box.maxWidth < 360 && c.isProMode) ...[
+                SizedBox(width: double.infinity, child: copyInviteBtn),
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
                     wolBtn,
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 6),
+                    portTestBtn,
+                    const SizedBox(width: 6),
+                    shareOptionsBtn,
                   ],
-                  portTestBtn,
-                  const SizedBox(width: 2),
-                  shareOptionsBtn,
-                ],
-              ),
+                ),
+              ] else
+                Row(
+                  children: [
+                    Expanded(child: copyInviteBtn),
+                    const SizedBox(width: 8),
+                    if (c.isProMode) ...[
+                      wolBtn,
+                      const SizedBox(width: 4),
+                    ],
+                    portTestBtn,
+                    const SizedBox(width: 2),
+                    shareOptionsBtn,
+                  ],
+                ),
               const SizedBox(height: 10),
               // Row 4: Wrapped metrics badges (zero horizontal clipping on phones)
               metricsWrap,
@@ -1078,8 +1092,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           Expanded(
             child: Text(
               s.t(
-                '代理 TUN 导致部分成员走中继，可查看共存建议。',
-                'Proxy TUN may be relaying peers — view coexistence guide.',
+                '检测到代理 TUN，部分成员正走中继。',
+                'Proxy TUN detected; some peers are relayed.',
               ),
               style: tt.bodySmall?.copyWith(
                 color: cs.onTertiaryContainer,
@@ -1136,12 +1150,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               forced
                   ? (session.forceRelayReason ??
                       s.t(
-                        '已切换至稳定中继模式（防 UDP 直连丢包）',
-                        'Switched to stable TCP relay (UDP loss protection)',
+                        '已切换至中继模式',
+                        'Switched to relay mode',
                       ))
                   : s.t(
-                      '与「$peerName」UDP 直连丢包 $lossPct%（持续高丢包将自动回退中继）',
-                      'Direct UDP loss $lossPct% to $peerName (auto-fallbacks to relay if sustained)',
+                      '与「$peerName」UDP 直连丢包 $lossPct%',
+                      'Direct UDP loss $lossPct% to $peerName',
                     ),
               style: tt.bodySmall?.copyWith(
                 color: forced ? cs.onSecondaryContainer : cs.onErrorContainer,
@@ -1695,13 +1709,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               Text(
                 isHost
                     ? s.t(
-                        '1. 复制口令发群，好友打开 LanLink 自动进房；\n'
-                        '2. 在游戏或远程工具中使用房主 IP（$gameIp）连接，如需自动发现请在「应用」页开启广播转发。',
-                        '1. Copy invite to chat — friends join automatically;\n'
-                        '2. Connect via host IP ($gameIp) in games or remote tools, or enable broadcast relay in Apps.',
+                        '1. 复制邀请口令发送给好友，打开 LanLink 即可加入；\n'
+                        '2. 在游戏或远程工具中连接房主 IP（$gameIp），需要自动发现可在「应用」页开启广播转发。',
+                        '1. Share the invite link — friends join automatically in LanLink;\n'
+                        '2. Connect to host IP ($gameIp) in games or remote tools, or enable broadcast relay in Apps.',
                       )
                     : s.t(
-                        '房主上线后自动显示。请在游戏或远程工具中连接 $gameIp。',
+                        '房主上线后自动显示，可在应用中使用 $gameIp 连接。',
                         'Host appears above once online. Connect via $gameIp.',
                       ),
                 style: tt.bodySmall?.copyWith(
@@ -1714,13 +1728,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 FilledButton.icon(
                   style: FilledButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 38),
+                    minimumSize: const Size(0, 40),
                     padding: const EdgeInsets.symmetric(horizontal: 14),
                   ),
                   onPressed: () => copyFriendlyInviteMessage(context, c),
                   icon: const Icon(Icons.copy_rounded, size: 16),
                   label: Text(
-                    s.t('复制邀请口令发给好友', 'Copy Invite Message'),
+                    s.t('复制邀请口令', 'Copy Invite'),
                   ),
                 ),
               ],

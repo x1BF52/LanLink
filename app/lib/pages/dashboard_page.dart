@@ -170,8 +170,8 @@ class DashboardPage extends StatelessWidget {
                     Expanded(
                       child: Text(
                         s.t(
-                          '当前昵称「${c.settings.nickname}」，改成好友好认的常用名？',
-                          'Current nickname is "${c.settings.nickname}". Customize it?',
+                          '当前昵称「${c.settings.nickname}」',
+                          'Nickname: "${c.settings.nickname}"',
                         ),
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSecondaryContainer,
@@ -327,10 +327,10 @@ class DashboardPage extends StatelessWidget {
           ),
           Tooltip(
             message: tunOn
-                ? s.t('TUN：直连虚拟局域网（推荐）', 'TUN: Direct virtual LAN')
+                ? s.t('TUN：虚拟局域网直连', 'TUN: Direct virtual LAN')
                 : (Platform.isAndroid
-                    ? s.t('免 VPN：不占系统 VPN，按端口转发', 'No-TUN: No VPN slot needed')
-                    : s.t('免权限：免授权，按端口转发', 'No-TUN: Driver-free')),
+                    ? s.t('免 VPN：按端口转发', 'No-VPN: Port forwarding')
+                    : s.t('免权限：按端口转发', 'No-TUN: Port forwarding')),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -469,8 +469,8 @@ class DashboardPage extends StatelessWidget {
                                   'Room ID: ${active.roomName}',
                                 )
                               : s.t(
-                                  '暂无常用房间，点右下角按钮可快速开临时房',
-                                  'No saved rooms — Start LAN launches a quick room',
+                                  '暂无常用房间',
+                                  'No saved rooms',
                                 ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -546,8 +546,8 @@ class DashboardPage extends StatelessWidget {
                 Expanded(
                   child: Text(
                     s.t(
-                      '点右下角「启动联机」即可开房',
-                      'Click Start LAN at the bottom-right to connect',
+                      '就绪，可随时启动联机',
+                      'Ready to connect',
                     ),
                     style: tt.bodySmall?.copyWith(
                       color: cs.onSurfaceVariant,
@@ -628,8 +628,8 @@ class DashboardPage extends StatelessWidget {
                 Expanded(
                   child: Text(
                     s.t(
-                      '正在联机 · ${liveSessions.length} 个房间同时运行',
-                      'Live · ${liveSessions.length} Rooms Connected',
+                      '正在联机 · ${liveSessions.length} 个房间',
+                      'Live · ${liveSessions.length} rooms',
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -975,7 +975,7 @@ class DashboardPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          s.t('临时加入，不占常用房间', 'Temporary join by default'),
+                          s.t('通过口令加入', 'Join with invite'),
                           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                         ),
                       ],
@@ -986,8 +986,8 @@ class DashboardPage extends StatelessWidget {
               const SizedBox(height: 12),
               Text(
                 s.t(
-                  '复制好友口令即可一键进房，常用可随时收藏。',
-                  'Copy a friend\'s invite to join in one click; bookmark anytime.',
+                  '粘贴好友发来的邀请口令即可加入，可随时收藏为常用房间。',
+                  'Paste a friend\'s invite link to join; bookmark it anytime.',
                 ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -1108,8 +1108,8 @@ class DashboardPage extends StatelessWidget {
                 if (context.mounted) {
                   context.showToast(
                     s.t(
-                      '已开启临时随机房（不占常用列表）',
-                      'Started temporary quick room',
+                      '已开启临时房间',
+                      'Quick room started',
                     ),
                   );
                 }
@@ -1242,7 +1242,7 @@ class DashboardPage extends StatelessWidget {
               padding: const EdgeInsets.symmetric(vertical: 18),
               child: Center(
                 child: Text(
-                  s.t('暂无保存的房间，点右侧「新建房间」即可创建。', 'No saved rooms yet.'),
+                  s.t('暂无常用房间', 'No saved rooms yet.'),
                   style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 ),
               ),
@@ -1572,8 +1572,8 @@ class DashboardPage extends StatelessWidget {
                           context: context,
                           title: s.t('删除房间？', 'Delete Room?'),
                           message: s.t(
-                            '确定删除「${r.label}」吗？房间号、加密口令与绑定的应用预设将被移除，无法撤销。',
-                            'Delete "${r.label}"? Its room ID, secret, and app preset bindings will be removed.',
+                            '删除「${r.label}」？此操作无法撤销。',
+                            'Delete "${r.label}"? This cannot be undone.',
                           ),
                           confirmLabel: s.t('删除', 'Delete'),
                           cancelLabel: s.t('取消', 'Cancel'),
