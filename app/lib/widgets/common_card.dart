@@ -109,25 +109,41 @@ class TonalBadge extends StatelessWidget {
     final fg = foregroundColor ?? cs.onSurfaceVariant;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           if (icon != null) ...[
-            Icon(icon, size: 14, color: fg),
-            const SizedBox(width: 5),
+            Icon(icon, size: 13.5, color: fg),
+            const SizedBox(width: 4),
           ],
           Flexible(
             child: Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              textHeightBehavior: const TextHeightBehavior(
+                applyHeightToFirstAscent: false,
+                applyHeightToLastDescent: false,
+                leadingDistribution: TextLeadingDistribution.even,
+              ),
+              strutStyle: const StrutStyle(
+                fontSize: 12,
+                height: 1.15,
+                leadingDistribution: TextLeadingDistribution.even,
+                forceStrutHeight: true,
+              ),
               style: Theme.of(context).textTheme.labelMedium?.copyWith(
                     color: fg,
+                    fontSize: 12,
+                    height: 1.15,
+                    leadingDistribution: TextLeadingDistribution.even,
                     fontWeight: FontWeight.w600,
                   ),
             ),

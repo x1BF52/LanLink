@@ -196,11 +196,44 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ),
                 Md3FadeSlideReveal(
                   visible: snap.diagnostics.proxyTunDetected &&
+                      !session.forceRelay &&
                       allPlayers.any((p) => !p.isSelf && p.routeType != 'p2p'),
                   child: Padding(
                     padding: const EdgeInsets.only(top: 10),
                     child: _buildProxyTunRelayTip(context),
                   ),
+                ),
+                Builder(
+                  builder: (ctx) {
+                    PeerInfo? worstLossyUdp;
+                    for (final p in allPlayers) {
+                      if (p.isSelf || p.routeType != 'p2p') continue;
+                      final proto = p.tunnelProto.toLowerCase();
+                      final isUdp = proto.contains('udp') ||
+                          proto.contains('wg') ||
+                          proto.contains('quic');
+                      final lr = p.lossRate ?? 0.0;
+                      if (isUdp && lr >= 5.0) {
+                        if (worstLossyUdp == null ||
+                            lr > (worstLossyUdp.lossRate ?? 0.0)) {
+                          worstLossyUdp = p;
+                        }
+                      }
+                    }
+                    final showRelayBar =
+                        session.forceRelay || worstLossyUdp != null;
+                    return Md3FadeSlideReveal(
+                      visible: showRelayBar,
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: _buildUdpRelayFallbackBar(
+                          ctx,
+                          session,
+                          worstLossyUdp,
+                        ),
+                      ),
+                    );
+                  },
                 ),
                 Md3FadeSlideReveal(
                   visible: (snap.broadcastRelay.enabled &&
@@ -1066,6 +1099,94 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
   }
 
+  /// Shown ONLY when force-relay fallback is active OR a direct UDP P2P peer has >= 5% packet loss.
+  Widget _buildUdpRelayFallbackBar(
+    BuildContext context,
+    ActiveSessionInfo session,
+    PeerInfo? worstLossyUdp,
+  ) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final forced = session.forceRelay;
+    final lossPct = (worstLossyUdp?.lossRate ?? 0.0).toStringAsFixed(0);
+    final peerName = worstLossyUdp?.hostname ?? '';
+
+    return CommonCard(
+      color: forced
+          ? cs.secondaryContainer.withValues(alpha: 0.52)
+          : cs.errorContainer.withValues(alpha: 0.45),
+      borderColor: forced
+          ? cs.secondary.withValues(alpha: 0.35)
+          : cs.error.withValues(alpha: 0.35),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Row(
+        children: [
+          Icon(
+            forced
+                ? Icons.swap_calls_rounded
+                : Icons.signal_wifi_bad_rounded,
+            size: 18,
+            color: forced ? cs.secondary : cs.error,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              forced
+                  ? (session.forceRelayReason ??
+                      s.t(
+                        '已切换至稳定中继模式（防 UDP 直连丢包）',
+                        'Switched to stable TCP relay (UDP loss protection)',
+                      ))
+                  : s.t(
+                      '与「$peerName」UDP 直连丢包 $lossPct%（持续高丢包将自动回退中继）',
+                      'Direct UDP loss $lossPct% to $peerName (auto-fallbacks to relay if sustained)',
+                    ),
+              style: tt.bodySmall?.copyWith(
+                color: forced ? cs.onSecondaryContainer : cs.onErrorContainer,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.tonal(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            ),
+            onPressed: c.busy
+                ? null
+                : () async {
+                    try {
+                      await c.setSessionForceRelay(
+                        !forced,
+                        sessionId: session.sessionId.isNotEmpty
+                            ? session.sessionId
+                            : null,
+                      );
+                      if (context.mounted) {
+                        context.showToast(
+                          !forced
+                              ? s.t('已切换稳定中继模式', 'Switched to stable relay')
+                              : s.t('已恢复 P2P 直连模式', 'Restored P2P direct mode'),
+                        );
+                      }
+                    } catch (e) {
+                      if (context.mounted) context.showToast(e.toString());
+                    }
+                  },
+            child: Text(
+              forced
+                  ? s.t('恢复直连', 'Restore P2P')
+                  : s.t('立即切中继', 'Use Relay'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Slim strip shown ONLY when LAN Broadcast Relay or any optional game adapter is active.
   /// Displays auto-sniffed Minecraft Java random-port LAN worlds with 1-click copy fallback!
   Widget _buildActiveAddonStrip(BuildContext context, AppSnapshot snap) {
@@ -1833,7 +1954,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           return Row(
             children: [
               // Only the front identity section (avatar + name) accepts the hidden multi-tap poke,
-              // completely isolated from right-side RDP / Copy IP controls so mis-taps never trigger it.
+              // completely isolated from right-side Copy IP button so mis-taps never trigger it.
               Expanded(
                 child: p.isSelf
                     ? leftIdentity
@@ -1857,32 +1978,6 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ),
                 ),
               ],
-          if (Platform.isWindows &&
-              !p.isSelf &&
-              p.virtualIp.isNotEmpty &&
-              widget.controller.snapshot.session.mode == 'tun')
-            IconButton(
-              tooltip: s.t('远程桌面 (mstsc)', 'Remote Desktop (mstsc)'),
-              visualDensity: VisualDensity.compact,
-              onPressed: () async {
-                final ok = await widget.controller
-                    .launchRemoteDesktopWindows(p.virtualIp);
-                if (context.mounted) {
-                  context.showToast(
-                    ok
-                        ? s.t(
-                            '已启动远程桌面连接 ${p.virtualIp}',
-                            'Launched Remote Desktop to ${p.virtualIp}',
-                          )
-                        : s.t(
-                            '无法启动 Windows 远程桌面 (mstsc)',
-                            'Could not launch mstsc.exe',
-                          ),
-                  );
-                }
-              },
-              icon: const Icon(Icons.desktop_windows_outlined, size: 17),
-            ),
           IconButton(
             tooltip: s.t('复制虚拟 IP', 'Copy IP'),
             visualDensity: VisualDensity.compact,

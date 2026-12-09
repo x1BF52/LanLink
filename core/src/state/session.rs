@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +35,22 @@ use crate::network::{
 
 use super::{AppState, SessionSlot, SessionTrafficTracker, MAX_CONCURRENT_SESSIONS};
 
+/// Returns true if an EasyTier URI host is already a raw IPv4 address (immune to router Fake-IP DNS).
+fn uri_uses_raw_ipv4(uri: &str) -> bool {
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let host = host_port
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host_port);
+    host.parse::<Ipv4Addr>().is_ok()
+}
+
 /// Collect enabled custom relays plus up to 4 fastest reachable/untested public relays.
+/// Never starves EasyTier down to 0~1 nodes when a transient router-proxy DNS hiccup marks public
+/// relays temporarily unreachable during background ping: pads up to 4 nodes (raw IPv4 first).
 fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool) -> Vec<String> {
     let mut relay_uris: Vec<String> = Vec::new();
     for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
@@ -55,9 +70,34 @@ fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool) -> Vec<St
                 .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        for r in pub_relays.into_iter().take(4) {
+        let mut added_pub = 0usize;
+        for r in pub_relays {
+            if added_pub >= 4 {
+                break;
+            }
             if !relay_uris.contains(&r.uri) {
                 relay_uris.push(r.uri.clone());
+                added_pub += 1;
+            }
+        }
+        // Fallback padding: if fewer than 4 public relays survived ping (e.g. router Fake-IP timed
+        // out domain probes), pad from remaining enabled public relays (preferring raw IPv4 first)
+        // so EasyTier always has multiple failover relays instead of looping on a single peer.
+        if added_pub < 4 {
+            let mut fallback: Vec<&RelayNode> = cfg
+                .relays
+                .iter()
+                .filter(|r| r.is_public && r.enabled && r.reachable == Some(false))
+                .collect();
+            fallback.sort_by_key(|r| if uri_uses_raw_ipv4(&r.uri) { 0u8 } else { 1u8 });
+            for r in fallback {
+                if added_pub >= 4 {
+                    break;
+                }
+                if !relay_uris.contains(&r.uri) {
+                    relay_uris.push(r.uri.clone());
+                    added_pub += 1;
+                }
             }
         }
     }
@@ -194,6 +234,8 @@ impl AppState {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                force_relay: false,
+                disable_auto_relay_fallback: false,
             },
             false,
             profile.civ6_addon,
@@ -765,6 +807,10 @@ impl AppState {
             subnet_avoided_conflict,
             config_dirty_reason: None,
             ip_conflict_warning: None,
+            force_relay: normalized_req.force_relay,
+            force_relay_reason: normalized_req
+                .force_relay
+                .then(|| "已切换稳定中继（防 UDP 直连丢包）".to_string()),
         };
 
         let slot = Arc::new(SessionSlot {
@@ -775,6 +821,10 @@ impl AppState {
             gen: my_gen,
             is_ephemeral,
             seen_expected_host: AtomicBool::new(false),
+            udp_p2p_loss_streak: AtomicU8::new(0),
+            auto_relay_fallback_triggered: AtomicBool::new(
+                normalized_req.force_relay || normalized_req.disable_auto_relay_fallback,
+            ),
             fw_subnet_cidr: RwLock::new(None),
             traffic_tracker: RwLock::new(SessionTrafficTracker::default()),
             info: RwLock::new(init_info),
@@ -813,6 +863,29 @@ impl AppState {
 
         let bins = discover_easytier_binaries(self.easytier_dir.as_deref());
 
+        // Pre-resolve relay domains to real IPv4 when local proxy TUN or upstream router Fake-IP
+        // (`198.18.0.0/15`) hijacks domain lookups, keeping original domains in saved room/invite config.
+        let (effective_runtime_peers, rewritten_fake_ip_peers) =
+            crate::network::pre_resolve_fake_ip_peer_uris(&normalized_req.peer_uris).await;
+        if !rewritten_fake_ip_peers.is_empty() {
+            let summary = rewritten_fake_ip_peers
+                .iter()
+                .map(|(orig, dst)| format!("{orig} -> {dst}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.append_log(
+                "info",
+                "session",
+                format!(
+                    "检测到代理/路由器 Fake-IP，已通过 DoH/直连 DNS 预解析 {} 个中继节点绕过劫持 ({summary})",
+                    rewritten_fake_ip_peers.len()
+                ),
+            )
+            .await;
+        }
+        let mut runtime_req = normalized_req.clone();
+        runtime_req.peer_uris = effective_runtime_peers;
+
         let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
         let state_for_logs = Arc::clone(self);
         tokio::spawn(async move {
@@ -824,7 +897,7 @@ impl AppState {
         let mut runner = match EasyTierRunner::spawn(
             &bins,
             self.store.data_dir(),
-            &normalized_req,
+            &runtime_req,
             virtual_ip.clone(),
             &host_virtual_ip,
             &effective_port_forwards,
@@ -1455,6 +1528,74 @@ impl AppState {
             }
         }
 
+        // Automatic Direct-UDP Packet Loss Guard:
+        // EasyTier defaults to hop-count routing (`cost = 1` P2P always beats `cost = 2` relay),
+        // so when ISP QoS throttles direct UDP P2P (sustained >= 15% loss for ~10s) while a relay
+        // node is online, automatically switch this session to reliable TCP relay (`disable_p2p` +
+        // `disable_udp_hole_punching`). Triggered at most once per session; user can restore P2P anytime.
+        if allow_auto_reload
+            && !slot.auto_relay_fallback_triggered.load(Ordering::SeqCst)
+        {
+            let has_connected_relay = peers.iter().any(|p| p.is_public_server)
+                || slot.info.read().await.connected_relay_name.is_some();
+            let worst_lossy_udp_peer = peers
+                .iter()
+                .filter(|p| {
+                    if p.is_self || p.is_public_server || !p.route_type.eq_ignore_ascii_case("p2p") {
+                        return false;
+                    }
+                    let proto = p.tunnel_proto.to_ascii_lowercase();
+                    let is_udp_family =
+                        proto.contains("udp") || proto.contains("wg") || proto.contains("quic");
+                    is_udp_family && p.loss_rate.is_some_and(|lr| lr >= 15.0)
+                })
+                .max_by(|a, b| {
+                    a.loss_rate
+                        .unwrap_or(0.0)
+                        .partial_cmp(&b.loss_rate.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if has_connected_relay {
+                if let Some(bad_peer) = worst_lossy_udp_peer {
+                    let streak = slot
+                        .udp_p2p_loss_streak
+                        .fetch_add(1, Ordering::SeqCst)
+                        .saturating_add(1);
+                    if streak >= 5
+                        && !slot
+                            .auto_relay_fallback_triggered
+                            .swap(true, Ordering::SeqCst)
+                    {
+                        let loss_pct = bad_peer.loss_rate.unwrap_or(15.0).round() as u32;
+                        let peer_name = bad_peer.hostname.clone();
+                        let reason = format!(
+                            "检测到与「{peer_name}」UDP 直连持续高丢包 ({loss_pct}%)，已自动回退至稳定中继"
+                        );
+                        let state_fb = Arc::clone(self);
+                        let sid = slot.session_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = state_fb
+                                .set_session_force_relay(true, Some(&sid), Some(reason))
+                                .await
+                            {
+                                state_fb
+                                    .append_log(
+                                        "warn",
+                                        "session",
+                                        format!("UDP 丢包自动切换稳定中继失败：{err}"),
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
+                } else {
+                    slot.udp_p2p_loss_streak.store(0, Ordering::SeqCst);
+                }
+            } else {
+                slot.udp_p2p_loss_streak.store(0, Ordering::SeqCst);
+            }
+        }
+
         // Emit concise Chinese lifecycle logs ONLY when a remote player joins, leaves, or upgrades to P2P
         let (prev_players, peers_changed): (HashMap<String, (String, String, String)>, bool) = {
             let prev = slot.peers.read().await;
@@ -1642,6 +1783,8 @@ impl AppState {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                force_relay: false,
+                disable_auto_relay_fallback: false,
             },
             true,
             false,
@@ -2090,6 +2233,76 @@ impl AppState {
             self.broadcast_snapshot().await;
             Ok(false)
         }
+    }
+
+    /// Toggle reliable TCP relay fallback (`disable_p2p` + `disable_udp_hole_punching`) on an
+    /// active session slot, either automatically on sustained direct-UDP packet loss or manually.
+    pub fn set_session_force_relay<'a>(
+        self: &'a Arc<Self>,
+        force_relay: bool,
+        session_id: Option<&'a str>,
+        reason: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let _op_guard = self.session_op_lock.lock().await;
+            let target_slot = self
+                .find_slot(session_id)
+                .await
+                .ok_or_else(|| "当前没有正在运行的联机房间".to_string())?;
+            let (is_connected, already_same, slot_label, sid) = {
+                let info = target_slot.info.read().await;
+                (
+                    info.status == SessionStatus::Connected,
+                    info.force_relay == force_relay,
+                    target_slot.label.clone(),
+                    target_slot.session_id.clone(),
+                )
+            };
+            if !is_connected {
+                return Err("当前房间尚未连接就绪".into());
+            }
+            if already_same {
+                return Ok(());
+            }
+
+            let mut req = target_slot.last_req.read().await.clone();
+            if force_relay && req.peer_uris.is_empty() {
+                return Err("当前房间未配置任何中继节点，无法切换至中继模式".into());
+            }
+            req.force_relay = force_relay;
+            // When user manually restores P2P direct mode, suppress auto-fallback for this session
+            // so the 10s loss guard won't immediately yank them back to relay against their will.
+            req.disable_auto_relay_fallback = !force_relay;
+
+            let log_msg = if force_relay {
+                reason.clone().unwrap_or_else(|| {
+                    format!("房间「{slot_label}」已切换为稳定中继模式（禁用 UDP 直连打洞）")
+                })
+            } else {
+                format!("房间「{slot_label}」已恢复 P2P 直连模式，正在重连...")
+            };
+            self.append_log(
+                if force_relay { "warn" } else { "info" },
+                "session",
+                log_msg.clone(),
+            )
+            .await;
+
+            self.start_session_locked(req, target_slot.is_ephemeral, false, Some(sid.clone()))
+                .await?;
+
+            if let Some(new_slot) = self.find_slot(Some(&sid)).await {
+                let mut info = new_slot.info.write().await;
+                info.force_relay = force_relay;
+                info.force_relay_reason = if force_relay {
+                    Some(reason.unwrap_or_else(|| "已手动切换稳定中继模式".to_string()))
+                } else {
+                    None
+                };
+            }
+            self.broadcast_snapshot().await;
+            Ok(())
+        })
     }
 
     pub(crate) fn hot_reload_session_slot<'a>(

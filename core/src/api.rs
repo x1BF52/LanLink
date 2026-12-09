@@ -204,6 +204,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/network/local-subnets", get(local_subnets_handler))
         .route("/api/v1/network/arp-neighbors", get(arp_neighbors_handler))
         .route("/api/v1/session/mode", post(switch_session_mode))
+        .route("/api/v1/session/force-relay", post(set_session_force_relay_handler))
         .route("/api/v1/session/switch-to-client", post(switch_to_client))
         .route("/api/v1/invite/generate", post(generate_invite))
         .route("/api/v1/invite/parse", post(parse_invite))
@@ -495,6 +496,23 @@ async fn poke_peer(
         Ok(target_name) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "target": target_name})),
+        )
+            .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn set_session_force_relay_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::models::ForceRelayRequest>,
+) -> impl IntoResponse {
+    match state
+        .set_session_force_relay(req.force_relay, req.session_id.as_deref(), None)
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "force_relay": req.force_relay})),
         )
             .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
@@ -1506,6 +1524,8 @@ mod tests {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                force_relay: false,
+                disable_auto_relay_fallback: false,
             };
             Arc::new(crate::state::SessionSlot {
                 session_id: sid.into(),
@@ -1515,6 +1535,8 @@ mod tests {
                 gen: 1,
                 is_ephemeral: true,
                 seen_expected_host: std::sync::atomic::AtomicBool::new(false),
+                udp_p2p_loss_streak: std::sync::atomic::AtomicU8::new(0),
+                auto_relay_fallback_triggered: std::sync::atomic::AtomicBool::new(false),
                 fw_subnet_cidr: tokio::sync::RwLock::new(None),
                 traffic_tracker: tokio::sync::RwLock::new(Default::default()),
                 info: tokio::sync::RwLock::new(crate::models::ActiveSessionInfo {
@@ -1580,6 +1602,8 @@ mod tests {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                force_relay: false,
+                disable_auto_relay_fallback: false,
             })
             .await
             .unwrap_err();
@@ -1614,6 +1638,8 @@ mod tests {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                force_relay: false,
+                disable_auto_relay_fallback: false,
             })
             .await
             .unwrap_err();

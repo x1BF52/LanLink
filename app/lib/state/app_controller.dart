@@ -947,6 +947,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> setSessionForceRelay(
+    bool forceRelay, {
+    String? sessionId,
+  }) async {
+    _busy = true;
+    _busyAction = BusyAction.switching;
+    notifyListeners();
+    try {
+      await _client.setSessionForceRelay(forceRelay, sessionId: sessionId);
+    } finally {
+      _busy = false;
+      _busyAction = BusyAction.none;
+      notifyListeners();
+    }
+  }
+
   Future<void> toggleAdapter(
     String adapterId,
     bool enable, {
@@ -1987,7 +2003,7 @@ class AppController extends ChangeNotifier {
         '引擎连接: $_coreConnected | 模式: ${sess.mode} | 状态: ${sess.status} | 角色: ${sess.role} | 管理员权限: ${diag.isElevatedAdmin}',
       )
       ..writeln(
-        'EasyTier: ${diag.easytierFound} | 代理TUN(FlClash等): ${diag.proxyTunDetected} | IPv6: ${diag.hasPublicIpv6} | NAT: ${diag.natHint}',
+        'EasyTier: ${diag.easytierFound} | 代理TUN(FlClash等): ${diag.proxyTunDetected} | 路由器Fake-IP: ${diag.routerFakeIpDetected} | IPv6: ${diag.hasPublicIpv6} | NAT: ${diag.natHint}',
       )
       ..writeln(
         '虚拟IP: ${sess.virtualIp.isEmpty ? '-' : sess.virtualIp} (房主: ${sess.hostVirtualIp.isEmpty ? '-' : sess.hostVirtualIp}, 避让冲突: ${sess.subnetAvoidedConflict})',

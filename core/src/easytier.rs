@@ -572,6 +572,12 @@ pub fn build_easytier_toml(
     if req.latency_first {
         lines.push("latency_first = true".to_string());
     }
+    if req.force_relay {
+        // Disable both P2P and UDP hole punching so traffic immediately falls back to stable
+        // TCP relay nodes when direct UDP P2P suffers severe ISP QoS packet loss.
+        lines.push("disable_p2p = true".to_string());
+        lines.push("disable_udp_hole_punching = true".to_string());
+    }
     // Auto-enable user-space TCP/IP stack (`use_smoltcp`) whenever this node shares physical LAN
     // `proxy_networks` (or when manually enabled in Pro mode), so subnet/single-device forwarding
     // works out-of-the-box on Windows/Docker/Linux without kernel IP forwarding or router static routes.
@@ -1155,6 +1161,8 @@ fn is_benign_easytier_noise(msg: &str) -> bool {
         || lower.contains("conn_mgr_routine started")
         // 4. Routine internal RPC bidirectional stream teardown during reconnect/shutdown
         || lower.contains("peer rpc transport read aborted, exiting")
+        // 5. Harmless IPv6 STUN lookup failure on IPv4-only / AAAA-filtered router networks
+        || (lower.contains("lookup host for stun failed") && lower.contains("-v6."))
 }
 
 /// Clean an EasyTier stdout/stderr line, detect its real severity level, strip redundant
@@ -1755,6 +1763,8 @@ mod tests {
             latency_first: false,
             use_smoltcp: false,
             listen_port: None,
+            force_relay: false,
+            disable_auto_relay_fallback: false,
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
@@ -1868,6 +1878,8 @@ mod tests {
             latency_first: false,
             use_smoltcp: false,
             listen_port: None,
+            force_relay: false,
+            disable_auto_relay_fallback: false,
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -1933,6 +1945,8 @@ mod tests {
             latency_first: true,
             use_smoltcp: false,
             listen_port: Some(11010),
+            force_relay: true,
+            disable_auto_relay_fallback: false,
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -1959,6 +1973,11 @@ mod tests {
         assert_eq!(parsed["flags"]["use_smoltcp"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["enable_quic_proxy"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["latency_first"].as_bool(), Some(true));
+        assert_eq!(parsed["flags"]["disable_p2p"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["flags"]["disable_udp_hole_punching"].as_bool(),
+            Some(true)
+        );
         assert_eq!(
             parsed["listeners"][0].as_str(),
             Some("tcp://0.0.0.0:11010")
@@ -1975,6 +1994,13 @@ mod tests {
                 false
             ),
             Some(("error".to_string(), "easytier: tun failed".to_string()))
+        );
+        assert_eq!(
+            classify_easytier_log_line(
+                "2026-12-09 WARN easytier::common::stun: lookup host for stun failed host=\"stun-heyuan-v6.easytier.cn:11010\"",
+                false
+            ),
+            None
         );
         assert_eq!(
             classify_easytier_log_line("\x1b[33m2026-12-05  WARN peer retry\x1b[0m", false),

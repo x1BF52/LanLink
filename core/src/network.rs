@@ -12,11 +12,15 @@ use crate::easytier::discover_easytier_binaries;
 use crate::models::{DiagnosticReport, PortProtocol, PortTestResponse};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
-const STUN_SERVERS: &[&str] = &[
-    "stun.miwifi.com:3478",
+/// Domestic-first STUN servers so router rule-mode proxies never mix a DIRECT domestic IP with a
+/// PROXIED overseas IP and falsely report Symmetric NAT.
+const DOMESTIC_STUN_SERVERS: &[&str] = &[
     "stun.chat.bilibili.com:3478",
-    "stun.cloudflare.com:3478",
+    "stun.hitv.com:3478",
+    "stun.miwifi.com:3478",
 ];
+/// Overseas fallback STUN server used only when domestic STUN servers yield < 2 replies.
+const FALLBACK_STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478"];
 
 /// Build an RFC 5389 STUN Binding Request with a random 12-byte transaction ID.
 pub fn build_stun_binding_request() -> ([u8; 20], [u8; 12]) {
@@ -97,29 +101,21 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
 
 /// Probe public IPv4 mapping using STUN servers concurrently from ONE shared local UDP socket
 /// and accurately classify NAT behavior (same mapped port across distinct servers => Cone NAT,
-/// different mapped ports => Symmetric NAT).
-/// When a proxy TUN (e.g. FlClash/Clash `198.18.0.0/15`) is detected on Windows, binds the UDP
-/// socket to the physical NIC via `IP_UNICAST_IF` so NAT detection reflects the real ISP link.
+/// different mapped ports on same IP => Symmetric NAT, different public IPs => multi-exit / proxy routing).
+/// Queries domestic STUN servers first to avoid false Symmetric NAT under router rule-mode proxies.
 pub async fn probe_stun_nat() -> (Option<String>, String) {
     let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
 
-    // Resolve all STUN endpoints concurrently first
-    let mut resolve_set = tokio::task::JoinSet::new();
-    for &server in STUN_SERVERS {
-        resolve_set.spawn(async move { resolve_host_port_ipv4(server, phys_if).await });
-    }
-    let mut targets: Vec<SocketAddr> = Vec::new();
-    let _ = timeout(Duration::from_millis(2200), async {
-        while let Some(res) = resolve_set.join_next().await {
-            if let Ok(Some(addr)) = res {
-                if !targets.contains(&addr) {
-                    targets.push(addr);
-                }
+    // 1. Resolve domestic STUN endpoints concurrently first; only pre-include overseas fallback
+    // if domestic DNS returned zero targets at all.
+    let mut targets = resolve_stun_batch(DOMESTIC_STUN_SERVERS, phys_if).await;
+    if targets.is_empty() {
+        for addr in resolve_stun_batch(FALLBACK_STUN_SERVERS, phys_if).await {
+            if !targets.contains(&addr) {
+                targets.push(addr);
             }
         }
-    })
-    .await;
-    resolve_set.abort_all();
+    }
 
     if targets.is_empty() {
         return (
@@ -137,8 +133,59 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
         bind_udp_ipv4_if(&sock, if_idx);
     }
 
+    let mut observed = send_and_collect_stun(&sock, &targets, Duration::from_millis(1600)).await;
+    // Only fall back to overseas STUN if domestic STUN produced < 2 responses (e.g. overseas users)
+    if observed.len() < 2 {
+        let fallback_targets = resolve_stun_batch(FALLBACK_STUN_SERVERS, phys_if).await;
+        let extra: Vec<SocketAddr> = fallback_targets
+            .into_iter()
+            .filter(|a| !targets.contains(a))
+            .collect();
+        if !extra.is_empty() {
+            let more = send_and_collect_stun(&sock, &extra, Duration::from_millis(1200)).await;
+            observed.extend(more);
+        }
+    }
+
+    if observed.is_empty() {
+        return (
+            None,
+            "公网探测无响应（将自动走节点中继）".to_string(),
+        );
+    }
+
+    let first = observed[0];
+    let nat_hint = classify_stun_observations(&observed);
+    (Some(first.to_string()), nat_hint)
+}
+
+async fn resolve_stun_batch(servers: &[&'static str], phys_if: Option<u32>) -> Vec<SocketAddr> {
+    let mut resolve_set = tokio::task::JoinSet::new();
+    for &server in servers {
+        resolve_set.spawn(async move { resolve_host_port_ipv4(server, phys_if).await });
+    }
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    let _ = timeout(Duration::from_millis(2000), async {
+        while let Some(res) = resolve_set.join_next().await {
+            if let Ok(Some(addr)) = res {
+                if !targets.contains(&addr) {
+                    targets.push(addr);
+                }
+            }
+        }
+    })
+    .await;
+    resolve_set.abort_all();
+    targets
+}
+
+async fn send_and_collect_stun(
+    sock: &UdpSocket,
+    targets: &[SocketAddr],
+    wait_budget: Duration,
+) -> Vec<SocketAddr> {
     let mut pending_tx_ids: Vec<[u8; 12]> = Vec::with_capacity(targets.len());
-    for target in targets {
+    for &target in targets {
         let (req, tx_id) = build_stun_binding_request();
         if sock.send_to(&req, target).await.is_ok() {
             pending_tx_ids.push(tx_id);
@@ -146,7 +193,7 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
     }
 
     let mut observed: Vec<SocketAddr> = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(1800);
+    let deadline = Instant::now() + wait_budget;
     let mut buf = [0u8; 512];
     let mut transient_errors: u8 = 0;
     while !pending_tx_ids.is_empty() {
@@ -158,7 +205,6 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
         }
         match timeout(remaining, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, _src))) => {
-                // Match by RFC 5389 12-byte transaction ID so multi-homed / Anycast STUN servers work cleanly
                 if let Some((pos, mapped)) = pending_tx_ids
                     .iter()
                     .enumerate()
@@ -171,8 +217,6 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
                 }
             }
             Ok(Err(_)) => {
-                // On Windows, an ICMP Port Unreachable from ONE STUN server yields WSAECONNRESET (10054)
-                // on the shared UDP socket; keep listening for the remaining STUN replies.
                 transient_errors = transient_errors.saturating_add(1);
                 if transient_errors >= 16 {
                     break;
@@ -181,27 +225,24 @@ pub async fn probe_stun_nat() -> (Option<String>, String) {
             Err(_) => break,
         }
     }
+    observed
+}
 
+pub fn classify_stun_observations(observed: &[SocketAddr]) -> String {
     if observed.is_empty() {
-        return (
-            None,
-            "公网探测无响应（将自动走节点中继）".to_string(),
-        );
+        return "公网探测无响应（将自动走节点中继）".to_string();
     }
-
+    if observed.len() == 1 {
+        return "已获取公网映射（单点响应）".to_string();
+    }
     let first = observed[0];
-    let nat_hint = if observed.len() >= 2 {
-        let all_same_mapping = observed.iter().all(|a| *a == first);
-        if all_same_mapping {
-            "锥型 NAT（支持 P2P 直连）".to_string()
-        } else {
-            "对称型 NAT（自动走节点中继）".to_string()
-        }
+    if observed.iter().all(|a| *a == first) {
+        "锥型 NAT（支持 P2P 直连）".to_string()
+    } else if observed.iter().any(|a| a.ip() != first.ip()) {
+        "多出口 / 路由代理分流（建议路由器放行 UDP 3478/11010 直连）".to_string()
     } else {
-        "已获取公网映射（单点响应）".to_string()
-    };
-
-    (Some(first.to_string()), nat_hint)
+        "对称型 NAT（自动走节点中继）".to_string()
+    }
 }
 
 /// True if an IPv6 address is a real public global unicast address (`2000::/3`),
@@ -607,6 +648,23 @@ fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
+/// Returns true only for globally routable public IPv4 addresses safe for public relay bypass
+/// (strictly excludes Fake-IP `198.18.0.0/15`, RFC1918 private, loopback, link-local `169.254/16`,
+/// CGNAT `100.64/10`, multicast, broadcast, unspecified, and documentation ranges to block SSRF).
+fn is_valid_public_relay_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+    !is_proxy_fake_ipv4(ip)
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !is_cgnat
+}
+
 /// Parse IPv4 A records from an RFC 1035 DNS response packet matching `expected_tx_id`.
 pub fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
     if buf.len() < 12 {
@@ -655,7 +713,7 @@ pub fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
                 buf[rdata_start + 2],
                 buf[rdata_start + 3],
             );
-            if !is_proxy_fake_ipv4(ip) && !ip.is_unspecified() && !ip.is_loopback() {
+            if is_valid_public_relay_ipv4(ip) && !out.contains(&ip) {
                 out.push(ip);
             }
         }
@@ -702,6 +760,218 @@ async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4
     Vec::new()
 }
 
+fn is_safe_dns_hostname(domain: &str) -> bool {
+    let trimmed = domain.trim().trim_end_matches('.');
+    !trimmed.is_empty()
+        && trimmed.len() <= 253
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+/// Parse IPv4 A records from RFC 8484 JSON DoH responses (`https://223.5.5.5/resolve`, `https://1.12.12.12/resolve`).
+pub fn parse_doh_json_a_records(body: &str) -> Vec<Ipv4Addr> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ans in answers {
+        if ans.get("type").and_then(|t| t.as_u64()) != Some(1) {
+            continue;
+        }
+        if let Some(ip_str) = ans.get("data").and_then(|d| d.as_str()) {
+            if let Ok(ip) = ip_str.trim().parse::<Ipv4Addr>() {
+                if is_valid_public_relay_ipv4(ip) && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a domain's real IPv4 A records via AliDNS / DNSPod DoH over HTTPS (`223.5.5.5` / `1.12.12.12`).
+/// Because both endpoints are China IPv4 addresses on port 443, they bypass router UDP:53 hijacking
+/// AND hit `GEOIP,CN,DIRECT` automatically on OpenClash / Mihomo / Nikki / PassWall routers!
+async fn resolve_ipv4_via_doh(domain: &str) -> Vec<Ipv4Addr> {
+    if !is_safe_dns_hostname(domain) {
+        return Vec::new();
+    }
+    let clean = domain.trim().trim_end_matches('.').to_string();
+    let urls = [
+        format!("https://223.5.5.5/resolve?name={clean}&type=A"),
+        format!("https://1.12.12.12/resolve?name={clean}&type=A"),
+    ];
+    let mut set = tokio::task::JoinSet::new();
+    for url in urls {
+        set.spawn(async move {
+            let res = timeout(
+                Duration::from_millis(2400),
+                tokio::task::spawn_blocking(move || -> Option<Vec<Ipv4Addr>> {
+                    let agent = ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_millis(1400))
+                        .timeout(Duration::from_millis(2200))
+                        .build();
+                    let resp = agent
+                        .get(&url)
+                        .set("Accept", "application/dns-json")
+                        .call()
+                        .ok()?;
+                    let text = resp.into_string().ok()?;
+                    let ips = parse_doh_json_a_records(&text);
+                    (!ips.is_empty()).then_some(ips)
+                }),
+            )
+            .await;
+            res.ok().and_then(|r| r.ok()).flatten()
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(ips)) = res {
+            set.abort_all();
+            return ips;
+        }
+    }
+    tracing::warn!("DoH Fake-IP bypass resolution failed for domain `{clean}`");
+    Vec::new()
+}
+
+/// Resolve a domain's real IPv4 bypassing both local proxy TUNs and upstream router Fake-IP / UDP:53 hijacks.
+pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4Addr> {
+    let direct = resolve_ipv4_direct_dns(domain, phys_if).await;
+    if !direct.is_empty() {
+        return direct;
+    }
+    resolve_ipv4_via_doh(domain).await
+}
+
+/// Inspect EasyTier peer URIs before launching `easytier-core`:
+/// For `tcp://` or `udp://` domain URIs, if system DNS returns a Clash/Mihomo Fake-IP (`198.18.0.0/15`)
+/// or fails to resolve, pre-resolve the real IPv4 via direct DNS / DoH and substitute `<scheme>://<ip>:<port>`.
+/// This allows domestic EasyTier relays (whose `.top`/`.net`/`.xyz` domains are missing from `geosite:cn`)
+/// to bypass router Fake-IP hijacking and match `GEOIP,CN,DIRECT` automatically without manual router edits!
+/// Returns `(effective_uris, Vec<(original_uri, resolved_uri)>)`.
+pub async fn pre_resolve_fake_ip_peer_uris(
+    uris: &[String],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
+    let mut set = tokio::task::JoinSet::new();
+
+    for (idx, raw_uri) in uris.iter().enumerate() {
+        let uri = raw_uri.trim().to_string();
+        set.spawn(async move {
+            let Some((scheme, rest)) = uri.split_once("://") else {
+                return (idx, uri, None);
+            };
+            let scheme_lower = scheme.to_ascii_lowercase();
+            // Only substitute IP for raw TCP/UDP (preserve hostname for WSS/WS TLS SNI & HTTP Host)
+            if !matches!(scheme_lower.as_str(), "tcp" | "udp") {
+                return (idx, uri, None);
+            }
+            let host_port = rest.split('/').next().unwrap_or(rest);
+            let Some((host, port)) = split_host_and_port(host_port) else {
+                return (idx, uri, None);
+            };
+            if host.parse::<IpAddr>().is_ok() || !is_safe_dns_hostname(host) {
+                return (idx, uri, None);
+            }
+
+            let sys_addrs: Vec<SocketAddr> =
+                match timeout(Duration::from_millis(1200), tokio::net::lookup_host(host_port)).await
+                {
+                    Ok(Ok(iter)) => iter.collect(),
+                    _ => Vec::new(),
+                };
+            let has_fake_ip = sys_addrs
+                .iter()
+                .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+            // Only bypass DNS when system DNS returned a Fake-IP (`198.18.0.0/15`) or failed completely,
+            // avoiding extra latency when local/router DNS already resolves cleanly.
+            let needs_bypass = has_fake_ip || sys_addrs.is_empty();
+
+            if !needs_bypass {
+                return (idx, uri, None);
+            }
+
+            let real_ips = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
+            if let Some(real_ip) = real_ips.into_iter().next() {
+                let suffix = rest.find('/').map(|p| &rest[p..]).unwrap_or("");
+                let rewritten = format!("{scheme_lower}://{real_ip}:{port}{suffix}");
+                return (idx, rewritten.clone(), Some((uri, rewritten)));
+            }
+            (idx, uri, None)
+        });
+    }
+
+    struct ResolvedPeerItem {
+        idx: usize,
+        effective_uri: String,
+        rewritten: Option<(String, String)>,
+    }
+
+    let mut ordered: Vec<ResolvedPeerItem> = Vec::with_capacity(uris.len());
+    // Hard overall budget so pre-resolution can never stall session_op_lock
+    let _ = timeout(Duration::from_millis(3200), async {
+        while let Some(res) = set.join_next().await {
+            if let Ok((idx, effective_uri, rewritten)) = res {
+                ordered.push(ResolvedPeerItem {
+                    idx,
+                    effective_uri,
+                    rewritten,
+                });
+            }
+        }
+    })
+    .await;
+    set.abort_all();
+
+    // Fill any timed-out entries with their original URI so no relay is dropped
+    for (idx, raw_uri) in uris.iter().enumerate() {
+        if !ordered.iter().any(|item| item.idx == idx) {
+            ordered.push(ResolvedPeerItem {
+                idx,
+                effective_uri: raw_uri.trim().to_string(),
+                rewritten: None,
+            });
+        }
+    }
+    ordered.sort_by_key(|item| item.idx);
+
+    let mut effective = Vec::with_capacity(ordered.len());
+    let mut rewritten_pairs = Vec::new();
+    for item in ordered {
+        if !effective.contains(&item.effective_uri) {
+            effective.push(item.effective_uri);
+        }
+        if let Some(p) = item.rewritten {
+            rewritten_pairs.push(p);
+        }
+    }
+    (effective, rewritten_pairs)
+}
+
+/// Detect whether the upstream router is returning Clash/Mihomo/sing-box Fake-IP (`198.18.0.0/15`)
+/// via system DNS even when no local proxy TUN adapter is present on the host OS.
+pub async fn detect_router_fake_ip_dns() -> bool {
+    const PROBE_DOMAINS: &[&str] = &["et1.fuis.top:11010", "github.com:443"];
+    for target in PROBE_DOMAINS {
+        if let Ok(Ok(iter)) =
+            timeout(Duration::from_millis(1200), tokio::net::lookup_host(*target)).await
+        {
+            if iter
+                .into_iter()
+                .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn split_host_and_port(host_port: &str) -> Option<(&str, u16)> {
     if let Some(rest) = host_port.strip_prefix('[') {
         let (host, port_part) = rest.split_once("]:")?;
@@ -719,19 +989,34 @@ async fn resolve_host_port_ipv4(host_port: &str, phys_if: Option<u32>) -> Option
             return Some(SocketAddr::new(IpAddr::V4(ip), port));
         }
         if phys_if.is_some() {
-            let direct = resolve_ipv4_direct_dns(host, phys_if).await;
+            let direct = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
             if let Some(ip) = direct.into_iter().next() {
                 return Some(SocketAddr::new(IpAddr::V4(ip), port));
             }
         }
     }
-    let addrs = timeout(Duration::from_millis(1800), tokio::net::lookup_host(host_port))
-        .await
-        .ok()?
-        .ok()?;
-    addrs
-        .into_iter()
+    let addrs: Vec<SocketAddr> =
+        match timeout(Duration::from_millis(1800), tokio::net::lookup_host(host_port)).await {
+            Ok(Ok(iter)) => iter.collect(),
+            _ => Vec::new(),
+        };
+    if let Some(real) = addrs
+        .iter()
+        .copied()
         .find(|a| matches!(a.ip(), IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4)))
+    {
+        return Some(real);
+    }
+    if let Some((host, port)) = split_host_and_port(host_port) {
+        if let Some(ip) = resolve_ipv4_bypass_fake_ip(host, phys_if)
+            .await
+            .into_iter()
+            .next()
+        {
+            return Some(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    None
 }
 
 /// Detect local outbound IPv4 and global IPv6 without transmitting any packets.
@@ -793,13 +1078,13 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
 
     let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
 
-    // 1. Resolve target addresses (bypassing Clash Fake-IP via direct physical DNS when needed)
+    // 1. Resolve target addresses (bypassing local & router Fake-IP via direct DNS + DoH when needed)
     let mut addrs: Vec<SocketAddr> = Vec::new();
     if let Some((host, port)) = split_host_and_port(host_port) {
         if let Ok(ip) = host.parse::<IpAddr>() {
             addrs.push(SocketAddr::new(ip, port));
         } else if phys_if.is_some() {
-            let direct_v4 = resolve_ipv4_direct_dns(host, phys_if).await;
+            let direct_v4 = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
             for ip in direct_v4 {
                 addrs.push(SocketAddr::new(IpAddr::V4(ip), port));
             }
@@ -810,14 +1095,14 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
         {
             addrs = iter.collect();
         }
-        // If system DNS returned only Clash Fake-IPs (`198.18.0.0/15`), retry direct DNS
-        let all_fake = !addrs.is_empty()
-            && addrs
+        // If system DNS returned only Clash Fake-IPs (`198.18.0.0/15`) or failed, retry direct DNS + DoH
+        let all_fake = addrs.is_empty()
+            || addrs
                 .iter()
                 .all(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
         if all_fake {
             if let Some((host, port)) = split_host_and_port(host_port) {
-                let direct_v4 = resolve_ipv4_direct_dns(host, phys_if).await;
+                let direct_v4 = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
                 if !direct_v4.is_empty() {
                     addrs = direct_v4
                         .into_iter()
@@ -2145,6 +2430,11 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
     let all_nets = detect_occupied_ipv4_networks();
     let all_v4: Vec<Ipv4Addr> = all_nets.iter().map(|n| n.ip).collect();
     let proxy_tun_detected = detect_proxy_tun_from_ips(&all_v4);
+    let router_fake_ip_detected = if proxy_tun_detected {
+        false
+    } else {
+        detect_router_fake_ip_dns().await
+    };
     let occupied_subnets: Vec<String> = all_nets
         .iter()
         .copied()
@@ -2164,7 +2454,9 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         notes.push("当前为标准权限：免权限模式可直接使用；如需「虚拟局域网 (TUN)」模式，在联机页打开 TUN 开关并确认授权即可。".to_string());
     }
     if proxy_tun_detected {
-        notes.push("检测到本机存在代理 TUN 网卡（如 FlClash / Clash 198.18.x.x）：规则模式下通常可直接联机；若房间成员持续显示「中继」或延迟偏高，可切回「规则模式」或临时关闭代理 TUN（无需修改机场订阅文件）。".to_string());
+        notes.push("检测到本机存在代理 TUN 网卡（如 FlClash / Clash 198.18.x.x）：LanLink 会自动预解析中继节点真实 IP 绕过劫持；若仍持续中继或延迟偏高，可切回「规则模式」或临时关闭代理 TUN。".to_string());
+    } else if router_fake_ip_detected {
+        notes.push("检测到上游路由器开启了 Fake-IP 透明代理（198.18.x.x）：LanLink 将自动通过 DoH 预解析国内中继真实 IP 以命中路由器直连规则；如需恢复最佳 P2P 直连，建议在路由器分流规则中将目标端口 11010/3478 及固定监听端口设为 DIRECT。".to_string());
     }
     if has_public_ipv6 {
         notes.push("检测到公网 IPv6，EasyTier 将优先尝试超低延迟 IPv6 直连。".to_string());
@@ -2182,6 +2474,7 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         easytier_cli_found: bins.cli_path.is_some(),
         is_elevated_admin: admin,
         proxy_tun_detected,
+        router_fake_ip_detected,
         occupied_subnets,
         log_file_path: None,
         notes,
@@ -2392,5 +2685,30 @@ mod tests {
         assert_eq!(win_out.len(), 1);
         assert_eq!(win_out[0].ip, "192.168.1.60");
         assert_eq!(win_out[0].mac, "AA:BB:CC:DD:EE:02");
+    }
+
+    #[test]
+    fn test_doh_json_parser_and_stun_multi_exit_classification() {
+        let json = r#"{"Status":0,"Answer":[{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"198.18.0.99"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"169.254.169.254"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"10.0.0.1"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"100.64.0.1"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"47.103.35.100"},{"name":"et1.fuis.top.","type":28,"TTL":300,"data":"::1"}]}"#;
+        let ips = parse_doh_json_a_records(json);
+        assert_eq!(ips, vec![Ipv4Addr::new(47, 103, 35, 100)]);
+
+        let cone = classify_stun_observations(&[
+            "114.1.2.3:50000".parse().unwrap(),
+            "114.1.2.3:50000".parse().unwrap(),
+        ]);
+        assert!(cone.contains("锥型"));
+
+        let sym = classify_stun_observations(&[
+            "114.1.2.3:50000".parse().unwrap(),
+            "114.1.2.3:50001".parse().unwrap(),
+        ]);
+        assert!(sym.contains("对称型"));
+
+        let proxy_split = classify_stun_observations(&[
+            "114.1.2.3:50000".parse().unwrap(),
+            "192.238.204.45:12345".parse().unwrap(),
+        ]);
+        assert!(proxy_split.contains("路由代理分流"));
     }
 }

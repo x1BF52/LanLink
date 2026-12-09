@@ -309,6 +309,20 @@ pub struct StartSessionRequest {
     pub use_smoltcp: bool,
     #[serde(default)]
     pub listen_port: Option<u16>,
+    /// When true, disables UDP hole punching & P2P (`disable_p2p = true`, `disable_udp_hole_punching = true`)
+    /// so traffic immediately falls back to reliable TCP relay nodes (protects against severe UDP P2P packet loss).
+    #[serde(default)]
+    pub force_relay: bool,
+    /// When true, suppresses automatic UDP-loss relay fallback for this session (e.g. after user manually restores P2P).
+    #[serde(default)]
+    pub disable_auto_relay_fallback: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForceRelayRequest {
+    pub force_relay: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -678,6 +692,10 @@ pub struct DiagnosticReport {
     pub is_elevated_admin: bool,
     #[serde(default)]
     pub proxy_tun_detected: bool,
+    /// True when system DNS returns Clash/Mihomo/sing-box Fake-IP (`198.18.0.0/15`) even without a local TUN adapter
+    /// (typical of upstream router transparent proxies like OpenClash / ShellCrash / Nikki / PassWall).
+    #[serde(default)]
+    pub router_fake_ip_detected: bool,
     #[serde(default)]
     pub occupied_subnets: Vec<String>,
     #[serde(default)]
@@ -947,6 +965,12 @@ pub struct ActiveSessionInfo {
     /// Non-null when another player in the room has the same virtual IP (e.g. two hosts both on .1).
     #[serde(default)]
     pub ip_conflict_warning: Option<String>,
+    /// True when this session is currently forcing reliable TCP relay mode (auto-triggered on severe UDP P2P loss or manually toggled).
+    #[serde(default)]
+    pub force_relay: bool,
+    /// Human-readable reason explaining why relay fallback was activated (if any).
+    #[serde(default)]
+    pub force_relay_reason: Option<String>,
 }
 
 /// Summary of an individual live session in multi-connect mode (Desktop supports up to 4 concurrent rooms).

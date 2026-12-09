@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
@@ -10,12 +11,13 @@ import '../widgets/common_card.dart';
 import '../widgets/md3_motion.dart';
 import '../widgets/tun_helper.dart';
 
-/// Unified Games & Add-ons page:
-/// - Mode status banner with one-click TUN upgrade
-/// - Switchable generic game presets that atomically link/unlink ports & LAN broadcast
-/// - Universal LAN Broadcast Relay card
-/// - Custom port forward rules list
-/// - Collapsible optional special-game plugin section (Civ VI collapsed & out of the way by default)
+/// Unified Apps, Broadcast & Game Adapters page (strictly scoped per room):
+/// - Mode-adaptive layout:
+///   * TUN mode: promotes LAN Broadcast Relay + Civ VI Adapter (desktop) to top; collapses
+///     No-TUN port-forwarding presets/rules cleanly so TUN users are never misled into
+///     configuring unnecessary port tunnels (while keeping invite pre-config accessible).
+///   * No-TUN mode: promotes App/Game Presets + Active Port Forward Rules (with 1-click copy
+///     of `127.0.0.1:port`) to top, followed by Civ VI Adapter and a compact TUN hint for broadcast.
 class GamesPage extends StatefulWidget {
   const GamesPage({super.key, required this.controller});
 
@@ -26,17 +28,36 @@ class GamesPage extends StatefulWidget {
 }
 
 class _GamesPageState extends State<GamesPage> {
-  // Leave empty by default so backend automatically tracks dynamic hostVirtualIp after subnet avoidance!
   final _civ6HostIpCtrl = TextEditingController();
   final Set<String> _togglingPresets = {};
   final Set<String> _togglingAdapters = {};
   String _presetFilter = 'all'; // 'all' | 'game' | 'remote'
   bool _probingCiv6 = false;
+  bool _showNoTunSectionInTun = false;
+  bool _showCiv6CustomIp = false;
 
   @override
   void dispose() {
     _civ6HostIpCtrl.dispose();
     super.dispose();
+  }
+
+  String _targetRoomLabel(AppSnapshot snap) {
+    if (snap.session.isActive) {
+      return snap.session.label.isNotEmpty
+          ? snap.session.label
+          : snap.session.roomName;
+    }
+    return snap.activeRoom?.label ?? '';
+  }
+
+  RoomProfile? _focusedRoomProfile(AppSnapshot snap) {
+    if (snap.session.isActive && snap.session.roomId != null) {
+      for (final r in snap.rooms) {
+        if (r.id == snap.session.roomId) return r;
+      }
+    }
+    return snap.activeRoom;
   }
 
   Future<void> _onTogglePreset(GamePreset preset, bool enable) async {
@@ -46,11 +67,14 @@ class _GamesPageState extends State<GamesPage> {
     try {
       await c.toggleGamePreset(preset, enable);
       if (mounted) {
+        final broadcastNote = (c.isTunEnabled && preset.broadcastPort != null)
+            ? s.t('与局域网广播', ' & LAN broadcast')
+            : '';
         context.showToast(
           enable
               ? s.t(
-                  '已开启「${preset.nameZh}」联动转发${(c.isTunEnabled && preset.broadcastPort != null) ? '与局域网广播' : ''}',
-                  'Enabled ${preset.nameEn} forwarding',
+                  '已开启「${preset.nameZh}」联动转发$broadcastNote',
+                  'Enabled ${preset.nameEn} forwarding$broadcastNote',
                 )
               : s.t(
                   '已关闭「${preset.nameZh}」联动转发',
@@ -255,6 +279,7 @@ class _GamesPageState extends State<GamesPage> {
     final snap = c.snapshot;
     final genericPresets =
         c.presets.where((p) => !p.requiresSpecialAdapter).toList();
+    final tunOn = c.isTunEnabled;
 
     return LayoutBuilder(
       builder: (ctx, outerBox) {
@@ -267,16 +292,33 @@ class _GamesPageState extends State<GamesPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _buildModeBannerCard(context),
+                  _buildModeBannerCard(context, snap),
                   const SizedBox(height: 14),
-                  _buildPresetsCard(context, genericPresets),
-                  const SizedBox(height: 14),
-                  _buildBroadcastRelayCard(context, snap.broadcastRelay),
-                  const SizedBox(height: 14),
-                  _buildPortForwardsCard(context, snap.portForwards),
-                  if (!Platform.isAndroid) ...[
+                  if (tunOn) ...[
+                    // TUN mode: promote what ACTUALLY runs in TUN (Broadcast + Civ6) to the top,
+                    // and keep No-TUN port-forwarding tucked in a clear collapsible card below.
+                    _buildBroadcastRelayCard(context, snap.broadcastRelay),
+                    if (!Platform.isAndroid) ...[
+                      const SizedBox(height: 14),
+                      _buildSpecialPluginsCard(context, snap.civ6),
+                    ],
                     const SizedBox(height: 14),
-                    _buildSpecialPluginsCard(context, snap.civ6),
+                    _buildTunPortForwardsAccordion(
+                      context,
+                      genericPresets,
+                      snap.portForwards,
+                    ),
+                  ] else ...[
+                    // No-TUN mode: port presets & active forward rules are primary.
+                    _buildPresetsCard(context, genericPresets),
+                    const SizedBox(height: 14),
+                    _buildPortForwardsCard(context, snap.portForwards),
+                    if (!Platform.isAndroid) ...[
+                      const SizedBox(height: 14),
+                      _buildSpecialPluginsCard(context, snap.civ6),
+                    ],
+                    const SizedBox(height: 14),
+                    _buildBroadcastRelayCard(context, snap.broadcastRelay),
                   ],
                 ],
               ),
@@ -287,15 +329,17 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  Widget _buildModeBannerCard(BuildContext context) {
+  Widget _buildModeBannerCard(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final tunOn = c.isTunEnabled;
-    final hostIp = c.snapshot.session.hostVirtualIp.isNotEmpty
-        ? c.snapshot.session.hostVirtualIp
+    final hostIp = snap.session.hostVirtualIp.isNotEmpty
+        ? snap.session.hostVirtualIp
         : '10.144.144.1';
+    final roomLabel = _targetRoomLabel(snap);
+    final isLive = snap.session.isActive;
 
     final actionWidget = !tunOn
         ? FilledButton.tonalIcon(
@@ -309,15 +353,15 @@ class _GamesPageState extends State<GamesPage> {
             icon: Icons.check_circle_outline_rounded,
             backgroundColor: cs.primaryContainer,
             foregroundColor: cs.onPrimaryContainer,
-            label: s.t('免配端口', 'Zero-Config'),
+            label: s.t('全端口直通', 'All Ports Open'),
           );
 
     return CommonCard(
       color: tunOn
-          ? cs.primaryContainer.withValues(alpha: 0.48)
+          ? cs.primaryContainer.withValues(alpha: 0.44)
           : cs.surfaceContainerLow,
       borderColor:
-          tunOn ? cs.primary.withValues(alpha: 0.45) : cs.outlineVariant,
+          tunOn ? cs.primary.withValues(alpha: 0.42) : cs.outlineVariant,
       child: LayoutBuilder(
         builder: (ctx, box) {
           final isNarrow = box.maxWidth < 460;
@@ -339,26 +383,49 @@ class _GamesPageState extends State<GamesPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      tunOn
-                          ? s.t('虚拟局域网 (TUN) 已启用', 'Virtual LAN (TUN) Active')
-                          : (Platform.isAndroid
-                              ? s.t('免 VPN 端口隧道模式', 'No-TUN Port Tunnel Active')
-                              : s.t('免权限端口隧道模式', 'Driver-free No-TUN Active')),
-                      style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          tunOn
+                              ? s.t('虚拟局域网 (TUN) 已启用', 'Virtual LAN (TUN) Active')
+                              : (Platform.isAndroid
+                                  ? s.t('免 VPN 端口隧道模式', 'No-TUN Port Tunnel')
+                                  : s.t('免权限端口隧道模式', 'No-TUN Port Tunnel')),
+                          style: tt.titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                        if (roomLabel.isNotEmpty)
+                          TonalBadge(
+                            backgroundColor: isLive
+                                ? cs.secondaryContainer
+                                : cs.surfaceContainerHighest,
+                            foregroundColor: isLive
+                                ? cs.onSecondaryContainer
+                                : cs.onSurfaceVariant,
+                            label: isLive
+                                ? s.t('生效房间：$roomLabel', 'Live: $roomLabel')
+                                : s.t('当前房间：$roomLabel', 'Room: $roomLabel'),
+                          ),
+                      ],
                     ),
-                    const SizedBox(height: 3),
+                    const SizedBox(height: 4),
                     Text(
                       tunOn
                           ? s.t(
-                              '在游戏或远程工具中直接连接房主 IP（$hostIp）即可互通；自动发现请开启下方广播转发。',
-                              'Connect directly via host virtual IP ($hostIp); enable broadcast relay for LAN auto-discovery.',
+                              '所有游戏和远程工具直接连房主 IP（$hostIp）即可，无需配端口转发；自动搜房请开「广播转发」。',
+                              'All ports work directly over host IP ($hostIp) — no port forwarding needed. Enable broadcast relay for LAN auto-discovery.',
                             )
                           : s.t(
-                              '打开下方应用开关会自动配置端口转发；建议一键切到 TUN 省去端口配置。',
-                              'Toggle any app below to auto-forward its ports, or switch to TUN with one click.',
+                              '打开下方应用开关或添加规则后，在游戏/软件里连接 127.0.0.1:端口 即可；或一键切到 TUN 免配端口。',
+                              'Toggle presets or add rules below and connect to 127.0.0.1:<port>, or switch to TUN for zero-config LAN.',
                             ),
-                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        height: 1.4,
+                      ),
                     ),
                   ],
                 ),
@@ -376,14 +443,104 @@ class _GamesPageState extends State<GamesPage> {
             children: [
               headerRow,
               const SizedBox(height: 10),
-              Align(
-                alignment: Alignment.centerRight,
-                child: actionWidget,
-              ),
+              Align(alignment: Alignment.centerRight, child: actionWidget),
             ],
           );
         },
       ),
+    );
+  }
+
+  /// In TUN mode, tuck No-TUN port presets & forward rules into a clean collapsible card
+  /// so TUN users aren't tricked into toggling port-forward switches that do nothing in TUN.
+  Widget _buildTunPortForwardsAccordion(
+    BuildContext context,
+    List<GamePreset> presets,
+    List<PortForwardRule> rules,
+  ) {
+    final c = widget.controller;
+    final s = c.strings;
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        CommonCard(
+          onTap: () =>
+              setState(() => _showNoTunSectionInTun = !_showNoTunSectionInTun),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          child: Row(
+            children: [
+              Icon(
+                Icons.swap_horiz_rounded,
+                size: 20,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          Platform.isAndroid
+                              ? s.t(
+                                  '免 VPN 模式端口转发与预设',
+                                  'No-TUN Port Presets & Rules',
+                                )
+                              : s.t(
+                                  '免权限模式端口转发与预设',
+                                  'No-TUN Port Presets & Rules',
+                                ),
+                          style: tt.titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        TonalBadge(
+                          backgroundColor: rules.isNotEmpty
+                              ? cs.secondaryContainer
+                              : cs.surfaceContainerHighest,
+                          foregroundColor: rules.isNotEmpty
+                              ? cs.onSecondaryContainer
+                              : cs.onSurfaceVariant,
+                          label: rules.isNotEmpty
+                              ? s.t('已预置 ${rules.length} 条', '${rules.length} Saved')
+                              : s.t('TUN 下无需配置', 'Not needed in TUN'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      s.t(
+                        '当前 TUN 模式已全端口直通；如需为免权限好友预配邀请端口，可展开设置。',
+                        'TUN already passes all ports directly. Expand only to pre-configure ports for No-TUN peers.',
+                      ),
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                _showNoTunSectionInTun
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+                color: cs.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+        if (_showNoTunSectionInTun) ...[
+          const SizedBox(height: 12),
+          _buildPresetsCard(context, presets),
+          const SizedBox(height: 12),
+          _buildPortForwardsCard(context, rules),
+        ],
+      ],
     );
   }
 
@@ -392,19 +549,11 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-
     final visiblePresets = presets.where((p) {
       if (_presetFilter == 'remote') return p.category == 'remote';
       if (_presetFilter == 'game') return p.category != 'remote';
       return true;
     }).toList();
-
-    final snap = c.snapshot;
-    final targetRoomLabel = snap.session.isActive
-        ? (snap.session.label.isNotEmpty
-            ? snap.session.label
-            : snap.session.roomName)
-        : (snap.activeRoom?.label ?? '');
 
     return CommonCard(
       child: Column(
@@ -412,23 +561,27 @@ class _GamesPageState extends State<GamesPage> {
         children: [
           CardHeader(
             icon: Icons.widgets_outlined,
-            title: s.t('常用应用预设', 'App & Game Presets'),
+            title: s.t('常用应用与游戏端口预设', 'App & Game Port Presets'),
             trailing: Wrap(
-              spacing: 4,
+              spacing: 6,
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (targetRoomLabel.isNotEmpty)
-                  TonalBadge(label: targetRoomLabel),
                 if (!Platform.isAndroid)
                   TextButton.icon(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                     onPressed: c.coreConnected
                         ? () async {
                             try {
-                              final path = await c.openPluginsDirectory();
-                              if (context.mounted && path.isNotEmpty) {
+                              final dir = await c.openPluginsDirectory();
+                              if (context.mounted && dir.isNotEmpty) {
                                 context.showToast(
-                                  s.t('已打开插件目录（放入 .json 后点刷新）', 'Opened plugins folder'),
+                                  s.t(
+                                    '已打开外部插件目录: $dir',
+                                    'Opened plugins folder: $dir',
+                                  ),
                                 );
                               }
                             } catch (e) {
@@ -468,8 +621,8 @@ class _GamesPageState extends State<GamesPage> {
           const SizedBox(height: 6),
           Text(
             s.t(
-              '涵盖局域网游戏与远程桌面 / 串流 / SSH / SMB，按当前房间独立生效，切换房间自动隔离。',
-              'Covers LAN games, RDP, Streaming, SSH & SMB; scoped per room automatically.',
+              '开启后自动添加对应端口的 127.0.0.1 映射规则（按当前房间独立隔离）；含广播的游戏在 TUN 下会同步联动广播端口。',
+              'Auto-adds 127.0.0.1 port forwards per room; LAN-discovery games also link broadcast ports in TUN.',
             ),
             style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
@@ -718,6 +871,7 @@ class _GamesPageState extends State<GamesPage> {
                         (4445, 'MC Java · 4445'),
                         (19132, 'MC 基岩 · 19132'),
                         (27015, 'Source · 27015'),
+                        (6112, '魔兽3 · 6112'),
                       ])
                         ActionChip(
                           visualDensity: VisualDensity.compact,
@@ -742,7 +896,8 @@ class _GamesPageState extends State<GamesPage> {
                       }
                     },
                     decoration: InputDecoration(
-                      labelText: s.t('UDP 端口号 (1024-65535)', 'UDP Port (1024-65535)'),
+                      labelText:
+                          s.t('UDP 端口号 (1024-65535)', 'UDP Port (1024-65535)'),
                       hintText: '19132',
                       errorText: errorMsg,
                     ),
@@ -764,7 +919,8 @@ class _GamesPageState extends State<GamesPage> {
                             p > 65535 ||
                             p == 1900 ||
                             p == 5353 ||
-                            p == 17892) {
+                            p == 17892 ||
+                            p == 17893) {
                           setDialogState(
                             () => errorMsg = s.t(
                               '请输入 1024~65535 非保留 UDP 端口',
@@ -784,7 +940,8 @@ class _GamesPageState extends State<GamesPage> {
                           await c.toggleBroadcastRelay(
                             true,
                             ports: nextPorts,
-                            sessionId: activeSid.isNotEmpty ? activeSid : null,
+                            sessionId:
+                                activeSid.isNotEmpty ? activeSid : null,
                           );
                           if (ctx.mounted) Navigator.pop(ctx, p);
                         } catch (e) {
@@ -808,7 +965,9 @@ class _GamesPageState extends State<GamesPage> {
       ),
     );
     if (addedPort != null && mounted) {
-      context.showToast(s.t('已添加广播端口 UDP $addedPort', 'Added UDP $addedPort'));
+      context.showToast(
+        s.t('已添加广播端口 UDP $addedPort', 'Added UDP $addedPort'),
+      );
     }
   }
 
@@ -822,30 +981,94 @@ class _GamesPageState extends State<GamesPage> {
     final tt = Theme.of(context).textTheme;
     final snap = c.snapshot;
     final isSessionActive = snap.session.isActive;
-    final targetRoomLabel = isSessionActive
-        ? (snap.session.label.isNotEmpty
-            ? snap.session.label
-            : snap.session.roomName)
-        : (snap.activeRoom?.label ?? '');
     final effectiveEnabled = isSessionActive
         ? (relay.enabled &&
             (relay.ownerSessionId == null ||
                 relay.ownerSessionId == snap.session.sessionId))
         : (snap.activeRoom?.broadcastRelay ?? false);
-    RoomProfile? focusedRoomProfile;
-    if (isSessionActive && snap.session.roomId != null) {
-      for (final r in snap.rooms) {
-        if (r.id == snap.session.roomId) {
-          focusedRoomProfile = r;
-          break;
+    final focusedRoomProfile = _focusedRoomProfile(snap);
+    final roomSavedPorts = focusedRoomProfile?.broadcastPorts ?? const <int>[];
+    final displayPorts =
+        effectiveEnabled && isSessionActive && relay.ports.isNotEmpty
+            ? relay.ports
+            : (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts);
+
+    // Compact muted card when in No-TUN mode so users clearly see broadcast requires TUN
+    if (!c.isTunEnabled && !effectiveEnabled) {
+      return CommonCard(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Row(
+          children: [
+            Icon(
+              Icons.campaign_outlined,
+              size: 20,
+              color: cs.onSurfaceVariant,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t('局域网广播转发（自动刷房）', 'LAN Broadcast Relay'),
+                    style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    Platform.isAndroid
+                        ? s.t(
+                            '仅在虚拟局域网 (TUN) 模式下可用（Minecraft / 求生之路等自动发现）。',
+                            'Available in Virtual LAN (TUN) mode only.',
+                          )
+                        : s.t(
+                            '仅在虚拟局域网 (TUN) 模式下可用（Minecraft / 魔兽3 等局域网自动刷房）。',
+                            'Available in Virtual LAN (TUN) mode only.',
+                          ),
+                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: (!c.coreConnected || c.busy)
+                  ? null
+                  : () => handleTunToggle(context, c, true),
+              child: Text(s.t('切到 TUN', 'Use TUN')),
+            ),
+          ],
+        ),
+      );
+    }
+
+    const quickGameBroadcasts = [
+      (4445, 'MC Java · 4445'),
+      (19132, 'MC 基岩 · 19132'),
+      (27015, 'Source · 27015'),
+      (6112, '魔兽3 · 6112'),
+    ];
+
+    Future<void> toggleQuickBroadcastPort(int port) async {
+      final hasPort = displayPorts.contains(port);
+      final List<int> next;
+      if (hasPort && effectiveEnabled) {
+        next = displayPorts.where((x) => x != port).toList();
+      } else {
+        next = <int>{...displayPorts, port}.toList()..sort();
+      }
+      final sid = isSessionActive && snap.session.sessionId.isNotEmpty
+          ? snap.session.sessionId
+          : null;
+      try {
+        if (next.isEmpty) {
+          await c.toggleBroadcastRelay(false, sessionId: sid);
+        } else {
+          await c.toggleBroadcastRelay(true, ports: next, sessionId: sid);
         }
+      } catch (e) {
+        if (context.mounted) context.showToast(e.toString());
       }
     }
-    focusedRoomProfile ??= snap.activeRoom;
-    final roomSavedPorts = focusedRoomProfile?.broadcastPorts ?? const <int>[];
-    final displayPorts = effectiveEnabled && isSessionActive && relay.ports.isNotEmpty
-        ? relay.ports
-        : (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts);
 
     return CommonCard(
       selected: effectiveEnabled,
@@ -875,41 +1098,43 @@ class _GamesPageState extends State<GamesPage> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         Text(
-                          s.t('当前房间局域网广播转发', 'Room LAN Broadcast Relay'),
-                          style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                          s.t('局域网广播转发（自动刷房）', 'LAN Broadcast Relay'),
+                          style: tt.titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w700),
                         ),
-                        if (targetRoomLabel.isNotEmpty)
-                          TonalBadge(label: targetRoomLabel),
+                        if (isSessionActive &&
+                            effectiveEnabled &&
+                            relay.forwardedPackets > 0)
+                          TonalBadge(
+                            backgroundColor: cs.primaryContainer,
+                            foregroundColor: cs.onPrimaryContainer,
+                            label: s.t(
+                              '已转发 ${relay.forwardedPackets} 包',
+                              '${relay.forwardedPackets} pkts',
+                            ),
+                          )
+                        else if (!isSessionActive && effectiveEnabled)
+                          TonalBadge(
+                            label: s.t('联机后自动启动', 'Starts on connect'),
+                          ),
                       ],
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      !c.isTunEnabled
-                          ? (Platform.isAndroid
-                              ? s.t('仅 TUN 模式生效（免 VPN 模式不建虚拟网卡）。', 'Requires TUN mode.')
+                      effectiveEnabled
+                          ? (isSessionActive
+                              ? s.t(
+                                  '正在跨虚拟局域网转发下方 UDP 广播，游戏内「局域网列表」自动出现房间。',
+                                  'Relaying UDP discovery broadcasts across the room automatically.',
+                                )
                               : s.t(
-                                  '仅 TUN 模式生效（免权限模式不建虚拟网卡）。',
-                                  'Requires TUN mode.',
+                                  '已为当前房间开启，TUN 联机后自动开始监听下方广播端口。',
+                                  'Enabled for this room; auto-starts once connected in TUN mode.',
                                 ))
-                          : isSessionActive
-                              ? (effectiveEnabled
-                                  ? s.t(
-                                      '当前房间运行中 · 监听局域网 UDP 广播端口（自动发现房间与服务）',
-                                      'Active for this room · relaying LAN discovery broadcasts',
-                                    )
-                                  : s.t(
-                                      '默认关闭 · 仅对当前房间按需开启（多连互不抢端口）',
-                                      'Off by default · per-room opt-in (multi-connect safe)',
-                                    ))
-                              : (effectiveEnabled
-                                  ? s.t(
-                                      '已为当前选中房间启用 · TUN 联机后自动运行。',
-                                      'Enabled for selected room · auto-starts with TUN.',
-                                    )
-                                  : s.t(
-                                      '默认关闭 · 仅在需要局域网自动发现的房间单独开启。',
-                                      'Off by default · enable only for rooms needing LAN discovery.',
-                                    )),
+                          : s.t(
+                              '玩 Minecraft「对局域网开放」等自动搜房游戏时打开；直接填 IP 连接的游戏无需开启。',
+                              'Turn on for LAN-discovery games (e.g. Minecraft Open to LAN); direct-IP games do not need it.',
+                            ),
                       style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                     ),
                   ],
@@ -918,7 +1143,8 @@ class _GamesPageState extends State<GamesPage> {
               const SizedBox(width: 8),
               Switch(
                 value: effectiveEnabled,
-                onChanged: (c.coreConnected && (c.isTunEnabled || effectiveEnabled))
+                onChanged: (c.coreConnected &&
+                        (c.isTunEnabled || effectiveEnabled))
                     ? (v) async {
                         try {
                           await c.toggleBroadcastRelay(
@@ -942,7 +1168,28 @@ class _GamesPageState extends State<GamesPage> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              for (final p in displayPorts)
+              // Quick 1-click common game broadcast chips
+              for (final quick in quickGameBroadcasts)
+                FilterChip(
+                  showCheckmark: false,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  selected: effectiveEnabled && displayPorts.contains(quick.$1),
+                  label: Text(
+                    quick.$2,
+                    style: tt.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: kTabularFigures,
+                    ),
+                  ),
+                  onSelected: (c.coreConnected && c.isTunEnabled)
+                      ? (_) => toggleQuickBroadcastPort(quick.$1)
+                      : null,
+                ),
+              // Custom user-added broadcast ports not in the 4 quick presets
+              for (final p in displayPorts.where(
+                (port) => !quickGameBroadcasts.any((q) => q.$1 == port),
+              ))
                 InputChip(
                   visualDensity: VisualDensity.compact,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -958,21 +1205,25 @@ class _GamesPageState extends State<GamesPage> {
                     fontFeatures: kTabularFigures,
                   ),
                   label: Text('UDP $p'),
-                  onDeleted: (c.coreConnected &&
-                          c.isTunEnabled &&
-                          displayPorts.length > 1)
+                  onDeleted: (c.coreConnected && c.isTunEnabled)
                       ? () async {
                           final next =
                               displayPorts.where((x) => x != p).toList();
+                          final sid = isSessionActive &&
+                                  snap.session.sessionId.isNotEmpty
+                              ? snap.session.sessionId
+                              : null;
                           try {
-                            await c.toggleBroadcastRelay(
-                              effectiveEnabled,
-                              ports: next,
-                              sessionId: isSessionActive &&
-                                      snap.session.sessionId.isNotEmpty
-                                  ? snap.session.sessionId
-                                  : null,
-                            );
+                            if (next.isEmpty) {
+                              await c.toggleBroadcastRelay(false,
+                                  sessionId: sid);
+                            } else {
+                              await c.toggleBroadcastRelay(
+                                effectiveEnabled,
+                                ports: next,
+                                sessionId: sid,
+                              );
+                            }
                           } catch (e) {
                             if (context.mounted) {
                               context.showToast(e.toString());
@@ -987,24 +1238,13 @@ class _GamesPageState extends State<GamesPage> {
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   avatar: Icon(Icons.add_rounded, size: 15, color: cs.primary),
                   label: Text(
-                    s.t('添加端口', 'Add Port'),
+                    s.t('自定义端口', 'Custom'),
                     style: tt.labelSmall?.copyWith(
                       color: cs.primary,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                   onPressed: () => _showAddBroadcastPortDialog(displayPorts),
-                ),
-              if (isSessionActive && effectiveEnabled && relay.forwardedPackets > 0)
-                TonalBadge(
-                  label: s.t(
-                    '已转发 ${relay.forwardedPackets} 包',
-                    '${relay.forwardedPackets} pkts',
-                  ),
-                ),
-              if (!isSessionActive && effectiveEnabled && c.isTunEnabled)
-                TonalBadge(
-                  label: s.t('待联机启动', 'Starts on connect'),
                 ),
             ],
           ),
@@ -1021,85 +1261,53 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-
     final snap = c.snapshot;
-    final targetRoomLabel = snap.session.isActive
-        ? (snap.session.label.isNotEmpty
-            ? snap.session.label
-            : snap.session.roomName)
-        : (snap.activeRoom?.label ?? '');
+    final liveNoTun = snap.session.isConnected && snap.session.mode == 'no_tun';
 
     return CommonCard(
       child: LayoutBuilder(
-        builder: (ctx, cardBox) {
-          final isNarrow = cardBox.maxWidth < 460;
+        builder: (ctx, box) {
+          final isNarrow = box.maxWidth < 460;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               CardHeader(
                 icon: Icons.swap_horiz_rounded,
-                title: isNarrow
-                    ? s.t('当前房间端口转发', 'Room Port Forwarding')
-                    : (Platform.isAndroid
-                        ? s.t('当前房间端口转发（仅免 VPN）', 'Room Port Forwarding')
-                        : s.t('当前房间端口转发（仅免权限）', 'Room Port Forwarding')),
-                trailing: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    if (!isNarrow && targetRoomLabel.isNotEmpty)
-                      TonalBadge(label: targetRoomLabel),
-                    FilledButton.tonalIcon(
-                      style: FilledButton.styleFrom(
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        minimumSize: const Size(0, 40),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 0,
-                        ),
-                      ),
-                      onPressed: c.coreConnected ? _showAddPortDialog : null,
-                      icon: const Icon(Icons.add_rounded, size: 18),
-                      label: Text(
-                        s.t('自定义端口', 'Add Port'),
-                        maxLines: 1,
-                        softWrap: false,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
+                title: s.t('当前房间端口转发列表', 'Room Port Forward Rules'),
+                trailing: FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: c.coreConnected ? _showAddPortDialog : null,
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: Text(s.t('自定义端口', 'Add Port')),
                 ),
               ),
-              const SizedBox(height: 4),
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (isNarrow && targetRoomLabel.isNotEmpty)
-                    TonalBadge(label: targetRoomLabel),
-                  Text(
-                    Platform.isAndroid
+              const SizedBox(height: 6),
+              Text(
+                liveNoTun
+                    ? s.t(
+                        '以下映射已热生效：点击右侧复制按钮，直接在游戏或远程工具里粘贴 127.0.0.1:端口 连接。',
+                        'Active now — copy 127.0.0.1:<port> into your game or remote app.',
+                      )
+                    : (Platform.isAndroid
                         ? s.t(
-                            '绑定到当前房间，切换房间互不干扰（仅免 VPN 模式生效）',
-                            'Bound to this room (No-TUN mode only)',
+                            '仅在免 VPN 模式下生效；按当前房间独立保存。',
+                            'Active in No-TUN mode; saved per room.',
                           )
                         : s.t(
-                            '绑定到当前房间，多连与切换房间互不干扰（仅免权限模式生效）',
-                            'Bound to this room (No-TUN mode only)',
-                          ),
-                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                ],
+                            '仅在免权限模式下生效；按当前房间独立保存。',
+                            'Active in No-TUN mode; saved per room.',
+                          )),
+                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
               ),
               const SizedBox(height: 10),
               if (rules.isEmpty)
                 Text(
-                  s.t('暂无规则。打开上方应用开关或点「自定义端口」添加。', 'No port rules yet.'),
+                  s.t(
+                    '暂无端口规则。打开上方应用预设或点「自定义端口」添加。',
+                    'No port rules yet. Toggle a preset above or tap Add Port.',
+                  ),
                   style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 )
               else
@@ -1107,73 +1315,120 @@ class _GamesPageState extends State<GamesPage> {
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
                   itemCount: rules.length,
-                  separatorBuilder: (_, __) => const Divider(),
+                  separatorBuilder: (_, __) => const Divider(height: 12),
                   itemBuilder: (ctx, i) {
                     final r = rules[i];
+                    final localEndpoint = '127.0.0.1:${r.localPort}';
+                    final targetHost = (c.isProMode &&
+                            r.remoteIp != null &&
+                            r.remoteIp!.isNotEmpty)
+                        ? r.remoteIp!
+                        : (snap.session.hostVirtualIp.isNotEmpty
+                            ? snap.session.hostVirtualIp
+                            : 'Host');
                     return ListTile(
                       visualDensity: const VisualDensity(vertical: -2),
                       contentPadding: EdgeInsets.symmetric(
-                        horizontal: isNarrow ? 2 : 8,
+                        horizontal: isNarrow ? 2 : 6,
                         vertical: 2,
                       ),
                       leading: TonalBadge(
                         label: r.protocol.toUpperCase(),
-                        backgroundColor: cs.secondaryContainer,
-                        foregroundColor: cs.onSecondaryContainer,
+                        backgroundColor: liveNoTun
+                            ? cs.primaryContainer
+                            : cs.secondaryContainer,
+                        foregroundColor: liveNoTun
+                            ? cs.onPrimaryContainer
+                            : cs.onSecondaryContainer,
                       ),
-                      title: Row(
+                      title: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Flexible(
-                            child: Text(
-                              r.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: tt.bodyMedium
-                                  ?.copyWith(fontWeight: FontWeight.w600),
-                            ),
+                          Text(
+                            r.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tt.bodyMedium
+                                ?.copyWith(fontWeight: FontWeight.w600),
                           ),
-                          if (r.presetId != null) ...[
-                            const SizedBox(width: 8),
-                            TonalBadge(label: s.t('预设联动', 'Preset')),
-                          ],
+                          if (r.presetId != null)
+                            TonalBadge(label: s.t('预设', 'Preset')),
+                          if (liveNoTun)
+                            TonalBadge(
+                              backgroundColor: cs.primaryContainer,
+                              foregroundColor: cs.onPrimaryContainer,
+                              label: s.t('已映射', 'Live'),
+                            ),
                         ],
                       ),
                       subtitle: Text(
-                        '127.0.0.1:${r.localPort}  →  ${(c.isProMode && r.remoteIp != null && r.remoteIp!.isNotEmpty) ? r.remoteIp : "Host"}:${r.remotePort}',
+                        '$localEndpoint  →  $targetHost:${r.remotePort}',
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
                           fontFeatures: kTabularFigures,
                         ),
                       ),
-                      trailing: IconButton(
-                        tooltip: s.t('删除规则', 'Delete'),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: r.id.startsWith('opt-')
-                            ? null
-                            : () async {
-                          final confirmed = await showMd3ConfirmDeleteDialog(
-                            context: context,
-                            title: s.t('删除端口转发规则？', 'Delete Port Forward?'),
-                            message: s.t(
-                              '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
-                              'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: s.t(
+                              '复制本地地址 ($localEndpoint)',
+                              'Copy $localEndpoint',
                             ),
-                            confirmLabel: s.t('删除', 'Delete'),
-                            cancelLabel: s.t('取消', 'Cancel'),
-                          );
-                          if (!confirmed || !context.mounted) return;
-                          try {
-                            await c.removePortForward(r.id);
-                          } catch (e) {
-                            if (context.mounted) {
-                              context.showToast(e.toString());
-                            }
-                          }
-                        },
-                        icon: const Icon(
-                          Icons.delete_outline_rounded,
-                          size: 19,
-                        ),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: localEndpoint),
+                              );
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t(
+                                    '已复制 $localEndpoint',
+                                    'Copied $localEndpoint',
+                                  ),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.copy_rounded, size: 17),
+                          ),
+                          IconButton(
+                            tooltip: s.t('删除规则', 'Delete'),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: r.id.startsWith('opt-')
+                                ? null
+                                : () async {
+                                    final confirmed =
+                                        await showMd3ConfirmDeleteDialog(
+                                      context: context,
+                                      title: s.t(
+                                        '删除端口转发规则？',
+                                        'Delete Port Forward?',
+                                      ),
+                                      message: s.t(
+                                        '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                                        'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                                      ),
+                                      confirmLabel: s.t('删除', 'Delete'),
+                                      cancelLabel: s.t('取消', 'Cancel'),
+                                    );
+                                    if (!confirmed || !context.mounted) return;
+                                    try {
+                                      await c.removePortForward(r.id);
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        context.showToast(e.toString());
+                                      }
+                                    }
+                                  },
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 19,
+                            ),
+                          ),
+                        ],
                       ),
                     );
                   },
@@ -1185,8 +1440,8 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  /// Dynamic collapsible section rendering all registered special-protocol game adapters (`snap.adapters`),
-  /// strictly scoped per-room (multi-connect safe: switching rooms shows THAT room's adapter state).
+  /// First-class, clean, role-aware card for special game protocol adapters (Civilization VI).
+  /// Compact 1-row switch when OFF; reveals Host-vs-Client tailored controls & counters when ON.
   Widget _buildSpecialPluginsCard(
     BuildContext context,
     Civ6AdapterState civ6,
@@ -1197,21 +1452,8 @@ class _GamesPageState extends State<GamesPage> {
     final tt = Theme.of(context).textTheme;
     final snap = c.snapshot;
     final isSessionActive = snap.session.isActive;
-    final targetRoomLabel = isSessionActive
-        ? (snap.session.label.isNotEmpty
-            ? snap.session.label
-            : snap.session.roomName)
-        : (snap.activeRoom?.label ?? '');
-    RoomProfile? focusedRoomProfile;
-    if (isSessionActive && snap.session.roomId != null) {
-      for (final r in snap.rooms) {
-        if (r.id == snap.session.roomId) {
-          focusedRoomProfile = r;
-          break;
-        }
-      }
-    }
-    focusedRoomProfile ??= snap.activeRoom;
+    final isHost = snap.session.role == 'host';
+    final focusedRoomProfile = _focusedRoomProfile(snap);
 
     bool isAdapterEnabledForCurrentRoom(AdapterSummary adapter) {
       if (isSessionActive) {
@@ -1226,134 +1468,311 @@ class _GamesPageState extends State<GamesPage> {
     }
 
     final adapters = snap.adapters;
-    final activeCount =
-        adapters.where(isAdapterEnabledForCurrentRoom).length;
-    final anyEnabled = activeCount > 0;
-    final civ6RunningForThisRoom = isSessionActive &&
-        civ6.enabled &&
-        (civ6.ownerSessionId == null ||
-            civ6.ownerSessionId == snap.session.sessionId);
+    if (adapters.isEmpty) return const SizedBox.shrink();
 
-    return CommonCard(
-      padding: EdgeInsets.zero,
-      selected: anyEnabled,
-      child: Theme(
-        data: Theme.of(context).copyWith(
-          dividerColor: Colors.transparent,
-          listTileTheme: const ListTileThemeData(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.all(Radius.circular(16)),
-            ),
-          ),
-        ),
-        child: ExpansionTile(
-          initiallyExpanded: anyEnabled,
-          shape: const Border(),
-          collapsedShape: const Border(),
-          tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          leading: Icon(
-            Icons.extension_outlined,
-            color: anyEnabled ? cs.primary : cs.onSurfaceVariant,
-          ),
-          title: Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                s.t('特殊游戏协议插件（按房间）', 'Special Game Plugins (Per-Room)'),
-                style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-              ),
-              if (targetRoomLabel.isNotEmpty)
-                TonalBadge(
-                  label: s.t('当前房间：$targetRoomLabel', 'Room: $targetRoomLabel'),
-                ),
-              if (activeCount > 0)
-                TonalBadge(
-                  backgroundColor: cs.primaryContainer,
-                  foregroundColor: cs.onPrimaryContainer,
-                  label: s.t('已启用 $activeCount 项', '$activeCount Active'),
-                ),
-            ],
-          ),
-          subtitle: Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              s.t(
-                '按当前房间独立配置，多连互不干扰，默认关闭',
-                'Configured per room (multi-connect safe), off by default',
-              ),
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ),
-          children: [
-            if (adapters.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  s.t('暂无可用协议插件', 'No protocol adapters registered'),
-                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                ),
-              )
-            else
-              for (final adapter in adapters) ...[
-                Divider(color: cs.outlineVariant.withValues(alpha: 0.45)),
-                const SizedBox(height: 10),
-                Builder(
-                  builder: (ctx) {
-                    final adapterEffectiveOn =
-                        isAdapterEnabledForCurrentRoom(adapter);
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var idx = 0; idx < adapters.length; idx++) ...[
+          if (idx > 0) const SizedBox(height: 12),
+          Builder(
+            builder: (ctx) {
+              final adapter = adapters[idx];
+              final isCiv6 = adapter.id == 'civ6';
+              final enabledForRoom = isAdapterEnabledForCurrentRoom(adapter);
+              final runningForRoom = isSessionActive && enabledForRoom;
+              final busyThis = _togglingAdapters.contains(adapter.id);
+              final effectiveHostIp = snap.session.hostVirtualIp.isNotEmpty
+                  ? snap.session.hostVirtualIp
+                  : civ6.targetHostIp;
+
+              return CommonCard(
+                selected: enabledForRoom,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                        CircleAvatar(
+                          radius: 20,
+                          backgroundColor: enabledForRoom
+                              ? cs.primaryContainer
+                              : cs.surfaceContainerHighest,
+                          foregroundColor: enabledForRoom
+                              ? cs.onPrimaryContainer
+                              : cs.onSurfaceVariant,
+                          child: const Icon(
+                            Icons.extension_outlined,
+                            size: 20,
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
                                   Text(
                                     s.isZh ? adapter.nameZh : adapter.nameEn,
                                     style: tt.titleSmall?.copyWith(
-                                      fontWeight: FontWeight.w600,
+                                      fontWeight: FontWeight.w700,
                                     ),
                                   ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    s.isZh
-                                        ? adapter.descriptionZh
-                                        : adapter.descriptionEn,
-                                    style: tt.bodySmall?.copyWith(
-                                      color: cs.onSurfaceVariant,
+                                  if (runningForRoom)
+                                    TonalBadge(
+                                      backgroundColor: cs.primaryContainer,
+                                      foregroundColor: cs.onPrimaryContainer,
+                                      label: isHost
+                                          ? s.t('房主桥接中', 'Host Active')
+                                          : s.t('加入者桥接中', 'Client Active'),
+                                    )
+                                  else if (enabledForRoom)
+                                    TonalBadge(
+                                      label: s.t(
+                                        '联机后自动启动',
+                                        'Starts on connect',
+                                      ),
                                     ),
-                                  ),
                                 ],
                               ),
+                              const SizedBox(height: 2),
+                              Text(
+                                enabledForRoom
+                                    ? (!isSessionActive
+                                        ? s.t(
+                                            '已为当前房间开启 · 连接房间后自动接管 UDP 62900 / 62056 搜房与联机。',
+                                            'Enabled for this room; auto-starts UDP 62900/62056 bridge on connect.',
+                                          )
+                                        : isHost
+                                            ? s.t(
+                                                '房主监听已就绪 · 在文明 6 中点「多人游戏 → 局域网 → 创建游戏」即可被好友刷出。',
+                                                'Host bridge ready — create a LAN game in Civ VI and friends will see it.',
+                                              )
+                                            : s.t(
+                                                '正在桥接至房主 $effectiveHostIp · 在文明 6「局域网」列表即可刷出房间。',
+                                                'Bridging to host $effectiveHostIp — open LAN lobby in Civ VI.',
+                                              ))
+                                    : (s.isZh
+                                        ? adapter.descriptionZh
+                                        : adapter.descriptionEn),
+                                style: tt.bodySmall
+                                    ?.copyWith(color: cs.onSurfaceVariant),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Switch(
+                          value: enabledForRoom,
+                          onChanged: (!c.coreConnected || busyThis)
+                              ? null
+                              : (v) async {
+                                  setState(
+                                    () => _togglingAdapters.add(adapter.id),
+                                  );
+                                  try {
+                                    await c.toggleAdapter(
+                                      adapter.id,
+                                      v,
+                                      targetHostIp: (v &&
+                                              isCiv6 &&
+                                              _showCiv6CustomIp &&
+                                              _civ6HostIpCtrl.text
+                                                  .trim()
+                                                  .isNotEmpty)
+                                          ? _civ6HostIpCtrl.text.trim()
+                                          : null,
+                                      sessionId: isSessionActive &&
+                                              snap.session.sessionId.isNotEmpty
+                                          ? snap.session.sessionId
+                                          : null,
+                                    );
+                                    if (!v && isCiv6 && mounted) {
+                                      setState(() {
+                                        _showCiv6CustomIp = false;
+                                        _civ6HostIpCtrl.clear();
+                                      });
+                                    }
+                                    if (context.mounted) {
+                                      final name = s.isZh
+                                          ? adapter.nameZh
+                                          : adapter.nameEn;
+                                      context.showToast(
+                                        v
+                                            ? s.t('已开启 $name', 'Enabled $name')
+                                            : s.t(
+                                                '已关闭 $name',
+                                                'Disabled $name',
+                                              ),
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      context.showToast(e.toString());
+                                    }
+                                  } finally {
+                                    if (mounted) {
+                                      setState(
+                                        () => _togglingAdapters
+                                            .remove(adapter.id),
+                                      );
+                                    }
+                                  }
+                                },
+                        ),
+                      ],
+                    ),
+                    // Only reveal live telemetry & Client probe controls when actively running!
+                    if (runningForRoom) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (isCiv6)
+                            TonalBadge(
+                              label: s.t(
+                                '62900 发现: ${civ6.discoveryRequests}/${civ6.discoveryResponses}  ·  62056 会话: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}',
+                                '62900: ${civ6.discoveryRequests}/${civ6.discoveryResponses} · 62056: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}',
+                              ),
                             ),
-                            Switch(
-                              value: adapterEffectiveOn,
-                              onChanged: c.coreConnected
-                                  ? (v) async {
-                                      if (_togglingAdapters
-                                          .contains(adapter.id)) {
-                                        return;
-                                      }
+                          // Only Client needs "探测房主" & optional custom host IP override
+                          if (!isHost) ...[
+                            for (final act in adapter.actions)
+                              FilledButton.tonalIcon(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                onPressed: _probingCiv6
+                                    ? null
+                                    : () async {
+                                        setState(() => _probingCiv6 = true);
+                                        try {
+                                          final customIp = _showCiv6CustomIp
+                                              ? _civ6HostIpCtrl.text.trim()
+                                              : '';
+                                          final msg = await c.runAdapterAction(
+                                            adapter.id,
+                                            act.id,
+                                            targetHostIp:
+                                                (isCiv6 && customIp.isNotEmpty)
+                                                    ? customIp
+                                                    : null,
+                                          );
+                                          if (context.mounted) {
+                                            context.showToast(msg);
+                                          }
+                                        } catch (e) {
+                                          if (context.mounted) {
+                                            context.showToast(e.toString());
+                                          }
+                                        } finally {
+                                          if (mounted) {
+                                            setState(
+                                              () => _probingCiv6 = false,
+                                            );
+                                          }
+                                        }
+                                      },
+                                icon: _probingCiv6
+                                    ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.radar_rounded,
+                                        size: 16,
+                                      ),
+                                label: Text(
+                                  s.isZh ? act.labelZh : act.labelEn,
+                                ),
+                              ),
+                            if (isCiv6)
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                onPressed: () => setState(
+                                  () => _showCiv6CustomIp = !_showCiv6CustomIp,
+                                ),
+                                icon: Icon(
+                                  _showCiv6CustomIp
+                                      ? Icons.expand_less_rounded
+                                      : Icons.tune_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  s.t('指定房主 IP', 'Custom Host IP'),
+                                ),
+                              ),
+                          ],
+                        ],
+                      ),
+                      if (isCiv6 && !isHost && _showCiv6CustomIp) ...[
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _civ6HostIpCtrl,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: s.t(
+                                    '手动覆盖房主虚拟 IP（留空自动跟随 $effectiveHostIp）',
+                                    'Override Host IP (blank = $effectiveHostIp)',
+                                  ),
+                                  hintText: effectiveHostIp,
+                                  prefixIcon: const Icon(
+                                    Icons.radar_rounded,
+                                    size: 18,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: busyThis
+                                  ? null
+                                  : () async {
+                                      final ip = _civ6HostIpCtrl.text.trim();
                                       setState(
                                         () => _togglingAdapters.add(adapter.id),
                                       );
                                       try {
                                         await c.toggleAdapter(
                                           adapter.id,
-                                          v,
+                                          true,
                                           targetHostIp:
-                                              _civ6HostIpCtrl.text.trim(),
-                                          sessionId: isSessionActive &&
-                                                  snap.session.sessionId
-                                                      .isNotEmpty
+                                              ip.isEmpty ? null : ip,
+                                          sessionId: snap
+                                                  .session.sessionId.isNotEmpty
                                               ? snap.session.sessionId
                                               : null,
                                         );
+                                        if (context.mounted) {
+                                          context.showToast(
+                                            ip.isEmpty
+                                                ? s.t(
+                                                    '已恢复自动跟随房主 IP',
+                                                    'Restored auto host IP',
+                                                  )
+                                                : s.t(
+                                                    '已更新文明 6 目标房主为 $ip',
+                                                    'Updated Civ VI target host to $ip',
+                                                  ),
+                                          );
+                                        }
                                       } catch (e) {
                                         if (context.mounted) {
                                           context.showToast(e.toString());
@@ -1366,157 +1785,20 @@ class _GamesPageState extends State<GamesPage> {
                                           );
                                         }
                                       }
-                                    }
-                                  : null,
+                                    },
+                              child: Text(s.t('应用', 'Apply')),
                             ),
                           ],
                         ),
-                        if (adapterEffectiveOn) ...[
-                          const SizedBox(height: 12),
-                          if (adapter.id == 'civ6') ...[
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                if (!civ6RunningForThisRoom)
-                                  TonalBadge(
-                                    backgroundColor: cs.primaryContainer,
-                                    foregroundColor: cs.onPrimaryContainer,
-                                    label: s.t(
-                                      '已为当前房间启用 · 连接后自动生效',
-                                      'Enabled for room · starts on connect',
-                                    ),
-                                  )
-                                else ...[
-                                  TonalBadge(
-                                    icon: civ6.gameRunning
-                                        ? Icons.videogame_asset_rounded
-                                        : Icons.videogame_asset_off_outlined,
-                                    backgroundColor: civ6.gameRunning
-                                        ? cs.primaryContainer
-                                        : cs.surfaceContainerHighest,
-                                    foregroundColor: civ6.gameRunning
-                                        ? cs.onPrimaryContainer
-                                        : cs.onSurfaceVariant,
-                                    label: civ6.gameRunning
-                                        ? s.t('游戏运行中', 'Game Running')
-                                        : s.t('未检测到游戏进程', 'Game Not Running'),
-                                  ),
-                                  TonalBadge(
-                                    label: civ6.roomPort62900Ready
-                                        ? '62900 OK'
-                                        : '62900 --',
-                                  ),
-                                  TonalBadge(
-                                    label: civ6.sessionPort62056Ready
-                                        ? '62056 OK'
-                                        : '62056 --',
-                                  ),
-                                  TonalBadge(label: civ6.activeMode),
-                                ],
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                          if (isSessionActive) ...[
-                            Row(
-                              children: [
-                                if (adapter.id == 'civ6')
-                                  Expanded(
-                                    child: TextField(
-                                      controller: _civ6HostIpCtrl,
-                                      decoration: InputDecoration(
-                                        labelText: s.t(
-                                          '房主虚拟 IP（留空自动跟随）',
-                                          'Host Virtual IP (Auto)',
-                                        ),
-                                        hintText: c.snapshot.session
-                                                .hostVirtualIp.isNotEmpty
-                                            ? c.snapshot.session.hostVirtualIp
-                                            : civ6.targetHostIp,
-                                        prefixIcon: const Icon(
-                                          Icons.radar_rounded,
-                                          size: 18,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                for (final act in adapter.actions) ...[
-                                  if (adapter.id == 'civ6')
-                                    const SizedBox(width: 10),
-                                  FilledButton.tonalIcon(
-                                    onPressed: _probingCiv6
-                                        ? null
-                                        : () async {
-                                            setState(() => _probingCiv6 = true);
-                                            try {
-                                              final msg =
-                                                  await c.runAdapterAction(
-                                                adapter.id,
-                                                act.id,
-                                                targetHostIp:
-                                                    adapter.id == 'civ6'
-                                                        ? _civ6HostIpCtrl.text
-                                                            .trim()
-                                                        : null,
-                                              );
-                                              if (context.mounted) {
-                                                context.showToast(msg);
-                                              }
-                                            } catch (e) {
-                                              if (context.mounted) {
-                                                context.showToast(e.toString());
-                                              }
-                                            } finally {
-                                              if (mounted) {
-                                                setState(
-                                                  () => _probingCiv6 = false,
-                                                );
-                                              }
-                                            }
-                                          },
-                                    icon: _probingCiv6
-                                        ? const SizedBox(
-                                            width: 14,
-                                            height: 14,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          )
-                                        : const Icon(
-                                            Icons.radar_rounded,
-                                            size: 17,
-                                          ),
-                                    label: Text(
-                                      s.isZh ? act.labelZh : act.labelEn,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                            if (civ6RunningForThisRoom ||
-                                adapter.id != 'civ6') ...[
-                              const SizedBox(height: 8),
-                              Text(
-                                adapter.id == 'civ6'
-                                    ? '${adapter.statusText}  ·  62900: ${civ6.discoveryRequests}/${civ6.discoveryResponses}  ·  62056: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}'
-                                    : adapter.statusText,
-                                style: tt.bodySmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
-                                  fontFeatures: kTabularFigures,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ],
                       ],
-                    );
-                  },
+                    ],
+                  ],
                 ),
-              ],
-          ],
-        ),
-      ),
+              );
+            },
+          ),
+        ],
+      ],
     );
   }
 }

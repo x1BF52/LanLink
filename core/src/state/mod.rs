@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,6 +50,10 @@ pub(crate) struct SessionSlot {
     pub gen: u64,
     pub is_ephemeral: bool,
     pub seen_expected_host: AtomicBool,
+    /// Consecutive 2s polls where a direct UDP P2P peer suffered >= 15% packet loss while a relay is online.
+    pub udp_p2p_loss_streak: AtomicU8,
+    /// Prevents automatic UDP-loss relay fallback from re-triggering more than once per session slot.
+    pub auto_relay_fallback_triggered: AtomicBool,
     pub fw_subnet_cidr: RwLock<Option<String>>,
     pub traffic_tracker: RwLock<SessionTrafficTracker>,
     pub info: RwLock<ActiveSessionInfo>,

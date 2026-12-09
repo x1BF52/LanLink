@@ -429,5 +429,20 @@ void main() {
     expect(bakImp.importedRooms, 2);
     expect(bakImp.skippedRooms, 1);
     expect(bakImp.settingsApplied, isTrue);
+
+    final sess = ActiveSessionInfo.fromJson(const {
+      'status': 'connected',
+      'force_relay': true,
+      'force_relay_reason': 'UDP 直连高丢包自动回退',
+    });
+    expect(sess.forceRelay, isTrue);
+    expect(sess.forceRelayReason, 'UDP 直连高丢包自动回退');
+
+    final diag = DiagnosticReport.fromJson(const {
+      'router_fake_ip_detected': true,
+      'proxy_tun_detected': false,
+    });
+    expect(diag.routerFakeIpDetected, isTrue);
+    expect(diag.proxyTunDetected, isFalse);
   });
 }

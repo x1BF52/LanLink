@@ -185,6 +185,8 @@ class ActiveSessionInfo {
     this.subnetAvoidedConflict = false,
     this.configDirtyReason,
     this.ipConflictWarning,
+    this.forceRelay = false,
+    this.forceRelayReason,
   });
 
   final String sessionId;
@@ -215,6 +217,8 @@ class ActiveSessionInfo {
   final bool subnetAvoidedConflict;
   final String? configDirtyReason;
   final String? ipConflictWarning;
+  final bool forceRelay;
+  final String? forceRelayReason;
 
   bool get isConnected => status == 'connected';
   bool get isStarting => status == 'starting';
@@ -264,6 +268,8 @@ class ActiveSessionInfo {
           (json['subnet_avoided_conflict'] as bool?) ?? false,
       configDirtyReason: json['config_dirty_reason'] as String?,
       ipConflictWarning: json['ip_conflict_warning'] as String?,
+      forceRelay: (json['force_relay'] as bool?) ?? false,
+      forceRelayReason: json['force_relay_reason'] as String?,
     );
   }
 }
@@ -1059,6 +1065,7 @@ class DiagnosticReport {
     this.easytierCliFound = false,
     this.isElevatedAdmin = false,
     this.proxyTunDetected = false,
+    this.routerFakeIpDetected = false,
     this.occupiedSubnets = const [],
     this.logFilePath,
     this.notes = const [],
@@ -1075,6 +1082,7 @@ class DiagnosticReport {
   final bool easytierCliFound;
   final bool isElevatedAdmin;
   final bool proxyTunDetected;
+  final bool routerFakeIpDetected;
   final List<String> occupiedSubnets;
   final String? logFilePath;
   final List<String> notes;
@@ -1096,6 +1104,7 @@ class DiagnosticReport {
       easytierCliFound: (json['easytier_cli_found'] as bool?) ?? false,
       isElevatedAdmin: (json['is_elevated_admin'] as bool?) ?? false,
       proxyTunDetected: (json['proxy_tun_detected'] as bool?) ?? false,
+      routerFakeIpDetected: (json['router_fake_ip_detected'] as bool?) ?? false,
       occupiedSubnets: ((json['occupied_subnets'] as List?) ?? const [])
           .map((e) => e.toString())
           .toList(),

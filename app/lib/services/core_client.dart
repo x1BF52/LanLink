@@ -908,6 +908,21 @@ class CoreClient {
     await _request('POST', '/api/v1/session/switch-to-client');
   }
 
+  Future<void> setSessionForceRelay(
+    bool forceRelay, {
+    String? sessionId,
+  }) async {
+    await _request(
+      'POST',
+      '/api/v1/session/force-relay',
+      body: {
+        'force_relay': forceRelay,
+        if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+      },
+      timeout: const Duration(seconds: 20),
+    );
+  }
+
   Future<String> fetchPluginsDir() async {
     final data = _expectMap(
       await _request('GET', '/api/v1/games/plugins-dir'),

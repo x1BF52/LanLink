@@ -284,6 +284,57 @@ impl AppState {
             )
             .await;
         } else {
+            if let Some(bport) = preset.broadcast_port {
+                // Clean up the broadcast port auto-added by this preset if no other enabled preset
+                // in the same room still requires it.
+                let all_presets = self.all_game_presets();
+                let (other_needs_port, current_enabled, current_ports) =
+                    if let Some(ref slot) = target_slot_for_broadcast {
+                        let lr = slot.last_req.read().await;
+                        let needed = lr.game_presets.iter().any(|pid| {
+                            pid != preset_id
+                                && all_presets
+                                    .iter()
+                                    .find(|p| p.id == *pid)
+                                    .and_then(|p| p.broadcast_port)
+                                    == Some(bport)
+                        });
+                        (needed, lr.broadcast_relay, lr.broadcast_ports.clone())
+                    } else {
+                        let cfg = self.persisted.read().await;
+                        let rid = cfg.active_room_id.as_deref();
+                        if let Some(room) = rid.and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
+                        {
+                            let needed = room.game_presets.iter().any(|pid| {
+                                pid != preset_id
+                                    && all_presets
+                                        .iter()
+                                        .find(|p| p.id == *pid)
+                                        .and_then(|p| p.broadcast_port)
+                                        == Some(bport)
+                            });
+                            (needed, room.broadcast_relay, room.broadcast_ports.clone())
+                        } else {
+                            (false, false, Vec::new())
+                        }
+                    };
+                if !other_needs_port && current_enabled && current_ports.contains(&bport) {
+                    let remaining: Vec<u16> = current_ports
+                        .into_iter()
+                        .filter(|&p| p != bport)
+                        .collect();
+                    let target_sid = target_slot_for_broadcast
+                        .as_ref()
+                        .map(|s| s.session_id.as_str());
+                    if remaining.is_empty() {
+                        let _ = self.toggle_broadcast_relay(false, None, target_sid).await;
+                    } else {
+                        let _ = self
+                            .toggle_broadcast_relay(true, Some(remaining), target_sid)
+                            .await;
+                    }
+                }
+            }
             self.append_log(
                 "info",
                 "games",
@@ -833,19 +884,32 @@ impl AppState {
         } else {
             self.persisted.read().await.active_room_id.clone()
         };
-        if let Some(ref rid) = target_room_id {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                    room.civ6_addon = enable;
-                }
-                cfg.clone()
-            };
+        let prev_room_civ6 = if let Some(ref rid) = target_room_id {
+            let mut cfg = self.persisted.write().await;
+            let prev = cfg
+                .rooms
+                .iter()
+                .find(|r| &r.id == rid)
+                .map(|r| r.civ6_addon)
+                .unwrap_or(false);
+            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                room.civ6_addon = enable;
+            }
+            let cfg_clone = cfg.clone();
+            drop(cfg);
             self.save_config_snapshot(cfg_clone).await?;
-        }
-        if let Some(ref slot) = target_slot {
-            slot.last_req.write().await.civ6_addon = enable;
-        }
+            prev
+        } else {
+            false
+        };
+        let prev_slot_civ6 = if let Some(ref slot) = target_slot {
+            let mut lr = slot.last_req.write().await;
+            let prev = lr.civ6_addon;
+            lr.civ6_addon = enable;
+            prev
+        } else {
+            false
+        };
 
         if !enable {
             // Only disable the live host-wide Civ6 bridge if THIS target slot owns it (or no sessions exist).
@@ -932,13 +996,9 @@ impl AppState {
             }
             *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
             slot.info.write().await.civ6_addon = true;
-            {
-                let mut civ6 = self.civ6.lock().await;
-                civ6.set_target_host_ip(host_ip.clone());
-                let _ = civ6
-                    .enable(NetworkMode::Tun, RoomRole::Host, &local_ip, &host_ip, None)
-                    .await;
-            }
+            // Persist target host IP and immediately hot-reload the No-TUN slot so EasyTier allocates
+            // the dedicated UDP tunnel port and starts Civ6 in the exact No-TUN Client role.
+            self.civ6.lock().await.set_target_host_ip(host_ip.clone());
             let reload_sid = slot.session_id.clone();
             drop(op_guard);
             self.hot_reload_session_slot(&reload_sid, "启用文明 6 插件", true)
@@ -946,12 +1006,32 @@ impl AppState {
             return Ok(());
         }
 
-        let mut civ6 = self.civ6.lock().await;
-        civ6.set_target_host_ip(host_ip.clone());
-        civ6.enable(session.mode, session.role, &local_ip, &host_ip, notun_port)
-            .await?;
-        // Release `civ6` mutex BEFORE acquiring `civ6_owner_session_id` write lock to eliminate any lock-order cycle.
-        drop(civ6);
+        let enable_res = {
+            let mut civ6 = self.civ6.lock().await;
+            civ6.set_target_host_ip(host_ip.clone());
+            civ6.enable(session.mode, session.role, &local_ip, &host_ip, notun_port)
+                .await
+        };
+        if let Err(err) = enable_res {
+            // Roll back persisted & live flags cleanly to their previous state if bind failed
+            if prev_owner_id.as_deref() != Some(slot.session_id.as_str()) {
+                self.civ6.lock().await.disable();
+            }
+            slot.last_req.write().await.civ6_addon = prev_slot_civ6;
+            slot.info.write().await.civ6_addon = prev_slot_civ6;
+            if let Some(ref rid) = target_room_id {
+                let cfg_clone = {
+                    let mut cfg = self.persisted.write().await;
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                        room.civ6_addon = prev_room_civ6;
+                    }
+                    cfg.clone()
+                };
+                let _ = self.save_config_snapshot(cfg_clone).await;
+            }
+            self.broadcast_snapshot().await;
+            return Err(err);
+        }
 
         if let Some(prev_owner) = prev_owner_id {
             if prev_owner != slot.session_id {
