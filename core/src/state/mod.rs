@@ -1248,6 +1248,11 @@ impl AppState {
                 ));
             }
         }
+        if let Some(m) = new_settings.mtu {
+            if !(1200..=1420).contains(&m) {
+                return Err("自定义 MTU 需在 1200~1420 之间（推荐 1360 或 1280）".into());
+            }
+        }
         let switched_to_simple = !new_settings.pro_mode;
         let (dirty_reason, cfg_clone) = {
             let mut cfg = self.persisted.write().await;
@@ -1268,7 +1273,8 @@ impl AppState {
                 reason = Some("延迟优先路由设置已变更");
             } else if new_settings.pro_mode
                 && (cfg.settings.use_smoltcp != new_settings.use_smoltcp
-                    || cfg.settings.listen_port != new_settings.listen_port)
+                    || cfg.settings.listen_port != new_settings.listen_port
+                    || cfg.settings.mtu != new_settings.mtu)
             {
                 reason = Some("专业网络传输参数已变更");
             }
@@ -1804,6 +1810,7 @@ impl AppState {
                         && lp != crate::poke::POKE_UDP_PORT
                         && lp != crate::wol::WOL_UDP_PORT
                 });
+                cfg.settings.mtu = ps.mtu.filter(|&m| (1200..=1420).contains(&m));
             }
 
             // Prune auto_start_room_ids if replace_mode removed previously referenced rooms.

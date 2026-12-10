@@ -1211,6 +1211,7 @@ class UserSettings {
     this.latencyFirst = false,
     this.useSmoltcp = false,
     this.listenPort,
+    this.mtu,
   });
 
   final String nickname;
@@ -1233,6 +1234,7 @@ class UserSettings {
   final bool latencyFirst;
   final bool useSmoltcp;
   final int? listenPort;
+  final int? mtu;
 
   UserSettings copyWith({
     String? nickname,
@@ -1256,6 +1258,8 @@ class UserSettings {
     bool? useSmoltcp,
     int? listenPort,
     bool clearListenPort = false,
+    int? mtu,
+    bool clearMtu = false,
   }) {
     return UserSettings(
       nickname: nickname ?? this.nickname,
@@ -1279,6 +1283,7 @@ class UserSettings {
       latencyFirst: latencyFirst ?? this.latencyFirst,
       useSmoltcp: useSmoltcp ?? this.useSmoltcp,
       listenPort: clearListenPort ? null : (listenPort ?? this.listenPort),
+      mtu: clearMtu ? null : (mtu ?? this.mtu),
     );
   }
 
@@ -1303,6 +1308,7 @@ class UserSettings {
         'latency_first': latencyFirst,
         'use_smoltcp': useSmoltcp,
         if (listenPort != null) 'listen_port': listenPort,
+        if (mtu != null) 'mtu': mtu,
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
@@ -1331,6 +1337,7 @@ class UserSettings {
       latencyFirst: (json['latency_first'] as bool?) ?? false,
       useSmoltcp: (json['use_smoltcp'] as bool?) ?? false,
       listenPort: (json['listen_port'] as num?)?.toInt(),
+      mtu: (json['mtu'] as num?)?.toInt(),
     );
   }
 }

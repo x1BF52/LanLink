@@ -606,6 +606,9 @@ pub fn build_easytier_toml(
     if !seen_proxy_cidrs.is_empty() || req.use_smoltcp {
         lines.push("use_smoltcp = true".to_string());
     }
+    if let Some(m) = req.mtu.filter(|&v| (1200..=1420).contains(&v)) {
+        lines.push(format!("mtu = {m}"));
+    }
     lines.push("enable_encryption = true".to_string());
     lines.push("enable_ipv6 = true".to_string());
     lines.push("enable_exit_node = false".to_string());
@@ -1785,6 +1788,7 @@ mod tests {
             latency_first: false,
             use_smoltcp: false,
             listen_port: None,
+            mtu: None,
             force_relay: false,
             disable_auto_relay_fallback: false,
         };
@@ -1900,6 +1904,7 @@ mod tests {
             latency_first: false,
             use_smoltcp: false,
             listen_port: None,
+            mtu: None,
             force_relay: false,
             disable_auto_relay_fallback: false,
         };
@@ -1967,6 +1972,7 @@ mod tests {
             latency_first: true,
             use_smoltcp: false,
             listen_port: Some(11010),
+            mtu: Some(1280),
             force_relay: true,
             disable_auto_relay_fallback: false,
         };
@@ -2016,6 +2022,7 @@ mod tests {
         }
         assert_eq!(parsed["flags"]["enable_exit_node"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["accept_dns"].as_bool(), Some(false));
+        assert_eq!(parsed["flags"]["mtu"].as_integer(), Some(1280));
 
         // Verify Host No-TUN skips self-targeted forwards (no remote_ip) while keeping explicit targets.
         let mut host_notun_req = req.clone();

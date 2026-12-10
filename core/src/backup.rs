@@ -55,6 +55,8 @@ pub struct PortableBackupSettings {
     pub use_smoltcp: bool,
     #[serde(default)]
     pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
 }
 
 fn default_ui_scale() -> f64 {
@@ -77,6 +79,7 @@ impl From<&UserSettings> for PortableBackupSettings {
             latency_first: s.latency_first,
             use_smoltcp: s.use_smoltcp,
             listen_port: s.listen_port,
+            mtu: s.mtu,
         }
     }
 }

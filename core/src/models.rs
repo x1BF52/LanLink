@@ -309,6 +309,9 @@ pub struct StartSessionRequest {
     pub use_smoltcp: bool,
     #[serde(default)]
     pub listen_port: Option<u16>,
+    /// Optional Pro-mode TUN MTU override (`1200..=1420`, None = EasyTier default 1380).
+    #[serde(default)]
+    pub mtu: Option<u16>,
     /// When true, disables UDP hole punching & P2P (`disable_p2p = true`, `disable_udp_hole_punching = true`)
     /// so traffic immediately falls back to reliable TCP relay nodes (protects against severe UDP P2P packet loss).
     #[serde(default)]
@@ -771,6 +774,9 @@ pub struct UserSettings {
     /// Pro-mode transport: optional fixed EasyTier listener port (1024..=65535) for direct IPv4/IPv6 port-forwarded anchor.
     #[serde(default)]
     pub listen_port: Option<u16>,
+    /// Pro-mode transport: optional TUN MTU override (`1200..=1420`; `None` = auto/EasyTier default 1380).
+    #[serde(default)]
+    pub mtu: Option<u16>,
 }
 
 /// Real-time OS auto-start registration status (Windows Registry / Task Scheduler).
@@ -854,6 +860,7 @@ impl Default for UserSettings {
             latency_first: false,
             use_smoltcp: false,
             listen_port: None,
+            mtu: None,
         }
     }
 }

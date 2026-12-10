@@ -234,6 +234,7 @@ impl AppState {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
             },
@@ -320,7 +321,7 @@ impl AppState {
         // Strict Simple <-> Pro mode runtime isolation:
         // In Simple Mode (`pro_mode == false`), all Pro overrides are ignored at runtime without
         // deleting saved room config, so switching back to Simple Mode guarantees clean defaults!
-        let (pro_mode, cfg_kcp, cfg_quic, cfg_latency_first, cfg_smoltcp, cfg_listen_port) = {
+        let (pro_mode, cfg_kcp, cfg_quic, cfg_latency_first, cfg_smoltcp, cfg_listen_port, cfg_mtu) = {
             let s = &self.persisted.read().await.settings;
             (
                 s.pro_mode,
@@ -329,6 +330,7 @@ impl AppState {
                 s.latency_first,
                 s.use_smoltcp,
                 s.listen_port,
+                s.mtu,
             )
         };
         // TCP acceleration (KCP / QUIC) and Latency-First routing benefit regular multiplayer too!
@@ -354,6 +356,7 @@ impl AppState {
             req.wol_allowed_macs = None;
             req.use_smoltcp = false;
             req.listen_port = None;
+            req.mtu = None;
         } else {
             // Re-hydrate saved room Pro fields on reload/reconnect (e.g. after switching Simple -> Pro)
             if replace_slot_id.is_some() {
@@ -400,8 +403,14 @@ impl AppState {
             };
             if replace_slot_id.is_some() {
                 req.listen_port = if has_other_live { None } else { cfg_listen_port };
-            } else if !has_other_live && req.listen_port.is_none() {
-                req.listen_port = cfg_listen_port;
+                req.mtu = cfg_mtu;
+            } else {
+                if !has_other_live && req.listen_port.is_none() {
+                    req.listen_port = cfg_listen_port;
+                }
+                if req.mtu.is_none() {
+                    req.mtu = cfg_mtu;
+                }
             }
         }
 
@@ -763,6 +772,33 @@ impl AppState {
                 for &p in expand_protocols(rule.protocol) {
                     bound.push((p, rule.local_port));
                 }
+                // Pre-check whether another OS process already occupies `127.0.0.1:<local_port>`
+                let occupied_proto: Option<&str> = expand_protocols(rule.protocol)
+                    .iter()
+                    .find_map(|&p| match p {
+                        PortProtocol::Tcp => {
+                            let res = std::net::TcpListener::bind(("127.0.0.1", rule.local_port));
+                            matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse)
+                                .then_some("TCP")
+                        }
+                        PortProtocol::Udp => {
+                            let res = std::net::UdpSocket::bind(("127.0.0.1", rule.local_port));
+                            matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse)
+                                .then_some("UDP")
+                        }
+                        PortProtocol::Both => None,
+                    });
+                if let Some(proto_label) = occupied_proto {
+                    self.append_log(
+                        "warn",
+                        "session",
+                        format!(
+                            "本地 {proto_label} 端口 {} 已被本机其他程序占用，端口转发「{}」可能无法生效",
+                            rule.local_port, rule.name
+                        ),
+                    )
+                    .await;
+                }
                 filtered.push(rule);
             }
             (filtered, bound)
@@ -904,47 +940,84 @@ impl AppState {
         let mut runtime_req = normalized_req.clone();
         runtime_req.peer_uris = effective_runtime_peers;
 
-        let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
-        let state_for_logs = Arc::clone(self);
-        tokio::spawn(async move {
-            while let Some((level, line)) = log_rx.recv().await {
-                state_for_logs.append_log(&level, "easytier", line).await;
-            }
-        });
-
-        let mut runner = match EasyTierRunner::spawn(
-            &bins,
-            self.store.data_dir(),
-            &runtime_req,
-            virtual_ip.clone(),
-            &host_virtual_ip,
-            &effective_port_forwards,
-            civ6_tunnel_port,
-            &dev_name,
-            log_tx,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                self.fail_and_remove_starting_slot(&slot, err.clone()).await;
-                return Err(err);
-            }
-        };
-
-        // Startup verification: wait up to 3.5s checking that easytier-core stays alive
-        // and its RPC portal responds before flipping UI to Connected.
+        // Spawn EasyTier with 1 automatic retry if an immediate (<1s) startup exit occurs
+        // on desktop (guards against transient RPC port TOCTOU collisions).
+        let mut runner_opt: Option<EasyTierRunner> = None;
         let mut initial_peers: Option<Vec<PeerInfo>> = None;
         let mut rpc_ever_ready = false;
-        for _ in 0..14 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if self.is_shutting_down() {
-                runner.stop().await;
-                self.remove_slot_from_list(&slot.session_id).await;
-                return Err("核心引擎正在退出，已中止启动".to_string());
+
+        for spawn_attempt in 0..2u8 {
+            let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
+            let state_for_logs = Arc::clone(self);
+            tokio::spawn(async move {
+                while let Some((level, line)) = log_rx.recv().await {
+                    state_for_logs.append_log(&level, "easytier", line).await;
+                }
+            });
+
+            let mut candidate = match EasyTierRunner::spawn(
+                &bins,
+                self.store.data_dir(),
+                &runtime_req,
+                virtual_ip.clone(),
+                &host_virtual_ip,
+                &effective_port_forwards,
+                civ6_tunnel_port,
+                &dev_name,
+                log_tx,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    self.fail_and_remove_starting_slot(&slot, err.clone()).await;
+                    return Err(err);
+                }
+            };
+
+            // Startup verification: wait up to 3.5s checking that easytier-core stays alive
+            // and its RPC portal responds before flipping UI to Connected.
+            let mut exited_early: Option<(usize, String)> = None;
+            for step in 0..14usize {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if self.is_shutting_down() {
+                    candidate.stop().await;
+                    self.remove_slot_from_list(&slot.session_id).await;
+                    return Err("核心引擎正在退出，已中止启动".to_string());
+                }
+                if let Some(exit_err) = candidate.try_check_exited() {
+                    exited_early = Some((step, exit_err));
+                    break;
+                }
+                let rpc_ready = candidate.probe_ready().await;
+                if !rpc_ready {
+                    continue;
+                }
+                rpc_ever_ready = true;
+                if let Some(p) = candidate.query_peers_json().await {
+                    initial_peers = Some(p);
+                    break;
+                }
             }
-            if let Some(exit_err) = runner.try_check_exited() {
-                runner.stop().await;
+
+            if let Some((step, exit_err)) = exited_early {
+                candidate.stop().await;
+                let is_elevated = self.diagnostics.read().await.is_elevated_admin;
+                let can_retry_rpc_race = spawn_attempt == 0
+                    && !cfg!(target_os = "android")
+                    && step < 4
+                    && !exit_err.contains("0xc0000135")
+                    && (normalized_req.mode != NetworkMode::Tun || is_elevated);
+                if can_retry_rpc_race {
+                    self.append_log(
+                        "warn",
+                        "session",
+                        format!("引擎首次启动异常（{exit_err}），正在切换本地 RPC 端口自动重试..."),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
                 let friendly = if normalized_req.mode == NetworkMode::Tun
                     && !self.diagnostics.read().await.is_elevated_admin
                     && !exit_err.contains("0xc0000135")
@@ -957,16 +1030,20 @@ impl AppState {
                     .await;
                 return Err(friendly);
             }
-            let rpc_ready = runner.probe_ready().await;
-            if !rpc_ready {
-                continue;
-            }
-            rpc_ever_ready = true;
-            if let Some(p) = runner.query_peers_json().await {
-                initial_peers = Some(p);
-                break;
-            }
+
+            runner_opt = Some(candidate);
+            break;
         }
+
+        let mut runner = match runner_opt {
+            Some(r) => r,
+            None => {
+                let err_msg = "EasyTier 引擎启动失败，请重试。".to_string();
+                self.fail_and_remove_starting_slot(&slot, err_msg.clone())
+                    .await;
+                return Err(err_msg);
+            }
+        };
 
         if !rpc_ever_ready {
             runner.stop().await;
@@ -1278,6 +1355,15 @@ impl AppState {
         let slot_poll = Arc::clone(&slot);
         let poller = tokio::spawn(async move {
             let mut ticks: u64 = 0;
+            let mut last_wall = std::time::SystemTime::now();
+            let mut last_outbound_ip = if !cfg!(target_os = "android") {
+                crate::network::detect_default_outbound_ipv4()
+            } else {
+                None
+            };
+            let mut net_change_grace_ticks: u8 = 0;
+            let mut zero_connectivity_ticks: u32 = 0;
+            let mut last_failover_at: Option<std::time::Instant> = None;
             loop {
                 let is_live = state_poll
                     .sessions
@@ -1468,6 +1554,111 @@ impl AppState {
                     state_poll.broadcast_snapshot().await;
                 }
 
+                // Runtime self-healing watchdog (desktop/Linux):
+                // 1) Detect OS sleep/hibernation wake-up via wall-clock jump (>25s per 2s tick)
+                // 2) Detect outbound IPv4 change (Wi-Fi <-> Ethernet / DHCP renewal) every ~10s
+                // 3) Detect dead-relay stall (0 public relays & 0 remote peers for >= 24s) and auto-failover
+                if !cfg!(target_os = "android") {
+                    let now_wall = std::time::SystemTime::now();
+                    if now_wall
+                        .duration_since(last_wall)
+                        .unwrap_or_default()
+                        > Duration::from_secs(25)
+                    {
+                        net_change_grace_ticks = 4;
+                        state_poll
+                            .append_log(
+                                "info",
+                                "session",
+                                format!("检测到系统休眠唤醒，正在核验房间「{}」隧道连通性...", slot_poll.label),
+                            )
+                            .await;
+                    }
+                    last_wall = now_wall;
+
+                    if ticks > 0 && ticks.is_multiple_of(5) {
+                        if let Some(cur_ip) = crate::network::detect_default_outbound_ipv4() {
+                            if last_outbound_ip.is_some_and(|prev| prev != cur_ip) {
+                                net_change_grace_ticks = 4;
+                                state_poll
+                                    .append_log(
+                                        "info",
+                                        "session",
+                                        format!(
+                                            "检测到本机网络切换 ({cur_ip})，正在核验房间「{}」连通性...",
+                                            slot_poll.label
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            last_outbound_ip = Some(cur_ip);
+                        }
+                    }
+
+                    let (has_relay, has_remote_peer) = {
+                        let ps = slot_poll.peers.read().await;
+                        (
+                            ps.iter().any(|p| p.is_public_server),
+                            ps.iter().any(|p| !p.is_self && !p.is_public_server),
+                        )
+                    };
+                    if has_relay || has_remote_peer {
+                        zero_connectivity_ticks = 0;
+                        net_change_grace_ticks = 0;
+                    } else {
+                        zero_connectivity_ticks = zero_connectivity_ticks.saturating_add(1);
+                        let should_net_recover = if net_change_grace_ticks > 0 {
+                            net_change_grace_ticks -= 1;
+                            net_change_grace_ticks == 0
+                        } else {
+                            false
+                        };
+                        let use_pub = slot_poll.last_req.read().await.use_public_relays != Some(false);
+                        let failover_ready = last_failover_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(90));
+                        let should_relay_failover =
+                            !should_net_recover && use_pub && zero_connectivity_ticks >= 12 && failover_ready;
+
+                        if should_net_recover || should_relay_failover {
+                            last_failover_at = Some(std::time::Instant::now());
+                            zero_connectivity_ticks = 0;
+                            if should_relay_failover {
+                                state_poll
+                                    .append_log(
+                                        "warn",
+                                        "session",
+                                        format!(
+                                            "房间「{}」连续 24 秒未连上任何中继或成员，正在自动测速并切换可用节点...",
+                                            slot_poll.label
+                                        ),
+                                    )
+                                    .await;
+                                let _ = state_poll.ping_all_relays().await;
+                            } else {
+                                state_poll
+                                    .append_log(
+                                        "info",
+                                        "session",
+                                        format!(
+                                            "网络切换/唤醒后房间「{}」隧道失联，正在自动重建连接...",
+                                            slot_poll.label
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            let req = slot_poll.last_req.read().await.clone();
+                            let sid = slot_poll.session_id.clone();
+                            let eph = slot_poll.is_ephemeral;
+                            if let Ok(true) = state_poll
+                                .auto_restart_crashed_slot(sid, my_gen, req, eph)
+                                .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 ticks = ticks.wrapping_add(1);
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -1637,7 +1828,7 @@ impl AppState {
             }
         }
 
-        if let Some(next_vip) = synced_host_vip {
+        if let Some(ref next_vip) = synced_host_vip {
             slot.last_req.write().await.host_virtual_ip_override = Some(next_vip.clone());
             let is_civ6_owner =
                 self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
@@ -1649,20 +1840,65 @@ impl AppState {
             }
             let need_tun_subnet_align = is_tun_mode
                 && (my_vip.is_empty()
-                    || parse_subnet_prefix(&my_vip) != parse_subnet_prefix(&next_vip));
+                    || parse_subnet_prefix(&my_vip) != parse_subnet_prefix(next_vip));
             if !is_tun_mode || need_tun_subnet_align {
                 let state_reload = Arc::clone(self);
                 let sid = slot.session_id.clone();
+                let next_vip_owned = next_vip.clone();
                 let only_notun = !need_tun_subnet_align;
                 tokio::spawn(async move {
                     state_reload
                         .hot_reload_session_slot(
                             &sid,
-                            &format!("自动同步房主避让网段 ({next_vip})"),
+                            &format!("自动同步房主避让网段 ({next_vip_owned})"),
                             only_notun,
                         )
                         .await;
                 });
+            }
+        }
+
+        // Automatic Client Virtual IP Collision Avoidance:
+        // If an unpinned Client happens to hash to the same `.2..=249` IP as another member,
+        // pick a free octet in the same `/24` and smoothly hot-reload instead of stranding the user.
+        if allow_auto_reload
+            && synced_host_vip.is_none()
+            && !my_vip.is_empty()
+            && !my_vip.ends_with(".1")
+            && peers.iter().any(|p| !p.is_self && !p.is_public_server && p.virtual_ip == my_vip)
+        {
+            let (is_client, has_override) = {
+                let info = slot.info.read().await;
+                let lr = slot.last_req.read().await;
+                (info.role == RoomRole::Client, lr.virtual_ip_override.is_some())
+            };
+            if is_client && !has_override {
+                let (a, b, c) = parse_subnet_prefix(&my_vip);
+                let used: std::collections::HashSet<String> = peers
+                    .iter()
+                    .filter(|p| !p.is_public_server && !p.virtual_ip.is_empty())
+                    .map(|p| p.virtual_ip.clone())
+                    .collect();
+                let start_octet = 2 + (rand::random::<u8>() % 248);
+                let picked = (0..248u16).find_map(|offset| {
+                    let oct = 2 + (((start_octet as u16 - 2) + offset) % 248) as u8;
+                    let cand = format!("{a}.{b}.{c}.{oct}");
+                    (cand != my_vip && !used.contains(&cand)).then_some(cand)
+                });
+                if let Some(new_vip) = picked {
+                    slot.last_req.write().await.virtual_ip_override = Some(new_vip.clone());
+                    let state_reload = Arc::clone(self);
+                    let sid = slot.session_id.clone();
+                    tokio::spawn(async move {
+                        state_reload
+                            .hot_reload_session_slot(
+                                &sid,
+                                &format!("客户端虚拟 IP 冲突，自动避让至 {new_vip}"),
+                                false,
+                            )
+                            .await;
+                    });
+                }
             }
         }
 
@@ -1921,6 +2157,7 @@ impl AppState {
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
             },

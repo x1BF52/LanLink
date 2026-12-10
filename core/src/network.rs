@@ -898,6 +898,161 @@ async fn resolve_ipv4_via_doh(domain: &str) -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
+/// Parse IPv6 AAAA records from RFC 8484 JSON DoH responses (`https://223.5.5.5/resolve`, `https://1.12.12.12/resolve`).
+/// Filters strictly to global routable IPv6 (`2000::/3`, rejecting loopback/ULA/link-local/Teredo).
+pub fn parse_doh_json_aaaa_records(body: &str) -> Vec<Ipv6Addr> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ans in answers {
+        if ans.get("type").and_then(|t| t.as_u64()) != Some(28) {
+            continue;
+        }
+        if let Some(ip_str) = ans.get("data").and_then(|d| d.as_str()) {
+            if let Ok(ip) = ip_str.trim().parse::<Ipv6Addr>() {
+                if is_public_global_ipv6(ip) && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a domain's real global IPv6 AAAA records via AliDNS / DNSPod DoH over HTTPS.
+pub async fn resolve_ipv6_via_doh(domain: &str) -> Vec<Ipv6Addr> {
+    if !is_safe_dns_hostname(domain) {
+        return Vec::new();
+    }
+    let clean = domain.trim().trim_end_matches('.').to_string();
+    let urls = [
+        format!("https://223.5.5.5/resolve?name={clean}&type=AAAA"),
+        format!("https://1.12.12.12/resolve?name={clean}&type=AAAA"),
+    ];
+    let mut set = tokio::task::JoinSet::new();
+    for url in urls {
+        set.spawn(async move {
+            let res = timeout(
+                Duration::from_millis(2400),
+                tokio::task::spawn_blocking(move || -> Option<Vec<Ipv6Addr>> {
+                    let agent = ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_millis(1400))
+                        .timeout(Duration::from_millis(2200))
+                        .build();
+                    let resp = agent
+                        .get(&url)
+                        .set("Accept", "application/dns-json")
+                        .call()
+                        .ok()?;
+                    let text = resp.into_string().ok()?;
+                    let ips = parse_doh_json_aaaa_records(&text);
+                    (!ips.is_empty()).then_some(ips)
+                }),
+            )
+            .await;
+            res.ok().and_then(|r| r.ok()).flatten()
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(ips)) = res {
+            set.abort_all();
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
+/// Lightweight, zero-packet OS routing probe returning the current default outbound IPv4 address.
+/// Used by the session watchdog to detect Wi-Fi <-> Ethernet or DHCP IP transitions.
+pub fn detect_default_outbound_ipv4() -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("223.5.5.5:80").ok()?;
+    match sock.local_addr().ok()? {
+        SocketAddr::V4(v4) if !v4.ip().is_unspecified() && !v4.ip().is_loopback() => {
+            Some(*v4.ip())
+        }
+        _ => None,
+    }
+}
+
+/// Build an RFC 9000 QUIC Version Negotiation probe (1200-byte Long Header Initial with GREASE
+/// version `0x0a0a0a0a`). Any compliant QUIC server (including EasyTier's Quinn listener)
+/// replies immediately with a Version Negotiation packet regardless of TLS certificate.
+pub fn build_quic_version_probe(dcid: [u8; 8], scid: [u8; 8]) -> [u8; 1200] {
+    let mut pkt = [0u8; 1200];
+    pkt[0] = 0xC0; // Long Header (1) | Fixed Bit (1) | Initial (00)
+    pkt[1..5].copy_from_slice(&[0x0a, 0x0a, 0x0a, 0x0a]); // RFC 9000 GREASE version
+    pkt[5] = 8; // DCID length
+    pkt[6..14].copy_from_slice(&dcid);
+    pkt[14] = 8; // SCID length
+    pkt[15..23].copy_from_slice(&scid);
+    pkt
+}
+
+/// Verify an RFC 9000 QUIC Version Negotiation reply matching our probe's DCID/SCID.
+pub fn is_valid_quic_version_negotiation(
+    pkt: &[u8],
+    expected_dcid: [u8; 8],
+    expected_scid: [u8; 8],
+) -> bool {
+    if pkt.len() < 27 {
+        return false;
+    }
+    // Long header bit set + version == 0x00000000
+    if (pkt[0] & 0x80) == 0 || pkt[1..5] != [0, 0, 0, 0] {
+        return false;
+    }
+    // Server swaps DCID/SCID: reply DCID == our SCID, reply SCID == our DCID
+    let dcid_len = pkt[5] as usize;
+    if dcid_len != 8 || pkt.len() < 6 + dcid_len + 1 {
+        return false;
+    }
+    if pkt[6..14] != expected_scid {
+        return false;
+    }
+    let scid_len = pkt[14] as usize;
+    if scid_len != 8 || pkt.len() < 23 + 4 {
+        return false;
+    }
+    pkt[15..23] == expected_dcid && (pkt.len() - 23).is_multiple_of(4)
+}
+
+async fn probe_quic_addr(addr: SocketAddr, phys_if: Option<u32>) -> Option<f64> {
+    let bind_addr = match addr {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let sock = UdpSocket::bind(bind_addr).await.ok()?;
+    if let (SocketAddr::V4(_), Some(if_idx)) = (addr, phys_if) {
+        bind_udp_ipv4_if(&sock, if_idx);
+    }
+    let dcid: [u8; 8] = rand::random();
+    let scid: [u8; 8] = rand::random();
+    let probe = build_quic_version_probe(dcid, scid);
+    let mut buf = [0u8; 1500];
+    let start = Instant::now();
+    sock.send_to(&probe, addr).await.ok()?;
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        match timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, src))) if src == addr => {
+                if is_valid_quic_version_negotiation(&buf[..n], dcid, scid) {
+                    return Some(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 /// Resolve a domain's real IPv4 bypassing both local proxy TUNs and upstream router Fake-IP / UDP:53 hijacks.
 pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4Addr> {
     let direct = resolve_ipv4_direct_dns(domain, phys_if).await;
@@ -1161,12 +1316,19 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
                 .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
         if has_fake {
             if let Some((host, port)) = split_host_and_port(host_port) {
-                let direct_v4 = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
-                if !direct_v4.is_empty() {
-                    addrs = direct_v4
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
-                        .collect();
+                let (direct_v4, direct_v6) = tokio::join!(
+                    resolve_ipv4_bypass_fake_ip(host, phys_if),
+                    resolve_ipv6_via_doh(host)
+                );
+                let mut resolved: Vec<SocketAddr> = direct_v4
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+                    .collect();
+                for ip6 in direct_v6 {
+                    resolved.push(SocketAddr::new(IpAddr::V6(ip6), port));
+                }
+                if !resolved.is_empty() {
+                    addrs = resolved;
                 }
             }
         }
@@ -1238,9 +1400,45 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
             rounded
         };
         (true, Some(clean))
+    } else if scheme == "quic" {
+        let mut ordered = addrs;
+        ordered.sort_by_key(|a| match a.ip() {
+            IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4) => 0,
+            IpAddr::V6(_) => 1,
+            IpAddr::V4(_) => 2,
+        });
+        let mut chosen: Option<SocketAddr> = None;
+        let mut samples = Vec::with_capacity(3);
+        for addr in &ordered {
+            if matches!(addr.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)) {
+                continue;
+            }
+            if let Some(rtt) = probe_quic_addr(*addr, phys_if).await {
+                chosen = Some(*addr);
+                samples.push(rtt);
+                break;
+            }
+        }
+        let Some(target) = chosen else {
+            return (false, None);
+        };
+        for _ in 0..2 {
+            if let Some(rtt) = probe_quic_addr(target, phys_if).await {
+                samples.push(rtt);
+            }
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = samples[samples.len() / 2];
+        let rounded = (median * 10.0).round() / 10.0;
+        let clean = if !target.ip().is_loopback() && rounded < 1.0 {
+            1.0
+        } else {
+            rounded
+        };
+        (true, Some(clean))
     } else {
-        // UDP/WG/QUIC cannot be accurately RTT-probed via UdpSocket::connect (sends zero packets).
-        // Mark as resolved/ready with `None` RTT so UI shows "UDP 就绪" instead of a fake 0ms reading.
+        // Raw UDP and WireGuard relays intentionally drop unauthenticated probes.
+        // Mark as DNS-resolved/ready with `None` RTT so UI shows "UDP 就绪" instead of a fake 0ms reading.
         (true, None)
     }
 }
@@ -2758,9 +2956,28 @@ mod tests {
 
     #[test]
     fn test_doh_json_parser_and_stun_multi_exit_classification() {
-        let json = r#"{"Status":0,"Answer":[{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"198.18.0.99"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"169.254.169.254"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"10.0.0.1"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"100.64.0.1"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"47.103.35.100"},{"name":"et1.fuis.top.","type":28,"TTL":300,"data":"::1"}]}"#;
+        let json = r#"{"Status":0,"Answer":[{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"198.18.0.99"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"169.254.169.254"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"10.0.0.1"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"100.64.0.1"},{"name":"et1.fuis.top.","type":1,"TTL":300,"data":"47.103.35.100"},{"name":"et1.fuis.top.","type":28,"TTL":300,"data":"::1"},{"name":"et1.fuis.top.","type":28,"TTL":300,"data":"fe80::1"},{"name":"et1.fuis.top.","type":28,"TTL":300,"data":"2408:4005:100::1"}]}"#;
         let ips = parse_doh_json_a_records(json);
         assert_eq!(ips, vec![Ipv4Addr::new(47, 103, 35, 100)]);
+        let ip6s = parse_doh_json_aaaa_records(json);
+        assert_eq!(
+            ip6s,
+            vec!["2408:4005:100::1".parse::<Ipv6Addr>().unwrap()]
+        );
+
+        // QUIC Version Negotiation probe codec verification
+        let dcid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let scid = [9, 10, 11, 12, 13, 14, 15, 16];
+        let probe = build_quic_version_probe(dcid, scid);
+        assert_eq!(probe.len(), 1200);
+        assert_eq!(&probe[1..5], &[0x0a, 0x0a, 0x0a, 0x0a]);
+        let mut vn = vec![0x80, 0, 0, 0, 0, 8];
+        vn.extend_from_slice(&scid);
+        vn.push(8);
+        vn.extend_from_slice(&dcid);
+        vn.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]); // QUIC v1
+        assert!(is_valid_quic_version_negotiation(&vn, dcid, scid));
+        assert!(!is_valid_quic_version_negotiation(&vn, scid, dcid));
 
         let cone = classify_stun_observations(&[
             "114.1.2.3:50000".parse().unwrap(),

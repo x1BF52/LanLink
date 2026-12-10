@@ -8,6 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -82,6 +86,9 @@ class LanLinkVpnService : VpnService() {
 
     @Volatile
     private var multicastLock: WifiManager.MulticastLock? = null
+
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var lastAcceptRoutes: List<String> = emptyList()
@@ -246,6 +253,7 @@ class LanLinkVpnService : VpnService() {
             }, "lanlink-vpn-destroy").start()
         }
         releaseMulticastLock()
+        unregisterUnderlyingNetworkCallback()
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -449,6 +457,7 @@ class LanLinkVpnService : VpnService() {
                 closeTunInterface()
                 return false
             }
+            registerUnderlyingNetworkCallback()
             Log.i(TAG, "LanLink TUN established: ip=$cleanIp/24 route=$subnet/24 fd=$fd")
             true
         } catch (t: Throwable) {
@@ -481,6 +490,7 @@ class LanLinkVpnService : VpnService() {
             vpnInterface = null
         }
         releaseMulticastLock()
+        unregisterUnderlyingNetworkCallback()
         if (eventName != null) {
             MainActivity.emitAndroidEvent(eventName)
         }
@@ -491,6 +501,51 @@ class LanLinkVpnService : VpnService() {
                 @Suppress("DEPRECATION")
                 stopForeground(true)
             }
+        } catch (_: Throwable) {
+        }
+    }
+
+    @Synchronized
+    private fun registerUnderlyingNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        unregisterUnderlyingNetworkCallback()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    try {
+                        setUnderlyingNetworks(arrayOf(network))
+                        Log.i(TAG, "Updated VPN underlying network on interface change: $network")
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "setUnderlyingNetworks failed: ${t.message}")
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    try {
+                        setUnderlyingNetworks(null)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerUnderlyingNetworkCallback skipped: ${t.message}")
+        }
+    }
+
+    @Synchronized
+    private fun unregisterUnderlyingNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
         } catch (_: Throwable) {
         }
     }

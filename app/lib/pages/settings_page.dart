@@ -779,6 +779,59 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                       const Divider(height: 1),
+                      _buildSettingControlRow(
+                        context,
+                        label: s.t('隧道 MTU', 'Tunnel MTU'),
+                        subtitle: s.t(
+                          '遇校园网或拨号卡死可尝试调低',
+                          'Lower if PPPoE or campus networks stall TCP',
+                        ),
+                        minInlineWidth: 420,
+                        control: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: SegmentedButton<int>(
+                            showSelectedIcon: false,
+                            style: isCompact
+                                ? ButtonStyle(
+                                    padding: WidgetStateProperty.all(
+                                      const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 0,
+                                      ),
+                                    ),
+                                  )
+                                : null,
+                            segments: [
+                              ButtonSegment(
+                                value: 0,
+                                label: Text(s.t('自动', 'Auto')),
+                              ),
+                              const ButtonSegment(
+                                value: 1360,
+                                label: Text('1360'),
+                              ),
+                              const ButtonSegment(
+                                value: 1280,
+                                label: Text('1280'),
+                              ),
+                            ],
+                            selected: {
+                              (settings.mtu == 1360 || settings.mtu == 1280)
+                                  ? settings.mtu!
+                                  : 0,
+                            },
+                            onSelectionChanged: (v) {
+                              final nextMtu = v.first;
+                              _applySettings(
+                                nextMtu == 0
+                                    ? settings.copyWith(clearMtu: true)
+                                    : settings.copyWith(mtu: nextMtu),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                      const Divider(height: 1),
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 10),
                         child: Row(

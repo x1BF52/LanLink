@@ -758,17 +758,41 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         label:
             '↑${formatCompactBytes(session.totalTxBytes)} ↓${formatCompactBytes(session.totalRxBytes)}',
       ),
-      TonalBadge(
-        icon: Icons.cloud_done_rounded,
-        backgroundColor: session.connectedRelayRttMs != null
-            ? cs.primaryContainer
-            : cs.surfaceContainerHighest,
-        foregroundColor: session.connectedRelayRttMs != null
-            ? cs.onPrimaryContainer
-            : cs.onSurfaceVariant,
-        label: session.connectedRelayRttMs != null
-            ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
-            : s.t('节点测速中', 'Node …'),
+      Builder(
+        builder: (_) {
+          final hasRemotePeer =
+              snap.peers.any((p) => !p.isSelf && !p.isPublicServer);
+          final startedAt = session.startedAt != null
+              ? DateTime.tryParse(session.startedAt!)
+              : null;
+          final stalledNoNode = session.connectedRelayRttMs == null &&
+              session.connectedRelayName == null &&
+              !hasRemotePeer &&
+              startedAt != null &&
+              DateTime.now().difference(startedAt).inSeconds >= 10;
+          return TonalBadge(
+            icon: session.connectedRelayRttMs != null
+                ? Icons.cloud_done_rounded
+                : (stalledNoNode
+                    ? Icons.cloud_off_rounded
+                    : Icons.cloud_sync_rounded),
+            backgroundColor: session.connectedRelayRttMs != null
+                ? cs.primaryContainer
+                : (stalledNoNode
+                    ? cs.errorContainer
+                    : cs.surfaceContainerHighest),
+            foregroundColor: session.connectedRelayRttMs != null
+                ? cs.onPrimaryContainer
+                : (stalledNoNode
+                    ? cs.onErrorContainer
+                    : cs.onSurfaceVariant),
+            label: session.connectedRelayRttMs != null
+                ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
+                : (stalledNoNode
+                    ? s.t('等待节点响应', 'Node Unreachable')
+                    : s.t('连接节点中', 'Connecting…')),
+          );
+        },
       ),
       if (session.subnetAvoidedConflict)
         TonalBadge(

@@ -2016,6 +2016,7 @@ fn do_join_command(
             latency_first: false,
             use_smoltcp: false,
             listen_port: None,
+            mtu: None,
             force_relay: false,
             disable_auto_relay_fallback: false,
         })?;
@@ -4368,6 +4369,7 @@ async fn run_legacy_foreground(
                 latency_first: false,
                 use_smoltcp: false,
                 listen_port: None,
+                mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
             })
