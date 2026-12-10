@@ -264,6 +264,7 @@ pub struct AppState {
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
     pub civ6: Mutex<Civ6AddonManager>,
     pub(crate) poke_cooldowns: Mutex<HashMap<(String, Ipv4Addr), Instant>>,
+    pub(crate) crash_restarts: Mutex<HashMap<String, (u32, Instant)>>,
     pub update_info: RwLock<Option<UpdateInfo>>,
     pub logs: RwLock<VecDeque<LogEntry>>,
     log_seq: AtomicU64,
@@ -468,6 +469,7 @@ impl AppState {
             broadcast_relay: Mutex::new(None),
             civ6: Mutex::new(Civ6AddonManager::default()),
             poke_cooldowns: Mutex::new(HashMap::new()),
+            crash_restarts: Mutex::new(HashMap::new()),
             update_info: RwLock::new(None),
             logs: RwLock::new(initial_logs),
             log_seq: AtomicU64::new(next_log_seq),
@@ -1050,34 +1052,46 @@ impl AppState {
                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                     }
                     Err(first_err) => {
-                        state
-                            .append_log(
-                                "warn",
-                                "autostart",
-                                format!(
-                                    "开机自连房间「{label}」首次失败（{first_err}），5 秒后自动重试一次..."
-                                ),
-                            )
-                            .await;
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                        if state.is_shutting_down() {
-                            break;
+                        let retry_delays_secs = [5u64, 10, 20];
+                        let mut last_err = first_err;
+                        let mut ok_connected = false;
+                        for (idx, delay_s) in retry_delays_secs.iter().enumerate() {
+                            state
+                                .append_log(
+                                    "warn",
+                                    "autostart",
+                                    format!(
+                                        "开机自连房间「{label}」失败（{last_err}），{delay_s} 秒后重试（第 {}/{} 次）...",
+                                        idx + 1,
+                                        retry_delays_secs.len()
+                                    ),
+                                )
+                                .await;
+                            tokio::time::sleep(std::time::Duration::from_secs(*delay_s)).await;
+                            if state.is_shutting_down() {
+                                break;
+                            }
+                            match state.start_active_room(Some(&rid), connected > 0).await {
+                                Ok(_) => {
+                                    connected += 1;
+                                    ok_connected = true;
+                                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                                    break;
+                                }
+                                Err(e) => {
+                                    last_err = e;
+                                }
+                            }
                         }
-                        match state.start_active_room(Some(&rid), connected > 0).await {
-                            Ok(_) => {
-                                connected += 1;
-                                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                            }
-                            Err(second_err) => {
-                                state
-                                    .append_log(
-                                        "error",
-                                        "autostart",
-                                        format!("开机自连房间「{label}」重试失败：{second_err}"),
-                                    )
-                                    .await;
-                                state.broadcast_snapshot().await;
-                            }
+                        if !ok_connected && !state.is_shutting_down() {
+                            state
+                                .append_log(
+                                    "error",
+                                    "autostart",
+                                    format!("开机自连房间「{label}」多次重试后仍失败：{last_err}"),
+                                )
+                                .await;
+                            state.broadcast_snapshot().await;
                         }
                     }
                 }

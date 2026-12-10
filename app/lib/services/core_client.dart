@@ -1040,10 +1040,12 @@ class CoreClient {
   Future<void> toggleGamePreset({
     required String presetId,
     required bool enable,
+    String? roomId,
   }) async {
     await _request('POST', '/api/v1/games/presets/toggle', body: {
       'preset_id': presetId,
       'enable': enable,
+      if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
     });
   }
 

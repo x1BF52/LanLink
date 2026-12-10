@@ -493,9 +493,14 @@ class DashboardPage extends StatelessWidget {
                       icon: const Icon(Icons.copy_rounded, size: 18),
                     ),
                     IconButton(
-                      tooltip: s.t('编辑房间', 'Edit Room'),
+                      tooltip: (snap.session.isActive &&
+                              snap.session.roomId == active.id)
+                          ? s.t('停止联机后可编辑', 'Stop to edit')
+                          : s.t('编辑房间', 'Edit Room'),
                       visualDensity: VisualDensity.compact,
-                      onPressed: c.coreConnected
+                      onPressed: (c.coreConnected &&
+                              !(snap.session.isActive &&
+                                  snap.session.roomId == active.id))
                           ? () => showRoomEditorDialog(context, c, existing: active)
                           : null,
                       icon: const Icon(Icons.edit_outlined, size: 18),

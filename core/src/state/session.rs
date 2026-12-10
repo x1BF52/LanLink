@@ -1298,6 +1298,126 @@ impl AppState {
                 };
 
                 if let Some(msg) = exited_msg {
+                    let can_auto_restart = !cfg!(target_os = "android")
+                        && !state_poll.is_shutting_down()
+                        && !msg.contains("0xc0000135");
+                    let next_attempt = if can_auto_restart {
+                        let mut tracker = state_poll.crash_restarts.lock().await;
+                        let now = std::time::Instant::now();
+                        tracker.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(180));
+                        let entry = tracker
+                            .entry(slot_poll.session_id.clone())
+                            .or_insert((0, now));
+                        if now.duration_since(entry.1) > Duration::from_secs(120) {
+                            entry.0 = 0;
+                        }
+                        entry.1 = now;
+                        if entry.0 < 3 {
+                            entry.0 += 1;
+                            Some(entry.0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(attempt) = next_attempt {
+                        let backoff_secs = 3u64 * (1u64 << (attempt - 1));
+                        state_poll
+                            .append_log(
+                                "warn",
+                                "easytier",
+                                format!(
+                                    "房间「{}」引擎异常退出（{msg}），{backoff_secs} 秒后自动重连（第 {attempt}/3 次）...",
+                                    slot_poll.label
+                                ),
+                            )
+                            .await;
+                        {
+                            let mut info = slot_poll.info.write().await;
+                            info.status = SessionStatus::Starting;
+                            info.error_message = Some(format!(
+                                "引擎意外中断，正在自动重连（第 {attempt}/3 次）..."
+                            ));
+                        }
+                        state_poll.broadcast_snapshot().await;
+
+                        let deadline =
+                            std::time::Instant::now() + Duration::from_secs(backoff_secs);
+                        let mut aborted = false;
+                        while std::time::Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let still_same = !state_poll.is_shutting_down()
+                                && state_poll.sessions.read().await.iter().any(|s| {
+                                    s.session_id == slot_poll.session_id && s.gen == my_gen
+                                });
+                            if !still_same {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                        if aborted {
+                            break;
+                        }
+
+                        let _op = state_poll.session_op_lock.lock().await;
+                        let still_same = !state_poll.is_shutting_down()
+                            && state_poll.sessions.read().await.iter().any(|s| {
+                                s.session_id == slot_poll.session_id && s.gen == my_gen
+                            });
+                        if !still_same {
+                            break;
+                        }
+                        let req = slot_poll.last_req.read().await.clone();
+                        let session_id = slot_poll.session_id.clone();
+                        let is_ephemeral = slot_poll.is_ephemeral;
+                        drop(_op);
+                        match state_poll
+                            .auto_restart_crashed_slot(session_id, my_gen, req, is_ephemeral)
+                            .await
+                        {
+                            Ok(true) => {
+                                state_poll
+                                    .append_log(
+                                        "ok",
+                                        "easytier",
+                                        format!("房间「{}」自动重连成功", slot_poll.label),
+                                    )
+                                    .await;
+                                break;
+                            }
+                            Ok(false) => {
+                                // Slot was replaced or manually stopped while acquiring lock
+                                break;
+                            }
+                            Err(restart_err) => {
+                                state_poll
+                                    .append_log(
+                                        "error",
+                                        "easytier",
+                                        format!(
+                                            "房间「{}」自动重连失败: {restart_err}",
+                                            slot_poll.label
+                                        ),
+                                    )
+                                    .await;
+                                let _op2 = state_poll.session_op_lock.lock().await;
+                                let mut err_info = slot_poll.info.read().await.clone();
+                                err_info.status = SessionStatus::Error;
+                                err_info.error_message = Some(restart_err);
+                                state_poll
+                                    .stop_single_slot_locked(&slot_poll.session_id, false, true)
+                                    .await;
+                                if state_poll.sessions.read().await.is_empty() {
+                                    *state_poll.last_error_session.write().await = Some(err_info);
+                                }
+                                state_poll.broadcast_snapshot().await;
+                                break;
+                            }
+                        }
+                    }
+
                     state_poll
                         .append_log(
                             "error",
@@ -2323,6 +2443,31 @@ impl AppState {
         })
     }
 
+    fn auto_restart_crashed_slot<'a>(
+        self: &'a Arc<Self>,
+        session_id: String,
+        expected_gen: u64,
+        req: StartSessionRequest,
+        is_ephemeral: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let _op_guard = self.session_op_lock.lock().await;
+            let still_same = !self.is_shutting_down()
+                && self
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id == session_id && s.gen == expected_gen);
+            if !still_same {
+                return Ok(false);
+            }
+            self.start_session_locked(req, is_ephemeral, false, Some(session_id))
+                .await?;
+            Ok(true)
+        })
+    }
+
     pub(crate) fn hot_reload_session_slot<'a>(
         self: &'a Arc<Self>,
         session_id: &'a str,
@@ -2536,15 +2681,21 @@ impl AppState {
         let Some(slot) = self.find_slot(req.session_id.as_deref()).await else {
             return Err("当前未在联机房间中".into());
         };
-        let (local_vip, room_id, is_connected) = {
+        let (local_vip, room_id, is_connected, session_mode) = {
             let info = slot.info.read().await;
             (
                 info.virtual_ip.parse::<Ipv4Addr>().ok(),
                 slot.room_id.clone(),
                 info.status == SessionStatus::Connected,
+                info.mode,
             )
         };
         if req.accept {
+            if session_mode == NetworkMode::NoTun {
+                return Err(
+                    "免权限/免 VPN 模式没有虚拟网卡，无法放行远端网段，请先切换到 TUN 模式".into(),
+                );
+            }
             let advertised = {
                 let peers = slot.peers.read().await;
                 peers

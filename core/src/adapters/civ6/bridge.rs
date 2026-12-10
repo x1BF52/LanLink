@@ -214,6 +214,8 @@ pub fn start_tun_l3_discovery_helper(local_vip: Ipv4Addr, host_vip: Ipv4Addr) ->
 fn bind_reusable_udp_v4(addr: SocketAddrV4) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
+    let _ = sock.set_recv_buffer_size(512 * 1024);
+    let _ = sock.set_send_buffer_size(512 * 1024);
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();

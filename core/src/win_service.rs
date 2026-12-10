@@ -111,6 +111,19 @@ pub fn format_service_bin_path(exe_path: &Path, data_dir: &Path, easytier_dir: &
     )
 }
 
+/// Return the current OS user SID on Windows (None on Unix), used so non-elevated users can
+/// always read their own `headless_token.txt` after ACL hardening.
+pub fn current_user_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_impl::current_user_sid()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Atomically write a secret runtime token file (and lock ACLs on Windows / mode 0600 on Unix).
 pub fn write_runtime_token_file(
     path: &Path,
@@ -380,7 +393,8 @@ mod win_impl {
         parse_sc_query_state(&combined)
     }
 
-    fn current_user_sid() -> Option<String> {
+    /// Query the current Windows user's SID (used to grant read/access permissions on token/data files).
+    pub(crate) fn current_user_sid() -> Option<String> {
         let out = run_hidden("whoami.exe", &["/user", "/fo", "csv", "/nh"]).ok()?;
         if !out.status.success() {
             return None;
@@ -390,7 +404,7 @@ mod win_impl {
     }
 
     /// Lock `service_token.txt` / `headless_token.txt` so ONLY SYSTEM, Administrators, and the
-    /// specific installing user SID can read it (prevents other local accounts from accessing API).
+    /// specific installing/owner user SID can read it (prevents other local accounts from accessing API).
     pub fn restrict_token_file_acl(path: &Path, grant_read_sid: Option<&str>) -> Result<(), String> {
         let path_str = path.to_string_lossy().into_owned();
         let mut args: Vec<String> = vec![
@@ -406,7 +420,17 @@ mod win_impl {
             args.push(format!("*{sid}:(R)"));
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = run_hidden("icacls.exe", &arg_refs);
+        match run_hidden("icacls.exe", &arg_refs) {
+            Ok(out) if !out.status.success() => {
+                tracing::warn!(
+                    "icacls failed for token file {}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => tracing::warn!("icacls exec error for {}: {e}", path.display()),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -584,6 +608,8 @@ mod win_impl {
                     &bin_path_arg,
                     "start=",
                     "auto",
+                    "depend=",
+                    "Tcpip",
                     "DisplayName=",
                     SERVICE_DISPLAY_NAME,
                 ],
@@ -598,6 +624,8 @@ mod win_impl {
                     &bin_path_arg,
                     "start=",
                     "auto",
+                    "depend=",
+                    "Tcpip",
                     "DisplayName=",
                     SERVICE_DISPLAY_NAME,
                 ],

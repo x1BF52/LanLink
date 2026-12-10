@@ -206,8 +206,10 @@ class LanLinkVpnService : VpnService() {
         // stopSelf() synchronously -> onDestroy() -> vpnExecutor.shutdownNow(), which would drop
         // the queued stopSession() JNI teardown and close the TUN fd under a still-running EasyTier.
         if (!enqueueStop(notifyCore = true, eventName = "vpn_revoked")) {
-            teardownLocked(notifyCore = true, eventName = "vpn_revoked")
-            stopSelf()
+            Thread({
+                teardownLocked(notifyCore = true, eventName = "vpn_revoked")
+                stopSelf()
+            }, "lanlink-vpn-revoke-fallback").start()
         }
     }
 
@@ -316,7 +318,17 @@ class LanLinkVpnService : VpnService() {
             try {
                 val iface = ifaces.nextElement()
                 val name = iface.name?.lowercase() ?: continue
-                if (!iface.isUp || iface.isLoopback || name.startsWith("tun") || name.startsWith("utun")) {
+                if (!iface.isUp ||
+                    iface.isLoopback ||
+                    name.startsWith("tun") ||
+                    name.startsWith("utun") ||
+                    name.startsWith("rmnet") ||
+                    name.startsWith("v4-rmnet") ||
+                    name.startsWith("ccmni") ||
+                    name.startsWith("pdp") ||
+                    name.startsWith("wwan") ||
+                    name.startsWith("clat")
+                ) {
                     continue
                 }
                 for (ia in iface.interfaceAddresses) {

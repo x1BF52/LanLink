@@ -63,9 +63,10 @@ class _GamesPageState extends State<GamesPage> {
   Future<void> _onTogglePreset(GamePreset preset, bool enable) async {
     final c = widget.controller;
     final s = c.strings;
+    final targetRoomId = _focusedRoomProfile(c.snapshot)?.id;
     setState(() => _togglingPresets.add(preset.id));
     try {
-      await c.toggleGamePreset(preset, enable);
+      await c.toggleGamePreset(preset, enable, roomId: targetRoomId);
       if (mounted) {
         final broadcastNote = (c.isTunEnabled && preset.broadcastPort != null)
             ? s.t('与局域网广播', ' & LAN broadcast')

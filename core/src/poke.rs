@@ -151,7 +151,10 @@ pub fn decode_and_verify_poke(
         return None;
     }
     let pkt: PokePacket = serde_json::from_slice(raw).ok()?;
-    if pkt.v != 1 || pkt.room != expected_room || pkt.target != expected_target_ip {
+    if pkt.v != 1
+        || pkt.room.trim() != expected_room.trim()
+        || pkt.target != expected_target_ip
+    {
         return None;
     }
     if pkt.nonce.len() < 8 || pkt.nonce.len() > 32 || !pkt.nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -368,6 +371,13 @@ impl PokeListener {
     }
 
     pub fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        self.task.abort();
+    }
+}
+
+impl Drop for PokeListener {
+    fn drop(&mut self) {
         let _ = self.stop_tx.send(true);
         self.task.abort();
     }

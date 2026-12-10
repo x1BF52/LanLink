@@ -189,7 +189,8 @@ Future<void> showRoomEditorDialog(
   );
 
   var role = existing?.role ?? 'host';
-  var mode = existing?.mode ?? 'tun';
+  var mode = existing?.mode ??
+      (controller.settings.preferredMode == 'no_tun' ? 'no_tun' : 'tun');
   var usePublicRelays = existing?.usePublicRelays ?? true;
   var broadcastRelay = existing?.broadcastRelay ?? false;
   var civ6Addon = existing?.civ6Addon ?? false;
@@ -1058,9 +1059,7 @@ Future<void> showRoomEditorDialog(
                             usePublicRelays: usePublicRelays,
                             civ6Addon: civ6Addon,
                             broadcastRelay: broadcastRelay,
-                            broadcastPorts: broadcastRelay
-                                ? List<int>.from(broadcastPorts)
-                                : const [],
+                            broadcastPorts: List<int>.from(broadcastPorts),
                             gamePresets: existing?.gamePresets ?? const [],
                             hostVirtualIp: hostIpCtrl.text.trim().isEmpty
                                 ? null

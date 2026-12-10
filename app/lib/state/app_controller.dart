@@ -1224,6 +1224,12 @@ class AppController extends ChangeNotifier {
         broadcastPorts: payload.broadcastPorts,
         gamePresets: payload.gamePresets,
         hostVirtualIp: payload.hostVirtualIp,
+        localVirtualIp: existing.localVirtualIp,
+        proxyNetworks: existing.proxyNetworks,
+        acceptRoutes: existing.acceptRoutes,
+        allowWolRelay: existing.allowWolRelay,
+        wolWhitelistOnly: existing.wolWhitelistOnly,
+        wolDevices: existing.wolDevices,
       );
     } else {
       room = await _client.createRoom(
@@ -1497,14 +1503,24 @@ class AppController extends ChangeNotifier {
 
   // ==================== Games & Add-ons ====================
 
-  Future<void> toggleGamePreset(GamePreset preset, bool enable) async {
+  Future<void> toggleGamePreset(
+    GamePreset preset,
+    bool enable, {
+    String? roomId,
+  }) async {
+    final targetRoomId = roomId ??
+        (_snapshot.session.isActive ? _snapshot.session.roomId : null);
     final myRev = (_presetToggleRev[preset.id] ?? 0) + 1;
     _presetToggleRev[preset.id] = myRev;
     _pendingPresetToggles[preset.id] = enable;
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
-      await _client.toggleGamePreset(presetId: preset.id, enable: enable);
+      await _client.toggleGamePreset(
+        presetId: preset.id,
+        enable: enable,
+        roomId: targetRoomId,
+      );
     } catch (_) {
       if (_presetToggleRev[preset.id] == myRev) {
         _pendingPresetToggles.remove(preset.id);

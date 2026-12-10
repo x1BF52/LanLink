@@ -422,6 +422,7 @@ pub fn build_easytier_toml(
     lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
     lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
     lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
+    let ipv6_bindable = std::net::UdpSocket::bind("[::]:0").is_ok();
     if let Some(lp) = req.listen_port.filter(|&p| {
         p >= 1024
             && p != 1900
@@ -430,9 +431,20 @@ pub fn build_easytier_toml(
             && p != crate::poke::POKE_UDP_PORT
             && p != crate::wol::WOL_UDP_PORT
     }) {
-        lines.push(format!(
-            "listeners = [\"tcp://0.0.0.0:{lp}\", \"udp://0.0.0.0:{lp}\"]"
-        ));
+        if ipv6_bindable {
+            lines.push(format!(
+                "listeners = [\"tcp://0.0.0.0:{lp}\", \"udp://0.0.0.0:{lp}\", \"tcp://[::]:{lp}\", \"udp://[::]:{lp}\"]"
+            ));
+        } else {
+            lines.push(format!(
+                "listeners = [\"tcp://0.0.0.0:{lp}\", \"udp://0.0.0.0:{lp}\"]"
+            ));
+        }
+    } else if ipv6_bindable {
+        lines.push(
+            "listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\", \"tcp://[::]:0\", \"udp://[::]:0\"]"
+                .to_string(),
+        );
     } else {
         lines.push("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]".to_string());
     }
@@ -521,15 +533,25 @@ pub fn build_easytier_toml(
         let mut seen_binds: std::collections::HashSet<(&str, u16)> =
             std::collections::HashSet::new();
         for rule in port_forwards.iter().filter(|r| r.enabled) {
-            let target_ip = rule
+            let explicit_target = rule
                 .remote_ip
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
                 .filter(|ip| ip.is_private())
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| host_virtual_ip.to_string());
+                .map(|ip| ip.to_string());
+            let Some(target_ip) = explicit_target.or_else(|| {
+                // On Host in No-TUN mode, `host_virtual_ip` is self (blackhole without TUN),
+                // so only emit Host forwards that target an explicit remote private IP.
+                if req.role == RoomRole::Host {
+                    None
+                } else {
+                    Some(host_virtual_ip.to_string())
+                }
+            }) else {
+                continue;
+            };
             let protos: &[&str] = match rule.protocol {
                 PortProtocol::Tcp => &["tcp"],
                 PortProtocol::Udp => &["udp"],
@@ -1982,8 +2004,59 @@ mod tests {
             parsed["listeners"][0].as_str(),
             Some("tcp://0.0.0.0:11010")
         );
+        if std::net::UdpSocket::bind("[::]:0").is_ok() {
+            let listeners: Vec<&str> = parsed["listeners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(listeners.contains(&"tcp://[::]:11010"));
+            assert!(listeners.contains(&"udp://[::]:11010"));
+        }
         assert_eq!(parsed["flags"]["enable_exit_node"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["accept_dns"].as_bool(), Some(false));
+
+        // Verify Host No-TUN skips self-targeted forwards (no remote_ip) while keeping explicit targets.
+        let mut host_notun_req = req.clone();
+        host_notun_req.mode = NetworkMode::NoTun;
+        let host_rules = vec![
+            PortForwardRule {
+                id: "self-loop".into(),
+                name: "Self".into(),
+                protocol: PortProtocol::Tcp,
+                local_port: 25565,
+                remote_port: 25565,
+                enabled: true,
+                preset_id: None,
+                room_id: None,
+                remote_ip: None,
+            },
+            PortForwardRule {
+                id: "remote-ok".into(),
+                name: "NAS".into(),
+                protocol: PortProtocol::Tcp,
+                local_port: 2222,
+                remote_port: 22,
+                enabled: true,
+                preset_id: None,
+                room_id: None,
+                remote_ip: Some("10.144.144.8".into()),
+            },
+        ];
+        let host_toml = build_easytier_toml(
+            &host_notun_req,
+            "10.144.144.1",
+            HOST_DEFAULT_VIP,
+            15888,
+            &host_rules,
+            None,
+            "LanLink",
+        );
+        let host_parsed: toml::Value = toml::from_str(&host_toml).unwrap();
+        let pf = host_parsed["port_forward"].as_array().unwrap();
+        assert_eq!(pf.len(), 1);
+        assert_eq!(pf[0]["dst_addr"].as_str(), Some("10.144.144.8:22"));
     }
 
     #[test]

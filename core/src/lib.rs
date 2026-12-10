@@ -298,7 +298,9 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
             .auth_token
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(win_service::generate_runtime_token);
-        if let Err(e) = win_service::write_runtime_token_file(&tok_path, &tok, None) {
+        let owner_sid = win_service::current_user_sid();
+        if let Err(e) = win_service::write_runtime_token_file(&tok_path, &tok, owner_sid.as_deref())
+        {
             eprintln!("Fatal: {e}");
             std::process::exit(1);
         }

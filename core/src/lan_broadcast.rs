@@ -170,6 +170,7 @@ async fn spawn_mc_local_tcp_proxy(
                         drop(inbound);
                         continue;
                     };
+                    let _ = inbound.set_nodelay(true);
                     let mut conn_shutdown = shutdown_rx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
@@ -181,9 +182,15 @@ async fn spawn_mc_local_tcp_proxy(
                             ) => res.ok().and_then(|r| r.ok()),
                         };
                         if let Some(mut outbound) = connected {
+                            let _ = outbound.set_nodelay(true);
                             tokio::select! {
                                 _ = conn_shutdown.changed() => {}
-                                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                                _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut inbound,
+                                    &mut outbound,
+                                    65_536,
+                                    65_536,
+                                ) => {}
                             }
                         }
                     });
@@ -318,7 +325,9 @@ impl LanBroadcastRelay {
                 let mut query_sessions: HashMap<(SocketAddrV4, Ipv4Addr), QueryProxySession> =
                     HashMap::new();
                 let mut mc_tcp_proxies: HashMap<(Ipv4Addr, u16), McTcpProxyEntry> = HashMap::new();
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 8192];
+                let mut prune_tick = tokio::time::interval(Duration::from_secs(30));
+                prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 loop {
                     tokio::select! {
@@ -326,6 +335,25 @@ impl LanBroadcastRelay {
                             if *rx.borrow() {
                                 break;
                             }
+                        }
+                        _ = prune_tick.tick() => {
+                            let now = Instant::now();
+                            if !mc_tcp_proxies.is_empty() {
+                                mc_tcp_proxies.retain(|_, p| {
+                                    !p.accept_task.is_finished()
+                                        && now.duration_since(p.last_seen) < MC_PROXY_IDLE_TIMEOUT
+                                });
+                            }
+                            if !query_sessions.is_empty() {
+                                query_sessions.retain(|_, s| {
+                                    !s.pump_task.is_finished()
+                                        && now.duration_since(s.last_used)
+                                            < QUERY_SESSION_IDLE_TIMEOUT
+                                });
+                            }
+                            recent_hashes.retain(|_, ts| now.duration_since(*ts) < DEDUPE_TTL);
+                            injected_echoes
+                                .retain(|_, ts| now.duration_since(*ts) < ECHO_SUPPRESS_TTL);
                         }
                         res = sock.recv_from(&mut buf) => {
                             let (n, src) = match res {
@@ -344,9 +372,15 @@ impl LanBroadcastRelay {
                             let now = Instant::now();
                             if recent_hashes.len() > MAX_DEDUPE_ENTRIES {
                                 recent_hashes.retain(|_, ts| now.duration_since(*ts) < DEDUPE_TTL);
+                                if recent_hashes.len() > MAX_DEDUPE_ENTRIES * 2 {
+                                    recent_hashes.clear();
+                                }
                             }
                             if injected_echoes.len() > MAX_DEDUPE_ENTRIES {
                                 injected_echoes.retain(|_, ts| now.duration_since(*ts) < ECHO_SUPPRESS_TTL);
+                                if injected_echoes.len() > MAX_DEDUPE_ENTRIES * 2 {
+                                    injected_echoes.clear();
+                                }
                             }
                             if query_sessions.len() >= MAX_QUERY_SESSIONS {
                                 query_sessions.retain(|_, s| {
@@ -537,7 +571,7 @@ impl LanBroadcastRelay {
                                                     let client_target = SocketAddr::V4(src_v4_addr);
                                                     let expected_peer = SocketAddr::V4(dst);
                                                     let pump_task = tokio::spawn(async move {
-                                                        let mut rbuf = [0u8; 4096];
+                                                        let mut rbuf = [0u8; 8192];
                                                         loop {
                                                             tokio::select! {
                                                                 _ = pump_rx.changed() => {
@@ -660,6 +694,8 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     {
         let _ = sock.set_reuse_port(true);
     }
+    let _ = sock.set_recv_buffer_size(512 * 1024);
+    let _ = sock.set_send_buffer_size(512 * 1024);
     sock.set_broadcast(true)?;
     sock.set_nonblocking(true)?;
     let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
@@ -673,6 +709,8 @@ fn bind_sender_udp(
     multicast_loop: bool,
 ) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(512 * 1024);
+    let _ = sock.set_send_buffer_size(512 * 1024);
     sock.set_broadcast(true)?;
     let _ = sock.set_multicast_loop_v4(multicast_loop);
     let _ = sock.set_multicast_ttl_v4(1);
