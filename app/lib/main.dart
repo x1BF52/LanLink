@@ -431,8 +431,6 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             }
             content = DefaultTextHeightBehavior(
               textHeightBehavior: const TextHeightBehavior(
-                applyHeightToFirstAscent: false,
-                applyHeightToLastDescent: false,
                 leadingDistribution: TextLeadingDistribution.even,
               ),
               child: content,
@@ -1124,11 +1122,14 @@ class _LanLinkShellState extends State<LanLinkShell>
         valueListenable: DesktopWindowService.instance.maximizedNotifier,
         builder: (_, isMaximized, child) {
           if (isMaximized) return child!;
+          final isDarkFrame = Theme.of(context).brightness == Brightness.dark;
           return DecoratedBox(
             position: DecorationPosition.foreground,
             decoration: BoxDecoration(
               border: Border.all(
-                color: cs.outlineVariant.withValues(alpha: 0.35),
+                color: cs.outlineVariant.withValues(
+                  alpha: isDarkFrame ? 0.55 : 0.35,
+                ),
                 width: 1,
               ),
             ),

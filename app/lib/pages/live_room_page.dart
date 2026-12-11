@@ -2233,18 +2233,19 @@ class _CopyIpChipState extends State<_CopyIpChip> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Tooltip(
       message: widget.tooltip,
       child: Material(
         color: _copied
-            ? cs.primaryContainer.withValues(alpha: 0.7)
+            ? cs.primaryContainer.withValues(alpha: isDark ? 0.55 : 0.7)
             : cs.surfaceContainerLowest,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
           side: BorderSide(
             color: _copied
-                ? cs.primary.withValues(alpha: 0.75)
-                : cs.primary.withValues(alpha: 0.45),
+                ? cs.primary.withValues(alpha: isDark ? 0.50 : 0.72)
+                : cs.primary.withValues(alpha: isDark ? 0.30 : 0.42),
           ),
         ),
         clipBehavior: Clip.antiAlias,

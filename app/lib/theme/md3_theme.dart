@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 
 /// Curated Material Design 3 seed color presets for personal dynamic theming.
@@ -53,6 +55,10 @@ const List<SeedColorPreset> kSeedColorPresets = [
     color: Color(0xFF386A20),
   ),
 ];
+
+/// Optical bottom padding lift for Windows `Microsoft YaHei UI` whose intrinsic metrics
+/// sit ~1px below the geometric em-box midpoint on single-line buttons and chips.
+double get kWindowsCjkButtonBottomLift => Platform.isWindows ? 1.5 : 0.0;
 
 /// Tabular numeral feature so live latency, traffic, and timers never jitter.
 const List<FontFeature> kTabularFigures = [FontFeature.tabularFigures()];
@@ -134,51 +140,52 @@ Color _softenDarkTone(Color c, {double satScale = 0.78, double? maxLightness}) {
   return hsl.withSaturation(nextSat).withLightness(nextLight).toColor();
 }
 
-/// Eye-comfort dark-mode refinement:
+/// Eye-comfort sRGB-calibrated dark-mode refinement:
 /// Default MD3 `ColorScheme.fromSeed(brightness: dark)` generates blazing Tone-30 blood-red
-/// `errorContainer` (`#93000A`), high-luminance Tone-80 pastel `primary` bricks, and muddy
-/// seed-tinted borders on dark canvases. Using a calm neutral graphite ramp with muted accents
-/// eliminates glare while keeping high legibility across all 6 seed colors.
+/// `errorContainer` (`#93000A`), high-luminance Tone-80 pastel `primary` bricks, and overly
+/// bright borders on dark canvases. Using a neutral charcoal ramp (~6% seed tint, zero
+/// steel-blue cast) with whisper-subtle hairline outlines avoids glare on calibrated sRGB
+/// displays across all 6 theme colors.
 ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
-  final calmSurface = Color.lerp(const Color(0xFF14171D), raw.surface, 0.14)!;
-  final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.70, maxLightness: 0.62);
+  final calmSurface = Color.lerp(const Color(0xFF121316), raw.surface, 0.06)!;
+  final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.62, maxLightness: 0.64);
   final calmPrimaryContainer =
-      _softenDarkTone(raw.primaryContainer, satScale: 0.68, maxLightness: 0.28);
+      _softenDarkTone(raw.primaryContainer, satScale: 0.58, maxLightness: 0.25);
   final calmSecondaryContainer =
-      _softenDarkTone(raw.secondaryContainer, satScale: 0.64, maxLightness: 0.27);
+      _softenDarkTone(raw.secondaryContainer, satScale: 0.52, maxLightness: 0.24);
   final calmTertiaryContainer =
-      _softenDarkTone(raw.tertiaryContainer, satScale: 0.65, maxLightness: 0.27);
+      _softenDarkTone(raw.tertiaryContainer, satScale: 0.55, maxLightness: 0.24);
   return raw.copyWith(
     surface: calmSurface,
     surfaceContainerLowest:
-        Color.lerp(const Color(0xFF1B1F27), raw.surfaceContainerLow, 0.14),
+        Color.lerp(const Color(0xFF17191D), raw.surfaceContainerLow, 0.06),
     surfaceContainerLow:
-        Color.lerp(const Color(0xFF212631), raw.surfaceContainer, 0.14),
+        Color.lerp(const Color(0xFF1B1D22), raw.surfaceContainer, 0.06),
     surfaceContainer:
-        Color.lerp(const Color(0xFF262C38), raw.surfaceContainerHigh, 0.14),
+        Color.lerp(const Color(0xFF202228), raw.surfaceContainerHigh, 0.06),
     surfaceContainerHigh:
-        Color.lerp(const Color(0xFF2B3140), raw.surfaceContainerHighest, 0.12),
+        Color.lerp(const Color(0xFF252830), raw.surfaceContainerHighest, 0.06),
     surfaceContainerHighest:
-        Color.lerp(const Color(0xFF323949), raw.surfaceContainerHighest, 0.12),
-    onSurface: const Color(0xFFD8DDE6),
-    onSurfaceVariant: const Color(0xFF9BA4B5),
+        Color.lerp(const Color(0xFF2C2F38), raw.surfaceContainerHighest, 0.06),
+    onSurface: const Color(0xFFD8DBE2),
+    onSurfaceVariant: const Color(0xFF9399A6),
     primary: calmPrimary,
-    onPrimary: const Color(0xFF0E1726),
+    onPrimary: const Color(0xFF0E131B),
     primaryContainer: calmPrimaryContainer,
     onPrimaryContainer:
-        Color.lerp(raw.onPrimaryContainer, const Color(0xFFE2E8F4), 0.35),
+        Color.lerp(raw.onPrimaryContainer, const Color(0xFFE0E5EE), 0.38),
     secondaryContainer: calmSecondaryContainer,
     onSecondaryContainer:
-        Color.lerp(raw.onSecondaryContainer, const Color(0xFFDCE2EE), 0.35),
+        Color.lerp(raw.onSecondaryContainer, const Color(0xFFD9DEE8), 0.38),
     tertiaryContainer: calmTertiaryContainer,
     onTertiaryContainer:
-        Color.lerp(raw.onTertiaryContainer, const Color(0xFFE0E4EE), 0.35),
-    error: const Color(0xFFD9827C),
-    onError: const Color(0xFF2E1012),
-    errorContainer: const Color(0xFF3A1F23),
-    onErrorContainer: const Color(0xFFF0C0BC),
-    outline: const Color(0xFF555E70),
-    outlineVariant: const Color(0xFF343B4B),
+        Color.lerp(raw.onTertiaryContainer, const Color(0xFFDDE1EA), 0.38),
+    error: const Color(0xFFD6807A),
+    onError: const Color(0xFF2B1012),
+    errorContainer: const Color(0xFF351D20),
+    onErrorContainer: const Color(0xFFECC0BC),
+    outline: const Color(0xFF3A3E49),
+    outlineVariant: const Color(0xFF262931),
   );
 }
 
@@ -193,6 +200,7 @@ ThemeData buildLanLinkTheme({
     brightness: brightness,
   );
   final isDark = brightness == Brightness.dark;
+  final cjkLift = kWindowsCjkButtonBottomLift;
   final colorScheme = isDark ? _harmonizeDarkScheme(rawScheme) : rawScheme;
   final chipFgColor = WidgetStateColor.resolveWith((states) {
     if (states.contains(WidgetState.disabled)) {
@@ -237,7 +245,7 @@ ThemeData buildLanLinkTheme({
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
           color: colorScheme.outlineVariant.withValues(
-            alpha: isDark ? 0.55 : 0.55,
+            alpha: isDark ? 0.78 : 0.55,
           ),
         ),
       ),
@@ -248,12 +256,12 @@ ThemeData buildLanLinkTheme({
         borderRadius: BorderRadius.circular(12),
       ),
     ),
-    // Symmetric horizontal padding + optical CJK centering across all buttons.
+    // Optical CJK centering (vertical lift on Windows YaHei UI + subtle +2px right balance for icon buttons).
     filledButtonTheme: FilledButtonThemeData(
       style: ButtonStyle(
         alignment: Alignment.center,
         padding: WidgetStateProperty.all(
-          const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
+          EdgeInsets.fromLTRB(16, 0, 18, cjkLift),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -270,8 +278,22 @@ ThemeData buildLanLinkTheme({
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: ButtonStyle(
         alignment: Alignment.center,
+        side: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) {
+            return BorderSide(
+              color: colorScheme.onSurface.withValues(alpha: 0.12),
+              width: 1,
+            );
+          }
+          return BorderSide(
+            color: isDark
+                ? colorScheme.outline.withValues(alpha: 0.75)
+                : colorScheme.outline.withValues(alpha: 0.55),
+            width: 1,
+          );
+        }),
         padding: WidgetStateProperty.all(
-          const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
+          EdgeInsets.fromLTRB(16, 0, 18, cjkLift),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -288,6 +310,9 @@ ThemeData buildLanLinkTheme({
     textButtonTheme: TextButtonThemeData(
       style: ButtonStyle(
         alignment: Alignment.center,
+        padding: WidgetStateProperty.all(
+          EdgeInsets.fromLTRB(12, 0, 12, cjkLift),
+        ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
             fontFamily: kLanLinkFontFamily,
@@ -300,12 +325,11 @@ ThemeData buildLanLinkTheme({
         ),
       ),
     ),
-    // Unified 38px height (40 + (-0.5 * 4) = 38px natively without clipping),
-    // 10px rounded corners (eliminating StadiumBorder end-segment optical crowding),
-    // calm tonal selection contrast, and optically centered CJK typography.
+    // Unified 38px height, 10px rounded corners, calm hairline borders, and optically centered CJK text.
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
-        visualDensity: const VisualDensity(vertical: -0.5),
+        visualDensity: VisualDensity.standard,
+        minimumSize: WidgetStateProperty.all(const Size(0, 38)),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         alignment: Alignment.center,
         backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -331,7 +355,7 @@ ThemeData buildLanLinkTheme({
         side: WidgetStateProperty.resolveWith((states) {
           return BorderSide(
             color: colorScheme.outlineVariant.withValues(
-              alpha: isDark ? 0.72 : 0.75,
+              alpha: isDark ? 0.80 : 0.72,
             ),
             width: 1,
           );
@@ -340,7 +364,7 @@ ThemeData buildLanLinkTheme({
           RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
         padding: WidgetStateProperty.all(
-          const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+          EdgeInsets.fromLTRB(14, 0, 14, cjkLift),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -373,21 +397,22 @@ ThemeData buildLanLinkTheme({
       side: WidgetStateBorderSide.resolveWith((states) {
         if (states.contains(WidgetState.disabled)) {
           return BorderSide(
-            color: colorScheme.outlineVariant.withValues(alpha: 0.35),
+            color: colorScheme.outlineVariant.withValues(alpha: 0.45),
           );
         }
         if (states.contains(WidgetState.selected)) {
           return BorderSide(
-            color: colorScheme.primary.withValues(alpha: isDark ? 0.42 : 0.32),
+            color: colorScheme.primary.withValues(alpha: isDark ? 0.30 : 0.32),
           );
         }
         return BorderSide(
           color: colorScheme.outlineVariant.withValues(
-            alpha: isDark ? 0.60 : 0.70,
+            alpha: isDark ? 0.85 : 0.65,
           ),
         );
       }),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+      labelPadding: EdgeInsets.only(bottom: cjkLift > 0 ? 1.0 : 0.0),
       checkmarkColor: colorScheme.onPrimaryContainer,
       deleteIconColor: colorScheme.onSurfaceVariant,
       iconTheme: IconThemeData(

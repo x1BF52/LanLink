@@ -270,6 +270,15 @@ impl ConfigStore {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
+                    // Never clobber an existing valid key created by a peer process.
+                    if let Ok(raw) = fs::read(&self.key_path) {
+                        if raw.len() == 32 {
+                            let mut existing = [0u8; 32];
+                            existing.copy_from_slice(&raw);
+                            *cache = Some(existing);
+                            return Ok(existing);
+                        }
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }

@@ -152,9 +152,10 @@ class DashboardPage extends StatelessWidget {
       ],
     );
 
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return CommonCard(
-      color: cs.secondaryContainer.withValues(alpha: 0.55),
-      borderColor: cs.primary.withValues(alpha: 0.35),
+      color: cs.secondaryContainer.withValues(alpha: isDark ? 0.34 : 0.55),
+      borderColor: cs.primary.withValues(alpha: isDark ? 0.28 : 0.35),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: LayoutBuilder(
         builder: (ctx, box) {
@@ -476,10 +477,12 @@ class DashboardPage extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: tt.titleMedium?.copyWith(
+                            fontSize: 16,
+                            height: 1.2,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 4),
                         Text(
                           active != null
                               ? s.t(
@@ -492,7 +495,10 @@ class DashboardPage extends StatelessWidget {
                                 ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                          style: tt.bodySmall?.copyWith(
+                            height: 1.3,
+                            color: cs.onSurfaceVariant,
+                          ),
                         ),
                       ],
                     ),
@@ -604,7 +610,13 @@ class DashboardPage extends StatelessWidget {
         color: cs.surfaceContainerLowest,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(999),
-          side: BorderSide(color: cs.primary.withValues(alpha: 0.35)),
+          side: BorderSide(
+            color: cs.primary.withValues(
+              alpha: Theme.of(context).brightness == Brightness.dark
+                  ? 0.28
+                  : 0.35,
+            ),
+          ),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -710,8 +722,18 @@ class DashboardPage extends StatelessWidget {
                       borderRadius: BorderRadius.circular(12),
                       side: BorderSide(
                         color: isFocused
-                            ? cs.primary.withValues(alpha: 0.45)
-                            : cs.outlineVariant.withValues(alpha: 0.4),
+                            ? cs.primary.withValues(
+                                alpha: Theme.of(context).brightness ==
+                                        Brightness.dark
+                                    ? 0.32
+                                    : 0.45,
+                              )
+                            : cs.outlineVariant.withValues(
+                                alpha: Theme.of(context).brightness ==
+                                        Brightness.dark
+                                    ? 0.72
+                                    : 0.4,
+                              ),
                       ),
                     ),
                     clipBehavior: Clip.antiAlias,
@@ -996,13 +1018,18 @@ class DashboardPage extends StatelessWidget {
                         Text(
                           s.t('加入好友房间', 'Join a Friend'),
                           style: tt.titleMedium?.copyWith(
+                            fontSize: 16,
+                            height: 1.2,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 4),
                         Text(
                           s.t('通过口令加入', 'Join with invite'),
-                          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                          style: tt.bodySmall?.copyWith(
+                            height: 1.3,
+                            color: cs.onSurfaceVariant,
+                          ),
                         ),
                       ],
                     ),
@@ -1028,7 +1055,13 @@ class DashboardPage extends StatelessWidget {
               width: double.infinity,
               child: FilledButton.tonalIcon(
                 style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  minimumSize: const Size(0, 42),
+                  padding: EdgeInsets.fromLTRB(
+                    14,
+                    0,
+                    16,
+                    Platform.isWindows ? 1.5 : 0,
+                  ),
                 ),
                 onPressed: c.coreConnected
                     ? () => joinFriendOneClick(context, c)
@@ -1055,11 +1088,12 @@ class DashboardPage extends StatelessWidget {
     final rooms = snap.rooms;
     final activeId = snap.activeRoom?.id;
 
+    final lift = Platform.isWindows ? 1.5 : 0.0;
     final newRoomBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
       ),
       onPressed: c.coreConnected ? () => showRoomEditorDialog(context, c) : null,
       icon: const Icon(Icons.add_rounded, size: 18),
@@ -1079,7 +1113,7 @@ class DashboardPage extends StatelessWidget {
       style: OutlinedButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
       ),
       onPressed: (c.coreConnected && !c.busy)
           ? () async {
@@ -1242,10 +1276,7 @@ class DashboardPage extends StatelessWidget {
                             style: OutlinedButton.styleFrom(
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               minimumSize: const Size(0, 40),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 0,
-                              ),
+                              padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
                             ),
                             onPressed: c.coreConnected
                                 ? () => joinFriendOneClick(context, c)

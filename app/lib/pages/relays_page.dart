@@ -226,127 +226,6 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _showRelayFeedDialog() async {
-    final c = widget.controller;
-    final s = c.strings;
-    final currentFeed = c.snapshot.settings.relayFeedUrl;
-    final ctrl = TextEditingController(text: currentFeed);
-    String? errText;
-    var saving = false;
-
-    final savedAndSync = await showMd3Dialog<bool>(
-      context: context,
-      builder: (ctx) => DialogControllerScope(
-        notifiers: [ctrl],
-        child: StatefulBuilder(
-          builder: (ctx, setDialogState) => AlertDialog(
-            icon: const Icon(Icons.rss_feed_rounded),
-            title: Text(s.t('公共节点订阅源', 'Public Node Feed URL')),
-            content: SizedBox(
-              width: responsiveDialogWidth(ctx, 500),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    s.t(
-                      '留空将自动使用 LanLink 官方内置节点列表（国内多镜像并发加速）。也可填写自定义 relays.json 的 HTTPS 链接。',
-                      'Leave blank to use the built-in official feed. Or enter a custom HTTPS relays.json URL.',
-                    ),
-                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                          height: 1.45,
-                        ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: ctrl,
-                    onChanged: (_) {
-                      setDialogState(() => errText = null);
-                    },
-                    decoration: InputDecoration(
-                      labelText: s.t('订阅源 URL（留空恢复默认）', 'Feed URL (Blank = Default)'),
-                      hintText: 'https://example.com/relays.json',
-                      errorText: errText,
-                      suffixIcon: ctrl.text.isNotEmpty
-                          ? IconButton(
-                              tooltip: s.t('清空恢复默认', 'Reset to default'),
-                              onPressed: () {
-                                ctrl.clear();
-                                setDialogState(() => errText = null);
-                              },
-                              icon: const Icon(Icons.clear_rounded, size: 18),
-                            )
-                          : null,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: saving ? null : () => Navigator.pop(ctx, false),
-                child: Text(s.t('取消', 'Cancel')),
-              ),
-              FilledButton(
-                onPressed: saving
-                    ? null
-                    : () async {
-                        final raw = ctrl.text.trim();
-                        if (raw.isNotEmpty && !raw.startsWith('https://')) {
-                          setDialogState(
-                            () => errText = s.t(
-                              '请填写以 https:// 开头的公网订阅地址，或留空使用默认源',
-                              'Must start with https:// or leave blank for default',
-                            ),
-                          );
-                          return;
-                        }
-                        setDialogState(() {
-                          saving = true;
-                          errText = null;
-                        });
-                        try {
-                          await c.updateSettings(
-                            c.snapshot.settings.copyWith(relayFeedUrl: raw),
-                          );
-                          if (ctx.mounted) Navigator.pop(ctx, true);
-                        } catch (e) {
-                          if (ctx.mounted) {
-                            setDialogState(() {
-                              saving = false;
-                              errText = e.toString();
-                            });
-                          }
-                        }
-                      },
-                child: Text(
-                  saving ? s.t('保存中...', 'Saving...') : s.t('保存并同步', 'Save & Sync'),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-
-    if (savedAndSync == true && mounted) {
-      setState(() => _syncingPublic = true);
-      try {
-        await c.syncPublicRelays();
-        if (mounted) {
-          context.showToast(
-            s.t('订阅源已更新并完成节点测速', 'Feed updated & nodes probed'),
-          );
-        }
-      } catch (e) {
-        if (mounted) context.showToast(e.toString());
-      } finally {
-        if (mounted) setState(() => _syncingPublic = false);
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -357,13 +236,13 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
     final publicRelays = relays.where((r) => r.isPublic).toList();
     final customRelays = relays.where((r) => !r.isPublic).toList();
     final enabledCount = relays.where((r) => r.enabled).length;
-    final customFeed = c.settings.relayFeedUrl.trim();
+    final lift = Platform.isWindows ? 1.5 : 0.0;
 
     final pingAllBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
       ),
       onPressed: (_pingingAll || !c.coreConnected)
           ? null
@@ -410,7 +289,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       style: OutlinedButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
       ),
       onPressed: (_syncingPublic || !c.coreConnected)
           ? null
@@ -449,25 +328,11 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
               size: 17,
             ),
       label: Text(
-        customFeed.isEmpty
-            ? s.t('同步社区节点', 'Sync Public')
-            : s.t('同步订阅源', 'Sync Feed'),
+        s.t('同步社区节点', 'Sync Public'),
         maxLines: 1,
         softWrap: false,
         overflow: TextOverflow.ellipsis,
       ),
-    );
-
-    final feedConfigBtn = IconButton.outlined(
-      style: IconButton.styleFrom(
-        fixedSize: const Size(40, 40),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        backgroundColor: customFeed.isNotEmpty ? cs.primaryContainer : null,
-        foregroundColor: customFeed.isNotEmpty ? cs.onPrimaryContainer : null,
-      ),
-      tooltip: s.t('配置公共节点订阅源', 'Configure Node Feed URL'),
-      onPressed: (_syncingPublic || !c.coreConnected) ? null : _showRelayFeedDialog,
-      icon: const Icon(Icons.rss_feed_rounded, size: 18),
     );
 
     return LayoutBuilder(
@@ -557,8 +422,6 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                   Expanded(child: pingAllBtn),
                                   const SizedBox(width: 8),
                                   Expanded(child: syncPublicBtn),
-                                  const SizedBox(width: 8),
-                                  feedConfigBtn,
                                 ],
                               ),
                             ],
@@ -577,7 +440,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                 spacing: 8,
                                 runSpacing: 8,
                                 crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [pingAllBtn, syncPublicBtn, feedConfigBtn],
+                                children: [pingAllBtn, syncPublicBtn],
                               ),
                             ],
                           ),
@@ -595,6 +458,10 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     CardHeader(
                       icon: Icons.public_rounded,
                       title: s.t('社区公共节点', 'Community Public Nodes'),
+                      subtitle: s.t(
+                        '内置社区公共节点，可同步获取最新可用列表。',
+                        'Built-in community nodes; sync to fetch the latest list.',
+                      ),
                       trailing: TonalBadge(
                         backgroundColor: cs.primaryContainer,
                         foregroundColor: cs.onPrimaryContainer,
@@ -604,17 +471,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      customFeed.isEmpty
-                          ? s.t(
-                              '内置社区公共节点，可同步获取最新可用列表。',
-                              'Built-in community nodes; sync to fetch the latest list.',
-                            )
-                          : s.t('订阅源：$customFeed', 'Feed: $customFeed'),
-                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                    ),
-                    const SizedBox(height: 10),
+                    SizedBox(height: publicRelays.isEmpty ? 8 : 12),
                     if (publicRelays.isEmpty)
                       Text(
                         s.t('点击上方「同步社区节点」获取最新列表', 'Click Sync Public above'),
@@ -642,10 +499,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                         style: FilledButton.styleFrom(
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           minimumSize: const Size(0, 40),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 0,
-                          ),
+                          padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
                         ),
                         onPressed:
                             c.coreConnected ? _showAddRelayDialog : null,

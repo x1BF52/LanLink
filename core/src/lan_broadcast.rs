@@ -220,14 +220,9 @@ impl LanBroadcastRelay {
         let mut bound_ports = Vec::new();
         let mut failed_ports = Vec::new();
 
-        let mut clean_ports = Vec::new();
-        for p in ports {
-            if p != 0 && !clean_ports.contains(&p) {
-                clean_ports.push(p);
-            }
-        }
+        let clean_ports = crate::config::sanitize_broadcast_ports(&ports, 17890);
         if clean_ports.is_empty() {
-            return Err("广播转发端口列表不能为空或包含 0".to_string());
+            return Err("广播转发端口列表为空或全部为系统保留端口".to_string());
         }
 
         let is_proxy_tun_ip = |ip: Ipv4Addr| -> bool {
@@ -561,6 +556,23 @@ impl LanBroadcastRelay {
                                             }
                                         } else {
                                             query_sessions.remove(&sess_key);
+                                            // Limit sessions per peer to 4 so a single peer cannot exhaust
+                                            // global query session slots; evict oldest session for this peer.
+                                            const MAX_SESSIONS_PER_PEER: usize = 4;
+                                            let peer_sessions: Vec<((SocketAddrV4, Ipv4Addr), Instant)> =
+                                                query_sessions
+                                                    .iter()
+                                                    .filter(|((_, pip), _)| *pip == peer_ip)
+                                                    .map(|(k, v)| (*k, v.last_used))
+                                                    .collect();
+                                            if peer_sessions.len() >= MAX_SESSIONS_PER_PEER {
+                                                if let Some((oldest_key, _)) = peer_sessions
+                                                    .into_iter()
+                                                    .min_by_key(|(_, ts)| *ts)
+                                                {
+                                                    query_sessions.remove(&oldest_key);
+                                                }
+                                            }
                                             if query_sessions.len() < MAX_QUERY_SESSIONS {
                                                 if let Ok(psock) = bind_sender_udp(None, false) {
                                                     let psock = Arc::new(psock);
@@ -608,6 +620,8 @@ impl LanBroadcastRelay {
                                                         },
                                                     );
                                                 }
+                                            } else if send_sock.send_to(payload, dst).await.is_ok() {
+                                                counter.fetch_add(1, Ordering::Relaxed);
                                             }
                                         }
                                     } else if send_sock.send_to(payload, dst).await.is_ok() {

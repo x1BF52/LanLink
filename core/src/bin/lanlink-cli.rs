@@ -3124,17 +3124,40 @@ fn do_log_command(data_dir: &Path, lines: usize, follow: bool, pal: Palette) -> 
 }
 
 #[cfg(unix)]
+fn is_safe_root_script(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_file()
+                && meta.uid() == 0
+                && (meta.mode() & 0o022) == 0
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
 fn find_cached_install_script() -> Option<PathBuf> {
-    let candidates = [
-        Some(PathBuf::from("/usr/local/lib/lanlink/install-linux.sh")),
-        std::env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(".local/lib/lanlink/install-linux.sh")),
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|p| p.join("install-linux.sh"))),
-    ];
-    candidates.into_iter().flatten().find(|p| p.is_file())
+    let elevated = is_elevated_admin();
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("/usr/local/lib/lanlink/install-linux.sh")];
+    // Never load scripts from `$HOME` when running elevated (e.g. `sudo -E`) to prevent local privilege escalation.
+    if !elevated {
+        if let Ok(h) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(h).join(".local/lib/lanlink/install-linux.sh"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            candidates.push(p.join("install-linux.sh"));
+        }
+    }
+    candidates.into_iter().find(|p| {
+        if elevated {
+            is_safe_root_script(p)
+        } else {
+            p.is_file()
+        }
+    })
 }
 
 #[cfg(unix)]

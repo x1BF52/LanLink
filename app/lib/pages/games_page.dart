@@ -357,12 +357,14 @@ class _GamesPageState extends State<GamesPage> {
             label: s.t('全端口直通', 'All Ports Open'),
           );
 
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return CommonCard(
       color: tunOn
-          ? cs.primaryContainer.withValues(alpha: 0.44)
+          ? cs.primaryContainer.withValues(alpha: isDark ? 0.30 : 0.44)
           : cs.surfaceContainerLow,
-      borderColor:
-          tunOn ? cs.primary.withValues(alpha: 0.42) : cs.outlineVariant,
+      borderColor: tunOn
+          ? cs.primary.withValues(alpha: isDark ? 0.30 : 0.42)
+          : cs.outlineVariant.withValues(alpha: isDark ? 0.80 : 0.55),
       child: LayoutBuilder(
         builder: (ctx, box) {
           final isNarrow = box.maxWidth < 460;
@@ -1125,7 +1127,7 @@ class _GamesPageState extends State<GamesPage> {
                           ),
                       ],
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 4),
                     Text(
                       effectiveEnabled
                           ? (isSessionActive
@@ -1285,18 +1287,7 @@ class _GamesPageState extends State<GamesPage> {
               CardHeader(
                 icon: Icons.swap_horiz_rounded,
                 title: s.t('当前房间端口转发列表', 'Room Port Forward Rules'),
-                trailing: FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: c.coreConnected ? _showAddPortDialog : null,
-                  icon: const Icon(Icons.add_rounded, size: 17),
-                  label: Text(s.t('自定义端口', 'Add Port')),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                liveNoTun
+                subtitle: liveNoTun
                     ? s.t(
                         '规则已生效，复制本地地址 127.0.0.1:端口 即可连接。',
                         'Active — copy 127.0.0.1:<port> to connect.',
@@ -1310,7 +1301,21 @@ class _GamesPageState extends State<GamesPage> {
                             '仅在免权限模式下生效，按房间独立保存。',
                             'Active in No-TUN mode; saved per room.',
                           )),
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                trailing: FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 38),
+                    padding: EdgeInsets.fromLTRB(
+                      12,
+                      0,
+                      14,
+                      Platform.isWindows ? 1.5 : 0,
+                    ),
+                  ),
+                  onPressed: c.coreConnected ? _showAddPortDialog : null,
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: Text(s.t('自定义端口', 'Add Port')),
+                ),
               ),
               const SizedBox(height: 10),
               if (rules.isEmpty)

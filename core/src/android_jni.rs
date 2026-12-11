@@ -3,7 +3,8 @@
 //! EasyTier (`libeasytier_ffi.so`).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::objects::{JClass, JString};
@@ -15,16 +16,34 @@ use tracing_subscriber::EnvFilter;
 use crate::state::AppState;
 
 struct EmbeddedCoreHandle {
+    generation: u64,
     port: u16,
     shutdown: Arc<Notify>,
+    exit_done: Arc<(Mutex<bool>, Condvar)>,
     state: Arc<AppState>,
     runtime_handle: tokio::runtime::Handle,
 }
 
 static CORE_HANDLE: OnceLock<Mutex<Option<EmbeddedCoreHandle>>> = OnceLock::new();
+static CORE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn core_handle_mutex() -> &'static Mutex<Option<EmbeddedCoreHandle>> {
     CORE_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+fn wait_for_exit(exit_done: &(Mutex<bool>, Condvar), timeout: Duration) {
+    let (lock, cvar) = exit_done;
+    if let Ok(guard) = lock.lock() {
+        let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+    }
+}
+
+fn mark_exited(exit_done: &(Mutex<bool>, Condvar)) {
+    let (lock, cvar) = exit_done;
+    if let Ok(mut done) = lock.lock() {
+        *done = true;
+        cvar.notify_all();
+    }
 }
 
 fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
@@ -77,24 +96,46 @@ fn start_core_impl(
     };
     let auth_token_opt = jstring_to_string(env, auth_token).filter(|t| !t.trim().is_empty());
 
+    let old_handle = {
+        let mut guard = match core_handle_mutex().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(existing) = guard.as_ref() {
+            if existing.port == port_u16 {
+                // Seamlessly rotate in-process auth token when Android recreates MainActivity / FlutterEngine
+                // while keeping any active VpnService / EasyTier session alive without dropping the tunnel!
+                existing.state.update_auth_token(auth_token_opt);
+                return 0;
+            }
+        }
+        guard.take()
+    };
+
+    if let Some(old) = old_handle {
+        old.shutdown.notify_waiters();
+        wait_for_exit(&old.exit_done, Duration::from_secs(2));
+    }
+
     let mut guard = match core_handle_mutex().lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
-
     if let Some(existing) = guard.as_ref() {
         if existing.port == port_u16 {
-            // Seamlessly rotate in-process auth token when Android recreates MainActivity / FlutterEngine
-            // while keeping any active VpnService / EasyTier session alive without dropping the tunnel!
             existing.state.update_auth_token(auth_token_opt);
             return 0;
         }
-        existing.shutdown.notify_waiters();
     }
-    *guard = None;
+    if let Some(displaced) = guard.take() {
+        displaced.shutdown.notify_waiters();
+    }
 
+    let my_gen = CORE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let shutdown_notify = Arc::new(Notify::new());
     let shutdown_for_thread = shutdown_notify.clone();
+    let exit_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let exit_done_for_thread = exit_done.clone();
     let (ready_tx, ready_rx) =
         std::sync::mpsc::channel::<Result<(Arc<AppState>, tokio::runtime::Handle), String>>();
     let data_path = PathBuf::from(data_dir_str);
@@ -110,6 +151,7 @@ fn start_core_impl(
                 Ok(rt) => rt,
                 Err(e) => {
                     let _ = ready_tx.send(Err(format!("Failed to build Tokio runtime: {e}")));
+                    mark_exited(&exit_done_for_thread);
                     return;
                 }
             };
@@ -141,10 +183,11 @@ fn start_core_impl(
             });
 
             if let Ok(mut g) = core_handle_mutex().lock() {
-                if g.as_ref().is_some_and(|h| h.port == port_u16) {
+                if g.as_ref().is_some_and(|h| h.generation == my_gen) {
                     *g = None;
                 }
             }
+            mark_exited(&exit_done_for_thread);
         });
 
     if spawn_res.is_err() {
@@ -154,8 +197,10 @@ fn start_core_impl(
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok((state, runtime_handle))) => {
             *guard = Some(EmbeddedCoreHandle {
+                generation: my_gen,
                 port: port_u16,
                 shutdown: shutdown_notify,
+                exit_done,
                 state,
                 runtime_handle,
             });
@@ -242,11 +287,10 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
     _class: JClass,
 ) -> jint {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Ok(mut guard) = core_handle_mutex().lock() {
-            if let Some(handle) = guard.take() {
-                handle.shutdown.notify_waiters();
-                return 0;
-            }
+        let taken = core_handle_mutex().lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = taken {
+            handle.shutdown.notify_waiters();
+            wait_for_exit(&handle.exit_done, Duration::from_secs(2));
         }
         0
     }))

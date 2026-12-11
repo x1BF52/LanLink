@@ -519,9 +519,11 @@ class _SettingsPageState extends State<SettingsPage> {
                           style: OutlinedButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             minimumSize: const Size(0, 38),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 0,
+                            padding: EdgeInsets.fromLTRB(
+                              13,
+                              0,
+                              15,
+                              Platform.isWindows ? 1.5 : 0,
                             ),
                           ),
                           onPressed: () async {
@@ -719,7 +721,12 @@ class _SettingsPageState extends State<SettingsPage> {
                           style: FilledButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             minimumSize: const Size(0, 42),
-                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            padding: EdgeInsets.fromLTRB(
+                              16,
+                              0,
+                              16,
+                              Platform.isWindows ? 1.5 : 0,
+                            ),
                           ),
                           onPressed: !controller.coreConnected
                               ? null
@@ -1673,9 +1680,11 @@ class _SettingsPageState extends State<SettingsPage> {
                               style: OutlinedButton.styleFrom(
                                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                 minimumSize: const Size(0, 38),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 0,
+                                padding: EdgeInsets.fromLTRB(
+                                  13,
+                                  0,
+                                  15,
+                                  Platform.isWindows ? 1.5 : 0,
                                 ),
                               ),
                               onPressed: (_fixingFirewall || controller.busy)
@@ -1718,9 +1727,11 @@ class _SettingsPageState extends State<SettingsPage> {
                             style: FilledButton.styleFrom(
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               minimumSize: const Size(0, 38),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 0,
+                              padding: EdgeInsets.fromLTRB(
+                                13,
+                                0,
+                                15,
+                                Platform.isWindows ? 1.5 : 0,
                               ),
                             ),
                             onPressed: controller.busy
@@ -1854,7 +1865,7 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(height: 14),
 
               // 4. Software Update (Domestic Mirror Accelerated)
-              _buildUpdateCard(context, snap, subIndent: subIndent),
+              _buildUpdateCard(context, snap),
               const SizedBox(height: 14),
 
               // 5. Live Core Logs with Filter, Sanitized Copy & .txt Diagnostic Report Export
@@ -2209,7 +2220,7 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(height: 14),
 
               // 5b. Encrypted Backup & Cross-Device Migration
-              _buildBackupCard(context, subIndent),
+              _buildBackupCard(context),
               const SizedBox(height: 14),
 
               // 6. About LanLink
@@ -2223,66 +2234,49 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _buildBackupCard(BuildContext context, double subIndent) {
+  Widget _buildBackupCard(BuildContext context) {
     final c = widget.controller;
     final s = c.strings;
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
+    final lift = Platform.isWindows ? 1.5 : 0.0;
 
     return CommonCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CardHeader(
-            icon: Icons.enhanced_encryption_outlined,
-            title: s.t('配置备份与跨设备迁移', 'Encrypted Backup & Migration'),
-            trailing: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 38),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                  ),
-                  onPressed: !c.coreConnected
-                      ? null
-                      : () => showBackupImportDialog(context, c),
-                  icon: const Icon(Icons.restore_rounded, size: 17),
-                  label: Text(s.t('导入恢复', 'Import')),
-                ),
-                FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 38),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                  ),
-                  onPressed: !c.coreConnected
-                      ? null
-                      : () => showBackupExportDialog(context, c),
-                  icon: const Icon(Icons.lock_outline_rounded, size: 17),
-                  label: Text(s.t('导出加密备份', 'Export Backup')),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          Padding(
-            padding: EdgeInsets.only(left: subIndent, right: 2),
-            child: Text(
-              s.t(
-                '用口令加密导出房间、节点与规则，便于跨设备迁移。',
-                'Encrypt rooms, secrets, custom relays, and port rules with a passphrase for cross-device migration.',
+      child: CardHeader(
+        icon: Icons.enhanced_encryption_outlined,
+        title: s.t('配置备份与跨设备迁移', 'Encrypted Backup & Migration'),
+        subtitle: s.t(
+          '用口令加密导出房间、节点与规则，便于跨设备迁移。',
+          'Encrypt rooms, secrets, custom relays, and port rules with a passphrase for cross-device migration.',
+        ),
+        trailing: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: const Size(0, 38),
+                padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
               ),
-              style: tt.bodySmall?.copyWith(
-                fontSize: 12.5,
-                color: cs.onSurfaceVariant,
-                height: 1.4,
-              ),
+              onPressed: !c.coreConnected
+                  ? null
+                  : () => showBackupImportDialog(context, c),
+              icon: const Icon(Icons.restore_rounded, size: 17),
+              label: Text(s.t('导入恢复', 'Import')),
             ),
-          ),
-        ],
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: const Size(0, 38),
+                padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+              ),
+              onPressed: !c.coreConnected
+                  ? null
+                  : () => showBackupExportDialog(context, c),
+              icon: const Icon(Icons.lock_outline_rounded, size: 17),
+              label: Text(s.t('导出加密备份', 'Export Backup')),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -2415,13 +2409,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Widget _buildUpdateCard(
     BuildContext context,
-    AppSnapshot snap, {
-    double subIndent = 10.0,
-  }) {
+    AppSnapshot snap,
+  ) {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     final info = snap.updateInfo;
     final hasUpdate = info != null && info.hasUpdate;
 
@@ -2442,113 +2434,93 @@ class _SettingsPageState extends State<SettingsPage> {
                 '已是最新版本 v${info.currentVersion}',
                 'Up to date: v${info.currentVersion}',
               );
+    final lift = Platform.isWindows ? 1.5 : 0.0;
 
     return CommonCard(
       selected: hasUpdate,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CardHeader(
-            icon: hasUpdate
-                ? Icons.arrow_circle_up_rounded
-                : Icons.verified_outlined,
-            title: s.t('版本与更新', 'Version & Updates'),
-            trailing: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 38),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 0,
-                    ),
-                  ),
-                  onPressed: (!c.coreConnected || c.checkingUpdate)
-                      ? null
-                      : () async {
-                          try {
-                            final latest = await c.checkUpdate();
-                            if (!context.mounted) return;
-                            if (latest.hasUpdate) {
-                              await showUpdateDialog(
-                                context,
-                                c,
-                                onExitForUpdate: widget.onExitForUpdate,
-                              );
-                            } else {
-                              context.showToast(
-                                s.t(
-                                  '当前已是最新版本 v${latest.currentVersion}',
-                                  'Already on latest v${latest.currentVersion}',
-                                ),
-                              );
-                            }
-                          } catch (e) {
-                            if (context.mounted) {
-                              context.showToast(e.toString());
-                            }
-                          }
-                        },
-                  icon: c.checkingUpdate
-                      ? const SizedBox(
-                          width: 15,
-                          height: 15,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.refresh_rounded, size: 17),
-                  label: Text(
-                    c.checkingUpdate
-                        ? s.t('检查中...', 'Checking...')
-                        : s.t('检查更新', 'Check Update'),
-                    maxLines: 1,
-                    softWrap: false,
-                  ),
-                ),
-                if (info != null && info.hasUpdate)
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      minimumSize: const Size(0, 38),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 0,
-                      ),
-                    ),
-                    onPressed: () => showUpdateDialog(
-                      context,
-                      c,
-                      onExitForUpdate: widget.onExitForUpdate,
-                    ),
-                    icon: const Icon(Icons.arrow_circle_up_rounded, size: 18),
-                    label: Text(
-                      s.t(
-                        '立即升级 v${info.latestVersion}',
-                        'Update v${info.latestVersion}',
-                      ),
-                      maxLines: 1,
-                      softWrap: false,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          Padding(
-            padding: EdgeInsets.only(left: subIndent, right: 2),
-            child: Text(
-              statusDesc,
-              style: tt.bodySmall?.copyWith(
-                fontSize: 12.5,
-                height: 1.4,
-                color: hasUpdate ? cs.primary : cs.onSurfaceVariant,
-                fontWeight: hasUpdate ? FontWeight.w600 : FontWeight.w400,
+      child: CardHeader(
+        icon: hasUpdate
+            ? Icons.arrow_circle_up_rounded
+            : Icons.verified_outlined,
+        title: s.t('版本与更新', 'Version & Updates'),
+        subtitle: statusDesc,
+        subtitleColor: hasUpdate ? cs.primary : cs.onSurfaceVariant,
+        subtitleWeight: hasUpdate ? FontWeight.w600 : FontWeight.w400,
+        trailing: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: const Size(0, 38),
+                padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+              ),
+              onPressed: (!c.coreConnected || c.checkingUpdate)
+                  ? null
+                  : () async {
+                      try {
+                        final latest = await c.checkUpdate();
+                        if (!context.mounted) return;
+                        if (latest.hasUpdate) {
+                          await showUpdateDialog(
+                            context,
+                            c,
+                            onExitForUpdate: widget.onExitForUpdate,
+                          );
+                        } else {
+                          context.showToast(
+                            s.t(
+                              '当前已是最新版本 v${latest.currentVersion}',
+                              'Already on latest v${latest.currentVersion}',
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        if (context.mounted) {
+                          context.showToast(e.toString());
+                        }
+                      }
+                    },
+              icon: c.checkingUpdate
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 17),
+              label: Text(
+                c.checkingUpdate
+                    ? s.t('检查中...', 'Checking...')
+                    : s.t('检查更新', 'Check Update'),
+                maxLines: 1,
+                softWrap: false,
               ),
             ),
-          ),
-        ],
+            if (info != null && info.hasUpdate)
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(0, 38),
+                  padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                ),
+                onPressed: () => showUpdateDialog(
+                  context,
+                  c,
+                  onExitForUpdate: widget.onExitForUpdate,
+                ),
+                icon: const Icon(Icons.arrow_circle_up_rounded, size: 18),
+                label: Text(
+                  s.t(
+                    '立即升级 v${info.latestVersion}',
+                    'Update v${info.latestVersion}',
+                  ),
+                  maxLines: 1,
+                  softWrap: false,
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -2580,7 +2552,7 @@ class _SettingsPageState extends State<SettingsPage> {
       children: [
         Text(label, style: labelStyle),
         if (subtitle != null && subtitle.isNotEmpty) ...[
-          const SizedBox(height: 3),
+          const SizedBox(height: 4),
           Text(subtitle, style: subtitleStyle),
         ],
       ],
@@ -2668,7 +2640,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    const SizedBox(height: 3),
+                    const SizedBox(height: 4),
                     Text(
                       subtitle,
                       style: tt.bodySmall?.copyWith(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
@@ -217,13 +218,24 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
         (media.size.width < 620 ? 84.0 : 22.0) + media.viewPadding.bottom;
 
     final bgColor = isDark
-        ? cs.surfaceContainerHigh
-        : cs.surfaceContainerLowest;
+        ? const Color(0xFF282C36)
+        : const Color(0xFF20242D);
+    final fgColor = const Color(0xFFF1F4F9);
     final borderColor = isDark
-        ? Colors.white.withValues(alpha: 0.11)
-        : cs.outlineVariant.withValues(alpha: 0.88);
-    final shadowColor = Colors.black.withValues(alpha: isDark ? 0.38 : 0.16);
-    final leading = _resolveLeadingIcon(widget.message, cs, isDark);
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.white.withValues(alpha: 0.10);
+    final shadowColor = Colors.black.withValues(alpha: isDark ? 0.52 : 0.24);
+    final rawLeading = _resolveLeadingIcon(widget.message, cs, isDark);
+    final (IconData, Color)? leading = rawLeading == null
+        ? null
+        : (
+            rawLeading.$1,
+            rawLeading.$1 == Icons.error_outline_rounded
+                ? const Color(0xFFF87171)
+                : rawLeading.$1 == Icons.check_circle_outline_rounded
+                    ? const Color(0xFF4ADE80)
+                    : const Color(0xFF60A5FA),
+          );
 
     return Positioned(
       left: 20,
@@ -240,44 +252,55 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
               child: ScaleTransition(
                 scale: _scale,
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
+                  constraints: const BoxConstraints(maxWidth: 440),
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       color: bgColor,
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(18),
                       border: Border.all(color: borderColor, width: 1),
                       boxShadow: [
                         BoxShadow(
                           color: shadowColor,
-                          blurRadius: isDark ? 20 : 18,
-                          spreadRadius: isDark ? -2 : 0,
-                          offset: const Offset(0, 6),
+                          blurRadius: isDark ? 24 : 20,
+                          spreadRadius: 0,
+                          offset: const Offset(0, 8),
                         ),
                       ],
                     ),
                     child: Material(
                       type: MaterialType.transparency,
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(18),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(18),
                         onTap: _dismiss,
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 15,
-                            vertical: 9.5,
+                          padding: EdgeInsets.fromLTRB(
+                            leading != null ? 11 : 16,
+                            9.5,
+                            16,
+                            Platform.isWindows ? 10.5 : 9.5,
                           ),
                           child: ExcludeSemantics(
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (leading != null) ...[
-                                  Icon(
-                                    leading.$1,
-                                    size: 16,
-                                    color: leading.$2,
+                                  Container(
+                                    width: 22,
+                                    height: 22,
+                                    decoration: BoxDecoration(
+                                      color: leading.$2.withValues(alpha: 0.16),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Icon(
+                                      leading.$1,
+                                      size: 14,
+                                      color: leading.$2,
+                                    ),
                                   ),
-                                  const SizedBox(width: 8),
+                                  const SizedBox(width: 9),
                                 ],
                                 Flexible(
                                   child: Text(
@@ -289,7 +312,7 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
                                     overflow: TextOverflow.ellipsis,
                                     style: theme.textTheme.bodyMedium?.copyWith(
                                       fontSize: 13,
-                                      color: cs.onSurface,
+                                      color: fgColor,
                                       fontWeight: FontWeight.w500,
                                       height: 1.28,
                                       leadingDistribution:

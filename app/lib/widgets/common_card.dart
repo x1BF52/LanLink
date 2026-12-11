@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 
 /// MD3 card with tonal surface, crisp thin outline, and subtle desktop hover feedback.
@@ -32,24 +34,33 @@ class _CommonCardState extends State<CommonCard> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final interactive = widget.onTap != null;
     final showHover = widget.enableHover && interactive && _hovered;
 
     final baseBg = widget.color ??
         (widget.selected
-            ? cs.secondaryContainer.withValues(alpha: 0.42)
+            ? cs.secondaryContainer.withValues(alpha: isDark ? 0.30 : 0.42)
             : cs.surfaceContainerLowest);
     final bg = (showHover && !widget.selected)
-        ? Color.alphaBlend(cs.primary.withValues(alpha: 0.045), baseBg)
+        ? Color.alphaBlend(
+            cs.primary.withValues(alpha: isDark ? 0.055 : 0.045),
+            baseBg,
+          )
         : baseBg;
 
     final outline = widget.borderColor ??
         (widget.selected
-            ? cs.primary.withValues(alpha: showHover ? 0.92 : 0.72)
+            ? cs.primary.withValues(
+                alpha: isDark
+                    ? (showHover ? 0.50 : 0.34)
+                    : (showHover ? 0.65 : 0.45),
+              )
             : showHover
-                ? cs.primary.withValues(alpha: 0.48)
-                : cs.outlineVariant.withValues(alpha: 0.55));
+                ? cs.primary.withValues(alpha: isDark ? 0.34 : 0.42)
+                : cs.outlineVariant.withValues(alpha: isDark ? 0.80 : 0.55));
 
     return MouseRegion(
       cursor: interactive ? SystemMouseCursors.click : MouseCursor.defer,
@@ -109,7 +120,12 @@ class TonalBadge extends StatelessWidget {
     final fg = foregroundColor ?? cs.onSurfaceVariant;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      padding: EdgeInsets.fromLTRB(
+        9,
+        3.5,
+        9,
+        Platform.isWindows ? 4.5 : 3.5,
+      ),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(999),
@@ -128,17 +144,6 @@ class TonalBadge extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
-              textHeightBehavior: const TextHeightBehavior(
-                applyHeightToFirstAscent: false,
-                applyHeightToLastDescent: false,
-                leadingDistribution: TextLeadingDistribution.even,
-              ),
-              strutStyle: const StrutStyle(
-                fontSize: 12,
-                height: 1.15,
-                leadingDistribution: TextLeadingDistribution.even,
-                forceStrutHeight: true,
-              ),
               style: Theme.of(context).textTheme.labelMedium?.copyWith(
                     color: fg,
                     fontSize: 12,
@@ -154,19 +159,25 @@ class TonalBadge extends StatelessWidget {
   }
 }
 
-/// Standard card header with responsive wrapping so multi-button trailing toolbars
-/// never cause RenderFlex overflow on narrow (400px) or 125%-scaled viewports.
+/// Standard card header with optional integrated subtitle so the title + description sit
+/// cleanly together without a large top "forehead" gap when paired with 38–40px trailing actions.
 class CardHeader extends StatelessWidget {
   const CardHeader({
     super.key,
     required this.icon,
     required this.title,
+    this.subtitle,
+    this.subtitleColor,
+    this.subtitleWeight,
     this.trailing,
     this.iconColor,
   });
 
   final IconData icon;
   final String title;
+  final String? subtitle;
+  final Color? subtitleColor;
+  final FontWeight? subtitleWeight;
   final Widget? trailing;
   final Color? iconColor;
 
@@ -176,16 +187,19 @@ class CardHeader extends StatelessWidget {
     final tt = Theme.of(context).textTheme;
     final titleRow = Row(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        Icon(icon, size: 21, color: iconColor ?? cs.primary),
+        Icon(icon, size: 20, color: iconColor ?? cs.primary),
         const SizedBox(width: 8),
         Flexible(
           child: Text(
             title,
             style: tt.titleMedium?.copyWith(
-              fontSize: 17,
+              fontSize: 16.5,
+              height: 1.2,
               fontWeight: FontWeight.w700,
               color: cs.onSurface,
+              leadingDistribution: TextLeadingDistribution.even,
             ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -193,7 +207,50 @@ class CardHeader extends StatelessWidget {
         ),
       ],
     );
-    if (trailing == null) return titleRow;
+    final leftBlock = (subtitle != null && subtitle!.isNotEmpty)
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              titleRow,
+              const SizedBox(height: 4),
+              Text(
+                subtitle!,
+                style: tt.bodySmall?.copyWith(
+                  fontSize: 12.5,
+                  height: 1.38,
+                  color: subtitleColor ?? cs.onSurfaceVariant,
+                  fontWeight: subtitleWeight ?? FontWeight.w400,
+                ),
+              ),
+            ],
+          )
+        : titleRow;
+    if (trailing == null) return leftBlock;
+    if (subtitle != null && subtitle!.isNotEmpty) {
+      return LayoutBuilder(
+        builder: (ctx, box) {
+          if (box.maxWidth < 460) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                leftBlock,
+                const SizedBox(height: 10),
+                trailing!,
+              ],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(child: leftBlock),
+              const SizedBox(width: 12),
+              trailing!,
+            ],
+          );
+        },
+      );
+    }
     return SizedBox(
       width: double.infinity,
       child: Wrap(
@@ -202,7 +259,7 @@ class CardHeader extends StatelessWidget {
         alignment: WrapAlignment.spaceBetween,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          titleRow,
+          leftBlock,
           trailing!,
         ],
       ),
