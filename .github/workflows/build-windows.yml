@@ -53,6 +53,37 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/download-easytier.ps1 -OutDir ./bin
 
+      - name: Ensure unzip is available for Flutter setup
+        shell: bash
+        run: |
+          if command -v unzip >/dev/null 2>&1; then
+            exit 0
+          fi
+          if [ -x "/c/msys64/usr/bin/unzip.exe" ]; then
+            echo 'C:\msys64\usr\bin' >> "$GITHUB_PATH"
+            exit 0
+          fi
+          SEVEN_Z="$(command -v 7z || echo '/c/Program Files/7-Zip/7z.exe')"
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          cat > "$RUNNER_TEMP/ci-bin/unzip" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dest="."
+          archive=""
+          while [ \$# -gt 0 ]; do
+            case "\$1" in
+              -d) dest="\$2"; shift 2 ;;
+              -*) shift ;;
+              *) archive="\$1"; shift ;;
+            esac
+          done
+          dest_win="\$(cygpath -w "\$dest" 2>/dev/null || printf '%s' "\$dest")"
+          arch_win="\$(cygpath -w "\$archive" 2>/dev/null || printf '%s' "\$archive")"
+          exec "$SEVEN_Z" x -y -bd "-o\${dest_win}" "\$arch_win" >/dev/null
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-bin/unzip"
+          echo "$(cygpath -w "$RUNNER_TEMP/ci-bin")" >> "$GITHUB_PATH"
+
       - name: Setup Flutter (Stable)
         uses: subosito/flutter-action@v2
         with:
