@@ -389,8 +389,21 @@ mod win_impl {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
+    fn system32_tool(name: &str) -> PathBuf {
+        let sys_root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        let candidate = PathBuf::from(sys_root).join("System32").join(name);
+        if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from(name)
+        }
+    }
+
     pub fn query_scheduled_task() -> Option<(String, bool)> {
-        let out = Command::new("schtasks.exe")
+        let out = Command::new(system32_tool("schtasks.exe"))
             .args(["/Query", "/TN", TASK_NAME, "/XML"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -406,7 +419,7 @@ mod win_impl {
     }
 
     fn current_user_sid() -> Option<String> {
-        let out = Command::new("whoami.exe")
+        let out = Command::new(system32_tool("whoami.exe"))
             .args(["/user", "/fo", "csv", "/nh"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -439,7 +452,7 @@ mod win_impl {
             f.write_all(&xml_bytes)
                 .map_err(|e| format!("写入临时计划任务 XML 失败: {e}"))?;
         }
-        let out = Command::new("schtasks.exe")
+        let out = Command::new(system32_tool("schtasks.exe"))
             .args(["/Create", "/TN", TASK_NAME, "/XML"])
             .arg(&tmp_xml)
             .arg("/F")
@@ -463,7 +476,7 @@ mod win_impl {
         if query_scheduled_task().is_none() {
             return Ok(());
         }
-        let out = Command::new("schtasks.exe")
+        let out = Command::new(system32_tool("schtasks.exe"))
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

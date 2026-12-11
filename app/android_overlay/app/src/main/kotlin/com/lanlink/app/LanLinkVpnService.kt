@@ -90,11 +90,17 @@ class LanLinkVpnService : VpnService() {
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    private val underlyingNetworks = java.util.concurrent.CopyOnWriteArraySet<Network>()
+
+    @Volatile
+    private var destroyed: Boolean = false
+
     @Volatile
     private var lastAcceptRoutes: List<String> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
         activeInstance = this
         ensureNotificationChannel()
     }
@@ -221,6 +227,7 @@ class LanLinkVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         sessionGen.incrementAndGet()
         foregroundActive = false
         vpnExecutor.shutdownNow()
@@ -457,7 +464,7 @@ class LanLinkVpnService : VpnService() {
                 closeTunInterface()
                 return false
             }
-            registerUnderlyingNetworkCallback()
+            registerUnderlyingNetworkCallback(myGen)
             Log.i(TAG, "LanLink TUN established: ip=$cleanIp/24 route=$subnet/24 fd=$fd")
             true
         } catch (t: Throwable) {
@@ -505,9 +512,36 @@ class LanLinkVpnService : VpnService() {
         }
     }
 
+    private fun orderedUnderlyingNetworks(cm: ConnectivityManager): Array<Network>? {
+        if (underlyingNetworks.isEmpty()) return null
+        val active = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                cm.activeNetwork
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        val sorted = underlyingNetworks.sortedByDescending { net ->
+            val caps = try {
+                cm.getNetworkCapabilities(net)
+            } catch (_: Throwable) {
+                null
+            }
+            var score = 0
+            if (net == active) score += 10
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) score += 6
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) score += 4
+            score
+        }
+        return sorted.toTypedArray()
+    }
+
     @Synchronized
-    private fun registerUnderlyingNetworkCallback() {
+    private fun registerUnderlyingNetworkCallback(expectedGen: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        if (destroyed || sessionGen.get() != expectedGen) return
         unregisterUnderlyingNetworkCallback()
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
@@ -517,24 +551,30 @@ class LanLinkVpnService : VpnService() {
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    if (destroyed || sessionGen.get() != expectedGen) return
+                    underlyingNetworks.add(network)
                     try {
-                        setUnderlyingNetworks(arrayOf(network))
-                        Log.i(TAG, "Updated VPN underlying network on interface change: $network")
+                        setUnderlyingNetworks(orderedUnderlyingNetworks(cm))
+                        Log.i(TAG, "Updated VPN underlying networks (+1, total=${underlyingNetworks.size})")
                     } catch (t: Throwable) {
                         Log.w(TAG, "setUnderlyingNetworks failed: ${t.message}")
                     }
                 }
 
                 override fun onLost(network: Network) {
+                    if (destroyed || sessionGen.get() != expectedGen) return
+                    underlyingNetworks.remove(network)
                     try {
-                        setUnderlyingNetworks(null)
+                        setUnderlyingNetworks(orderedUnderlyingNetworks(cm))
                     } catch (_: Throwable) {
                     }
                 }
             }
-            cm.registerNetworkCallback(req, cb)
             networkCallback = cb
+            cm.registerNetworkCallback(req, cb)
         } catch (t: Throwable) {
+            networkCallback = null
+            underlyingNetworks.clear()
             Log.w(TAG, "registerUnderlyingNetworkCallback skipped: ${t.message}")
         }
     }
@@ -543,6 +583,7 @@ class LanLinkVpnService : VpnService() {
     private fun unregisterUnderlyingNetworkCallback() {
         val cb = networkCallback ?: return
         networkCallback = null
+        underlyingNetworks.clear()
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             cm?.unregisterNetworkCallback(cb)

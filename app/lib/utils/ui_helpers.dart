@@ -82,6 +82,7 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
   late final AnimationController _ctrl;
   late final Animation<double> _opacity;
   late final Animation<double> _scale;
+  late final Animation<Offset> _slide;
   Timer? _autoDismissTimer;
   bool _dismissing = false;
 
@@ -99,7 +100,11 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
       reverseCurve: Curves.easeInCubic,
     );
     _opacity = curved;
-    _scale = Tween<double>(begin: 0.95, end: 1.0).animate(curved);
+    _scale = Tween<double>(begin: 0.96, end: 1.0).animate(curved);
+    _slide = Tween<Offset>(
+      begin: const Offset(0, 0.22),
+      end: Offset.zero,
+    ).animate(curved);
     _ctrl.forward();
 
     _autoDismissTimer = Timer(widget.duration, _dismiss);
@@ -124,52 +129,176 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     super.dispose();
   }
 
+  bool _startsWithEmoji(String text) {
+    final t = text.trimLeft();
+    if (t.isEmpty) return false;
+    final first = t.runes.first;
+    return first >= 0x1F300 || (first >= 0x2600 && first <= 0x27BF);
+  }
+
+  static final RegExp _enErrorPattern = RegExp(
+    r'\b(error|failed|fail|timeout|denied|invalid|conflict|required|cannot|unable|missing)\b',
+  );
+  static final RegExp _enOkPattern = RegExp(
+    r'\b(copied|saved|updated|restored|switched|synced|accepted|sent|done|installed|uninstalled|reconnected)\b',
+  );
+
+  (IconData, Color)? _resolveLeadingIcon(
+    String text,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    if (_startsWithEmoji(text)) return null;
+    final lower = text.toLowerCase();
+    const zhErrorHints = [
+      '失败',
+      '错误',
+      '异常',
+      '无法',
+      '超时',
+      '冲突',
+      '拒绝',
+      '取消',
+      '未找到',
+      '未完成',
+      '未成功',
+      '未获取',
+      '不支持',
+      '必须',
+      '缺少',
+    ];
+    for (final k in zhErrorHints) {
+      if (lower.contains(k)) {
+        return (Icons.error_outline_rounded, cs.error);
+      }
+    }
+    if (_enErrorPattern.hasMatch(lower)) {
+      return (Icons.error_outline_rounded, cs.error);
+    }
+    const zhOkHints = [
+      '已复制',
+      '已保存',
+      '已添加',
+      '已更新',
+      '已开启',
+      '已关闭',
+      '已切换',
+      '已恢复',
+      '已安装',
+      '已卸载',
+      '已同步',
+      '已放行',
+      '已发送',
+      '已移除',
+      '已完成',
+      '成功',
+    ];
+    final okColor =
+        isDark ? const Color(0xFF3FB978) : const Color(0xFF16A34A);
+    for (final k in zhOkHints) {
+      if (lower.contains(k)) {
+        return (Icons.check_circle_outline_rounded, okColor);
+      }
+    }
+    if (_enOkPattern.hasMatch(lower)) {
+      return (Icons.check_circle_outline_rounded, okColor);
+    }
+    return (Icons.info_outline_rounded, cs.primary);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final media = MediaQuery.of(context);
     // Keep the floating toast clear of the 66px bottom NavigationBar on compact layouts (< 620px).
     final bottomOffset =
-        (media.size.width < 620 ? 84.0 : 24.0) + media.viewPadding.bottom;
+        (media.size.width < 620 ? 84.0 : 22.0) + media.viewPadding.bottom;
+
+    final bgColor = isDark
+        ? cs.surfaceContainerHigh
+        : cs.surfaceContainerLowest;
+    final borderColor = isDark
+        ? Colors.white.withValues(alpha: 0.11)
+        : cs.outlineVariant.withValues(alpha: 0.88);
+    final shadowColor = Colors.black.withValues(alpha: isDark ? 0.38 : 0.16);
+    final leading = _resolveLeadingIcon(widget.message, cs, isDark);
 
     return Positioned(
-      left: 24,
-      right: 24,
+      left: 20,
+      right: 20,
       bottom: bottomOffset,
       child: Center(
         child: Semantics(
           liveRegion: true,
           label: widget.message,
-          child: FadeTransition(
-            opacity: _opacity,
-            child: ScaleTransition(
-              scale: _scale,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: Material(
-                  color: cs.inverseSurface,
-                  elevation: 6,
-                  shadowColor: cs.shadow.withValues(alpha: 0.35),
-                  borderRadius: BorderRadius.circular(14),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: _dismiss,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
-                      ),
-                      child: ExcludeSemantics(
-                        child: Text(
-                          widget.message,
-                          textAlign: TextAlign.center,
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: cs.onInverseSurface,
-                            fontWeight: FontWeight.w500,
-                            height: 1.35,
+          child: SlideTransition(
+            position: _slide,
+            child: FadeTransition(
+              opacity: _opacity,
+              child: ScaleTransition(
+                scale: _scale,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: bgColor,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: borderColor, width: 1),
+                      boxShadow: [
+                        BoxShadow(
+                          color: shadowColor,
+                          blurRadius: isDark ? 20 : 18,
+                          spreadRadius: isDark ? -2 : 0,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      borderRadius: BorderRadius.circular(20),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: _dismiss,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 15,
+                            vertical: 9.5,
+                          ),
+                          child: ExcludeSemantics(
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (leading != null) ...[
+                                  Icon(
+                                    leading.$1,
+                                    size: 16,
+                                    color: leading.$2,
+                                  ),
+                                  const SizedBox(width: 8),
+                                ],
+                                Flexible(
+                                  child: Text(
+                                    widget.message,
+                                    textAlign: leading == null
+                                        ? TextAlign.center
+                                        : TextAlign.start,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontSize: 13,
+                                      color: cs.onSurface,
+                                      fontWeight: FontWeight.w500,
+                                      height: 1.28,
+                                      leadingDistribution:
+                                          TextLeadingDistribution.even,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),

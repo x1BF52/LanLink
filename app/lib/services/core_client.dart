@@ -217,11 +217,20 @@ class CoreClient {
     if (existing != null) return existing;
     final fut = _ensureDaemonRunningInternal();
     _ensureDaemonInFlight = fut;
-    fut.whenComplete(() {
-      if (identical(_ensureDaemonInFlight, fut)) {
-        _ensureDaemonInFlight = null;
-      }
-    });
+    unawaited(
+      fut.then<void>(
+        (_) {
+          if (identical(_ensureDaemonInFlight, fut)) {
+            _ensureDaemonInFlight = null;
+          }
+        },
+        onError: (_) {
+          if (identical(_ensureDaemonInFlight, fut)) {
+            _ensureDaemonInFlight = null;
+          }
+        },
+      ),
+    );
     return fut;
   }
 
@@ -1005,6 +1014,23 @@ class CoreClient {
     });
   }
 
+  Future<RelayNode> updateRelay({
+    required String id,
+    required String name,
+    required String uri,
+    String notes = '',
+  }) async {
+    final data = _expectMap(
+      await _request('PUT', '/api/v1/relays/$id', body: {
+        'name': name,
+        'uri': uri,
+        'notes': notes,
+      }),
+      'updateRelay',
+    );
+    return RelayNode.fromJson(data);
+  }
+
   Future<void> removeRelay(String id) async {
     await _request('DELETE', '/api/v1/relays/$id');
   }
@@ -1180,6 +1206,69 @@ class CoreClient {
       'configureAutoStart',
     );
     return AutoStartStatus.fromJson(data);
+  }
+
+  /// Inspects `C:\ProgramData\LanLink\service\` directly from the GUI side so even an
+  /// older running `LanLinkService` (pre-rc12) missing `Packet.dll` or running a different
+  /// `lanlink-core.exe` build is immediately detected as needing upgrade/repair.
+  ({List<String> missingFiles, bool binaryOutdated})
+      inspectLocalWindowsServiceFiles() {
+    if (!Platform.isWindows) {
+      return (missingFiles: const <String>[], binaryOutdated: false);
+    }
+    try {
+      final pd = Platform.environment['PROGRAMDATA'] ?? r'C:\ProgramData';
+      final svcDir = Directory('$pd\\LanLink\\service');
+      if (!svcDir.existsSync()) {
+        return (missingFiles: const <String>[], binaryOutdated: false);
+      }
+      final missing = <String>[];
+      for (final req in const ['easytier-core.exe', 'Packet.dll', 'wintun.dll']) {
+        final f = File('$pd\\LanLink\\service\\bin\\$req');
+        if (!f.existsSync() || f.lengthSync() == 0) {
+          missing.add(req);
+        }
+      }
+      var binaryOutdated = false;
+      final bundledCore = _findCoreExecutable();
+      if (bundledCore != null) {
+        final bundledFile = File(bundledCore);
+        final svcCore = File('$pd\\LanLink\\service\\lanlink-core.exe');
+        if (bundledFile.existsSync() && svcCore.existsSync()) {
+          if (bundledFile.lengthSync() != svcCore.lengthSync()) {
+            binaryOutdated = true;
+          }
+        }
+      }
+      return (missingFiles: missing, binaryOutdated: binaryOutdated);
+    } catch (_) {
+      return (missingFiles: const <String>[], binaryOutdated: false);
+    }
+  }
+
+  /// Launches THIS newly bundled `lanlink-core.exe --upgrade-service` elevated via UAC to stop
+  /// an older/broken `LanLinkService`, deploy fresh binaries + DLLs (including `Packet.dll`),
+  /// and restart `LanLinkService` cleanly without losing saved rooms or service token.
+  Future<bool> upgradeWindowsServiceInPlaceWindows() async {
+    if (!Platform.isWindows) return false;
+    final exePath = _findCoreExecutable();
+    if (exePath == null) {
+      throw CoreApiException('未找到新版核心程序 lanlink-core.exe，无法升级服务');
+    }
+    final coreDir = File(exePath).parent.path;
+    final binDir = Directory('$coreDir${Platform.pathSeparator}bin');
+    final args = <String>[
+      '--upgrade-service',
+      if (binDir.existsSync()) ...['--easytier-dir', binDir.path],
+    ];
+    final quotedArgs = args.map(quoteWindowsArg).join(' ');
+    return Isolate.run(
+      () => launchElevatedProcessWindows(
+        executablePath: exePath,
+        arguments: quotedArgs,
+        workingDirectory: coreDir,
+      ),
+    );
   }
 
   Future<Map<String, dynamic>> installWindowsService({

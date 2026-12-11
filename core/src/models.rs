@@ -812,6 +812,12 @@ pub struct WindowsServiceStatus {
     pub installed_version: Option<String>,
     #[serde(default)]
     pub version_mismatch: bool,
+    /// True when required binaries/DLLs (e.g. `Packet.dll`, `wintun.dll`) are missing from service bin dir.
+    #[serde(default)]
+    pub needs_repair: bool,
+    /// Names of missing files inside `C:\ProgramData\LanLink\service\bin\` when `needs_repair` is true.
+    #[serde(default)]
+    pub missing_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -266,10 +266,13 @@ class DashboardPage extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final tunOn = c.isTunEnabled;
-    final enabledNodes = snap.relays.where((r) => r.enabled).length;
+    final enabledList = snap.relays.where((r) => r.enabled).toList();
+    final enabledNodes = enabledList.length;
     final reachableNodes =
-        snap.relays.where((r) => r.enabled && r.reachable == true).length;
+        enabledList.where((r) => r.reachable == true).length;
+    final probedNodes = enabledList.where((r) => r.reachable != null).length;
     final nodesOk = reachableNodes > 0;
+    final allUnreachable = enabledNodes > 0 && probedNodes > 0 && !nodesOk;
     final activePresets = c.activeGenericPresets;
 
     return CommonCard(
@@ -292,19 +295,34 @@ class DashboardPage extends StatelessWidget {
                 child: TonalBadge(
                   icon: nodesOk
                       ? Icons.check_circle_rounded
-                      : Icons.hourglass_top_rounded,
+                      : (allUnreachable
+                          ? Icons.cloud_off_rounded
+                          : (enabledNodes == 0
+                              ? Icons.cloud_queue_rounded
+                              : Icons.speed_rounded)),
                   backgroundColor: nodesOk
                       ? cs.primaryContainer
-                      : cs.surfaceContainerHighest,
+                      : (allUnreachable
+                          ? cs.errorContainer
+                          : cs.surfaceContainerHighest),
                   foregroundColor: nodesOk
                       ? cs.onPrimaryContainer
-                      : cs.onSurfaceVariant,
+                      : (allUnreachable
+                          ? cs.onErrorContainer
+                          : cs.onSurfaceVariant),
                   label: nodesOk
                       ? s.t(
                           '$reachableNodes/$enabledNodes 节点可用',
                           '$reachableNodes/$enabledNodes nodes ready',
                         )
-                      : s.t('正在检测节点...', 'Checking nodes...'),
+                      : (enabledNodes == 0
+                          ? s.t('未启用公共节点', 'No public nodes')
+                          : (allUnreachable
+                              ? s.t(
+                                  '0/$enabledNodes 节点不可达',
+                                  '0/$enabledNodes unreachable',
+                                )
+                              : s.t('节点待测速', 'Nodes unprobed'))),
                 ),
               ),
               if (activePresets.isNotEmpty)
@@ -719,7 +737,10 @@ class DashboardPage extends StatelessWidget {
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
                                 color: es.isConnected
-                                    ? const Color(0xFF22C55E)
+                                    ? (Theme.of(context).brightness ==
+                                            Brightness.dark
+                                        ? const Color(0xFF3FB978)
+                                        : const Color(0xFF22C55E))
                                     : cs.tertiary,
                               ),
                             ),

@@ -1220,14 +1220,19 @@ class _GamesPageState extends State<GamesPage> {
                               ? snap.session.sessionId
                               : null;
                           try {
-                            if (next.isEmpty) {
-                              await c.toggleBroadcastRelay(false,
-                                  sessionId: sid);
-                            } else {
-                              await c.toggleBroadcastRelay(
-                                effectiveEnabled,
-                                ports: next,
-                                sessionId: sid,
+                            final targetPorts =
+                                next.isEmpty ? const [4445] : next;
+                            await c.toggleBroadcastRelay(
+                              effectiveEnabled,
+                              ports: targetPorts,
+                              sessionId: sid,
+                            );
+                            if (next.isEmpty && context.mounted) {
+                              context.showToast(
+                                s.t(
+                                  '已移除自定义端口并恢复默认 UDP 4445',
+                                  'Removed custom port; restored default UDP 4445',
+                                ),
                               );
                             }
                           } catch (e) {

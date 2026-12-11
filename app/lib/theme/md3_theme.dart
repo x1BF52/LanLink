@@ -136,36 +136,49 @@ Color _softenDarkTone(Color c, {double satScale = 0.78, double? maxLightness}) {
 
 /// Eye-comfort dark-mode refinement:
 /// Default MD3 `ColorScheme.fromSeed(brightness: dark)` generates blazing Tone-30 blood-red
-/// `errorContainer` (`#93000A`) and high-luminance Tone-80 pastel `primary` blocks that feel
-/// harsh on dark canvases. Softening chroma & lifting deep surfaces makes dark mode calm and refined.
+/// `errorContainer` (`#93000A`), high-luminance Tone-80 pastel `primary` bricks, and muddy
+/// seed-tinted borders on dark canvases. Using a calm neutral graphite ramp with muted accents
+/// eliminates glare while keeping high legibility across all 6 seed colors.
 ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
-  final calmSurface = Color.lerp(raw.surface, const Color(0xFF1A1D24), 0.35)!;
-  final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.78, maxLightness: 0.70);
+  final calmSurface = Color.lerp(const Color(0xFF14171D), raw.surface, 0.14)!;
+  final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.70, maxLightness: 0.62);
   final calmPrimaryContainer =
-      _softenDarkTone(raw.primaryContainer, satScale: 0.72, maxLightness: 0.30);
+      _softenDarkTone(raw.primaryContainer, satScale: 0.68, maxLightness: 0.28);
   final calmSecondaryContainer =
-      _softenDarkTone(raw.secondaryContainer, satScale: 0.70, maxLightness: 0.28);
+      _softenDarkTone(raw.secondaryContainer, satScale: 0.64, maxLightness: 0.27);
   final calmTertiaryContainer =
-      _softenDarkTone(raw.tertiaryContainer, satScale: 0.70, maxLightness: 0.28);
+      _softenDarkTone(raw.tertiaryContainer, satScale: 0.65, maxLightness: 0.27);
   return raw.copyWith(
     surface: calmSurface,
-    surfaceContainerLowest: Color.lerp(calmSurface, const Color(0xFF1E222B), 0.55),
-    surfaceContainerLow: Color.lerp(calmSurface, const Color(0xFF21252F), 0.65),
-    surfaceContainer: Color.lerp(calmSurface, const Color(0xFF252A35), 0.65),
-    surfaceContainerHigh: Color.lerp(calmSurface, const Color(0xFF2B303C), 0.65),
-    surfaceContainerHighest: Color.lerp(calmSurface, const Color(0xFF323846), 0.65),
-    onSurface: const Color(0xFFDDE1EA),
-    onSurfaceVariant: const Color(0xFFA6AEBE),
+    surfaceContainerLowest:
+        Color.lerp(const Color(0xFF1B1F27), raw.surfaceContainerLow, 0.14),
+    surfaceContainerLow:
+        Color.lerp(const Color(0xFF212631), raw.surfaceContainer, 0.14),
+    surfaceContainer:
+        Color.lerp(const Color(0xFF262C38), raw.surfaceContainerHigh, 0.14),
+    surfaceContainerHigh:
+        Color.lerp(const Color(0xFF2B3140), raw.surfaceContainerHighest, 0.12),
+    surfaceContainerHighest:
+        Color.lerp(const Color(0xFF323949), raw.surfaceContainerHighest, 0.12),
+    onSurface: const Color(0xFFD8DDE6),
+    onSurfaceVariant: const Color(0xFF9BA4B5),
     primary: calmPrimary,
+    onPrimary: const Color(0xFF0E1726),
     primaryContainer: calmPrimaryContainer,
-    onPrimaryContainer: Color.lerp(raw.onPrimaryContainer, const Color(0xFFDCE4F2), 0.25),
+    onPrimaryContainer:
+        Color.lerp(raw.onPrimaryContainer, const Color(0xFFE2E8F4), 0.35),
     secondaryContainer: calmSecondaryContainer,
+    onSecondaryContainer:
+        Color.lerp(raw.onSecondaryContainer, const Color(0xFFDCE2EE), 0.35),
     tertiaryContainer: calmTertiaryContainer,
-    error: const Color(0xFFE08B85),
-    onError: const Color(0xFF3E1416),
-    errorContainer: const Color(0xFF3D2024),
-    onErrorContainer: const Color(0xFFF2C2BE),
-    outlineVariant: raw.outlineVariant.withValues(alpha: 0.72),
+    onTertiaryContainer:
+        Color.lerp(raw.onTertiaryContainer, const Color(0xFFE0E4EE), 0.35),
+    error: const Color(0xFFD9827C),
+    onError: const Color(0xFF2E1012),
+    errorContainer: const Color(0xFF3A1F23),
+    onErrorContainer: const Color(0xFFF0C0BC),
+    outline: const Color(0xFF555E70),
+    outlineVariant: const Color(0xFF343B4B),
   );
 }
 
@@ -179,8 +192,17 @@ ThemeData buildLanLinkTheme({
     seedColor: seedColor,
     brightness: brightness,
   );
-  final colorScheme =
-      brightness == Brightness.dark ? _harmonizeDarkScheme(rawScheme) : rawScheme;
+  final isDark = brightness == Brightness.dark;
+  final colorScheme = isDark ? _harmonizeDarkScheme(rawScheme) : rawScheme;
+  final chipFgColor = WidgetStateColor.resolveWith((states) {
+    if (states.contains(WidgetState.disabled)) {
+      return colorScheme.onSurface.withValues(alpha: 0.38);
+    }
+    if (states.contains(WidgetState.selected)) {
+      return colorScheme.onPrimaryContainer;
+    }
+    return colorScheme.onSurface;
+  });
   final baseTheme = ThemeData(
     useMaterial3: true,
     colorScheme: colorScheme,
@@ -214,7 +236,9 @@ ThemeData buildLanLinkTheme({
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
-          color: colorScheme.outlineVariant.withValues(alpha: 0.55),
+          color: colorScheme.outlineVariant.withValues(
+            alpha: isDark ? 0.55 : 0.55,
+          ),
         ),
       ),
       margin: EdgeInsets.zero,
@@ -278,12 +302,40 @@ ThemeData buildLanLinkTheme({
     ),
     // Unified 38px height (40 + (-0.5 * 4) = 38px natively without clipping),
     // 10px rounded corners (eliminating StadiumBorder end-segment optical crowding),
-    // and optically centered CJK typography for all SegmentedButtons.
+    // calm tonal selection contrast, and optically centered CJK typography.
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
         visualDensity: const VisualDensity(vertical: -0.5),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         alignment: Alignment.center,
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) {
+            return colorScheme.onSurface.withValues(alpha: 0.06);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return colorScheme.primaryContainer;
+          }
+          return isDark
+              ? colorScheme.surfaceContainerLow
+              : colorScheme.surfaceContainerLowest;
+        }),
+        foregroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) {
+            return colorScheme.onSurface.withValues(alpha: 0.38);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return colorScheme.onPrimaryContainer;
+          }
+          return colorScheme.onSurfaceVariant;
+        }),
+        side: WidgetStateProperty.resolveWith((states) {
+          return BorderSide(
+            color: colorScheme.outlineVariant.withValues(
+              alpha: isDark ? 0.72 : 0.75,
+            ),
+            width: 1,
+          );
+        }),
         shape: WidgetStateProperty.all(
           RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
@@ -302,32 +354,98 @@ ThemeData buildLanLinkTheme({
         ),
       ),
     ),
-    // Preserve theme-aware foreground colors on ChoiceChip/FilterChip/ActionChip while
-    // applying unified CJK typography.
+    // IMPORTANT: Flutter's RawChip does NOT call `WidgetStateTextStyle.resolve()`, only
+    // `WidgetStateProperty.resolveAs<Color?>(effectiveLabelStyle.color, states)`.
+    // Using a concrete TextStyle with a `WidgetStateColor` guarantees crisp, non-white
+    // typography on ChoiceChip / FilterChip / ActionChip / InputChip in both Light & Dark mode.
     chipTheme: ChipThemeData(
-      labelStyle: WidgetStateTextStyle.resolveWith((states) {
-        final Color fg;
+      color: WidgetStateProperty.resolveWith((states) {
         if (states.contains(WidgetState.disabled)) {
-          fg = colorScheme.onSurface.withValues(alpha: 0.38);
-        } else if (states.contains(WidgetState.selected)) {
-          fg = colorScheme.onSecondaryContainer;
-        } else {
-          fg = colorScheme.onSurfaceVariant;
+          return colorScheme.onSurface.withValues(alpha: 0.08);
         }
-        return TextStyle(
-          fontFamily: kLanLinkFontFamily,
-          fontFamilyFallback: kLanLinkFontFallback,
-          fontSize: 12.5,
-          fontWeight: FontWeight.w500,
-          height: 1.15,
-          leadingDistribution: TextLeadingDistribution.even,
-          color: fg,
+        if (states.contains(WidgetState.selected)) {
+          return colorScheme.primaryContainer;
+        }
+        return isDark
+            ? colorScheme.surfaceContainer
+            : colorScheme.surfaceContainerLow;
+      }),
+      side: WidgetStateBorderSide.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return BorderSide(
+            color: colorScheme.outlineVariant.withValues(alpha: 0.35),
+          );
+        }
+        if (states.contains(WidgetState.selected)) {
+          return BorderSide(
+            color: colorScheme.primary.withValues(alpha: isDark ? 0.42 : 0.32),
+          );
+        }
+        return BorderSide(
+          color: colorScheme.outlineVariant.withValues(
+            alpha: isDark ? 0.60 : 0.70,
+          ),
         );
       }),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+      checkmarkColor: colorScheme.onPrimaryContainer,
+      deleteIconColor: colorScheme.onSurfaceVariant,
+      iconTheme: IconThemeData(
+        size: 16,
+        color: colorScheme.onSurfaceVariant,
+      ),
+      labelStyle: TextStyle(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
+        fontSize: 12.5,
+        fontWeight: FontWeight.w500,
+        height: 1.15,
+        leadingDistribution: TextLeadingDistribution.even,
+        color: chipFgColor,
+      ),
+      secondaryLabelStyle: TextStyle(
+        fontFamily: kLanLinkFontFamily,
+        fontFamilyFallback: kLanLinkFontFallback,
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+        height: 1.15,
+        leadingDistribution: TextLeadingDistribution.even,
+        color: colorScheme.onPrimaryContainer,
+      ),
     ),
-    // Tame M3's oversized 20px-radius hover halo around the 16px unselected Switch thumb.
+    // Tame M3's oversized hover halo & soften dark-mode selected Switch glare.
     switchTheme: SwitchThemeData(
       splashRadius: 15,
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return colorScheme.onSurface.withValues(alpha: 0.32);
+        }
+        if (states.contains(WidgetState.selected)) {
+          return isDark ? const Color(0xFFEDF2FA) : colorScheme.onPrimary;
+        }
+        return isDark ? const Color(0xFF9BA4B5) : colorScheme.outline;
+      }),
+      trackColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return colorScheme.onSurface.withValues(alpha: 0.12);
+        }
+        if (states.contains(WidgetState.selected)) {
+          return isDark
+              ? colorScheme.primary.withValues(alpha: 0.78)
+              : colorScheme.primary;
+        }
+        return isDark
+            ? colorScheme.surfaceContainerHigh
+            : colorScheme.surfaceContainerHighest;
+      }),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.selected)) {
+          return Colors.transparent;
+        }
+        return colorScheme.outlineVariant.withValues(
+          alpha: isDark ? 0.75 : 0.85,
+        );
+      }),
       overlayColor: WidgetStateProperty.resolveWith((states) {
         final base = states.contains(WidgetState.selected)
             ? colorScheme.primary

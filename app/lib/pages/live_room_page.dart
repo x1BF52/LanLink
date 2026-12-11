@@ -100,6 +100,16 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     try {
       await c.pokePeer(targetIp: p.virtualIp);
+      if (mounted) {
+        final rawName =
+            p.hostname.trim().isNotEmpty ? p.hostname.trim() : p.virtualIp;
+        final safeName = rawName.length > 18
+            ? '${rawName.substring(0, 18)}…'
+            : rawName;
+        context.showToast(
+          c.strings.t('👆 戳了「$safeName」一下', '👆 Nudged "$safeName"'),
+        );
+      }
     } catch (_) {
       // Keep the easter egg silent & non-intrusive on transient errors.
     }
@@ -483,7 +493,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
                                       color: entry.session.isConnected
-                                          ? const Color(0xFF22C55E)
+                                          ? (Theme.of(context).brightness ==
+                                                  Brightness.dark
+                                              ? const Color(0xFF3FB978)
+                                              : const Color(0xFF22C55E))
                                           : cs.tertiary,
                                     ),
                                   ),
@@ -675,6 +688,40 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       icon: const Icon(Icons.troubleshoot_rounded, size: 18),
     );
 
+    final forceRelayBtn = IconButton.filledTonal(
+      tooltip: session.forceRelay
+          ? s.t('当前强制中继（点击恢复 P2P 直连）', 'Forced relay active (click to restore P2P)')
+          : s.t('主动切换为稳定中继模式', 'Force stable relay mode'),
+      style: IconButton.styleFrom(
+        fixedSize: const Size(40, 40),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: session.forceRelay ? cs.primaryContainer : null,
+        foregroundColor: session.forceRelay ? cs.onPrimaryContainer : null,
+      ),
+      onPressed: (!c.coreConnected || c.busy || !session.isConnected)
+          ? null
+          : () async {
+              final nextForce = !session.forceRelay;
+              try {
+                await c.setSessionForceRelay(
+                  nextForce,
+                  sessionId:
+                      session.sessionId.isNotEmpty ? session.sessionId : null,
+                );
+                if (context.mounted) {
+                  context.showToast(
+                    nextForce
+                        ? s.t('已切换至稳定中继模式', 'Switched to stable relay mode')
+                        : s.t('已恢复 P2P 直连模式', 'Restored P2P direct mode'),
+                  );
+                }
+              } catch (e) {
+                if (context.mounted) context.showToast(e.toString());
+              }
+            },
+      icon: const Icon(Icons.swap_calls_rounded, size: 18),
+    );
+
     final wolBtn = IconButton.filledTonal(
       tooltip: s.t('签名远程唤醒 (WoL)', 'Signed Wake-on-LAN'),
       style: IconButton.styleFrom(
@@ -832,8 +879,35 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     final discoveredRoutes =
         c.isProMode ? session.discoveredRoutes : const <DiscoveredRoute>[];
+    final simpleDiscoveredHint =
+        (!c.isProMode && session.discoveredRoutes.isNotEmpty)
+            ? Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.hub_outlined,
+                      size: 14,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '房内共享了 ${session.discoveredRoutes.length} 个局域网设备/网段，在「设置」开启专业组网可查看并放行。',
+                          '${session.discoveredRoutes.length} shared LAN route(s) available. Enable Pro Network in Settings to view.',
+                        ),
+                        style: tt.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : null;
     final discoveredStrip = discoveredRoutes.isEmpty
-        ? null
+        ? simpleDiscoveredHint
         : Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Wrap(
@@ -1008,6 +1082,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       wolBtn,
                       const SizedBox(width: 6),
                     ],
+                    forceRelayBtn,
+                    const SizedBox(width: 6),
                     portTestBtn,
                     const SizedBox(width: 6),
                     tunToggleRow,
@@ -1070,6 +1146,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   children: [
                     wolBtn,
                     const SizedBox(width: 6),
+                    forceRelayBtn,
+                    const SizedBox(width: 6),
                     portTestBtn,
                     const SizedBox(width: 6),
                     shareOptionsBtn,
@@ -1084,6 +1162,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       wolBtn,
                       const SizedBox(width: 4),
                     ],
+                    forceRelayBtn,
+                    const SizedBox(width: 4),
                     portTestBtn,
                     const SizedBox(width: 2),
                     shareOptionsBtn,

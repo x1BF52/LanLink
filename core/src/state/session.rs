@@ -1294,7 +1294,7 @@ impl AppState {
                 subnet_prefix.0, subnet_prefix.1, subnet_prefix.2
             );
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 let still_live = state_fw
                     .sessions
                     .read()
@@ -1355,15 +1355,17 @@ impl AppState {
         let slot_poll = Arc::clone(&slot);
         let poller = tokio::spawn(async move {
             let mut ticks: u64 = 0;
+            let poller_started_at = std::time::Instant::now();
             let mut last_wall = std::time::SystemTime::now();
             let mut last_outbound_ip = if !cfg!(target_os = "android") {
                 crate::network::detect_default_outbound_ipv4()
             } else {
                 None
             };
-            let mut net_change_grace_ticks: u8 = 0;
-            let mut zero_connectivity_ticks: u32 = 0;
+            let mut net_change_grace_until: Option<std::time::Instant> = None;
+            let mut zero_connectivity_since: Option<std::time::Instant> = None;
             let mut last_failover_at: Option<std::time::Instant> = None;
+            let mut last_outbound_probe_at = std::time::Instant::now();
             loop {
                 let is_live = state_poll
                     .sessions
@@ -1447,18 +1449,9 @@ impl AppState {
                             break;
                         }
 
-                        let _op = state_poll.session_op_lock.lock().await;
-                        let still_same = !state_poll.is_shutting_down()
-                            && state_poll.sessions.read().await.iter().any(|s| {
-                                s.session_id == slot_poll.session_id && s.gen == my_gen
-                            });
-                        if !still_same {
-                            break;
-                        }
                         let req = slot_poll.last_req.read().await.clone();
                         let session_id = slot_poll.session_id.clone();
                         let is_ephemeral = slot_poll.is_ephemeral;
-                        drop(_op);
                         match state_poll
                             .auto_restart_crashed_slot(session_id, my_gen, req, is_ephemeral)
                             .await
@@ -1565,7 +1558,9 @@ impl AppState {
                         .unwrap_or_default()
                         > Duration::from_secs(25)
                     {
-                        net_change_grace_ticks = 4;
+                        crate::network::invalidate_bypass_dns_cache();
+                        net_change_grace_until =
+                            Some(std::time::Instant::now() + Duration::from_secs(8));
                         state_poll
                             .append_log(
                                 "info",
@@ -1576,10 +1571,18 @@ impl AppState {
                     }
                     last_wall = now_wall;
 
-                    if ticks > 0 && ticks.is_multiple_of(5) {
-                        if let Some(cur_ip) = crate::network::detect_default_outbound_ipv4() {
+                    if last_outbound_probe_at.elapsed() >= Duration::from_secs(10) {
+                        last_outbound_probe_at = std::time::Instant::now();
+                        if let Ok(Ok(Some(cur_ip))) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::task::spawn_blocking(crate::network::detect_default_outbound_ipv4),
+                        )
+                        .await
+                        {
                             if last_outbound_ip.is_some_and(|prev| prev != cur_ip) {
-                                net_change_grace_ticks = 4;
+                                crate::network::invalidate_bypass_dns_cache();
+                                net_change_grace_until =
+                                    Some(std::time::Instant::now() + Duration::from_secs(8));
                                 state_poll
                                     .append_log(
                                         "info",
@@ -1603,26 +1606,30 @@ impl AppState {
                         )
                     };
                     if has_relay || has_remote_peer {
-                        zero_connectivity_ticks = 0;
-                        net_change_grace_ticks = 0;
+                        zero_connectivity_since = None;
+                        net_change_grace_until = None;
                     } else {
-                        zero_connectivity_ticks = zero_connectivity_ticks.saturating_add(1);
-                        let should_net_recover = if net_change_grace_ticks > 0 {
-                            net_change_grace_ticks -= 1;
-                            net_change_grace_ticks == 0
-                        } else {
-                            false
+                        let now_inst = std::time::Instant::now();
+                        let zero_since = *zero_connectivity_since.get_or_insert(now_inst);
+                        let should_net_recover = match net_change_grace_until {
+                            Some(deadline) if now_inst >= deadline => {
+                                net_change_grace_until = None;
+                                true
+                            }
+                            _ => false,
                         };
                         let use_pub = slot_poll.last_req.read().await.use_public_relays != Some(false);
                         let failover_ready = last_failover_at
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(90));
-                        let should_relay_failover =
-                            !should_net_recover && use_pub && zero_connectivity_ticks >= 12 && failover_ready;
+                        let should_relay_failover = !should_net_recover
+                            && use_pub
+                            && zero_since.elapsed() >= Duration::from_secs(24)
+                            && failover_ready;
 
                         if should_net_recover || should_relay_failover {
-                            last_failover_at = Some(std::time::Instant::now());
-                            zero_connectivity_ticks = 0;
+                            zero_connectivity_since = None;
                             if should_relay_failover {
+                                last_failover_at = Some(std::time::Instant::now());
                                 state_poll
                                     .append_log(
                                         "warn",
@@ -1660,7 +1667,21 @@ impl AppState {
                 }
 
                 ticks = ticks.wrapping_add(1);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Fast-poll (800ms) during initial peer discovery (first 16s while no remote peer is visible)
+                // so newly joined rooms surface members quickly, then settle to power-saving 2s polling.
+                let fast_discovery = poller_started_at.elapsed() < Duration::from_secs(16)
+                    && !slot_poll
+                        .peers
+                        .read()
+                        .await
+                        .iter()
+                        .any(|p| !p.is_self && !p.is_public_server);
+                let poll_delay = if fast_discovery {
+                    Duration::from_millis(800)
+                } else {
+                    Duration::from_secs(2)
+                };
+                tokio::time::sleep(poll_delay).await;
             }
         });
         *slot.poller_task.lock().await = Some(poller);

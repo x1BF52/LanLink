@@ -259,8 +259,20 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
         "lanlink_app"
     });
 
+    if fs::symlink_metadata(root)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime root must not be a symlink",
+        ));
+    }
     if is_bundle_intact(&target_dir) {
         cleanup_old_versions(root, PAYLOAD_HASH);
+        return Ok(app_exe);
+    }
+    if target_dir.exists() && is_version_dir_in_use(&target_dir) && app_exe.is_file() {
         return Ok(app_exe);
     }
 
@@ -301,6 +313,17 @@ fn main() {
     let _launch_guard = NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1");
 
     if is_headless {
+        #[cfg(windows)]
+        if _launch_guard.as_ref().is_some_and(|g| g.already_existed) {
+            let core_already_up = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], 17890)),
+                Duration::from_millis(150),
+            )
+            .is_ok();
+            if core_already_up {
+                return;
+            }
+        }
         // Pure headless launch: extract bundle and start ONLY `lanlink-core.exe` (zero Flutter RAM!).
         let root = runtime_root();
         let Ok(app_exe) = ensure_extracted(&root) else {

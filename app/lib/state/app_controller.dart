@@ -1471,6 +1471,14 @@ class AppController extends ChangeNotifier {
   }) =>
       _client.addRelay(name: name, uri: uri, notes: notes);
 
+  Future<RelayNode> updateRelay({
+    required String id,
+    required String name,
+    required String uri,
+    String notes = '',
+  }) =>
+      _client.updateRelay(id: id, name: name, uri: uri, notes: notes);
+
   Future<void> removeRelay(String id) => _client.removeRelay(id);
 
   Future<RelayNode> toggleRelay(String id, bool enabled) async {
@@ -1726,24 +1734,84 @@ class AppController extends ChangeNotifier {
     return status;
   }
 
+  /// Local disk inspection of `C:\ProgramData\LanLink\service\` so missing DLLs (e.g. Packet.dll)
+  /// or same-version rc upgrades are detected even when attached to an older service binary.
+  ({List<String> missingFiles, bool binaryOutdated})
+      inspectLocalWindowsServiceFiles() =>
+          _client.inspectLocalWindowsServiceFiles();
+
+  /// Upgrades or repairs an already-installed `LanLinkService` in place using THIS newly bundled
+  /// `lanlink-core.exe --upgrade-service`, then hot-attaches to the restarted service.
+  Future<String> upgradeOrRepairWindowsService({
+    void Function(String step)? onStep,
+  }) async {
+    final prevHealth = await _client.fetchHealthInfo(
+      timeout: const Duration(milliseconds: 500),
+    );
+    final prevNonce = prevHealth?.bootNonce ?? '';
+    onStep?.call('请求管理员权限…');
+    final launched = await _client.upgradeWindowsServiceInPlaceWindows();
+    if (!launched) {
+      throw CoreApiException('已取消管理员授权，服务未修改');
+    }
+    onStep?.call('更新并重启服务…');
+    _wsGeneration++;
+    await _wsSub?.cancel();
+    await _client.closeWebSocket();
+
+    // Wait for the old service to stop and the freshly deployed LanLinkService to come up.
+    var sawDown = false;
+    var serviceCameUp = false;
+    for (var i = 0; i < 45; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      final info = await _client.fetchHealthInfo(
+        timeout: const Duration(milliseconds: 450),
+      );
+      if (info == null) {
+        sawDown = true;
+        continue;
+      }
+      if (info.runMode == 'service' &&
+          (sawDown || (prevNonce.isNotEmpty && info.bootNonce != prevNonce))) {
+        serviceCameUp = true;
+        break;
+      }
+    }
+    onStep?.call('重新挂载服务…');
+    final ok = await _client.ensureDaemonRunning();
+    if (ok) {
+      await _syncInitialData();
+      unawaited(_connectWsLoop());
+    } else {
+      _scheduleReconnect();
+    }
+    if (!serviceCameUp && _snapshot.serviceStatus.activeInThisCore != true) {
+      throw CoreApiException('服务升级或重启超时，请在设置中检查服务状态后重试');
+    }
+    return 'Windows 系统服务已同步更新并恢复运行';
+  }
+
   /// Installs or upgrades `LanLinkService` on Windows and seamlessly hot-attaches to it.
   Future<String> installWindowsService({
     List<String>? autoStartRoomIds,
+    void Function(String step)? onStep,
   }) async {
+    onStep?.call('部署服务文件…');
     final res = await _client.installWindowsService(
       autoStartRoomIds: autoStartRoomIds,
     );
     final msg = (res['message'] as String?) ?? 'Windows 系统服务已安装';
     final needsHandoff = (res['needs_handoff'] as bool?) ?? false;
     if (needsHandoff) {
+      onStep?.call('切换后台服务…');
       _wsGeneration++;
       await _wsSub?.cancel();
       await _client.closeWebSocket();
       // Wait for old managed core to exit and SCM to bring up LanLinkService, then hot-attach!
-      for (var i = 0; i < 16; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 500));
+      for (var i = 0; i < 36; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
         final info = await _client.fetchHealthInfo(
-          timeout: const Duration(milliseconds: 600),
+          timeout: const Duration(milliseconds: 450),
         );
         if (info != null && info.runMode == 'service') {
           break;
@@ -1761,25 +1829,29 @@ class AppController extends ChangeNotifier {
   }
 
   /// Uninstalls `LanLinkService` (syncing rooms back to user dir) and seamlessly returns to portable core.
-  Future<String> uninstallWindowsService() async {
+  Future<String> uninstallWindowsService({
+    void Function(String step)? onStep,
+  }) async {
+    onStep?.call('停止并卸载服务…');
     final res = await _client.uninstallWindowsService();
     final msg = (res['message'] as String?) ?? '已卸载 Windows 系统服务';
     final needsHandoff = (res['needs_handoff'] as bool?) ?? false;
     if (needsHandoff) {
+      onStep?.call('恢复便携核心…');
       _wsGeneration++;
       await _wsSub?.cancel();
       await _client.closeWebSocket();
       await _client.resetManagedSessionToken();
-      for (var i = 0; i < 18; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 500));
+      for (var i = 0; i < 36; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
         final info = await _client.fetchHealthInfo(
-          timeout: const Duration(milliseconds: 450),
+          timeout: const Duration(milliseconds: 400),
         );
         if (info == null) {
           break;
         }
       }
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await Future<void>.delayed(const Duration(milliseconds: 180));
       final ok = await _client.ensureDaemonRunning();
       if (ok) {
         await _syncInitialData();

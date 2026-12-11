@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -809,10 +810,12 @@ async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4
                     return ips;
                 }
                 if dns_response_has_fake_ipv4(&buf[..n], tx_id) {
-                    // Upstream router is intercepting UDP:53 itself; fall back to HTTPS DoH immediately!
+                    // Upstream router is intercepting UDP:53 itself; remember briefly & fall back to HTTPS DoH immediately!
+                    mark_udp53_hijacked();
                     break;
                 }
             }
+            Ok(Ok(_)) => continue,
             _ => break,
         }
     }
@@ -1047,19 +1050,95 @@ async fn probe_quic_addr(addr: SocketAddr, phys_if: Option<u32>) -> Option<f64> 
                     return Some(start.elapsed().as_secs_f64() * 1000.0);
                 }
             }
+            Ok(Ok(_)) => continue,
             _ => break,
         }
     }
     None
 }
 
-/// Resolve a domain's real IPv4 bypassing both local proxy TUNs and upstream router Fake-IP / UDP:53 hijacks.
-pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4Addr> {
-    let direct = resolve_ipv4_direct_dns(domain, phys_if).await;
-    if !direct.is_empty() {
-        return direct;
+const BYPASS_DNS_CACHE_TTL: Duration = Duration::from_secs(90);
+
+type BypassDnsCacheMap = HashMap<(String, Option<u32>), (Instant, Vec<Ipv4Addr>)>;
+
+fn bypass_dns_cache() -> &'static Mutex<BypassDnsCacheMap> {
+    static CACHE: OnceLock<Mutex<BypassDnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn udp53_hijacked_cell() -> &'static Mutex<Option<Instant>> {
+    static CELL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+/// Clear cached Fake-IP bypass DNS entries & UDP:53 hijack hint (e.g. on network switch).
+pub fn invalidate_bypass_dns_cache() {
+    if let Ok(mut guard) = bypass_dns_cache().lock() {
+        guard.clear();
     }
-    resolve_ipv4_via_doh(domain).await
+    if let Ok(mut guard) = udp53_hijacked_cell().lock() {
+        *guard = None;
+    }
+}
+
+fn mark_udp53_hijacked() {
+    if let Ok(mut guard) = udp53_hijacked_cell().lock() {
+        *guard = Some(Instant::now());
+    }
+}
+
+fn is_udp53_recently_hijacked() -> bool {
+    udp53_hijacked_cell()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|t| t.elapsed() < BYPASS_DNS_CACHE_TTL)
+}
+
+/// Resolve a domain's real IPv4 bypassing both local proxy TUNs and upstream router Fake-IP / UDP:53 hijacks.
+/// Uses a short-lived 90-second in-memory cache keyed by `(domain, phys_if)` and skips redundant UDP:53 probes
+/// once router UDP:53 hijacking is detected.
+pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4Addr> {
+    let key = (
+        domain.trim().trim_end_matches('.').to_ascii_lowercase(),
+        phys_if,
+    );
+    if let Ok(guard) = bypass_dns_cache().lock() {
+        if let Some((ts, ips)) = guard.get(&key) {
+            if ts.elapsed() < BYPASS_DNS_CACHE_TTL && !ips.is_empty() {
+                return ips.clone();
+            }
+        }
+    }
+
+    let resolved = if is_udp53_recently_hijacked() {
+        let doh = resolve_ipv4_via_doh(domain).await;
+        if !doh.is_empty() {
+            doh
+        } else {
+            resolve_ipv4_direct_dns(domain, phys_if).await
+        }
+    } else {
+        let direct = resolve_ipv4_direct_dns(domain, phys_if).await;
+        if !direct.is_empty() {
+            direct
+        } else {
+            resolve_ipv4_via_doh(domain).await
+        }
+    };
+
+    if !resolved.is_empty() {
+        if let Ok(mut guard) = bypass_dns_cache().lock() {
+            if guard.len() >= 64 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < BYPASS_DNS_CACHE_TTL);
+                if guard.len() >= 64 {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, (Instant::now(), resolved.clone()));
+        }
+    }
+    resolved
 }
 
 /// Inspect EasyTier peer URIs before launching `easytier-core`:
@@ -2457,6 +2536,30 @@ pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
 }
 
 #[cfg(windows)]
+fn resolve_windows_system_tool(program: &str) -> std::path::PathBuf {
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let candidate = match program.to_ascii_lowercase().as_str() {
+        "powershell" | "powershell.exe" => std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe"),
+        "netsh" | "netsh.exe" => std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("netsh.exe"),
+        _ => return std::path::PathBuf::from(program),
+    };
+    if candidate.is_file() {
+        candidate
+    } else {
+        std::path::PathBuf::from(program)
+    }
+}
+
+#[cfg(windows)]
 async fn run_win_cmd_with_timeout(
     program: &str,
     args: &[&str],
@@ -2465,7 +2568,8 @@ async fn run_win_cmd_with_timeout(
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut cmd = tokio::process::Command::new(program);
+    let resolved = resolve_windows_system_tool(program);
+    let mut cmd = tokio::process::Command::new(&resolved);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2520,36 +2624,8 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
             actions.push(format!("已降低虚拟网卡 {dev_name} 路由优先级 (Metric 200)"));
         }
 
-        // 2. Best-effort set ONLY LanLink/EasyTier virtual adapters to Private network category.
-        let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-            Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
-            if ($p) { \
-                foreach ($item in $p) { \
-                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
-                    $item.InterfaceAlias \
-                } \
-            }";
-        if let Some(out) = run_win_cmd_with_timeout(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps_script,
-            ],
-            Duration::from_millis(3500),
-        )
-        .await
-        {
-            let changed = String::from_utf8_lossy(&out.stdout);
-            if out.status.success() && !changed.trim().is_empty() {
-                actions.push("已将虚拟网卡设为「专用网络」".to_string());
-            }
-        }
-
-        // 3. Allow easytier-core.exe outer tunnel traffic on all profiles (required for public-IP P2P hole-punching)
+        // 2. Allow easytier-core.exe outer tunnel traffic FIRST (fast netsh, ~100ms) so initial
+        //    LAN/P2P handshakes are never blocked while slower PowerShell network profile runs.
         if let Some(exe) = easytier_core_path {
             if exe.is_file() {
                 let exe_str = exe.to_string_lossy().to_string();
@@ -2585,7 +2661,7 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
             }
         }
 
-        // 4. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
+        // 3. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
         //    ONLY when both localip AND remoteip belong to this session's encrypted LanLink /24 subnet.
         let rule_name_arg = format!("name=LanLink Virtual LAN ({subnet_cidr})");
         let local_ip_arg = format!("localip={subnet_cidr}");
@@ -2624,6 +2700,36 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
         {
             if out.status.success() {
                 actions.push(format!("已放行虚拟网段 {subnet_cidr} 内互通与 Ping"));
+            }
+        }
+
+        // 4. Best-effort set ONLY LanLink/EasyTier virtual adapters to Private network category
+        //    (runs last because PowerShell 5.1 cold-start takes ~2-3s).
+        let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+            Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
+            if ($p) { \
+                foreach ($item in $p) { \
+                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
+                    $item.InterfaceAlias \
+                } \
+            }";
+        if let Some(out) = run_win_cmd_with_timeout(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps_script,
+            ],
+            Duration::from_millis(3500),
+        )
+        .await
+        {
+            let changed = String::from_utf8_lossy(&out.stdout);
+            if out.status.success() && !changed.trim().is_empty() {
+                actions.push("已将虚拟网卡设为「专用网络」".to_string());
             }
         }
 

@@ -69,6 +69,68 @@ impl AppState {
         Ok(node)
     }
 
+    pub async fn update_relay(
+        &self,
+        id: &str,
+        input: RelayNodeInput,
+    ) -> Result<RelayNode, String> {
+        if input.uri.len() > 256
+            || crate::models::has_forbidden_control_or_format_chars(&input.uri)
+        {
+            return Err("节点地址过长或包含非法字符".into());
+        }
+        let normalized_uri = normalize_easytier_uri(&input.uri).map_err(|e| e.to_string())?;
+        let name = if input.name.trim().is_empty() {
+            normalized_uri.clone()
+        } else {
+            input.name.trim().to_string()
+        };
+        if name.chars().count() > 64
+            || crate::models::has_forbidden_control_or_format_chars(&name)
+        {
+            return Err("节点名称最多 64 个字符且不能包含控制或隐藏格式字符".into());
+        }
+        let notes = input.notes.trim().to_string();
+        if notes.chars().count() > 200
+            || crate::models::has_forbidden_control_or_format_chars(&notes)
+        {
+            return Err("节点备注最多 200 个字符且不能包含控制或隐藏格式字符".into());
+        }
+        let (updated, uri_changed, cfg_clone) = {
+            let mut cfg = self.persisted.write().await;
+            let node = cfg
+                .relays
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| "未找到对应的节点".to_string())?;
+            if node.is_builtin || node.is_public {
+                return Err("社区公共节点不支持编辑，可新增自定义节点".into());
+            }
+            let uri_changed = node.uri != normalized_uri;
+            node.name = name;
+            node.uri = normalized_uri;
+            node.notes = notes;
+            if uri_changed {
+                node.last_rtt_ms = None;
+                node.reachable = None;
+            }
+            (node.clone(), uri_changed, cfg.clone())
+        };
+        self.save_config_snapshot(cfg_clone).await?;
+        if uri_changed {
+            self.mark_config_dirty_if_connected("自定义节点地址已更新")
+                .await;
+        }
+        self.append_log(
+            "ok",
+            "relays",
+            format!("已更新节点: {} ({})", updated.name, updated.uri),
+        )
+        .await;
+        self.broadcast_snapshot().await;
+        Ok(updated)
+    }
+
     pub async fn remove_relay(&self, id: &str) -> Result<(), String> {
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
@@ -198,8 +260,8 @@ impl AppState {
             .trim()
             .to_string();
         let is_custom_feed = !custom_feed.is_empty();
-        if is_custom_feed && !custom_feed.starts_with("https://") {
-            return Err("自定义节点订阅源必须以 https:// 开头".into());
+        if is_custom_feed && !is_safe_feed_url(&custom_feed) {
+            return Err("自定义节点订阅源必须为公网 https:// 地址（禁止指向本机或内网 IP）".into());
         }
 
         let urls: Vec<String> = if is_custom_feed {
@@ -211,7 +273,7 @@ impl AppState {
                 .collect()
         };
 
-        let (fetched_nodes, source_label) = fetch_relay_feed_racing(urls).await;
+        let (fetched_nodes, source_label) = fetch_relay_feed_racing(urls, is_custom_feed).await;
 
         let cfg_clone = {
             let mut cfg = self.persisted.write().await;
@@ -324,16 +386,112 @@ impl AppState {
     }
 }
 
+fn is_public_feed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !(v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                && !crate::network::is_proxy_fake_ipv4(v4)
+        }
+        std::net::IpAddr::V6(v6) => crate::network::is_public_global_ipv6(v6),
+    }
+}
+
+/// Validate that a user-configured relay feed URL is a public HTTPS URL (blocks SSRF to
+/// localhost, loopback, link-local cloud metadata, and private RFC1918 addresses).
+pub(crate) fn is_safe_feed_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() > 512
+        || crate::models::has_forbidden_control_or_format_chars(trimmed)
+        || !trimmed.starts_with("https://")
+    {
+        return false;
+    }
+    let after = &trimmed["https://".len()..];
+    let authority = after.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host_raw = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((h, _)) = rest.split_once(']') else {
+            return false;
+        };
+        h
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_public_feed_ip(ip);
+    }
+    true
+}
+
+/// Pre-flight DNS SSRF check for user-configured custom feed URLs: reject if DNS resolves
+/// to any loopback, RFC1918 private, or link-local address (allow router Fake-IP 198.18.0.0/15
+/// when transparent proxies are enabled so legitimate public feeds still work behind Clash).
+fn custom_feed_dns_resolves_safely(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Some(after) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = after.split('/').next().unwrap_or("");
+    let host_port = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:443")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:443")
+    };
+    let Ok(addrs) = host_port.to_socket_addrs() else {
+        return false;
+    };
+    let mut saw_any = false;
+    for sa in addrs {
+        saw_any = true;
+        match sa.ip() {
+            std::net::IpAddr::V4(v4) if crate::network::is_proxy_fake_ipv4(v4) => continue,
+            other => {
+                if !is_public_feed_ip(other) {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_any
+}
+
 /// Race candidate feed URLs in parallel and return the first valid non-empty parsed relay list.
-async fn fetch_relay_feed_racing(urls: Vec<String>) -> (Vec<ParsedFeedNode>, String) {
+async fn fetch_relay_feed_racing(
+    urls: Vec<String>,
+    strict_custom_ssrf: bool,
+) -> (Vec<ParsedFeedNode>, String) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<ParsedFeedNode>, String)>(urls.len().max(1));
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
         let tx = tx.clone();
         handles.push(tokio::task::spawn_blocking(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(6))
-                .build();
+            if strict_custom_ssrf && !custom_feed_dns_resolves_safely(&url) {
+                return;
+            }
+            let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(6));
+            if strict_custom_ssrf {
+                // Prevent open-redirect SSRF pivots from a public domain to a loopback/LAN target
+                builder = builder.redirects(0);
+            }
+            let agent = builder.build();
             let ua = format!("LanLink/{}", env!("CARGO_PKG_VERSION"));
             let Ok(resp) = agent
                 .get(&url)

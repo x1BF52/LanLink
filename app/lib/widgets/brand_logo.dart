@@ -74,7 +74,7 @@ class _LanLinkLogoState extends State<LanLinkLogo>
     final isDark = theme.brightness == Brightness.dark;
     final disableAnims = MediaQuery.disableAnimationsOf(context);
     final activeColor =
-        isDark ? const Color(0xFF22C55E) : const Color(0xFF16A34A);
+        isDark ? const Color(0xFF3FB978) : const Color(0xFF16A34A);
 
     return TweenAnimationBuilder<double>(
       tween: Tween<double>(end: widget.isConnected ? 1.0 : 0.0),

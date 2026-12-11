@@ -72,6 +72,22 @@ pub fn is_allowed_local_origin(origin: &str) -> bool {
     }
 }
 
+/// Strict local `Host` header check (prevents browser DNS Rebinding attacks such as
+/// `http://evil.com:17890` resolving to `127.0.0.1` and issuing same-origin requests without `Origin`).
+fn is_allowed_local_host(host_header: &str) -> bool {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    is_allowed_local_origin(&format!("http://{trimmed}"))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -131,6 +147,15 @@ async fn local_security_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // 0. Always enforce strict local Host whitelist when Host header is present (blocks DNS Rebinding!)
+    if let Some(host_val) = req.headers().get(axum::http::header::HOST) {
+        let allowed = host_val.to_str().is_ok_and(is_allowed_local_host);
+        if !allowed {
+            return err_resp(StatusCode::FORBIDDEN, "拒绝非法 Host 请求头（疑似 DNS 重绑定）")
+                .into_response();
+        }
+    }
+
     // 1. Always enforce strict Origin check when an Origin header is present (protects HTTP & WS!)
     if let Some(origin_val) = req.headers().get(axum::http::header::ORIGIN) {
         let allowed = origin_val
@@ -211,7 +236,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/relays", post(add_relay))
         .route("/api/v1/relays/ping-all", post(ping_all_relays))
         .route("/api/v1/relays/sync-public", post(sync_public_relays))
-        .route("/api/v1/relays/:id", delete(delete_relay))
+        .route("/api/v1/relays/:id", put(update_relay).delete(delete_relay))
         .route("/api/v1/relays/:id/ping", post(ping_relay))
         .route("/api/v1/relays/:id/toggle", post(toggle_relay))
         .route("/api/v1/games/presets", get(get_game_presets))
@@ -612,6 +637,17 @@ async fn add_relay(
     }
 }
 
+async fn update_relay(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(input): Json<RelayNodeInput>,
+) -> impl IntoResponse {
+    match state.update_relay(&id, input).await {
+        Ok(node) => (StatusCode::OK, Json(node)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
 async fn delete_relay(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -929,7 +965,7 @@ async fn install_service_handler(
             if needs_handoff {
                 let st = state.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
                     st.request_shutdown();
                 });
             }
@@ -953,7 +989,7 @@ async fn uninstall_service_handler(State(state): State<Arc<AppState>>) -> impl I
             if needs_handoff {
                 let st = state.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
                     st.request_shutdown();
                 });
             }

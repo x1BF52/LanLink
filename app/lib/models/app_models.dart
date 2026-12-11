@@ -1163,6 +1163,8 @@ class WindowsServiceStatus {
     this.runMode = 'managed',
     this.installedVersion,
     this.versionMismatch = false,
+    this.needsRepair = false,
+    this.missingFiles = const [],
   });
 
   final bool supported;
@@ -1172,6 +1174,8 @@ class WindowsServiceStatus {
   final String runMode; // 'managed', 'headless', 'service'
   final String? installedVersion;
   final bool versionMismatch;
+  final bool needsRepair;
+  final List<String> missingFiles;
 
   bool get isServiceActive => activeInThisCore || (installed && running);
   bool get isHeadlessMode => runMode == 'headless';
@@ -1185,6 +1189,11 @@ class WindowsServiceStatus {
       runMode: (json['run_mode'] as String?) ?? 'managed',
       installedVersion: json['installed_version'] as String?,
       versionMismatch: (json['version_mismatch'] as bool?) ?? false,
+      needsRepair: (json['needs_repair'] as bool?) ?? false,
+      missingFiles: (json['missing_files'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
     );
   }
 }

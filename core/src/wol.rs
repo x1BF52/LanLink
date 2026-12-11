@@ -384,7 +384,16 @@ fn decode_and_verify_wol_ack(
     if !constant_time_eq(&sig_bytes, &expected) {
         return None;
     }
-    Some((pkt.ok, pkt.msg))
+    let safe_msg = if crate::models::has_forbidden_control_or_format_chars(&pkt.msg) {
+        if pkt.ok {
+            "已发送 WoL 魔术包".to_string()
+        } else {
+            "代发唤醒失败".to_string()
+        }
+    } else {
+        pkt.msg.trim().chars().take(200).collect()
+    };
+    Some((pkt.ok, safe_msg))
 }
 
 /// Send an authenticated remote Wake-on-LAN request over the virtual LAN to an always-on

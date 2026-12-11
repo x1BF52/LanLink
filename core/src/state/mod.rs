@@ -856,8 +856,10 @@ impl AppState {
         .await
         .map_err(|e| format!("安装 Windows 系统服务任务异常: {e}"))??;
 
-        let _ = self.refresh_autostart_status().await;
-        let _ = self.refresh_service_status().await;
+        if !needs_handoff {
+            let _ = self.refresh_autostart_status().await;
+            let _ = self.refresh_service_status().await;
+        }
         self.append_log("ok", "service", &msg).await;
         self.broadcast_snapshot().await;
         Ok((needs_handoff, msg))
@@ -1573,10 +1575,16 @@ impl AppState {
                 .store
                 .encrypt_secret(&room_secret)
                 .map_err(|e| e.to_string())?;
-            let orig_id = if raw_room.id.trim().is_empty() {
-                uuid::Uuid::new_v4().to_string()
+            let raw_id_trimmed = raw_room.id.trim();
+            let orig_id = if !raw_id_trimmed.is_empty()
+                && raw_id_trimmed.len() <= 64
+                && raw_id_trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                raw_id_trimmed.to_string()
             } else {
-                raw_room.id.clone()
+                uuid::Uuid::new_v4().to_string()
             };
             let stored = crate::models::StoredRoomProfile {
                 id: orig_id.clone(),
@@ -1787,10 +1795,11 @@ impl AppState {
                 if matches!(ps.language.as_str(), "zh" | "en") {
                     cfg.settings.language = ps.language.clone();
                 }
-                if ps.relay_feed_url.len() <= 512
-                    && !crate::models::has_forbidden_control_or_format_chars(&ps.relay_feed_url)
+                let trimmed_feed = ps.relay_feed_url.trim();
+                if trimmed_feed.is_empty()
+                    || crate::state::relays::is_safe_feed_url(trimmed_feed)
                 {
-                    cfg.settings.relay_feed_url = ps.relay_feed_url.clone();
+                    cfg.settings.relay_feed_url = trimmed_feed.to_string();
                 }
                 if ps.ui_scale.is_finite() {
                     cfg.settings.ui_scale = ps.ui_scale.clamp(0.85, 1.25);
@@ -1908,6 +1917,7 @@ impl AppState {
             None,
             self.launcher_exe.clone(),
             self.parent_pid,
+            self.run_mode == "headless",
             Some(progress_cb),
         )
         .await?;

@@ -40,7 +40,33 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _fixingFirewall = false;
   bool _exportingLog = false;
   bool _updatingAutoStart = false;
+  String? _serviceActionStep;
+  String? _serviceActionKind; // 'install' | 'uninstall'
+  ({List<String> missingFiles, bool binaryOutdated}) _localSvcCheck = (
+    missingFiles: const <String>[],
+    binaryOutdated: false,
+  );
+  bool _lastSvcInstalledFlag = false;
+  bool _svcCheckScheduled = false;
   _LogFilterMode _logFilter = _LogFilterMode.all;
+
+  void _refreshLocalSvcCheck() {
+    _localSvcCheck = widget.controller.inspectLocalWindowsServiceFiles();
+  }
+
+  void _scheduleLocalSvcRefresh() {
+    if (_svcCheckScheduled) return;
+    _svcCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _svcCheckScheduled = false;
+      if (!mounted) return;
+      final next = widget.controller.inspectLocalWindowsServiceFiles();
+      if (next.binaryOutdated != _localSvcCheck.binaryOutdated ||
+          next.missingFiles.join(',') != _localSvcCheck.missingFiles.join(',')) {
+        setState(() => _localSvcCheck = next);
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -53,6 +79,8 @@ class _SettingsPageState extends State<SettingsPage> {
       text: _syncedListenPort?.toString() ?? '',
     );
     _listenPortFocus = FocusNode();
+    _refreshLocalSvcCheck();
+    _lastSvcInstalledFlag = widget.controller.snapshot.serviceStatus.installed;
   }
 
   Future<void> _applySettings(UserSettings next) async {
@@ -142,21 +170,41 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _installOrUpgradeService() async {
-    if (_updatingAutoStart) return;
+    if (_updatingAutoStart || !mounted) return;
     final controller = widget.controller;
     final s = controller.strings;
-    setState(() => _updatingAutoStart = true);
+    void setStep(String step) {
+      if (mounted) setState(() => _serviceActionStep = step);
+    }
+
+    setState(() {
+      _updatingAutoStart = true;
+      _serviceActionKind = 'install';
+      _serviceActionStep = s.t('准备部署服务…', 'Preparing...');
+    });
     try {
       final validIds = controller.snapshot.settings.autoStartRoomIds
           .where((id) => controller.snapshot.rooms.any((r) => r.id == id))
           .toList();
-      // If currently attached to an older version of LanLinkService, uninstall it first
-      // (preserving rooms) so the newly bundled `lanlink-core.exe` installs cleanly.
-      if (controller.snapshot.serviceStatus.activeInThisCore &&
-          controller.snapshot.serviceStatus.versionMismatch) {
-        await controller.uninstallWindowsService();
+      final svcStatus = controller.snapshot.serviceStatus;
+      final localCheck = controller.inspectLocalWindowsServiceFiles();
+      final needsInPlaceUpgrade = svcStatus.installed &&
+          (svcStatus.activeInThisCore ||
+              svcStatus.versionMismatch ||
+              svcStatus.needsRepair ||
+              localCheck.missingFiles.isNotEmpty ||
+              localCheck.binaryOutdated);
+
+      if (needsInPlaceUpgrade) {
+        final msg = await controller.upgradeOrRepairWindowsService(
+          onStep: setStep,
+        );
+        if (mounted) context.showToast(msg);
+        return;
       }
+
       if (!controller.snapshot.diagnostics.isElevatedAdmin) {
+        setStep(s.t('请求管理员权限…', 'Requesting admin...'));
         final ok = await controller.elevateCoreInPlaceWindows();
         if (!ok) {
           if (mounted) {
@@ -169,6 +217,7 @@ class _SettingsPageState extends State<SettingsPage> {
       }
       final msg = await controller.installWindowsService(
         autoStartRoomIds: validIds,
+        onStep: setStep,
       );
       if (mounted) context.showToast(msg);
     } catch (e) {
@@ -176,18 +225,34 @@ class _SettingsPageState extends State<SettingsPage> {
         context.showToast(e.toString().replaceFirst('NEEDS_ELEVATION:', ''));
       }
     } finally {
-      if (mounted) setState(() => _updatingAutoStart = false);
+      if (mounted) {
+        _refreshLocalSvcCheck();
+        setState(() {
+          _updatingAutoStart = false;
+          _serviceActionKind = null;
+          _serviceActionStep = null;
+        });
+      }
     }
   }
 
   Future<void> _uninstallService() async {
-    if (_updatingAutoStart) return;
+    if (_updatingAutoStart || !mounted) return;
     final controller = widget.controller;
     final s = controller.strings;
-    setState(() => _updatingAutoStart = true);
+    void setStep(String step) {
+      if (mounted) setState(() => _serviceActionStep = step);
+    }
+
+    setState(() {
+      _updatingAutoStart = true;
+      _serviceActionKind = 'uninstall';
+      _serviceActionStep = s.t('准备卸载服务…', 'Preparing...');
+    });
     try {
       if (!controller.snapshot.diagnostics.isElevatedAdmin &&
           !controller.snapshot.serviceStatus.activeInThisCore) {
+        setStep(s.t('请求管理员权限…', 'Requesting admin...'));
         final ok = await controller.elevateCoreInPlaceWindows();
         if (!ok) {
           if (mounted) {
@@ -198,14 +263,21 @@ class _SettingsPageState extends State<SettingsPage> {
           return;
         }
       }
-      final msg = await controller.uninstallWindowsService();
+      final msg = await controller.uninstallWindowsService(onStep: setStep);
       if (mounted) context.showToast(msg);
     } catch (e) {
       if (mounted) {
         context.showToast(e.toString().replaceFirst('NEEDS_ELEVATION:', ''));
       }
     } finally {
-      if (mounted) setState(() => _updatingAutoStart = false);
+      if (mounted) {
+        _refreshLocalSvcCheck();
+        setState(() {
+          _updatingAutoStart = false;
+          _serviceActionKind = null;
+          _serviceActionStep = null;
+        });
+      }
     }
   }
 
@@ -1074,7 +1146,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ],
                               ],
                             ],
-                            if (autoStart.enabled || svcStatus.installed) ...[
+                            if (autoStart.enabled ||
+                                svcStatus.installed ||
+                                (Platform.isWindows && settings.proMode)) ...[
                               const Divider(height: 1),
                               Padding(
                                 padding: const EdgeInsets.symmetric(vertical: 12),
@@ -1302,152 +1376,237 @@ class _SettingsPageState extends State<SettingsPage> {
                             // Optional Windows Service Mode (Pro mode, or always visible as escape hatch if already installed!)
                             if (settings.proMode || svcStatus.installed) ...[
                             const Divider(height: 1),
-                            Padding(
-                              padding: const EdgeInsets.only(top: 12, bottom: 4),
-                              child: Container(
-                                width: double.infinity,
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: svcStatus.installed
-                                      ? cs.primaryContainer
-                                          .withValues(alpha: 0.35)
-                                      : cs.surfaceContainerHighest
-                                          .withValues(alpha: 0.45),
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Icon(
-                                          Icons.dns_outlined,
-                                          size: 18,
-                                          color: svcStatus.installed
-                                              ? cs.primary
-                                              : cs.onSurfaceVariant,
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Text(
-                                            s.t(
-                                              'Windows 系统服务',
-                                              'Windows Service',
-                                            ),
-                                            style: tt.titleSmall?.copyWith(
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
+                            Builder(
+                              builder: (ctx) {
+                                if (svcStatus.installed != _lastSvcInstalledFlag) {
+                                  _lastSvcInstalledFlag = svcStatus.installed;
+                                  _scheduleLocalSvcRefresh();
+                                }
+                                final localSvcCheck = _localSvcCheck;
+                                final allMissing = <String>{
+                                  ...svcStatus.missingFiles,
+                                  ...localSvcCheck.missingFiles,
+                                }.toList();
+                                final needsRepair = svcStatus.installed &&
+                                    (svcStatus.needsRepair ||
+                                        allMissing.isNotEmpty);
+                                final needsUpgrade = svcStatus.installed &&
+                                    (svcStatus.versionMismatch ||
+                                        localSvcCheck.binaryOutdated);
+                                final isInstallBusy = _updatingAutoStart &&
+                                    _serviceActionKind == 'install';
+                                final isUninstallBusy = _updatingAutoStart &&
+                                    _serviceActionKind == 'uninstall';
+                                return Padding(
+                                  padding:
+                                      const EdgeInsets.only(top: 12, bottom: 4),
+                                  child: Container(
+                                    width: double.infinity,
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      color: needsRepair
+                                          ? cs.errorContainer
+                                              .withValues(alpha: 0.40)
+                                          : (svcStatus.installed
+                                              ? cs.primaryContainer
+                                                  .withValues(alpha: 0.35)
+                                              : cs.surfaceContainerHighest
+                                                  .withValues(alpha: 0.45)),
+                                      borderRadius: BorderRadius.circular(12),
                                     ),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      svcStatus.installed
-                                          ? s.t(
-                                              '已安装 LanLinkService${svcStatus.installedVersion != null ? " v${svcStatus.installedVersion}" : ""}，锁屏前自动连接',
-                                              'LanLinkService is installed. Connects before sign-in and stays online when closed.',
-                                            )
-                                          : s.t(
-                                              '锁屏界面即可自动组网，适合远程桌面或无人值守主机',
-                                              'Connects at the Windows lock screen before sign-in. Ideal for unattended hosts.',
-                                            ),
-                                      style: tt.bodySmall?.copyWith(
-                                        fontSize: 12.5,
-                                        color: cs.onSurfaceVariant,
-                                        height: 1.4,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Wrap(
-                                      spacing: 8,
-                                      runSpacing: 8,
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
-                                        if (!svcStatus.installed)
-                                          FilledButton.tonalIcon(
-                                            style: FilledButton.styleFrom(
-                                              minimumSize: const Size(0, 38),
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                horizontal: 14,
-                                              ),
+                                        Row(
+                                          children: [
+                                            Icon(
+                                              needsRepair
+                                                  ? Icons.warning_amber_rounded
+                                                  : Icons.dns_outlined,
+                                              size: 18,
+                                              color: needsRepair
+                                                  ? cs.error
+                                                  : (svcStatus.installed
+                                                      ? cs.primary
+                                                      : cs.onSurfaceVariant),
                                             ),
-                                            onPressed: (!controller
-                                                        .coreConnected ||
-                                                    _updatingAutoStart)
-                                                ? null
-                                                : _installOrUpgradeService,
-                                            icon: _updatingAutoStart
-                                                ? const SizedBox(
-                                                    width: 14,
-                                                    height: 14,
-                                                    child:
-                                                        CircularProgressIndicator(
-                                                      strokeWidth: 2,
-                                                    ),
-                                                  )
-                                                : const Icon(
-                                                    Icons
-                                                        .install_desktop_rounded,
-                                                    size: 17,
-                                                  ),
-                                            label: Text(
-                                              s.t('安装为系统服务', 'Install Service'),
-                                            ),
-                                          )
-                                        else ...[
-                                          if (svcStatus.versionMismatch)
-                                            FilledButton.tonalIcon(
-                                              style: FilledButton.styleFrom(
-                                                minimumSize: const Size(0, 38),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 14,
-                                                ),
-                                              ),
-                                              onPressed: _updatingAutoStart
-                                                  ? null
-                                                  : _installOrUpgradeService,
-                                              icon: const Icon(
-                                                Icons.system_update_alt_rounded,
-                                                size: 17,
-                                              ),
-                                              label: Text(
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
                                                 s.t(
-                                                  '同步升级服务至 v${snap.coreVersion}',
-                                                  'Upgrade Service',
+                                                  'Windows 系统服务',
+                                                  'Windows Service',
+                                                ),
+                                                style: tt.titleSmall?.copyWith(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w600,
                                                 ),
                                               ),
                                             ),
-                                          OutlinedButton.icon(
-                                            style: OutlinedButton.styleFrom(
-                                              minimumSize: const Size(0, 38),
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                horizontal: 14,
-                                              ),
-                                            ),
-                                            onPressed: _updatingAutoStart
-                                                ? null
-                                                : _uninstallService,
-                                            icon: const Icon(
-                                              Icons.delete_outline_rounded,
-                                              size: 17,
-                                            ),
-                                            label: Text(
-                                              s.t(
-                                                '卸载服务',
-                                                'Uninstall Service',
-                                              ),
-                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          needsRepair
+                                              ? s.t(
+                                                  '检测到服务目录缺少 ${allMissing.join("、")}，请点击下方「修复系统服务」一键补齐',
+                                                  'Missing ${allMissing.join(", ")} in service directory. Click Repair Service below.',
+                                                )
+                                              : (svcStatus.installed
+                                                  ? s.t(
+                                                      '已安装 LanLinkService${svcStatus.installedVersion != null ? " v${svcStatus.installedVersion}" : ""}，锁屏前自动连接${needsUpgrade ? "（检测到新版程序，可一键同步升级）" : ""}',
+                                                      'LanLinkService is installed. Connects before sign-in and stays online when closed.',
+                                                    )
+                                                  : s.t(
+                                                      '锁屏界面即可自动组网，适合远程桌面或无人值守主机',
+                                                      'Connects at the Windows lock screen before sign-in. Ideal for unattended hosts.',
+                                                    )),
+                                          style: tt.bodySmall?.copyWith(
+                                            fontSize: 12.5,
+                                            color: needsRepair
+                                                ? cs.onErrorContainer
+                                                : cs.onSurfaceVariant,
+                                            height: 1.4,
                                           ),
-                                        ],
+                                        ),
+                                        const SizedBox(height: 10),
+                                        Wrap(
+                                          spacing: 8,
+                                          runSpacing: 8,
+                                          children: [
+                                            if (!svcStatus.installed)
+                                              FilledButton.tonalIcon(
+                                                style: FilledButton.styleFrom(
+                                                  minimumSize:
+                                                      const Size(0, 38),
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                    horizontal: 14,
+                                                  ),
+                                                ),
+                                                onPressed: (!controller
+                                                            .coreConnected ||
+                                                        _updatingAutoStart)
+                                                    ? null
+                                                    : _installOrUpgradeService,
+                                                icon: _updatingAutoStart
+                                                    ? const SizedBox(
+                                                        width: 14,
+                                                        height: 14,
+                                                        child:
+                                                            CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                        ),
+                                                      )
+                                                    : const Icon(
+                                                        Icons
+                                                            .install_desktop_rounded,
+                                                        size: 17,
+                                                      ),
+                                                label: Text(
+                                                  _updatingAutoStart &&
+                                                          _serviceActionStep !=
+                                                              null
+                                                      ? _serviceActionStep!
+                                                      : s.t(
+                                                          '安装为系统服务',
+                                                          'Install Service',
+                                                        ),
+                                                ),
+                                              )
+                                            else ...[
+                                              if (needsRepair || needsUpgrade)
+                                                FilledButton.tonalIcon(
+                                                  style: FilledButton.styleFrom(
+                                                    minimumSize:
+                                                        const Size(0, 38),
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 14,
+                                                    ),
+                                                  ),
+                                                  onPressed: _updatingAutoStart
+                                                      ? null
+                                                      : _installOrUpgradeService,
+                                                  icon: isInstallBusy
+                                                      ? const SizedBox(
+                                                          width: 14,
+                                                          height: 14,
+                                                          child:
+                                                              CircularProgressIndicator(
+                                                            strokeWidth: 2,
+                                                          ),
+                                                        )
+                                                      : Icon(
+                                                          needsRepair
+                                                              ? Icons
+                                                                  .build_circle_outlined
+                                                              : Icons
+                                                                  .system_update_alt_rounded,
+                                                          size: 17,
+                                                        ),
+                                                  label: Text(
+                                                    isInstallBusy &&
+                                                            _serviceActionStep !=
+                                                                null
+                                                        ? _serviceActionStep!
+                                                        : (needsRepair
+                                                            ? s.t(
+                                                                '修复系统服务',
+                                                                'Repair Service',
+                                                              )
+                                                            : s.t(
+                                                                '同步升级服务至 v${snap.coreVersion}',
+                                                                'Upgrade Service',
+                                                              )),
+                                                  ),
+                                                ),
+                                              OutlinedButton.icon(
+                                                style: OutlinedButton.styleFrom(
+                                                  minimumSize:
+                                                      const Size(0, 38),
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                    horizontal: 14,
+                                                  ),
+                                                ),
+                                                onPressed: _updatingAutoStart
+                                                    ? null
+                                                    : _uninstallService,
+                                                icon: isUninstallBusy
+                                                    ? const SizedBox(
+                                                        width: 14,
+                                                        height: 14,
+                                                        child:
+                                                            CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                        ),
+                                                      )
+                                                    : const Icon(
+                                                        Icons
+                                                            .delete_outline_rounded,
+                                                        size: 17,
+                                                      ),
+                                                label: Text(
+                                                  isUninstallBusy &&
+                                                          _serviceActionStep !=
+                                                              null
+                                                      ? _serviceActionStep!
+                                                      : s.t(
+                                                          '卸载服务',
+                                                          'Uninstall Service',
+                                                        ),
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
                                       ],
                                     ),
-                                  ],
-                                ),
-                              ),
+                                  ),
+                                );
+                              },
                             ),
                             ],
                           ],

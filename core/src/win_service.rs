@@ -1,9 +1,10 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::models::WindowsServiceStatus;
 
@@ -203,6 +204,49 @@ pub fn read_service_meta() -> Option<ServiceMeta> {
     serde_json::from_str::<ServiceMeta>(&raw).ok()
 }
 
+/// Returns names of required EasyTier runtime files missing from `bin_dir`.
+pub fn missing_required_service_files(bin_dir: &Path) -> Vec<String> {
+    ["easytier-core.exe", "Packet.dll", "wintun.dll"]
+        .into_iter()
+        .filter(|name| {
+            let p = bin_dir.join(name);
+            fs::metadata(&p)
+                .map(|m| !m.is_file() || m.len() == 0)
+                .unwrap_or(true)
+        })
+        .map(String::from)
+        .collect()
+}
+
+fn sha256_file(path: &Path) -> Option<[u8; 32]> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().into())
+}
+
+/// Fast-path equality check (length first, then SHA-256) so reinstalling/upgrading the Windows
+/// service avoids rewriting unchanged 24MB binaries and triggering redundant Windows Defender scans.
+pub fn files_identical_sha256(src: &Path, dst: &Path) -> bool {
+    let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst)) else {
+        return false;
+    };
+    if !sm.is_file() || !dm.is_file() || sm.len() != dm.len() {
+        return false;
+    }
+    match (sha256_file(src), sha256_file(dst)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Query real-time Windows Service installation & running status.
 pub fn query_windows_service_status(active_run_mode: &str) -> WindowsServiceStatus {
     let active_in_this_core = active_run_mode == "service";
@@ -212,6 +256,12 @@ pub fn query_windows_service_status(active_run_mode: &str) -> WindowsServiceStat
         let meta = read_service_meta();
         let installed_version = meta.map(|m| m.version);
         let cur_ver = env!("CARGO_PKG_VERSION");
+        let missing_files = if installed {
+            missing_required_service_files(&service_bin_dir().join("bin"))
+        } else {
+            Vec::new()
+        };
+        let needs_repair = installed && !missing_files.is_empty();
         let version_mismatch = installed
             && installed_version
                 .as_deref()
@@ -224,6 +274,8 @@ pub fn query_windows_service_status(active_run_mode: &str) -> WindowsServiceStat
             run_mode: active_run_mode.to_string(),
             installed_version,
             version_mismatch,
+            needs_repair,
+            missing_files,
         }
     }
     #[cfg(not(windows))]
@@ -236,6 +288,8 @@ pub fn query_windows_service_status(active_run_mode: &str) -> WindowsServiceStat
             run_mode: active_run_mode.to_string(),
             installed_version: None,
             version_mismatch: false,
+            needs_repair: false,
+            missing_files: Vec::new(),
         }
     }
 }
@@ -327,6 +381,34 @@ pub fn run_helper_uninstall_service(wait_pid: u32) -> Result<(), String> {
     }
 }
 
+/// Elevated CLI mode (`--upgrade-service`): run directly by the newly bundled `lanlink-core.exe`
+/// to stop any older `LanLinkService`, update `C:\ProgramData\LanLink\service\` binaries & DLLs
+/// (including `Packet.dll` / `wintun.dll`) while preserving existing room configs & service token,
+/// and restart `LanLinkService`.
+pub fn run_upgrade_service_cli(
+    data_dir: &Path,
+    easytier_dir: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if !crate::network::is_elevated_admin() {
+            return Err("NEEDS_ELEVATION:`--upgrade-service` 需要管理员权限运行".to_string());
+        }
+        let (_, _) = win_impl::install_service_blocking_inner(
+            data_dir,
+            easytier_dir,
+            "upgrade_cli",
+            false,
+        )?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (data_dir, easytier_dir);
+        Err("`--upgrade-service` 仅支持 Windows 平台".to_string())
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -369,8 +451,22 @@ mod win_impl {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn system32_tool(name: &str) -> PathBuf {
+        let sys_root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        let candidate = PathBuf::from(sys_root).join("System32").join(name);
+        if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from(name)
+        }
+    }
+
     fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
-        Command::new(program)
+        let resolved = system32_tool(program);
+        Command::new(&resolved)
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -422,13 +518,23 @@ mod win_impl {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match run_hidden("icacls.exe", &arg_refs) {
             Ok(out) if !out.status.success() => {
-                tracing::warn!(
-                    "icacls failed for token file {}: {}",
+                let _ = fs::remove_file(path);
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let out_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Err(format!(
+                    "无法锁定令牌文件权限 ({}): {} {}",
                     path.display(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+                    err,
+                    out_s
+                ));
             }
-            Err(e) => tracing::warn!("icacls exec error for {}: {e}", path.display()),
+            Err(e) => {
+                let _ = fs::remove_file(path);
+                return Err(format!(
+                    "执行 icacls 锁定令牌文件权限失败 ({}): {e}",
+                    path.display()
+                ));
+            }
             _ => {}
         }
         Ok(())
@@ -501,6 +607,15 @@ mod win_impl {
         easytier_dir: Option<&Path>,
         active_run_mode: &str,
     ) -> Result<(bool, String), String> {
+        install_service_blocking_inner(current_data_dir, easytier_dir, active_run_mode, true)
+    }
+
+    pub fn install_service_blocking_inner(
+        current_data_dir: &Path,
+        easytier_dir: Option<&Path>,
+        active_run_mode: &str,
+        sync_user_data: bool,
+    ) -> Result<(bool, String), String> {
         let cur_exe = std::env::current_exe()
             .map_err(|e| format!("无法获取当前核心程序路径: {e}"))?;
         let bins = discover_easytier_binaries(easytier_dir);
@@ -523,12 +638,12 @@ mod win_impl {
         let (already_installed, already_running) = query_sc_status();
         if already_running && active_run_mode != "service" {
             let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
-            for _ in 0..25 {
+            for _ in 0..120 {
                 let (_, r) = query_sc_status();
                 if !r {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(150));
             }
         }
 
@@ -537,12 +652,23 @@ mod win_impl {
         fs::create_dir_all(&svc_data)
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
-        // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.)
-        // (skip self-copy if already running from svc_dir)
+        // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
+        // skipping unchanged files via SHA-256 to avoid redundant Defender scans.
         let target_core = svc_dir.join("lanlink-core.exe");
         if active_run_mode != "service" {
-            fs::copy(&cur_exe, &target_core)
-                .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
+            if !files_identical_sha256(&cur_exe, &target_core) {
+                // Wait briefly if Windows is still releasing the old service exe image mapping.
+                for _ in 0..25 {
+                    if !target_core.is_file()
+                        || OpenOptions::new().write(true).open(&target_core).is_ok()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                fs::copy(&cur_exe, &target_core)
+                    .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
+            }
             let entries = fs::read_dir(et_dir)
                 .map_err(|e| format!("读取 EasyTier 目录 {} 失败: {e}", et_dir.display()))?;
             for entry in entries.flatten() {
@@ -558,21 +684,27 @@ mod win_impl {
                     || lower == "easytier-cli.exe"
                     || lower.ends_with(".dll");
                 if should_copy {
-                    fs::copy(&src_f, svc_et_dir.join(fname))
-                        .map_err(|e| format!("复制 {fname} 到服务目录失败: {e}"))?;
-                }
-            }
-            for required in ["easytier-core.exe", "Packet.dll", "wintun.dll"] {
-                if !svc_et_dir.join(required).is_file() {
-                    return Err(format!(
-                        "服务目录缺少必需组件 {required}（请确认 EasyTier bin/ 目录完整）"
-                    ));
+                    let dst_f = svc_et_dir.join(fname);
+                    if !files_identical_sha256(&src_f, &dst_f) {
+                        fs::copy(&src_f, &dst_f)
+                            .map_err(|e| format!("复制 {fname} 到服务目录失败: {e}"))?;
+                    }
                 }
             }
         }
+        let missing = missing_required_service_files(&svc_et_dir);
+        if !missing.is_empty() {
+            return Err(format!(
+                "服务目录缺少必需组件 {}（请使用新版程序点击修复/升级服务）",
+                missing.join("、")
+            ));
+        }
 
         // Sync user's rooms/config/secret key into C:\ProgramData\LanLink\data
-        sync_data_dir_files(current_data_dir, &svc_data)?;
+        // (in `--upgrade-service` mode, preserve existing service config.json if already populated)
+        if sync_user_data || !svc_data.join("config.json").is_file() {
+            sync_data_dir_files(current_data_dir, &svc_data)?;
+        }
 
         // Harden directory ACLs before writing token & registering SYSTEM service
         restrict_service_bin_dir_acl(&svc_dir);
@@ -659,6 +791,10 @@ mod win_impl {
         if active_run_mode == "service" {
             return Ok((false, "Windows 系统服务配置已同步更新".to_string()));
         }
+        if active_run_mode == "upgrade_cli" {
+            let _ = run_hidden("sc.exe", &["start", SERVICE_NAME]);
+            return Ok((false, "Windows 系统服务已原地升级并重启".to_string()));
+        }
 
         // Spawn elevated detached helper to wait for THIS core to release port 17890, then start LanLinkService!
         let my_pid = std::process::id();
@@ -716,9 +852,30 @@ mod win_impl {
     }
 
     pub fn helper_start_service(wait_pid: u32) -> Result<(), String> {
-        wait_pid_exit(wait_pid, 12_000);
-        std::thread::sleep(Duration::from_millis(350));
-        let _ = run_hidden("sc.exe", &["start", SERVICE_NAME]);
+        wait_pid_exit(wait_pid, 16_000);
+        // Ensure port 17890 is released before starting LanLinkService so bind() never races.
+        for _ in 0..25 {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], 17890)),
+                Duration::from_millis(80),
+            )
+            .is_err()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        for attempt in 0..3 {
+            if let Ok(out) = run_hidden("sc.exe", &["start", SERVICE_NAME]) {
+                if out.status.success() {
+                    break;
+                }
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        }
         Ok(())
     }
 
@@ -955,6 +1112,23 @@ SERVICE_NAME: LanLinkService
         assert_eq!(tok.len(), 64);
         write_runtime_token_file(&tok_path, &tok, None).unwrap();
         assert_eq!(read_trimmed_token(&tok_path).as_deref(), Some(tok.as_str()));
+
+        let bin_dir = root.join("svc_bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("easytier-core.exe"), b"core").unwrap();
+        fs::write(bin_dir.join("wintun.dll"), b"wintun").unwrap();
+        assert_eq!(
+            missing_required_service_files(&bin_dir),
+            vec!["Packet.dll".to_string()]
+        );
+        fs::write(bin_dir.join("Packet.dll"), b"packet").unwrap();
+        assert!(missing_required_service_files(&bin_dir).is_empty());
+
+        let dup = root.join("Packet_copy.dll");
+        fs::write(&dup, b"packet").unwrap();
+        assert!(files_identical_sha256(&bin_dir.join("Packet.dll"), &dup));
+        fs::write(&dup, b"packet2").unwrap();
+        assert!(!files_identical_sha256(&bin_dir.join("Packet.dll"), &dup));
 
         let _ = fs::remove_dir_all(root);
     }

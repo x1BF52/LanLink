@@ -634,6 +634,7 @@ pub struct EasyTierRpcTarget {
 pub struct EasyTierRunner {
     child: Child,
     config_file: PathBuf,
+    core_dir: Option<PathBuf>,
     pub rpc_port: u16,
     pub cli_path: Option<PathBuf>,
     #[allow(dead_code)]
@@ -771,6 +772,7 @@ impl EasyTierRunner {
         Ok(Self {
             child,
             config_file,
+            core_dir: core_path.parent().map(Path::to_path_buf),
             rpc_port,
             cli_path: bins.cli_path.clone(),
             virtual_ip,
@@ -783,10 +785,34 @@ impl EasyTierRunner {
             Ok(Some(status)) => {
                 let code = status.code();
                 if matches!(code, Some(-1073741515) | Some(-1073741701)) {
-                    Some(
-                        "easytier-core 启动失败 (0xc0000135 缺少运行库 DLL)：请确认 bin/ 目录下包含 Packet.dll 与 wintun.dll。"
-                            .to_string(),
-                    )
+                    let hex_code = match code {
+                        Some(-1073741515) => "0xc0000135",
+                        Some(-1073741701) => "0xc000007b",
+                        _ => "0xc0000135",
+                    };
+                    let dir_str = self
+                        .core_dir
+                        .as_deref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "bin/".to_string());
+                    let mut missing = Vec::new();
+                    if let Some(dir) = self.core_dir.as_deref() {
+                        for req in ["Packet.dll", "wintun.dll"] {
+                            if !dir.join(req).is_file() {
+                                missing.push(req);
+                            }
+                        }
+                    }
+                    if !missing.is_empty() {
+                        Some(format!(
+                            "easytier-core 启动失败 ({hex_code} 缺少 {})：目录 {dir_str} 组件不完整（若已安装系统服务，请在「设置 → Windows 系统服务」点击修复/升级服务）。",
+                            missing.join("、")
+                        ))
+                    } else {
+                        Some(format!(
+                            "easytier-core 启动失败 ({hex_code} 运行库加载失败，目录 {dir_str})：请检查安全软件是否拦截了 Packet.dll / wintun.dll。"
+                        ))
+                    }
                 } else {
                     Some(format!("easytier-core 意外退出 ({status})"))
                 }
@@ -1188,6 +1214,11 @@ fn is_benign_easytier_noise(msg: &str) -> bool {
         || lower.contains("peer rpc transport read aborted, exiting")
         // 5. Harmless IPv6 STUN lookup failure on IPv4-only / AAAA-filtered router networks
         || (lower.contains("lookup host for stun failed") && lower.contains("-v6."))
+        // 6. Routine EasyTier v2.6.x relay connect & OSPF route-sync chatter logged at WARN upstream
+        || lower.contains("easytier::peers::foreign_network_client: add new peer conn")
+        || lower.contains("easytier::connector::manual: reconn_tasks done, reconn result: some(ok(")
+        || lower.contains("easytier::peers::peer_ospf_route: new_initiator:")
+        || lower.contains("easytier::peers::peer_ospf_route: session id mismatch, clear saved info")
 }
 
 /// Clean an EasyTier stdout/stderr line, detect its real severity level, strip redundant
@@ -1280,12 +1311,17 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             cost
         };
 
-        let latency_ms = item.get("lat_ms").and_then(|v| {
-            v.as_f64().or_else(|| {
-                v.as_str()
-                    .and_then(|s| s.trim_end_matches("ms").trim().parse().ok())
+        let latency_ms = item
+            .get("lat_ms")
+            .and_then(|v| {
+                v.as_f64().or_else(|| {
+                    v.as_str()
+                        .and_then(|s| s.trim_end_matches("ms").trim().parse().ok())
+                })
             })
-        });
+            // EasyTier uses exact `1000` (1000.0 ms) as an unmeasured OSPF default sentinel
+            // before the first liveness-echo RTT sample arrives; hide it instead of flashing 1000ms.
+            .filter(|ms| ms.is_finite() && *ms > 0.0 && (*ms - 1000.0).abs() > 0.001);
         let loss_rate = item.get("loss_rate").and_then(|v| {
             v.as_f64().or_else(|| {
                 v.as_str()
@@ -1624,7 +1660,9 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
                     .and_then(|r| json_get_any(r, &["path_latency", "pathLatency"]))
                     .and_then(|v| v.as_i64())
                 {
-                    if pl > 0 {
+                    // EasyTier initializes unmeasured OSPF `path_latency` to 1000ms before the
+                    // first real RTT echo completes; ignore that placeholder sentinel.
+                    if pl > 0 && pl != 1000 {
                         best_lat_ms = Some(pl as f64);
                     }
                 }

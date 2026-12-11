@@ -74,6 +74,10 @@ pub struct Cli {
     /// Internal elevated helper: stop & delete LanLinkService after PID exits
     #[arg(long, hide = true)]
     pub helper_uninstall_service: Option<u32>,
+
+    /// Elevated one-shot CLI: stop old LanLinkService, deploy THIS binary + sibling bin/ DLLs, and restart service
+    #[arg(long, default_value_t = false, hide = true)]
+    pub upgrade_service: bool,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -264,6 +268,15 @@ pub fn run_cli_main_sync() {
     }
 
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+
+    if cli.upgrade_service {
+        if let Err(e) = win_service::run_upgrade_service_cli(&data_dir, cli.easytier_dir.as_deref())
+        {
+            eprintln!("upgrade-service error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if cli.service {
         if let Err(e) = win_service::run_windows_service_dispatcher(

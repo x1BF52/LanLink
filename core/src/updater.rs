@@ -986,6 +986,7 @@ pub async fn download_and_apply_update(
     custom_mirror: Option<String>,
     launcher_exe_override: Option<PathBuf>,
     parent_gui_pid: Option<u32>,
+    relaunch_headless: bool,
     on_progress: Option<UpdateProgressCallback>,
 ) -> Result<ApplyUpdateResponse, String> {
     tokio::task::spawn_blocking(move || {
@@ -995,6 +996,7 @@ pub async fn download_and_apply_update(
             custom_mirror.as_deref(),
             launcher_exe_override.as_deref(),
             parent_gui_pid,
+            relaunch_headless,
             on_progress.as_deref(),
         )
     })
@@ -1009,6 +1011,7 @@ fn download_and_apply_blocking(
     _custom_mirror: Option<&str>,
     _launcher_exe_override: Option<&Path>,
     _parent_gui_pid: Option<u32>,
+    _relaunch_headless: bool,
     _on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
     Ok(ApplyUpdateResponse {
@@ -1027,8 +1030,11 @@ fn download_and_apply_blocking(
     custom_mirror: Option<&str>,
     launcher_exe_override: Option<&Path>,
     parent_gui_pid: Option<u32>,
+    relaunch_headless: bool,
     on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
+    #[cfg(not(windows))]
+    let _ = relaunch_headless;
     let emit = |downloaded_bytes: u64,
                 total_bytes: Option<u64>,
                 mirror: &str,
@@ -1368,6 +1374,11 @@ fn download_and_apply_blocking(
             let src_esc = final_path.to_string_lossy().replace('\'', "''");
             let dst_esc = target_exe.to_string_lossy().replace('\'', "''");
             let gui_pid = parent_gui_pid.unwrap_or(0);
+            let ps_arg_list = if relaunch_headless {
+                "@('--after-update','--headless','--autostart')"
+            } else {
+                "'--after-update'"
+            };
             // Write with UTF-8 BOM so Windows PowerShell 5.1 decodes Chinese paths reliably!
             let script = format!(
                 "\u{FEFF}$src = '{src_esc}'\n\
@@ -1393,9 +1404,9 @@ fn download_and_apply_blocking(
                      }}\n\
                  }}\n\
                  if ($replaced) {{\n\
-                     Start-Process -FilePath $dst -ArgumentList '--after-update'\n\
+                     Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
                  }} else {{\n\
-                     Start-Process -FilePath $src -ArgumentList '--after-update'\n\
+                     Start-Process -FilePath $src -ArgumentList {ps_arg_list}\n\
                  }}\n"
             );
             let script_arg = script_path.to_string_lossy().into_owned();
@@ -1408,8 +1419,24 @@ fn download_and_apply_blocking(
                     f.sync_all()
                 })
                 .is_ok();
+            let ps_exe = {
+                let sys_root = std::env::var("SystemRoot")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| r"C:\Windows".to_string());
+                let p = PathBuf::from(sys_root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe");
+                if p.is_file() {
+                    p
+                } else {
+                    PathBuf::from("powershell.exe")
+                }
+            };
             if wrote_script
-                && Command::new("powershell")
+                && Command::new(&ps_exe)
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
@@ -1442,8 +1469,12 @@ fn download_and_apply_blocking(
         }
 
         // Portable ZIP launch or read-only folder: launch downloaded single-file EXE directly
-        let _ = Command::new(&final_path)
-            .arg("--after-update")
+        let mut relaunch_cmd = Command::new(&final_path);
+        relaunch_cmd.arg("--after-update");
+        if relaunch_headless {
+            relaunch_cmd.arg("--headless").arg("--autostart");
+        }
+        let _ = relaunch_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -64,12 +64,13 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       'easytier/easytier:latest --no-tun -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010 '
       '--relay-network-whitelist "myteam-*"';
 
-  Future<void> _showAddRelayDialog() async {
+  Future<void> _showAddRelayDialog({RelayNode? existing}) async {
     final c = widget.controller;
     final s = c.strings;
-    final nameCtrl = TextEditingController();
-    final uriCtrl = TextEditingController();
-    final notesCtrl = TextEditingController();
+    final isEdit = existing != null;
+    final nameCtrl = TextEditingController(text: existing?.name ?? '');
+    final uriCtrl = TextEditingController(text: existing?.uri ?? '');
+    final notesCtrl = TextEditingController(text: existing?.notes ?? '');
 
     String? uriError;
     var submitting = false;
@@ -79,8 +80,12 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
         notifiers: [nameCtrl, uriCtrl, notesCtrl],
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
-            icon: const Icon(Icons.dns_rounded),
-            title: Text(s.t('添加 EasyTier 节点', 'Add EasyTier Node')),
+            icon: Icon(isEdit ? Icons.edit_outlined : Icons.dns_rounded),
+            title: Text(
+              isEdit
+                  ? s.t('编辑 EasyTier 节点', 'Edit EasyTier Node')
+                  : s.t('添加 EasyTier 节点', 'Add EasyTier Node'),
+            ),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 500),
               child: SingleChildScrollView(
@@ -108,8 +113,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                         hintText: 'tcp://example.com:11010',
                         errorText: uriError,
                         helperText: s.t(
-                          '支持 tcp://、udp://、wss://、wg:// 或直接填 IP/域名',
-                          'Supports tcp://, udp://, wss://, wg:// or bare host',
+                          '支持 tcp://、udp://、wss://、wg://、quic:// 或直接填 IP/域名',
+                          'Supports tcp://, udp://, wss://, wg://, quic:// or bare host',
                         ),
                       ),
                     ),
@@ -168,11 +173,30 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           uriError = null;
                         });
                         try {
-                          await c.addRelay(
-                            name: nameCtrl.text.trim(),
-                            uri: raw,
-                            notes: notesCtrl.text.trim(),
-                          );
+                          if (isEdit) {
+                            if (mounted) {
+                              setState(() => _busyRelayIds.add(existing.id));
+                            }
+                            try {
+                              await c.updateRelay(
+                                id: existing.id,
+                                name: nameCtrl.text.trim(),
+                                uri: raw,
+                                notes: notesCtrl.text.trim(),
+                              );
+                            } finally {
+                              if (mounted) {
+                                setState(
+                                    () => _busyRelayIds.remove(existing.id));
+                              }
+                            }
+                          } else {
+                            await c.addRelay(
+                              name: nameCtrl.text.trim(),
+                              uri: raw,
+                              notes: notesCtrl.text.trim(),
+                            );
+                          }
                           if (ctx.mounted) Navigator.pop(ctx, true);
                         } catch (e) {
                           if (ctx.mounted) {
@@ -194,7 +218,132 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
     );
 
     if (ok == true && mounted) {
-      context.showToast(s.t('已添加节点', 'Node saved'));
+      context.showToast(
+        isEdit
+            ? s.t('已更新节点', 'Node updated')
+            : s.t('已添加节点', 'Node saved'),
+      );
+    }
+  }
+
+  Future<void> _showRelayFeedDialog() async {
+    final c = widget.controller;
+    final s = c.strings;
+    final currentFeed = c.snapshot.settings.relayFeedUrl;
+    final ctrl = TextEditingController(text: currentFeed);
+    String? errText;
+    var saving = false;
+
+    final savedAndSync = await showMd3Dialog<bool>(
+      context: context,
+      builder: (ctx) => DialogControllerScope(
+        notifiers: [ctrl],
+        child: StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            icon: const Icon(Icons.rss_feed_rounded),
+            title: Text(s.t('公共节点订阅源', 'Public Node Feed URL')),
+            content: SizedBox(
+              width: responsiveDialogWidth(ctx, 500),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t(
+                      '留空将自动使用 LanLink 官方内置节点列表（国内多镜像并发加速）。也可填写自定义 relays.json 的 HTTPS 链接。',
+                      'Leave blank to use the built-in official feed. Or enter a custom HTTPS relays.json URL.',
+                    ),
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          height: 1.45,
+                        ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: ctrl,
+                    onChanged: (_) {
+                      setDialogState(() => errText = null);
+                    },
+                    decoration: InputDecoration(
+                      labelText: s.t('订阅源 URL（留空恢复默认）', 'Feed URL (Blank = Default)'),
+                      hintText: 'https://example.com/relays.json',
+                      errorText: errText,
+                      suffixIcon: ctrl.text.isNotEmpty
+                          ? IconButton(
+                              tooltip: s.t('清空恢复默认', 'Reset to default'),
+                              onPressed: () {
+                                ctrl.clear();
+                                setDialogState(() => errText = null);
+                              },
+                              icon: const Icon(Icons.clear_rounded, size: 18),
+                            )
+                          : null,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx, false),
+                child: Text(s.t('取消', 'Cancel')),
+              ),
+              FilledButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        final raw = ctrl.text.trim();
+                        if (raw.isNotEmpty && !raw.startsWith('https://')) {
+                          setDialogState(
+                            () => errText = s.t(
+                              '请填写以 https:// 开头的公网订阅地址，或留空使用默认源',
+                              'Must start with https:// or leave blank for default',
+                            ),
+                          );
+                          return;
+                        }
+                        setDialogState(() {
+                          saving = true;
+                          errText = null;
+                        });
+                        try {
+                          await c.updateSettings(
+                            c.snapshot.settings.copyWith(relayFeedUrl: raw),
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() {
+                              saving = false;
+                              errText = e.toString();
+                            });
+                          }
+                        }
+                      },
+                child: Text(
+                  saving ? s.t('保存中...', 'Saving...') : s.t('保存并同步', 'Save & Sync'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (savedAndSync == true && mounted) {
+      setState(() => _syncingPublic = true);
+      try {
+        await c.syncPublicRelays();
+        if (mounted) {
+          context.showToast(
+            s.t('订阅源已更新并完成节点测速', 'Feed updated & nodes probed'),
+          );
+        }
+      } catch (e) {
+        if (mounted) context.showToast(e.toString());
+      } finally {
+        if (mounted) setState(() => _syncingPublic = false);
+      }
     }
   }
 
@@ -309,6 +458,18 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       ),
     );
 
+    final feedConfigBtn = IconButton.outlined(
+      style: IconButton.styleFrom(
+        fixedSize: const Size(40, 40),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: customFeed.isNotEmpty ? cs.primaryContainer : null,
+        foregroundColor: customFeed.isNotEmpty ? cs.onPrimaryContainer : null,
+      ),
+      tooltip: s.t('配置公共节点订阅源', 'Configure Node Feed URL'),
+      onPressed: (_syncingPublic || !c.coreConnected) ? null : _showRelayFeedDialog,
+      icon: const Icon(Icons.rss_feed_rounded, size: 18),
+    );
+
     return LayoutBuilder(
       builder: (ctx, outerBox) {
         final isCompact = outerBox.maxWidth < 600;
@@ -396,6 +557,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                   Expanded(child: pingAllBtn),
                                   const SizedBox(width: 8),
                                   Expanded(child: syncPublicBtn),
+                                  const SizedBox(width: 8),
+                                  feedConfigBtn,
                                 ],
                               ),
                             ],
@@ -414,7 +577,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                 spacing: 8,
                                 runSpacing: 8,
                                 crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [pingAllBtn, syncPublicBtn],
+                                children: [pingAllBtn, syncPublicBtn, feedConfigBtn],
                               ),
                             ],
                           ),
@@ -512,9 +675,10 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                   ],
                 ),
               ),
+              if (!Platform.isAndroid) ...[
               const SizedBox(height: 14),
 
-              // Section 3: Collapsible Self-host Docker Guide (unobtrusive)
+              // Section 3: Collapsible Self-host Docker Guide (unobtrusive, desktop only)
               CommonCard(
                 padding: EdgeInsets.zero,
                 color: cs.surfaceContainerLow,
@@ -630,6 +794,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
+              ],
             ],
           ),
         ),
@@ -824,7 +989,26 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                   size: 16,
                                 ),
                         ),
-                        if (!node.isBuiltin)
+                        if (!node.isBuiltin) ...[
+                          if (!node.isPublic)
+                            IconButton(
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints.tightFor(
+                                width: 28,
+                                height: 28,
+                              ),
+                              style: const ButtonStyle(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              tooltip: s.t('编辑', 'Edit'),
+                              onPressed: _busyRelayIds.contains(node.id)
+                                  ? null
+                                  : () => _showAddRelayDialog(existing: node),
+                              icon: const Icon(
+                                Icons.edit_outlined,
+                                size: 16,
+                              ),
+                            ),
                           IconButton(
                             padding: EdgeInsets.zero,
                             constraints: const BoxConstraints.tightFor(
@@ -842,6 +1026,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                               size: 16,
                             ),
                           ),
+                        ],
                       ],
                     ),
                   ],
@@ -923,13 +1108,22 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           )
                         : const Icon(Icons.network_ping_rounded, size: 18),
                   ),
-                  if (!node.isBuiltin)
+                  if (!node.isBuiltin) ...[
+                    if (!node.isPublic)
+                      IconButton(
+                        tooltip: s.t('编辑', 'Edit'),
+                        onPressed: _busyRelayIds.contains(node.id)
+                            ? null
+                            : () => _showAddRelayDialog(existing: node),
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                      ),
                     IconButton(
                       tooltip: s.t('删除', 'Delete'),
                       onPressed:
                           _busyRelayIds.contains(node.id) ? null : onDelete,
                       icon: const Icon(Icons.delete_outline_rounded, size: 18),
                     ),
+                  ],
                   toggleSwitch,
                 ],
               ),
