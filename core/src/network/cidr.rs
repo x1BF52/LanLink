@@ -1,0 +1,611 @@
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+use super::stun_dns::is_proxy_fake_ipv4;
+
+/// Check if current process has elevated/administrator privileges (needed for TUN virtual adapter).
+pub fn is_elevated_admin() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elev as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            );
+            CloseHandle(token);
+            ok != 0 && elev.TokenIsElevated != 0
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android TUN mode uses standard user-consented VpnService (no root/UAC needed).
+        true
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        // Inspect kernel-reported effective UID from /proc/self/status (never trust spoofable USER env var).
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    let mut cols = rest.split_whitespace();
+                    let _ruid = cols.next();
+                    let euid = cols.next();
+                    return euid == Some("0");
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Represents an active IPv4 interface address together with its true subnet mask (CIDR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ipv4Network {
+    pub ip: Ipv4Addr,
+    pub mask: Ipv4Addr,
+}
+
+impl Ipv4Network {
+    pub fn from_prefix(ip: Ipv4Addr, prefix_len: u8) -> Self {
+        let mask_u32 = if prefix_len == 0 {
+            0
+        } else if prefix_len >= 32 {
+            u32::MAX
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        Self {
+            ip,
+            mask: Ipv4Addr::from(mask_u32),
+        }
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        u32::from(self.mask).count_ones() as u8
+    }
+
+    pub fn network_addr(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.ip) & u32::from(self.mask))
+    }
+
+    /// True if this CIDR overlaps with another CIDR (handles /8, /16, /24, /32 accurately).
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let a_mask = u32::from(self.mask);
+        let b_mask = u32::from(other.mask);
+        // Ignore degenerate 0.0.0.0/0 default route masks if ever encountered
+        if a_mask == 0 || b_mask == 0 {
+            return false;
+        }
+        let common_mask = a_mask & b_mask;
+        (u32::from(self.ip) & common_mask) == (u32::from(other.ip) & common_mask)
+    }
+
+    pub fn to_cidr_string(self) -> String {
+        format!("{}/{}", self.network_addr(), self.prefix_len())
+    }
+}
+
+/// Enumerate active non-loopback local IPv4 networks (address + true subnet mask).
+pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRTABLE};
+
+        let mut size: u32 = 0;
+        let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+        if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return Vec::new();
+        }
+
+        // Retry up to 3 times if adapters are hot-plugged between sizing and reading
+        let mut buf: Vec<u32> = Vec::new();
+        let mut ok = ERROR_INSUFFICIENT_BUFFER;
+        for _ in 0..3 {
+            let word_len = (size as usize).div_ceil(std::mem::size_of::<u32>());
+            buf.resize(word_len.max(16), 0);
+            let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+            ok = unsafe { GetIpAddrTable(table_ptr, &mut size, 0) };
+            if ok != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+        if ok != 0 {
+            return Vec::new();
+        }
+
+        let table_ptr = buf.as_ptr() as *const MIB_IPADDRTABLE;
+        let mut out = BTreeSet::new();
+        unsafe {
+            let count = (*table_ptr).dwNumEntries as usize;
+            let first_row = (*table_ptr).table.as_ptr();
+            for i in 0..count {
+                let row = &*first_row.add(i);
+                // Ignore disconnected/deleting Windows interfaces (MIB_IPADDR_DISCONNECTED=0x0008,
+                // MIB_IPADDR_DELETED=0x0040) so draining Wintun/VPN NICs don't trigger false conflicts.
+                const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
+                const MIB_IPADDR_DELETED: u16 = 0x0040;
+                if (row.wType & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED)) != 0 {
+                    continue;
+                }
+                // dwAddr and dwMask are in network byte order (big-endian bytes in memory)
+                let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+                let raw_mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
+                let mask = if u32::from(raw_mask) == 0 {
+                    Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    raw_mask
+                };
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                    out.insert(Ipv4Network { ip, mask });
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[cfg(unix)]
+    {
+        let mut out = BTreeSet::new();
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    let is_up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+                    if is_up
+                        && !ifa.ifa_addr.is_null()
+                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                    {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                        let mask = if !ifa.ifa_netmask.is_null()
+                            && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                        {
+                            let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                            let m = Ipv4Addr::from(u32::from_be(nm.sin_addr.s_addr));
+                            if u32::from(m) == 0 {
+                                Ipv4Addr::new(255, 255, 255, 0)
+                            } else {
+                                m
+                            }
+                        } else {
+                            Ipv4Addr::new(255, 255, 255, 0)
+                        };
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                            out.insert(Ipv4Network { ip, mask });
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// Enumerate active non-loopback local IPv4 addresses on all network adapters.
+pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    enumerate_local_ipv4_networks()
+        .into_iter()
+        .map(|n| n.ip)
+        .collect()
+}
+
+/// Return all occupied local IPv4 networks with real CIDR masks (e.g. `/8`, `/16`, `/24`).
+pub fn detect_occupied_ipv4_networks() -> Vec<Ipv4Network> {
+    enumerate_local_ipv4_networks()
+}
+
+/// Strictly validate and normalize an RFC1918 private IPv4 CIDR (e.g. `192.168.1.55/24` -> `192.168.1.0/24`).
+/// Guarantees that BOTH the network address and broadcast address stay completely inside the same
+/// RFC1918 block (`10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16`), making `0.0.0.0/0`,
+/// public IP ranges, CGNAT, loopback, link-local, and `198.18.0.0/15` proxy TUN ranges impossible.
+pub fn validate_and_normalize_private_cidr(
+    raw: &str,
+    min_prefix: u8,
+    max_prefix: u8,
+) -> Result<(Ipv4Addr, u8, String), String> {
+    let trimmed = raw.trim();
+    let Some((ip_part, prefix_part)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "网段格式无效：`{trimmed}`（请使用 CIDR 格式，例如 192.168.1.0/24）"
+        ));
+    };
+    let ip: Ipv4Addr = ip_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("网段 IP 无效：`{trimmed}`"))?;
+    let prefix: u8 = prefix_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("网段掩码长度无效：`{trimmed}`"))?;
+    if prefix == 0 || prefix > 32 || prefix < min_prefix || prefix > max_prefix {
+        return Err(format!(
+            "安全限制：子网掩码长度必须在 /{min_prefix} ~ /{max_prefix} 之间（禁止 0.0.0.0/0 全局路由）：`{trimmed}`"
+        ));
+    }
+    let mask_u32 = u32::MAX << (32 - prefix);
+    let net_u32 = u32::from(ip) & mask_u32;
+    let bcast_u32 = net_u32 | !mask_u32;
+    let net = Ipv4Addr::from(net_u32);
+    let bcast = Ipv4Addr::from(bcast_u32);
+
+    let rfc1918_class = |a: Ipv4Addr| -> Option<u8> {
+        let o = a.octets();
+        if o[0] == 10 {
+            Some(1)
+        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+            Some(2)
+        } else if o[0] == 192 && o[1] == 168 {
+            Some(3)
+        } else {
+            None
+        }
+    };
+    let same_private_block = match (rfc1918_class(net), rfc1918_class(bcast)) {
+        (Some(c1), Some(c2)) => c1 == c2,
+        _ => false,
+    };
+    if !same_private_block {
+        return Err(format!(
+            "安全限制：仅允许私有内网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16），已拒绝 `{trimmed}`"
+        ));
+    }
+    Ok((net, prefix, format!("{net}/{prefix}")))
+}
+
+/// Accepts either a full RFC1918 CIDR (`192.168.1.0/24` or `192.168.1.50/32`) or,
+/// when `max_prefix == 32`, a bare private IPv4 host address (`192.168.1.50` -> `192.168.1.50/32`).
+pub fn validate_private_cidr_or_host_ip(
+    raw: &str,
+    min_prefix: u8,
+    max_prefix: u8,
+) -> Result<(Ipv4Addr, u8, String), String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains('/') && max_prefix == 32 {
+        if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+            return validate_and_normalize_private_cidr(&format!("{ip}/32"), min_prefix, 32);
+        }
+    }
+    validate_and_normalize_private_cidr(trimmed, min_prefix, max_prefix)
+}
+
+/// Returns true if `ip` falls inside the IPv4 CIDR `net/prefix` (safe for any `prefix` in `1..=32`).
+pub fn cidr_contains_ipv4(net: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
+    if prefix == 0 || prefix > 32 {
+        return false;
+    }
+    let mask = if prefix == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from(net) & mask) == (u32::from(ip) & mask)
+}
+
+/// Returns true if two IPv4 CIDRs overlap at all (e.g., `/32` inside `/24`, or two identical `/24`s).
+pub fn cidrs_overlap(net1: Ipv4Addr, p1: u8, net2: Ipv4Addr, p2: u8) -> bool {
+    if p1 == 0 || p1 > 32 || p2 == 0 || p2 > 32 {
+        return false;
+    }
+    let min_p = p1.min(p2);
+    let mask = if min_p == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - min_p)
+    };
+    (u32::from(net1) & mask) == (u32::from(net2) & mask)
+}
+
+/// Returns true if the given private CIDR overlaps any active local physical private LAN adapter
+/// (excluding LanLink's own `10.144..220.144.0/24` virtual subnets).
+pub fn cidr_overlaps_local_physical_lan(cidr: &str) -> bool {
+    let Ok((net, prefix, _)) = validate_private_cidr_or_host_ip(cidr, 12, 32) else {
+        return false;
+    };
+    for local_cidr in detect_physical_private_lan_cidrs() {
+        if let Ok((lnet, lp, _)) = validate_and_normalize_private_cidr(&local_cidr, 12, 30) {
+            if cidrs_overlap(net, prefix, lnet, lp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-scan read-only lookup of local OS ARP neighbor cache (RFC1918 private IPv4 + unicast MAC).
+/// Used as a convenience picker for `/32` single-device sharing and WoL target MAC selection.
+#[cfg(any(target_os = "linux", windows))]
+pub fn detect_arp_neighbors() -> Vec<crate::models::ArpNeighbor> {
+    let mut out: Vec<crate::models::ArpNeighbor> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
+            parse_proc_net_arp(&content, &mut out, &mut seen);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(output) = std::process::Command::new("arp")
+            .arg("-a")
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            parse_windows_arp_output(&text, &mut out, &mut seen);
+        }
+    }
+
+    out.sort_by(|a, b| a.ip.cmp(&b.ip));
+    out.truncate(64);
+    out
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn detect_arp_neighbors() -> Vec<crate::models::ArpNeighbor> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_proc_net_arp(
+    content: &str,
+    out: &mut Vec<crate::models::ArpNeighbor>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let ip_str = cols[0];
+        let flags = cols[2];
+        let mac_str = cols[3];
+        // Skip incomplete (`0x0`) entries
+        if flags == "0x0" {
+            continue;
+        }
+        let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !ip.is_private() || is_proxy_fake_ipv4(ip) {
+            continue;
+        }
+        let o = ip.octets();
+        if o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            continue;
+        }
+        let Ok((_, norm_mac)) = crate::wol::parse_and_normalize_mac(mac_str) else {
+            continue;
+        };
+        if seen.insert(ip.to_string()) {
+            out.push(crate::models::ArpNeighbor {
+                ip: ip.to_string(),
+                mac: norm_mac,
+            });
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_windows_arp_output(
+    text: &str,
+    out: &mut Vec<crate::models::ArpNeighbor>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !ip.is_private() || is_proxy_fake_ipv4(ip) {
+            continue;
+        }
+        let o = ip.octets();
+        if o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            continue;
+        }
+        let Ok((_, norm_mac)) = crate::wol::parse_and_normalize_mac(cols[1]) else {
+            continue;
+        };
+        if seen.insert(ip.to_string()) {
+            out.push(crate::models::ArpNeighbor {
+                ip: ip.to_string(),
+                mac: norm_mac,
+            });
+        }
+    }
+}
+
+/// Detect local physical RFC1918 LAN CIDRs (sorted with `192.168.x.x` first for home/office routers).
+pub fn detect_physical_private_lan_cidrs() -> Vec<String> {
+    let mut cidrs: Vec<(u8, String)> = Vec::new();
+    for net in detect_occupied_ipv4_networks() {
+        let p = net.prefix_len();
+        if !(16..=30).contains(&p) {
+            continue;
+        }
+        let cand = format!("{}/{p}", net.network_addr());
+        if let Ok((norm_net, norm_p, norm_str)) = validate_and_normalize_private_cidr(&cand, 16, 30) {
+            // Skip LanLink's own typical virtual subnet block (10.144..220.144.0/24)
+            let o = norm_net.octets();
+            if norm_p == 24 && o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+                continue;
+            }
+            let priority = if o[0] == 192 && o[1] == 168 {
+                0
+            } else if o[0] == 172 {
+                1
+            } else {
+                2
+            };
+            if !cidrs.iter().any(|(_, s)| s == &norm_str) {
+                cidrs.push((priority, norm_str));
+            }
+        }
+    }
+    cidrs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    cidrs.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Compute directed IPv4 broadcast addresses for active local physical private LAN adapters
+/// (used alongside `255.255.255.255` when broadcasting Wake-on-LAN magic packets).
+pub fn detect_physical_broadcast_addrs() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for net in detect_occupied_ipv4_networks() {
+        let p = net.prefix_len();
+        if !(16..=30).contains(&p) {
+            continue;
+        }
+        let mask_u32 = u32::from(net.mask);
+        let net_u32 = u32::from(net.ip) & mask_u32;
+        let bcast = Ipv4Addr::from(net_u32 | !mask_u32);
+        if !net.ip.is_private() || is_proxy_fake_ipv4(net.ip) {
+            continue;
+        }
+        let o = Ipv4Addr::from(net_u32).octets();
+        if p == 24 && o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            continue;
+        }
+        if !out.contains(&bcast) {
+            out.push(bcast);
+        }
+    }
+    out
+}
+
+/// Detect whether a proxy TUN adapter (e.g., Clash/FlClash/Mihomo Fake-IP `198.18.0.0/15`) is active.
+pub fn detect_proxy_tun_from_ips(ips: &[Ipv4Addr]) -> bool {
+    ips.iter().any(|ip| {
+        let o = ip.octets();
+        o[0] == 198 && (o[1] == 18 || o[1] == 19)
+    })
+}
+
+/// Pick a non-conflicting Host virtual IP (`a.b.c.1`) whose `/24` does not overlap ANY occupied
+/// local CIDR (including `/8` corporate VPNs, `/16` ZeroTier networks, or `/24` LANs).
+/// Returns `(host_virtual_ip, did_avoid_conflict)`.
+pub fn pick_non_conflicting_host_vip_cidr(
+    preferred_host_ip: Option<&str>,
+    occupied_networks: &[Ipv4Network],
+) -> (String, bool) {
+    let conflicts = |candidate_ip: Ipv4Addr| -> bool {
+        let cand_net = Ipv4Network::from_prefix(candidate_ip, 24);
+        occupied_networks.iter().any(|occ| occ.overlaps(&cand_net))
+    };
+
+    if let Some(pref) = preferred_host_ip {
+        if let Ok(ip) = pref.trim().parse::<Ipv4Addr>() {
+            if ip.is_private() && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                // Always normalize host virtual IP to `.1` on its /24 subnet so EasyTier Host VIP
+                // (`assign_virtual_ip`) matches invite links and No-TUN port-forward targets.
+                let o = ip.octets();
+                let normalized_host = Ipv4Addr::new(o[0], o[1], o[2], 1);
+                if !conflicts(normalized_host) {
+                    return (normalized_host.to_string(), false);
+                }
+            }
+        }
+    }
+
+    let default_ip = Ipv4Addr::new(10, 144, 144, 1);
+    if !conflicts(default_ip) {
+        return (default_ip.to_string(), false);
+    }
+
+    // 1. Try clean cold RFC1918 /24 blocks inside 10.x.144.0/24
+    for second in 145u8..=220u8 {
+        let cand = Ipv4Addr::new(10, second, 144, 1);
+        if !conflicts(cand) {
+            return (cand.to_string(), true);
+        }
+    }
+    // 2. If entire 10.0.0.0/8 is occupied (e.g. corporate VPN), fall back to 172.24..31.144.0/24
+    for second in 24u8..=31u8 {
+        for third in [144u8, 145, 146, 147, 148] {
+            let cand = Ipv4Addr::new(172, second, third, 1);
+            if !conflicts(cand) {
+                return (cand.to_string(), true);
+            }
+        }
+    }
+    // 3. Final RFC1918 fallback: 192.168.144..220.0/24
+    for third in 144u8..=220u8 {
+        let cand = Ipv4Addr::new(192, 168, third, 1);
+        if !conflicts(cand) {
+            return (cand.to_string(), true);
+        }
+    }
+    (default_ip.to_string(), false)
+}
+
+#[cfg(test)]
+pub fn pick_non_conflicting_host_vip(
+    preferred_host_ip: Option<&str>,
+    occupied_subnets: &[(u8, u8, u8)],
+) -> (String, bool) {
+    let nets: Vec<Ipv4Network> = occupied_subnets
+        .iter()
+        .map(|&(a, b, c)| Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24))
+        .collect();
+    pick_non_conflicting_host_vip_cidr(preferred_host_ip, &nets)
+}
+
+/// Validates that a virtual subnet CIDR string is a safe RFC1918 private `/24` network (e.g. `10.144.144.0/24`).
+pub fn sanitize_private_virtual_subnet_cidr(raw: Option<&str>) -> String {
+    if let Some(s) = raw {
+        if let Some((ip_part, prefix_part)) = s.trim().split_once('/') {
+            if prefix_part == "24" {
+                if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
+                    if ip.is_private() {
+                        let o = ip.octets();
+                        return format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+                    }
+                }
+            }
+        }
+    }
+    "10.144.144.0/24".to_string()
+}
+
+/// Deterministically suggest a dedicated `/24` Host virtual IP (`10.144.{10..=249}.1`) from a room name
+/// so newly created rooms naturally live on distinct subnets when multi-connecting on Desktop.
+/// Falls back to `pick_non_conflicting_host_vip_cidr` if the deterministic slot collides with `occupied`.
+pub fn suggest_room_host_vip(room_name: &str, occupied: &[Ipv4Network]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"lanlink-subnet-v1:");
+    hasher.update(room_name.trim().as_bytes());
+    let digest = hasher.finalize();
+    let raw_idx = u16::from_be_bytes([digest[0], digest[1]]);
+    let mut third = 10u8 + (raw_idx % 240) as u8;
+    if third == 144 {
+        third = 145;
+    }
+    let pref = format!("10.144.{third}.1");
+    let (chosen, _) = pick_non_conflicting_host_vip_cidr(Some(&pref), occupied);
+    chosen
+}
