@@ -58,6 +58,33 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   String? _errorText;
   double _maxSeenFraction = 0.0;
 
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_syncMaxProgress);
+    _syncMaxProgress();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncMaxProgress);
+    super.dispose();
+  }
+
+  void _syncMaxProgress() {
+    final progress = widget.controller.updateProgress;
+    final stage = progress?.stage ?? 'racing';
+    final rawFraction = progress?.fraction;
+    if (stage == 'downloading' && rawFraction != null) {
+      final clamped = rawFraction.clamp(0.0, 1.0);
+      if (clamped > _maxSeenFraction) {
+        _maxSeenFraction = clamped;
+      }
+    } else if (stage == 'verifying') {
+      _maxSeenFraction = 1.0;
+    }
+  }
+
   String t(String zh, String en) => widget.isZh ? zh : en;
 
   Future<void> _onApply() async {
@@ -255,13 +282,6 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
         final progress = widget.controller.updateProgress;
         final stage = progress?.stage ?? 'racing';
         final rawFraction = progress?.fraction;
-        if (stage == 'downloading' && rawFraction != null) {
-          if (rawFraction > _maxSeenFraction) {
-            _maxSeenFraction = rawFraction.clamp(0.0, 1.0);
-          }
-        } else if (stage == 'verifying') {
-          _maxSeenFraction = 1.0;
-        }
         final isIndeterminate = !_downloading ||
             progress == null ||
             stage == 'racing' ||

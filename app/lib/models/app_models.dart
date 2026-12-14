@@ -1654,6 +1654,7 @@ class AppSnapshot {
     WindowsServiceStatus? serviceStatus,
     UserSettings? settings,
     UpdateInfo? updateInfo,
+    bool clearUpdateInfo = false,
     List<LogEntry>? recentLogs,
   }) {
     return AppSnapshot(
@@ -1677,7 +1678,7 @@ class AppSnapshot {
       autoStart: autoStart ?? this.autoStart,
       serviceStatus: serviceStatus ?? this.serviceStatus,
       settings: settings ?? this.settings,
-      updateInfo: updateInfo ?? this.updateInfo,
+      updateInfo: clearUpdateInfo ? null : (updateInfo ?? this.updateInfo),
       recentLogs: recentLogs ?? this.recentLogs,
     );
   }

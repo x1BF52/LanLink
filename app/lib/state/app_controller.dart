@@ -1655,6 +1655,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     try {
       final info = await _client.checkUpdate();
+      _lastServerSnapshot = _lastServerSnapshot.copyWith(updateInfo: info);
       _snapshot = _snapshot.copyWith(updateInfo: info, recentLogs: _logs);
       notifyListeners();
       return info;

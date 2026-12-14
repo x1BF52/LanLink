@@ -52,14 +52,15 @@ try {
     Write-Host "[LanLink] Downloading $($asset.name) ($($release.tag_name)) ..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
 
-    if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-        $expectedSha = $Matches[1].ToLower()
-        $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-        if ($actualSha -ne $expectedSha) {
-            throw "EasyTier SHA-256 mismatch! expected=$expectedSha actual=$actualSha"
-        }
-        Write-Host "[LanLink] Verified EasyTier archive SHA-256 ($expectedSha)" -ForegroundColor Green
+    if (-not ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+        throw "EasyTier release asset $($asset.name) is missing a valid sha256 digest from GitHub API; refusing unverified binary."
     }
+    $expectedSha = $Matches[1].ToLower()
+    $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+    if ($actualSha -ne $expectedSha) {
+        throw "EasyTier SHA-256 mismatch! expected=$expectedSha actual=$actualSha"
+    }
+    Write-Host "[LanLink] Verified EasyTier archive SHA-256 ($expectedSha)" -ForegroundColor Green
 
     Write-Host "[LanLink] Extracting ALL EasyTier executables and runtime DLLs ..." -ForegroundColor Cyan
     Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force

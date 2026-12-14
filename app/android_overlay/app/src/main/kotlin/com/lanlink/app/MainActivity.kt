@@ -117,8 +117,10 @@ class MainActivity : FlutterActivity() {
                 val prepareIntent = VpnService.prepare(this)
                 if (prepareIntent == null) {
                     result.success(true)
+                } else if (pendingVpnResult != null) {
+                    // Avoid clobbering an already-open system VPN consent dialog and stranding its Future.
+                    result.success(false)
                 } else {
-                    pendingVpnResult?.success(false)
                     pendingVpnResult = result
                     @Suppress("DEPRECATION")
                     startActivityForResult(prepareIntent, REQ_VPN_PREPARE)

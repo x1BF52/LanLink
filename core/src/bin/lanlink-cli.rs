@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,11 +27,12 @@ use lanlink_core::state::AppState;
 
 const DEFAULT_DAEMON_PORT: u16 = 17890;
 #[cfg(unix)]
-const INSTALL_SCRIPT_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
-    "https://hk.gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
-    "https://ghfast.top/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh",
+const RELEASE_MIRROR_PREFIXES: &[&str] = &[
+    "",
+    "https://edgeone.gh-proxy.com/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+    "https://ghfast.top/",
 ];
 
 // ============================================================================
@@ -2196,15 +2197,24 @@ fn do_subnet_command(
     } else {
         for r in &final_room.proxy_networks {
             match &r.mapped_cidr {
-                Some(m) => println!("  分享本机网段   : {}  →  映射 {}", r.cidr, m),
-                None => println!("  分享本机网段   : {}", r.cidr),
+                Some(m) => println!(
+                    "  分享本机网段   : {}  →  映射 {}",
+                    sanitize_for_terminal(&r.cidr),
+                    sanitize_for_terminal(m)
+                ),
+                None => println!("  分享本机网段   : {}", sanitize_for_terminal(&r.cidr)),
             }
         }
     }
     if final_room.accept_routes.is_empty() {
         println!("  放行远端网段   : (空 · 严格隔离本机默认上网路由)");
     } else {
-        println!("  放行远端网段   : {}", final_room.accept_routes.join(", "));
+        let safe_routes: Vec<String> = final_room
+            .accept_routes
+            .iter()
+            .map(|r| sanitize_for_terminal(r))
+            .collect();
+        println!("  放行远端网段   : {}", safe_routes.join(", "));
     }
     if !snap.session.discovered_routes.is_empty() {
         println!("  远端发现网段   :");
@@ -2355,8 +2365,8 @@ fn do_wol_command(client: &DaemonClient, opts: WolCmdOpts, pal: Palette) -> Resu
             println!(
                 "    - {}  [{}]  代发节点: {}",
                 sanitize_for_terminal(&d.name),
-                d.mac,
-                d.relay_ip.as_deref().unwrap_or("默认房主")
+                sanitize_for_terminal(&d.mac),
+                sanitize_for_terminal(d.relay_ip.as_deref().unwrap_or("默认房主"))
             );
         }
     }
@@ -2605,17 +2615,18 @@ fn is_relay_procd_active() -> bool {
 }
 
 fn print_relay_server_urls(cfg: &RelayServerConfig, pal: Palette) {
-    let host = cfg
-        .host
-        .clone()
-        .or_else(detect_public_ipv4_best_effort)
-        .unwrap_or_else(|| "<你的VPS公网IP或域名>".to_string());
+    let host = sanitize_for_terminal(
+        &cfg.host
+            .clone()
+            .or_else(detect_public_ipv4_best_effort)
+            .unwrap_or_else(|| "<你的VPS公网IP或域名>".to_string()),
+    );
     let mode_desc = if cfg.rpc_only {
         "仅打洞信令 (RPC-Only · 零中继数据流量)".to_string()
     } else if cfg.whitelist == "*" {
         "公开全放行 (白名单: *)".to_string()
     } else {
-        format!("私有白名单 ({})", cfg.whitelist)
+        format!("私有白名单 ({})", sanitize_for_terminal(&cfg.whitelist))
     };
     println!(
         "\n{}================ LanLink 私有中继服务器 ================ {}",
@@ -3136,20 +3147,33 @@ fn do_log_command(data_dir: &Path, lines: usize, follow: bool, pal: Palette) -> 
         }
     }
 
-    // Fallback to on-disk log file
+    // Fallback to on-disk log file (bounded to last 256 KB so huge log files never OOM)
     let log_file = if data_dir.join("lanlink-core.log").is_file() {
         data_dir.join("lanlink-core.log")
     } else {
         daemon_log_path(data_dir)
     };
-    if let Ok(file) = fs::File::open(&log_file) {
-        let all: Vec<String> = io::BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .collect();
-        let skip = all.len().saturating_sub(lines);
+    if let Ok(mut file) = fs::File::open(&log_file) {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL_BYTES: u64 = 256 * 1024;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let truncated_head = len > MAX_TAIL_BYTES;
+        if truncated_head {
+            let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+        }
+        let mut raw = Vec::new();
+        let _ = file.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        let mut iter = text.lines();
+        if truncated_head {
+            // Drop partial first line when seeking mid-file
+            let _ = iter.next();
+        }
+        let all: Vec<&str> = iter.collect();
+        let capped = lines.clamp(1, 2000);
+        let skip = all.len().saturating_sub(capped);
         for line in all.into_iter().skip(skip) {
-            println!("  {}", sanitize_for_terminal(&line));
+            println!("  {}", sanitize_for_terminal(line));
         }
         Ok(())
     } else {
@@ -3196,46 +3220,145 @@ fn find_cached_install_script() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn fetch_install_script_to_temp() -> Result<PathBuf, String> {
+fn resolve_signed_release_tag(agent: &ureq::Agent, requested: Option<&str>) -> Result<String, String> {
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let tag = if raw.starts_with('v') {
+            raw.to_string()
+        } else {
+            format!("v{raw}")
+        };
+        if !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err("版本号包含非法字符".to_string());
+        }
+        return Ok(tag);
+    }
+
+    let api_urls = [
+        "https://api.github.com/repos/x1BF52/LanLink/releases?per_page=10",
+        "https://api.github.com/repos/x1BF52/LanLink/releases/latest",
+    ];
+    for api in api_urls {
+        if let Ok(resp) = agent
+            .get(api)
+            .set("User-Agent", "LanLink-CLI")
+            .set("Accept", "application/vnd.github+json")
+            .call()
+        {
+            if let Some(val) = resp
+                .into_string()
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            {
+                let items: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
+                    arr.iter().collect()
+                } else {
+                    vec![&val]
+                };
+                for rel in items {
+                    if rel.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+                        continue;
+                    }
+                    let has_sig = rel
+                        .get("assets")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|assets| {
+                            assets.iter().any(|a| {
+                                a.get("name").and_then(|n| n.as_str()) == Some("install-linux.sh.sig")
+                            })
+                        });
+                    if !has_sig {
+                        continue;
+                    }
+                    if let Some(tag) = rel.get("tag_name").and_then(|t| t.as_str()) {
+                        let t = tag.trim();
+                        if !t.is_empty()
+                            && t.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                        {
+                            return Ok(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err("未能从 GitHub Release 获取带 Ed25519 签名的安装脚本版本，请检查网络或使用 --version 指定版本".to_string())
+}
+
+#[cfg(unix)]
+fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(20))
         .build();
 
-    let mut urls: Vec<String> = Vec::new();
+    let tag = resolve_signed_release_tag(&agent, version)?;
+    let script_canonical =
+        format!("https://github.com/x1BF52/LanLink/releases/download/{tag}/install-linux.sh");
+    let sig_canonical = format!("{script_canonical}.sig");
+
+    let mut prefixes: Vec<String> = Vec::new();
     if let Ok(mirror) = std::env::var("LANLINK_MIRROR") {
         let m = mirror.trim().trim_end_matches('/');
-        if !m.is_empty() {
-            urls.push(format!("{m}/{}", INSTALL_SCRIPT_URLS[0]));
+        if m.starts_with("https://") {
+            prefixes.push(format!("{m}/"));
         }
     }
-    for u in INSTALL_SCRIPT_URLS {
-        urls.push((*u).to_string());
+    for p in RELEASE_MIRROR_PREFIXES {
+        prefixes.push((*p).to_string());
     }
 
-    for url in &urls {
-        if let Ok(resp) = agent.get(url).set("User-Agent", "LanLink-CLI").call() {
-            if let Ok(body) = resp.into_string() {
-                if body.starts_with("#!/usr/bin/env bash") && body.contains("LanLink") {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let out = std::env::temp_dir()
-                        .join(format!("lanlink-install-{}.sh", uuid::Uuid::new_v4()));
-                    let mut file = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(&out)
-                        .map_err(|e| format!("创建临时更新脚本失败: {e}"))?;
-                    file.write_all(body.as_bytes())
-                        .map_err(|e| format!("写入临时更新脚本失败: {e}"))?;
-                    let _ = file.sync_all();
-                    return Ok(out);
-                }
-            }
+    let mut last_err = "所有镜像均下载失败".to_string();
+    for prefix in &prefixes {
+        let script_url = format!("{prefix}{script_canonical}");
+        let sig_url = format!("{prefix}{sig_canonical}");
+        let Ok(resp) = agent.get(&script_url).set("User-Agent", "LanLink-CLI").call() else {
+            continue;
+        };
+        let Ok(body) = resp.into_string() else {
+            continue;
+        };
+        if !body.starts_with("#!/usr/bin/env bash") || !body.contains("LanLink") {
+            last_err = format!("镜像 {script_url} 返回的内容非有效安装脚本");
+            continue;
         }
+        let Ok(sig_resp) = agent.get(&sig_url).set("User-Agent", "LanLink-CLI").call() else {
+            last_err = format!("未能下载签名文件 {sig_url}");
+            continue;
+        };
+        let Ok(sig_text) = sig_resp.into_string() else {
+            last_err = "读取签名文件内容失败".to_string();
+            continue;
+        };
+        let sha_hex = hex::encode(Sha256::digest(body.as_bytes()));
+        if let Err(e) = lanlink_core::updater::verify_release_signature(&sha_hex, &sig_text) {
+            last_err = format!("安装脚本 Ed25519 官方签名校验失败（已拒绝执行）: {e}");
+            continue;
+        }
+
+        use std::os::unix::fs::OpenOptionsExt;
+        let out = std::env::temp_dir()
+            .join(format!("lanlink-install-{}.sh", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&out)
+            .map_err(|e| format!("创建临时更新脚本失败: {e}"))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("写入临时更新脚本失败: {e}"))?;
+        let _ = file.sync_all();
+        return Ok(out);
     }
-    Err("下载在线安装/更新脚本失败，请检查网络或设置 LANLINK_MIRROR 环境变量".to_string())
+    Err(format!(
+        "下载并验签在线安装/更新脚本失败: {last_err}"
+    ))
 }
 
 fn do_update_command(version: Option<String>, pal: Palette) -> Result<(), String> {
@@ -3246,8 +3369,8 @@ fn do_update_command(version: Option<String>, pal: Palette) -> Result<(), String
     }
     #[cfg(unix)]
     {
-        pal.info("正在拉取最新安装脚本并执行平滑升级（自动校验 SHA-256，保留全部房间配置）...");
-        let script = fetch_install_script_to_temp()?;
+        pal.info("正在拉取并校验 Ed25519 官方签名安装脚本，执行平滑升级（保留全部房间配置）...");
+        let script = fetch_install_script_to_temp(version.as_deref())?;
         let mut cmd = Command::new("sh");
         cmd.arg(&script).arg("--update");
         if let Some(v) = version {
@@ -3276,8 +3399,8 @@ fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), String> {
         let (script, is_temp) = if let Some(cached) = find_cached_install_script() {
             (cached, false)
         } else {
-            pal.info("本地未找到卸载脚本缓存，正在拉取卸载脚本...");
-            (fetch_install_script_to_temp()?, true)
+            pal.info("本地未找到卸载脚本缓存，正在拉取并验签官方卸载脚本...");
+            (fetch_install_script_to_temp(None)?, true)
         };
         let mut cmd = Command::new("sh");
         cmd.arg(&script).arg("--uninstall");
@@ -3831,36 +3954,48 @@ fn menu_stop_or_restart(
         return Ok(false);
     };
     match c.as_str() {
-        "1" => {
-            if let Ok(snap) = client.snapshot() {
-                let _ = client.stop_session(snap.focused_session_id.as_deref(), false);
-                pal.ok("已断开当前焦点房间");
-            }
-        }
-        "2" => {
-            let _ = client.stop_session(None, true);
-            pal.ok("已断开全部房间");
-        }
-        "3" => {
-            if let Ok(snap) = client.snapshot() {
+        "1" => match client.snapshot() {
+            Ok(snap) => match client.stop_session(snap.focused_session_id.as_deref(), false) {
+                Ok(()) => pal.ok("已断开当前焦点房间"),
+                Err(e) => pal.err(&format_cli_error(&e)),
+            },
+            Err(e) => pal.err(&format_cli_error(&e)),
+        },
+        "2" => match client.stop_session(None, true) {
+            Ok(()) => pal.ok("已断开全部房间"),
+            Err(e) => pal.err(&format_cli_error(&e)),
+        },
+        "3" => match client.snapshot() {
+            Ok(snap) => {
                 let room_ids: Vec<String> = snap
                     .sessions
                     .iter()
                     .filter_map(|s| s.room_id.clone())
                     .collect();
-                let _ = client.stop_session(None, true);
-                if room_ids.is_empty() {
-                    let _ = client.start_active_room(None, false);
+                if let Err(e) = client.stop_session(None, true) {
+                    pal.err(&format_cli_error(&e));
                 } else {
-                    for (i, id) in room_ids.iter().enumerate() {
-                        if let Err(e) = client.start_active_room(Some(id), i > 0) {
+                    let mut had_err = false;
+                    if room_ids.is_empty() {
+                        if let Err(e) = client.start_active_room(None, false) {
                             pal.err(&format_cli_error(&e));
+                            had_err = true;
+                        }
+                    } else {
+                        for (i, id) in room_ids.iter().enumerate() {
+                            if let Err(e) = client.start_active_room(Some(id), i > 0) {
+                                pal.err(&format_cli_error(&e));
+                                had_err = true;
+                            }
                         }
                     }
+                    if !had_err {
+                        pal.ok("已完成重启");
+                    }
                 }
-                pal.ok("已完成重启");
             }
-        }
+            Err(e) => pal.err(&format_cli_error(&e)),
+        },
         "4" => {
             stop_daemon_service(data_dir, Some(client), pal);
             return Ok(true);

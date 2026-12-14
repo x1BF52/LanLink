@@ -390,16 +390,17 @@ mod win_impl {
     }
 
     fn system32_tool(name: &str) -> PathBuf {
-        let sys_root = std::env::var("SystemRoot")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| r"C:\Windows".to_string());
-        let candidate = PathBuf::from(sys_root).join("System32").join(name);
-        if candidate.is_file() {
-            candidate
-        } else {
-            PathBuf::from(name)
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len > 0 && len < buf.len() {
+            let sys_dir = String::from_utf16_lossy(&buf[..len]);
+            let candidate = PathBuf::from(sys_dir).join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
+        PathBuf::from(r"C:\Windows\System32").join(name)
     }
 
     pub fn query_scheduled_task() -> Option<(String, bool)> {

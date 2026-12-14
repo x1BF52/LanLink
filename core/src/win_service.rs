@@ -81,21 +81,38 @@ pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
     if upper.contains("1060") || upper.trim().is_empty() {
         return (false, false);
     }
-    // `STATE : 4  RUNNING` (numeric state code 4 is identical across all Windows locales!)
+    // `STATE : 4  RUNNING` / `状态 : 4  RUNNING` (numeric state code 1..4 & state token are identical across locales!)
     let mut installed = false;
     let mut running = false;
     for line in upper.lines() {
         let trimmed = line.trim();
-        if trimmed.contains("SERVICE_NAME") || trimmed.contains("TYPE") || trimmed.contains("STATE") {
+        if trimmed.contains("SERVICE_NAME")
+            || trimmed.contains("TYPE")
+            || trimmed.contains("STATE")
+            || trimmed.contains("WIN32_OWN_PROCESS")
+            || trimmed.contains(SERVICE_NAME.to_ascii_uppercase().as_str())
+        {
             installed = true;
         }
-        if trimmed.contains("STATE") && trimmed.contains(':') {
-            if let Some((_, right)) = trimmed.split_once(':') {
-                let first_tok = right.split_whitespace().next().unwrap_or("");
-                if first_tok == "4" || right.contains("RUNNING") {
-                    installed = true;
+        if let Some((left, right)) = trimmed.split_once(':') {
+            let is_state_label = left.contains("STATE")
+                || left.contains("状态")
+                || left.contains("狀態");
+            let mut toks = right.split_whitespace();
+            let first_tok = toks.next().unwrap_or("");
+            let second_tok = toks.next().unwrap_or("");
+            let is_state_token = matches!(
+                second_tok,
+                "STOPPED" | "START_PENDING" | "STOP_PENDING" | "RUNNING" | "PAUSED"
+            );
+            if is_state_token && matches!(first_tok, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+                installed = true;
+                if first_tok == "4" || second_tok == "RUNNING" {
                     running = true;
                 }
+            } else if is_state_label && (first_tok == "4" || right.contains("RUNNING")) {
+                installed = true;
+                running = true;
             }
         }
     }
@@ -153,17 +170,22 @@ pub fn write_runtime_token_file(
         }
         let _ = f.sync_all();
     }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("替换令牌文件失败: {e}"));
-    }
+    // Lock ACLs on the temporary file BEFORE renaming into place so the token is never
+    // exposed with inherited directory permissions (e.g. Users:RX) even transiently.
     #[cfg(windows)]
     {
-        let _ = win_impl::restrict_token_file_acl(path, grant_read_sid);
+        if let Err(e) = win_impl::restrict_token_file_acl(&tmp, grant_read_sid) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = grant_read_sid;
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换令牌文件失败: {e}"));
     }
     Ok(())
 }
@@ -418,6 +440,7 @@ mod win_impl {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
     use tokio::sync::Notify;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, NO_ERROR};
     use windows_sys::Win32::System::Services::{
@@ -427,6 +450,7 @@ mod win_impl {
         SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
         SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
@@ -446,22 +470,23 @@ mod win_impl {
     static SERVICE_BOOT_CFG: OnceLock<ServiceBootConfig> = OnceLock::new();
     static SERVICE_SHUTDOWN: OnceLock<Arc<Notify>> = OnceLock::new();
     static SERVICE_STATUS_HANDLE_CELL: Mutex<usize> = Mutex::new(0);
+    static SERVICE_CHECKPOINT: AtomicU32 = AtomicU32::new(1);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     fn system32_tool(name: &str) -> PathBuf {
-        let sys_root = std::env::var("SystemRoot")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| r"C:\Windows".to_string());
-        let candidate = PathBuf::from(sys_root).join("System32").join(name);
-        if candidate.is_file() {
-            candidate
-        } else {
-            PathBuf::from(name)
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len > 0 && len < buf.len() {
+            let sys_dir = String::from_utf16_lossy(&buf[..len]);
+            let candidate = PathBuf::from(sys_dir).join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
+        PathBuf::from(r"C:\Windows\System32").join(name)
     }
 
     fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
@@ -853,10 +878,11 @@ mod win_impl {
 
     pub fn helper_start_service(wait_pid: u32) -> Result<(), String> {
         wait_pid_exit(wait_pid, 16_000);
-        // Ensure port 17890 is released before starting LanLinkService so bind() never races.
+        let listen_port = SERVICE_BOOT_CFG.get().map(|c| c.port).unwrap_or(17890);
+        // Ensure listen port is released before starting LanLinkService so bind() never races.
         for _ in 0..25 {
             if std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], 17890)),
+                &std::net::SocketAddr::from(([127, 0, 0, 1], listen_port)),
                 Duration::from_millis(80),
             )
             .is_err()
@@ -866,15 +892,36 @@ mod win_impl {
             std::thread::sleep(Duration::from_millis(120));
         }
         std::thread::sleep(Duration::from_millis(100));
+        let mut started = false;
+        let mut last_err = String::new();
         for attempt in 0..3 {
-            if let Ok(out) = run_hidden("sc.exe", &["start", SERVICE_NAME]) {
-                if out.status.success() {
+            match run_hidden("sc.exe", &["start", SERVICE_NAME]) {
+                Ok(out) if out.status.success() => {
+                    started = true;
                     break;
+                }
+                Ok(out) => {
+                    let (_, running) = query_sc_status();
+                    if running {
+                        started = true;
+                        break;
+                    }
+                    last_err = format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&out.stdout).trim(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(e) => {
+                    last_err = e;
                 }
             }
             if attempt < 2 {
                 std::thread::sleep(Duration::from_millis(600));
             }
+        }
+        if !started {
+            return Err(format!("启动 {SERVICE_NAME} 服务失败: {last_err}"));
         }
         Ok(())
     }
@@ -904,13 +951,18 @@ mod win_impl {
         } else {
             0
         };
+        let checkpoint = if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
+            0
+        } else {
+            SERVICE_CHECKPOINT.fetch_add(1, AtomicOrdering::Relaxed)
+        };
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: controls,
             dwWin32ExitCode: NO_ERROR,
             dwServiceSpecificExitCode: 0,
-            dwCheckPoint: 0,
+            dwCheckPoint: checkpoint,
             dwWaitHint: wait_hint,
         };
         unsafe {
@@ -991,18 +1043,26 @@ mod win_impl {
         let port = cfg.port;
         let data_dir = cfg.data_dir.clone();
         let easytier_dir = cfg.easytier_dir.clone();
-
-        // Report RUNNING immediately so Windows boot never stalls on SCM wait, and auto-connect saved rooms!
-        report_status(handle, SERVICE_RUNNING, 0);
+        let handle_raw = handle as usize;
 
         rt.block_on(async move {
             tokio::spawn(async move {
-                if let Ok(Ok(Ok(state))) =
-                    tokio::task::spawn_blocking(move || ready_rx.recv()).await
+                match tokio::task::spawn_blocking(move || {
+                    ready_rx.recv_timeout(Duration::from_secs(12))
+                })
+                .await
                 {
-                    // Brief pre-logon NIC settle before connecting auto-start rooms
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
-                    let _ = state.run_autostart_rooms().await;
+                    Ok(Ok(Ok(state))) => {
+                        // Only report SERVICE_RUNNING once HTTP listener & AppState actually bound cleanly.
+                        report_status(handle_raw as SERVICE_STATUS_HANDLE, SERVICE_RUNNING, 0);
+                        // Brief pre-logon NIC settle before connecting auto-start rooms
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
+                        let _ = state.run_autostart_rooms().await;
+                    }
+                    _ => {
+                        // Startup failed or timed out; main server future will exit and report SERVICE_STOPPED.
+                        tracing::error!("LanLinkService failed to reach ready state before reporting RUNNING");
+                    }
                 }
             });
 

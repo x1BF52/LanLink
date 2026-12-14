@@ -1053,6 +1053,13 @@ fn download_and_apply_blocking(
     if !is_pinned_release_url(info.download_url.trim()) {
         return Err("更新下载地址未通过安全校验（仅允许官方 GitHub Release 路径）".into());
     }
+    if !is_newer_version(env!("CARGO_PKG_VERSION"), &info.latest_version) {
+        return Err(format!(
+            "目标版本 v{} 不高于当前版本 v{}，已拒绝降级安装",
+            info.latest_version,
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
 
     let updates_dir = data_dir.join("updates");
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;

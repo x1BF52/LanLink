@@ -174,6 +174,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "core/target/release/lanlink-sign.exe" verify "dist/LanLink.exe" "dist/LanLink.exe.sig" "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Path "scripts/install-linux.sh" -Destination "dist/install-linux.sh" -Force
+          & "core/target/release/lanlink-sign.exe" sign "dist/install-linux.sh" "dist/install-linux.sh.sig"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "core/target/release/lanlink-sign.exe" verify "dist/install-linux.sh" "dist/install-linux.sh.sig" "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Single-File Portable EXE
         uses: actions/upload-artifact@v7
@@ -183,6 +188,8 @@ jobs:
             dist/LanLink.exe
             dist/LanLink.exe.sha256
             dist/LanLink.exe.sig
+            dist/install-linux.sh
+            dist/install-linux.sh.sig
           if-no-files-found: warn
 
       - name: Upload Portable ZIP
@@ -624,7 +631,9 @@ jobs:
             dist/LanLink-cli-linux-x86_64.tar.gz \
             dist/LanLink-cli-linux-x86_64.tar.gz.sha256 \
             dist/LanLink-cli-linux-arm64.tar.gz \
-            dist/LanLink-cli-linux-arm64.tar.gz.sha256; do
+            dist/LanLink-cli-linux-arm64.tar.gz.sha256 \
+            dist/install-linux.sh \
+            dist/install-linux.sh.sig; do
             test -f "$f" || { echo "Missing release asset: $f"; exit 1; }
           done
 
@@ -644,6 +653,8 @@ jobs:
             dist/LanLink-cli-linux-x86_64.tar.gz.sha256
             dist/LanLink-cli-linux-arm64.tar.gz
             dist/LanLink-cli-linux-arm64.tar.gz.sha256
+            dist/install-linux.sh
+            dist/install-linux.sh.sig
           generate_release_notes: true
 
   publish-android-fix:

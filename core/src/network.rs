@@ -1677,7 +1677,7 @@ pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
         out.into_iter().collect()
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(unix)]
     {
         let mut out = BTreeSet::new();
         unsafe {
@@ -1713,33 +1713,6 @@ pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
                     cur = ifa.ifa_next;
                 }
                 libc::freeifaddrs(ifap);
-            }
-        }
-        out.into_iter().collect()
-    }
-
-    #[cfg(all(not(windows), not(target_os = "android")))]
-    {
-        let mut out = BTreeSet::new();
-        if let Ok(content) = std::fs::read_to_string("/proc/net/fib_trie") {
-            let mut prev_ip: Option<Ipv4Addr> = None;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed
-                    .strip_prefix("|-- ")
-                    .or_else(|| trimmed.strip_prefix("+-- "))
-                {
-                    prev_ip = rest
-                        .split('/')
-                        .next()
-                        .and_then(|s| s.parse::<Ipv4Addr>().ok());
-                } else if trimmed.contains("host LOCAL") {
-                    if let Some(ip) = prev_ip {
-                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-                            out.insert(Ipv4Network::from_prefix(ip, 24));
-                        }
-                    }
-                }
             }
         }
         out.into_iter().collect()

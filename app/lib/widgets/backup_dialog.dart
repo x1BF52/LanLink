@@ -365,13 +365,15 @@ Future<void> showBackupImportDialog(
             if (clean.isEmpty) return;
             try {
               final f = File(clean);
-              if (!f.existsSync()) {
+              if (!await f.exists()) {
+                if (!ctx.mounted) return;
                 setDialogState(
                   () => errorMsg = s.t('找不到指定备份文件', 'Backup file not found'),
                 );
                 return;
               }
-              if (f.lengthSync() > 256 * 1024) {
+              if (await f.length() > 256 * 1024) {
+                if (!ctx.mounted) return;
                 setDialogState(
                   () => errorMsg = s.t(
                     '备份文件超过 256 KB 上限，请确认选择了正确的 .llbak 文件',
