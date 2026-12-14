@@ -10,7 +10,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android%20%7C%20Linux%20%7C%20OpenWrt-0EA5E9?style=flat-square)](#-快速下载)
 [![Tech](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Flutter%20MD3-F97316?style=flat-square)](#-项目架构与本地构建)
 [![Engine](https://img.shields.io/badge/Engine-EasyTier-10B981?style=flat-square)](https://github.com/EasyTier/EasyTier)
-[![Co-built with Gemini](https://img.shields.io/badge/Co--built%20with-Gemini%204%20Neon-8E75B2?style=flat-square&logo=googlegemini&logoColor=white)](#-致谢与协议)
+[![AI Co-Author](https://img.shields.io/badge/AI%20Co--Author-Gemini%204%20Neon-8E75B2?style=flat-square&logo=googlegemini&logoColor=white)](#-核心贡献与致谢)
 [![License](https://img.shields.io/github/license/x1BF52/LanLink?style=flat-square&color=6366F1)](LICENSE)
 
 [快速上手](#-三分钟上手) · [能做什么](#-它能帮你做什么) · [模式与特性](#-核心特性) · [Linux 与软路由](#-linux-与-nas-软路由部署) · [常见问题](#-常见问题) · [架构与构建](#-项目架构与本地构建)
@@ -322,9 +322,35 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --bin lanlink-cli --
 
 ---
 
-## 🙏 致谢与协议
+## 🤝 核心贡献与致谢
+
+<table>
+  <tr>
+    <td align="center" width="180">
+      <a href="https://github.com/x1BF52">
+        <img src="https://avatars.githubusercontent.com/u/75886413?v=4" width="64" height="64" alt="x1BF52" /><br />
+        <sub><b>@x1BF52</b></sub>
+      </a>
+    </td>
+    <td>
+      <b>项目发起与产品主导</b><br />
+      负责产品定位、需求拍板、交互与视觉审美把控，以及 Windows / Android / Linux 多端真机实测验收。
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="180">
+      <img src="https://avatars.githubusercontent.com/in/956858?v=4" width="64" height="64" alt="Gemini 4 Neon" /><br />
+      <sub><b>Gemini 4 Neon</b></sub>
+    </td>
+    <td>
+      <b>核心 AI 联合开发者（Lead AI Engineer）</b><br />
+      从 0 到 1 独立完成全仓架构设计与主体代码实现，涵盖 Rust 后台核心引擎、Flutter Material Design 3 跨端界面、Android JNI / VpnService、Linux &amp; OpenWrt 静态 CLI、全平台 CI 发布链路与多轮安全加固。
+    </td>
+  </tr>
+</table>
+
+### 开源致谢与协议
 
 - 底层虚拟组网引擎基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)**。
 - 文明 6 局域网搜房与桥接思路脱胎并重构自 **[Civilization-VI-online-helper](https://github.com/GWNEVERFADE/Civilization-VI-online-helper)**。
-- 特别鸣谢 **Gemini 4 Neon** 在跨端架构重构、功能打磨与安全审计中的全程协作。
 - 本项目基于 **[MIT License](LICENSE)** 开源。
