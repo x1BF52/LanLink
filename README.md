@@ -1,159 +1,235 @@
-# LanLink — 通用局域网组网与联机工具
+<div align="center">
 
-> **Rust Core (`EasyTier` 引擎) + Flutter Material Design 3 跨端界面 + 静态 Linux CLI**  
-> 轻量、无账号、开箱即用的虚拟局域网联机工具，覆盖 **局域网游戏联机**、**远程桌面 (RDP)**、**Sunshine / Moonlight 串流**、**SSH** 与 **SMB 文件共享**，支持 **Windows x64 / Android arm64 / Linux CLI (x86_64 & arm64)** 三端互通，并将 **文明 6（Civilization VI）** 专属搜房桥接解耦为按房间可选插件。
+<img src="assets/lanlink_logo.svg" width="96" height="96" alt="LanLink Logo" />
+
+# LanLink
+
+**轻量、免账号、开箱即用的跨平台虚拟局域网联机与异地组网工具**
+
+[![Release](https://img.shields.io/github/v/release/x1BF52/LanLink?include_prereleases&style=flat-square&color=2563EB&label=Release)](https://github.com/x1BF52/LanLink/releases)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android%20%7C%20Linux%20%7C%20OpenWrt-0EA5E9?style=flat-square)](#-快速下载)
+[![Tech](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Flutter%20MD3-F97316?style=flat-square)](#-项目架构与本地构建)
+[![Engine](https://img.shields.io/badge/Engine-EasyTier-10B981?style=flat-square)](https://github.com/EasyTier/EasyTier)
+[![License](https://img.shields.io/github/license/x1BF52/LanLink?style=flat-square&color=6366F1)](LICENSE)
+
+[快速上手](#-三分钟上手) · [能做什么](#-它能帮你做什么) · [模式与特性](#-核心特性) · [Linux 与软路由](#-linux-与-nas-软路由部署) · [常见问题](#-常见问题) · [架构与构建](#-项目架构与本地构建)
+
+</div>
 
 ---
 
-## 平台交付物（Releases）
+**LanLink** 基于开源组网引擎 **EasyTier** 打造，使用 **Rust** 编写后台核心、**Flutter Material Design 3** 构建跨端界面，并提供静态无依赖的 **Linux / OpenWrt CLI**。
 
-前往本仓库 **[Releases](https://github.com/x1BF52/LanLink/releases)** 按平台下载对应产物：
+不需要注册账号、不需要配置复杂服务端——像发一条微信消息一样把口令发给朋友或另一台设备，几秒钟就能把分散在各地的电脑、手机、NAS 和路由器连进同一个安全加密的虚拟局域网。
 
-| 平台 | 推荐安装包 | 说明 |
+> [!TIP]
+> **严格保护本机上网，绝不劫持流量**：LanLink 默认绝不接管默认路由或系统 DNS，联机时刷网页、看视频、开代理都不会断网或变慢；在规则模式下可与 **Clash / FlClash / Mihomo** 等常见代理工具和平共存。
+
+---
+
+## ✨ 它能帮你做什么
+
+| 场景 | 使用体验 |
+|---|---|
+| 🎮 **好友局域网联机** | 支持 **Minecraft、泰拉瑞亚、星露谷、幻兽帕鲁、饥荒、Factorio** 等局域网游戏；按房间可选开启 UDP 广播转发与 **文明 6（Civilization VI）** 搜房插件，打开游戏直接看到好友房间。 |
+| 🖥️ **远程桌面 & 串流打游戏** | 成员列表一键调用 Windows 远程桌面（`mstsc.exe`），内置 **RDP / Sunshine / Moonlight / SSH / SMB** 预设，出门用笔记本或手机流畅连回家里主力机。 |
+| 🏠 **无公网 IP 访问家里内网** | 开启**专业组网模式**后，可固定虚拟 IP、只暴露指定单台设备（`/32`）或整段家庭内网（`/24`），随时访问群晖 / 飞牛 NAS、软路由后台，还能用手机远程 **WoL 一键开机**。 |
+| 🔀 **多房间同时在线互不串线** | Windows 端支持最多 **4 个独立房间并发多连**，自动分配互不冲突的虚拟网卡与网段——一边连公司/家里 NAS，一边和朋友开黑互不干扰。 |
+
+---
+
+## 📦 快速下载
+
+前往 **[Releases 页面](https://github.com/x1BF52/LanLink/releases)** 下载对应平台的最新版本：
+
+| 平台 | 推荐文件 | 亮点说明 |
 |---|---|---|
-| **Windows x64** | `LanLink.exe`（或 `LanLink-windows-x64.zip`） | 单文件便携版，自带 Rust SFX 启动器与 Ed25519 官方签名；支持最多 **4 个房间并发多连** 与成员一键拉起 `mstsc.exe` 远程桌面 |
-| **Android arm64** | `LanLink-android-arm64.apk` | 原生内嵌 `liblanlink_core.so` + `libeasytier_ffi.so`，支持系统 `VpnService` 虚拟局域网与**免 VPN** 模式（受系统单 VPN 限制为单房连接） |
-| **Linux x86_64** | `LanLink-cli-linux-x86_64.tar.gz` | 零依赖静态 `musl` 二进制，内置 `easytier-core` / `easytier-cli`，适用主流发行版、VPS 与 x86 NAS |
-| **Linux arm64** | `LanLink-cli-linux-arm64.tar.gz` | 零依赖静态 `musl` 二进制，适用树莓派、ARM 软路由、开发板与 ARM NAS |
+| **Windows x64** | `LanLink.exe` *(单文件便携)*<br>`LanLink-windows-x64.zip` *(绿色解压)* | 双击即用，发给朋友只需一个文件；支持 4 房并发、一键远程桌面、Windows 系统服务开机自连与国内镜像加速热更新 |
+| **Android arm64** | `LanLink-android-arm64.apk` | 原生内嵌 Rust 核心；支持标准系统 VPN 虚拟局域网（无需 Root），也可切换 **免 VPN 模式** 与外部代理共存 |
+| **Linux / OpenWrt**<br>*(x86_64 & arm64)* | 一键脚本或 `LanLink-cli-linux-*.tar.gz` | 零依赖静态 `musl` 二进制，适配主流 Linux、群晖/飞牛 NAS、树莓派、VPS 与 OpenWrt 软路由 |
 
 ---
 
-## 核心特性（v0.9.1）
+## 🚀 三分钟上手
 
-### 1. Material Design 3 跨端界面 & 多房间并发
-- **桌面端一体化壳层**：74px 对称左侧导航栏 + 56px 无缝顶栏 + 系统托盘常驻（联机中点 × 自动缩进托盘不断线，未联机直接安全退出）；支持 6 套 Material You 种子色、深浅主题、中英双语、90%~125% 全局缩放与一键重置窗口尺寸。
-- **桌面端多房间并发多连（最多 4 房）**：同时连入多个独立虚拟局域网（自动分配独立虚拟网卡 `LanLink` / `LanLink-2`… 与互不冲突的 `/24` 网段），实时房间顶栏支持多房切换与单房断开，首页实时概览卡片列出全部运行中房间。
-- **右下角胶囊启停 & 一键口令加房**：统一右下角「启动连接 / 正在连接 / 断开连接 / 断开当前」胶囊按钮；复制整条微信/QQ 邀请消息打开 App 即可自动识别弹窗进房，支持临时房间（不占常用列表）及随时收藏。
-- **Android 原生适配**：透明边到边状态栏/导航栏、底部导航栏、实时更新 VPN 前台通知、外部代理 VPN（Clash 等）检测提醒。
+### 🪟 Windows
 
-### 2. 智能组网与宿主网络保护
-- **严格隔离宿主上网流量**：绝不劫持默认路由或系统 DNS（`routes = []`、`enable_exit_node = false`、`accept_dns = false`），联机绝不断网。
-- **TUN 虚拟局域网 + 免权限 / 免 VPN 降级**：Windows 仅对后台引擎触发一次 UAC 授权，无管理员权限可一键降级免权限隧道；Android 使用标准系统 `VpnService` 授权（无需 Root），也可切换免 VPN 模式。
-- **自动防火墙放行 & 真实 CIDR 网段避让**：Windows TUN 模式下自动将虚拟网卡设为专用网络、降低路由优先级（Metric 200）并仅放行当前加密虚拟 `/24` 网段内互通与 Ping；自动读取真实子网掩码避开企业 VPN / ZeroTier / 路由器网段。
-- **社区节点自动同步与并发测速**：内置并发测速并自动从本仓库 `relays.json` 同步最新社区公共节点，也支持添加个人自建 EasyTier 节点（应用内附带一行 Docker 防蹭流部署命令）。
-- **代理共存引导**：自动识别 FlClash / Clash / Mihomo 代理 TUN（`198.18.0.0/15`），规则模式下通常可直接联机；持续中继时在房间页提供一键复制覆写规则指南。
-- **Ed25519 签名 + SHA-256 校验加速热更新**：Windows 端内置并发竞速镜像更新，下载后强制校验 PE 头、SHA-256 与 Ed25519 官方签名，无缝替换并重启。
+1. 下载并双击 **`LanLink.exe`**（首次使用虚拟网卡模式确认一次管理员授权即可，无管理员权限也可切至免权限模式）。
+2. **房主开房**：选择或新建房间 → 点击右下角 **「启动连接」** → 点击 **「复制邀请口令」** 发到微信 / QQ。
+3. **好友加入**：复制整条邀请消息 → 打开 LanLink 会自动识别弹窗 → 点 **「立即加入」**；连上后点成员卡片右侧电脑图标即可直连远程桌面。
 
-### 3. 应用预设、按房间广播转发与可选协议插件
-- **「应用」页统一管理游戏与远程工具**：支持 `全部 / 游戏 / 远程工具` 分类筛选，内置 **Windows 远程桌面 (RDP 3389)**、**Sunshine / Moonlight 串流**、**SSH (22)**、**SMB 文件共享 (445)** 以及 Minecraft Java / Bedrock、泰拉瑞亚、星露谷、幻兽帕鲁、饥荒、Factorio 等预设；支持在 `plugins/*.json` 扩展外部 JSON 预设。
-- **按房间独立配置的局域网广播转发（默认关闭）**：广播转发绑定在单个房间上（建房/编辑弹窗或「应用」页均可配置，Windows / Android / Linux 均可用），默认关闭以避免远程桌面房间浪费端口或多连冲突；可自由勾选常见发现端口（`MC Java 4445` / `MC 基岩 19132` / `Source 27015`）或自定义增删 UDP 端口；支持 Minecraft Java 随机端口自动嗅探代理，免填 IP 进多人游戏直接刷房。
-- **文明 6 可选协议插件（按房间独立生效）**：默认关闭、零后台开销；仅在勾选该插件的房间连接时自动生效，托管 `62900` 搜房探测与 `62056` 会话桥接，多连切房互不干扰。
+### 📱 Android
 
----
+1. 安装 **`LanLink-android-arm64.apk`**。
+2. 开房或复制邀请口令打开 App 即可一键加入；同意一次系统 VPN 授权即可互通（仅转发虚拟局域网流量）。
+3. 如果手机同时开着其他 VPN 代理，可在房间设置里切到 **「免 VPN 模式」** 配合端口转发使用。
 
-## 快速上手（Windows / Android）
+### 🐧 Linux / OpenWrt（一键安装）
 
-### Windows x64
-1. 下载 **`LanLink.exe`** 双击运行（单文件便携，发给好友只需这一个文件）。
-2. **开房**：选中或新建房间 → 点右下角 **「启动连接」**（首次 TUN 模式确认一次 UAC）→ 点 **「复制邀请口令」** 发给好友。
-3. **加入**：复制好友发来的整条邀请消息 → 打开 LanLink 自动弹窗点 **「立即加入」**；需要同时连多个房间时，直接点击首页其他房间卡片或房间页顶栏 **「+ 多连」**。
-4. **远程桌面**：成员卡片右侧点击电脑图标即可直接调用系统 `mstsc.exe` 连接对方虚拟 IP。
-
-### Android arm64
-1. 下载安装 **`LanLink-android-arm64.apk`**。
-2. 开房或复制好友邀请口令后打开 App 加入；首次 TUN 连接同意系统 VPN 授权即可（仅路由虚拟局域网段，不影响正常上网），若手机已开启其他 VPN 可切为 **免 VPN 模式**。
-
----
-
-## Linux CLI 使用指南（x86_64 / arm64）
-
-`lanlink`（兼容命令 `lanlink-cli`）是为 **Linux 桌面、云服务器、家庭 NAS、树莓派与软路由** 设计的 **233boy 风格管理脚本 + 后台常驻守护进程**，与 Windows / Android 端共享完全一致的 `lanlink://v1/...` 邀请口令、加密配置与公共节点体系，且为 **静态 `musl` 编译、零动态库依赖**（Debian / Ubuntu / Arch / Fedora / Rocky / openSUSE / Alpine 均可直接运行）。
-
-- **关闭 SSH 不断线**：内置 `systemd`（或无 systemd 时的 `setsid` 脱离终端后台进程），退出交互面板或断开 SSH 连接，虚拟局域网保持 24 小时在线。
-- **服务器重启自动重连**：自动记录重启前在线的已保存房间，开机后 `lanlink.service` 自动拉起并恢复联机。
-- **纯 Rust 零依赖 & 严格本机鉴权**：后台守护进程仅监听 `127.0.0.1`，使用随机 256-bit `X-LanLink-Token`（`0600` 权限 `daemon.json`）通信。
-
-### 1. 一键安装（推荐，233boy 风格）
-
-自动识别 `x86_64` / `arm64`、自动尝试国内加速镜像并严格校验 `SHA-256`，安装全局 `lanlink` 命令并自动配置 `systemd` 开机自启服务：
+脚本严格兼容 POSIX `sh`（支持 OpenWrt 默认环境），自动识别 `x86_64` / `arm64` 并注册 `systemd` 或 OpenWrt `procd` 后台服务：
 
 ```bash
-# 官方源一键安装（root 自动配置 systemd；普通用户自动安装到 ~/.local/bin）
-bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
+# 官方源一键安装
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
 
-# 国内服务器 / VPS 加速一键安装
-bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)
+# 国内服务器 / 软路由加速安装
+sh -c "$(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
 ```
 
-> 指定版本安装（例如测试版 `v0.9.1-rc3`）：
-> ```bash
-> bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh) --version v0.9.1-rc3
-> ```
+安装完成后，任意目录输入 **`lanlink`**（系统服务用 `sudo lanlink`）即可打开交互管理面板，**退出面板或关闭 SSH 均不断线**。
 
-安装完成后，任意目录直接输入 **`lanlink`**（系统级服务请用 `sudo lanlink`）即可打开管理面板！
+---
 
-### 2. 常用快捷命令（类 `sb` / `xray` 风格）
+## 🧩 核心特性
+
+### 简洁联机 × 专业组网，按需切换
+
+新手打开就能直接联机，不被满屏网络术语吓退；需要替代 ZeroTier / 搭建家庭异地组网时，在设置中一键开启 **「专业组网模式」** 即可解锁全部高阶能力（随时切回也不会丢失已保存的配置）。
+
+| 能力维度 | 🎯 简洁联机（默认） | 🛠️ 专业组网（按需开启） |
+|---|---|---|
+| **基础组网** | 一键开房 / 口令加房 / 临时房间 / 多房并发 | 全部包含 + 固定本机静态虚拟 IP |
+| **弱网优化** | 弱网加速（关闭 / KCP / QUIC）+ 延迟优先路由 | 全部包含 + 用户态协议栈 / 固定监听端口 |
+| **内网与硬件** | 局域网广播转发 + 应用预设 + 端口连通性测试 | **LAN 子网路由**（`/32` 单机暴露 + 网段映射防冲突）+ **签名远程唤醒 (WoL)** |
+| **后台常驻** | 系统托盘常驻（联机点 × 缩进托盘不断线） | **Windows 系统服务**（开机未登录桌面即自动连网） |
+
+### 更多打磨细节
+
+- 🎨 **清爽的 Material Design 3 界面**：6 套 Material You 主题色、护眼中性深浅双色、中英双语、90%~125% 全局缩放；桌面端与手机窄屏独立适配，高频操作一目了然。
+- ⚡ **双栈穿透与社区节点测速**：默认启用 IPv4 + IPv6 双栈 P2P 打洞，打洞失败自动回退低延迟中继；内置并发测速并自动同步本仓库 [relays.json](relays.json) 公共节点，也支持随时添加私有节点。
+- 🔐 **处处到位的安全设计**：
+  - 本地房间密码与敏感配置使用 **ChaCha20-Poly1305** 加密保存，支持导出 **口令加密 `.llbak` 备份** 跨设备无痛迁移。
+  - Windows 与 Linux CLI 均通过内置 **Ed25519 官方数字签名** 校验更新产物，走国内加速镜像同样防篡改、防降级。
+  - 本地守护进程仅监听 `127.0.0.1`，严格校验 `Host`/`Origin` 与随机 256-bit Token；子网路由仅允许 RFC1918 私网段，杜绝误接管公网流量。
+- 🔌 **按房间隔离的扩展能力**：局域网广播转发（支持 MC Java 随机端口重写）、端口转发规则、文明 6 搜房桥接均严格绑定到单个房间，且支持放入自定义 JSON 文件扩展应用预设。
+
+---
+
+## 🖥️ Linux 与 NAS 软路由部署
+
+安装好 `lanlink` 后，既可以直接运行 `lanlink` 使用 1~9 编号彩色交互菜单，也能直接用快捷命令一行搞定：
+
+```bash
+sudo lanlink host                                    # 后台开房并打印微信/QQ 邀请口令
+sudo lanlink join "lanlink://v1/你的邀请口令"          # 加入房间并自动开机自连
+sudo lanlink status && sudo lanlink peers            # 查看虚拟 IP、NAT 类型、成员直连/延迟
+sudo lanlink subnet --share 192.168.1.50/32 --map 10.200.1.50/32   # 仅分享家里单台 NAS
+sudo lanlink wol --relay on                          # 开启签名 WoL 代发，支持手机远程开机
+sudo lanlink relay-server start --whitelist "home-*" # 在 VPS 一键搭建防蹭流私有中继节点
+sudo lanlink update                                  # 验签后平滑升级（保留全部房间配置）
+```
+
+<details>
+<summary><b>📖 展开查看完整 Linux CLI 命令速查表</b></summary>
 
 | 命令 | 别名 | 说明 |
 |---|---|---|
-| `lanlink` | `lanlink menu` | 打开彩色 1~9 交互管理面板（按 `0` 退出面板**不断开后台联机**） |
-| `lanlink host` | `add`, `h` | 后台一键开房并直接输出邀请口令与微信/QQ 分享文案（支持 `--mode no-tun` / `--name` / `--new` / `--temp` / `-c` 多连） |
-| `lanlink join "<口令>"` | `j` | 粘贴邀请口令或整条微信/QQ 邀请消息加入，自动保存并开机自连（支持 `--mode` / `--secret` / `-c`） |
-| `lanlink url` | `u`, `invite` | 立即打印当前房间的邀请口令与分享文案 |
-| `lanlink status` | `s`, `info` | 彩色状态卡片：后台服务状态、活跃房间、本机/房主虚拟 IP、NAT 与人数 |
-| `lanlink peers` | `p` | 表格查看在线成员（昵称、虚拟 IP、P2P 直连/中继、协议、延迟、流量） |
-| `lanlink rooms` | `ls`, `list` | 列出已保存的常用房间与运行状态 |
-| `lanlink start [序号]` | | 启动默认房间或指定序号/名称的已保存房间（加 `-c` 并发多连） |
-| `lanlink stop` | | 断开全部房间（加 `--current` 仅断当前房；加 `--daemon` 连同后台服务一起停止） |
-| `lanlink restart` | `r` | 重启当前活跃房间（加 `--daemon` 重启后台守护进程） |
-| `lanlink relays [ping\|sync]` | `node` | 查看公共节点 / 全节点并发测速 / 从 GitHub 同步最新社区节点 |
-| `lanlink log [-n 30] [-f]` | `logs` | 查看最近运行日志，加 `-f` 实时跟踪（`Ctrl+C` 仅退出查看，不断线） |
-| `lanlink update [TAG]` | `up` | 一键在线平滑升级（自动 SHA-256 校验，保留全部房间配置） |
-| `lanlink uninstall` | | 一键卸载（自动停止并清理服务，可选 `--keep-data` 保留配置） |
+| `lanlink` | `menu` | 打开交互管理面板（按 `0` 退出不断开后台连接） |
+| `lanlink host` | `add`, `h` | 后台开房并输出邀请口令（支持 `--mode no-tun` / `--name` / `--new` / `--temp` / `-c` 多连） |
+| `lanlink join "<口令>"` | `j` | 粘贴口令或整条分享消息加入，自动保存并开机自连 |
+| `lanlink url` | `u`, `invite` | 重新打印当前房间的邀请口令与分享文案 |
+| `lanlink status` | `s`, `info` | 查看后台服务、活跃房间、虚拟 IP、NAT 与在线人数 |
+| `lanlink peers` | `p` | 表格展示在线成员（虚拟 IP、直连/中继、延迟、流量） |
+| `lanlink rooms` | `ls`, `list` | 查看已保存房间列表与运行状态 |
+| `lanlink start [序号]` | | 启动默认或指定已保存房间（加 `-c` 并发多连） |
+| `lanlink stop` | | 断开全部房间（`--current` 仅断当前房；`--daemon` 停止守护进程） |
+| `lanlink restart` | `r` | 重启活跃房间（加 `--daemon` 重启后台服务） |
+| `lanlink subnet` | | 配置单机 `/32` 或局域网 `/24` 路由分享、网段映射与放行白名单 |
+| `lanlink wol` | | 开关签名 WoL 代发、管理设备 MAC 或立即发送唤醒魔术包 |
+| `lanlink relay-server` | `relay` | 在 VPS 一键管理私有 EasyTier 中继（`start` / `stop` / `status` / `url` / `log`） |
+| `lanlink relays [ping\|sync]` | `node` | 查看公共节点 / 全节点并发测速 / 同步最新节点列表 |
+| `lanlink backup [export\|import]` | | 导出或导入口令加密的跨设备配置备份 |
+| `lanlink log [-n 30] [-f]` | `logs` | 查看或实时跟踪后台日志（`Ctrl+C` 不断线） |
+| `lanlink update [TAG]` | `up` | Ed25519 验签平滑升级，保留全部配置 |
+| `lanlink uninstall` | | 清理服务并卸载（可选 `--keep-data` 保留配置） |
 
-常用示例：
+</details>
+
+<details>
+<summary><b>🐳 展开查看 Docker Compose 部署（NAS 网关 / VPS 私有中继）</b></summary>
+
+仓库内置开箱即用的 [docker-compose.yml](docker-compose.yml)，适配群晖、威联通、飞牛 fnOS、Unraid、TrueNAS 及普通 Linux：
 
 ```bash
-# 1) 后台一键开房并打印邀请口令（关闭 SSH 不断线，开机自动恢复）
-sudo lanlink host
+# 1. 启动 NAS 异地组网网关（支持固定虚拟 IP、单机 /32 分享与 WoL 代发）
+docker compose up -d lanlink-nas
 
-# 2) 让家里的 NAS / 服务器直接加入你从 Windows/Android 生成的固定房间口令
-sudo lanlink join "lanlink://v1/你的邀请口令"
+# 2. 启动 VPS 私有中继节点（纯 No-TUN、支持房间白名单 / 仅打洞模式 / 带宽限速）
+docker compose --profile relay up -d lanlink-relay
 
-# 3) 随时查看虚拟 IP 与在线成员延迟
-sudo lanlink status
-sudo lanlink peers
-
-# 4) 无 root 权限运行免权限端口隧道 (No-TUN)
-lanlink host --mode no-tun
-
-# 5) 实时看后台日志 / 在线更新 / 卸载
-sudo lanlink log -f
-sudo lanlink update
-sudo lanlink uninstall
+# 3. 查看实时在线成员
+docker compose exec lanlink-nas lanlink peers
 ```
 
-### 3. 免 `sudo` 使用 TUN 模式（可选）
+详细环境变量说明请直接查看 [docker-compose.yml](docker-compose.yml)。
 
-如果不想每次执行 `sudo`，可仅给 `easytier-core` 授予创建 TUN 网卡所需的最小能力 `CAP_NET_ADMIN`：
+</details>
+
+<details>
+<summary><b>⚙️ 展开查看免 sudo 运行 TUN 与离线解压方式</b></summary>
+
+**免 `sudo` 运行 TUN 模式**（仅授予 `easytier-core` 最小网卡权限）：
 
 ```bash
 sudo setcap cap_net_admin+eip /usr/local/lib/lanlink/bin/easytier-core
-# 之后普通用户即可直接跑 TUN 模式：
 lanlink host
 ```
 
-> 请确保内核已加载 TUN 模块（`/dev/net/tun` 存在；Docker 容器需挂载 `--device /dev/net/tun --cap-add NET_ADMIN`）。
-
-### 4. 手动离线解压运行（无需安装脚本）
-
-如果离线环境需要手动部署，直接从 **[Releases](https://github.com/x1BF52/LanLink/releases)** 下载对应架构的 `LanLink-cli-linux-<x86_64|arm64>.tar.gz`：
+**离线手动解压运行**：从 Releases 下载 `LanLink-cli-linux-<x86_64|arm64>.tar.gz` 后：
 
 ```bash
 tar -xzf LanLink-cli-linux-x86_64.tar.gz
 cd lanlink-cli-linux-x86_64
-sudo ./lanlink                 # 直接打开交互面板（自动拉起后台常驻进程）
-# 或直接用包内自带的安装脚本注册 systemd：
-sudo bash ./install-linux.sh
+sudo ./lanlink                # 直接打开交互面板
+# 或注册系统自启服务：
+sudo sh ./install-linux.sh
 ```
 
-> 兼容提示：旧版前台挂机参数 `sudo lanlink --host` / `sudo lanlink --join "<口令>"` 仍完整保留（按 `Ctrl+C` 断开退出）。
+</details>
 
 ---
 
-## 外部应用插件示例
+## ❓ 常见问题
 
-在「应用」页点击「打开插件目录」（Windows 位于 `%LOCALAPPDATA%\LanLink\plugins\`，Linux 位于 `~/.config/lanlink/plugins/`），新建任意 `.json` 文件（如 `my_app.json`）后点击刷新即可生效：
+<details>
+<summary><b>1. 电脑开着 Clash / FlClash / Mihomo 代理，能和 LanLink 一起用吗？</b></summary>
+
+可以。在代理软件的**规则模式**下通常可以直接联机，LanLink 会自动识别代理虚拟网卡（`198.18.0.0/15`）并避开网段冲突。如果你发现连接一直走中继、无法直连，可以在房间页面的代理共存提示中一键复制分流/绕过规则贴入代理配置即可。
+
+</details>
+
+<details>
+<summary><b>2. 为什么连上之后显示「中继」而不是「直连」，尤其是用手机流量时？</b></summary>
+
+P2P 直连取决于双方宽带/移动网络的 NAT 类型。运营商蜂窝流量常见严格对称型 NAT（Symmetric CGNAT）或多出口地址池，容易导致 UDP 打洞失败并自动回退到中继节点保证连通。建议：
+- 双方优先使用支持 **IPv6** 的宽带或开启蜂窝 IPv6；
+- 在「节点」页测速并勾选离你延迟最低的公共节点，或用 `lanlink relay-server` 在自己的轻量云/VPS 上搭一个私有中继；
+- 弱网丢包严重时在房间设置中开启 **弱网加速（KCP / QUIC）**。
+
+</details>
+
+<details>
+<summary><b>3. 联机时玩局域网游戏搜不到房怎么办？</b></summary>
+
+为了避免浪费端口，**局域网广播转发默认关闭**。请在对应房间的编辑弹窗（或「应用」页）中为该房间开启「局域网广播转发」，并勾选游戏对应的发现端口（例如 Minecraft Java 为 `4445`，文明 6 请直接启用房间内的「文明 6 插件」）。如果仍搜不到，也可以直接在游戏内通过「直连 IP」输入房主的虚拟 IP。
+
+</details>
+
+<details>
+<summary><b>4. 换新电脑或手机时，怎么把保存的房间和节点迁移过去？</b></summary>
+
+在桌面端 / 手机端「设置」页（或 Linux CLI 执行 `lanlink backup export`）设置一个迁移口令，导出加密备份文件 `.llbak`，在新设备上导入并输入相同口令即可完整恢复，无需明文暴露任何房间密码。
+
+</details>
+
+---
+
+## 🛠️ 项目架构与本地构建
+
+<details>
+<summary><b>🔌 自定义外部应用插件（JSON 示例）</b></summary>
+
+在「应用」页点击 **「打开插件目录」**（Windows：`%LOCALAPPDATA%\LanLink\plugins\`，Linux：`~/.config/lanlink/plugins/`），放入任意 `.json` 文件后点击刷新即可生效：
 
 ```json
 {
@@ -170,67 +246,83 @@ sudo bash ./install-linux.sh
 }
 ```
 
----
+</details>
 
-## 项目架构
+<details>
+<summary><b>📐 项目架构图与目录结构</b></summary>
+
+```mermaid
+flowchart LR
+    UI["Flutter MD3 界面<br/>Windows / Android"] <-->|127.0.0.1 HTTP + WS<br/>256-bit Token| CORE["lanlink-core (Rust)<br/>房间状态 · 加密配置 · 广播 · WoL · 热更新"]
+    CLI["lanlink CLI<br/>Linux / OpenWrt"] <-->|127.0.0.1 HTTP<br/>0600 daemon.json| CORE
+    CORE <-->|子进程 / Android FFI| ET["EasyTier 组网引擎<br/>P2P 打洞 · KCP/QUIC · TUN/免权限"]
+    ET <-->|加密虚拟局域网| PEER["远端好友 / 家里 NAS / 软路由"]
+```
 
 ```text
 .
-├── core/                         # Rust 后台核心引擎 (lanlink-core / cdylib / CLI)
+├── core/                         # Rust 后台核心引擎 (守护进程 / Android cdylib / Linux CLI)
 │   └── src/
-│       ├── lib.rs                # 公共库入口（供桌面守护进程、Android JNI 与 Linux CLI 共享）
+│       ├── lib.rs                # 跨平台共享核心入口
 │       ├── main.rs               # Windows/桌面无黑框守护进程与优雅停机
 │       ├── android_jni.rs        # Android JNI 桥接与 VpnService TUN fd 交接
-│       ├── api.rs                # Axum REST + WebSocket、严格本机 Origin 与 256-bit Token 鉴权
-│       ├── config.rs             # ChaCha20-Poly1305 加密存储、串行原子写盘与损坏备份
-│       ├── easytier.rs           # EasyTier TOML 防注入生成、进程/FFI 管理与 Peer 采集
-│       ├── network.rs            # 真实 CIDR 避让、异步 STUN、私网端口测试与防火墙修复
+│       ├── api.rs                # Axum REST + WebSocket、本机 Host/Origin 校验与 Token 鉴权
+│       ├── config.rs             # ChaCha20-Poly1305 加密存储、原子写盘与损坏备份
+│       ├── backup.rs             # PBKDF2 + ChaCha20-Poly1305 跨设备加密备份 (.llbak)
+│       ├── easytier.rs           # EasyTier 配置生成、进程/FFI 管理与 Peer 采集
+│       ├── network.rs            # 真实 CIDR 避让、异步 STUN、私网端口测试与防火墙放行
 │       ├── lan_broadcast.rs      # 按房间可选 UDP 广播中继 + MC Java 随机端口代理
-│       ├── updater.rs            # 并发竞速国内镜像热更新 + SHA-256 & Ed25519 签名校验
+│       ├── wol.rs                # HMAC-SHA256 签名跨网远程唤醒 (Wake-on-LAN)
+│       ├── win_service.rs        # Windows SCM 系统服务（开机未登录即自动组网）
+│       ├── autostart.rs          # Windows 开机自启管理（任务计划 / 注册表）
+│       ├── updater.rs            # 并发竞速镜像热更新 + SHA-256 & Ed25519 签名校验
 │       ├── process_guard.rs      # Windows Job Object & 父进程看门狗
 │       ├── state/                # 模块化状态管理 (mod / rooms / session / relays / games)
 │       ├── adapters/             # 内建游戏/远程预设 + 外部 JSON 插件 + 文明 6 可选插件
 │       └── bin/
-│           ├── lanlink-cli.rs    # Linux / 跨平台交互菜单 + 无头模式 CLI
-│           └── lanlink-sign.rs   # Release 产物 Ed25519 签名工具
+│           ├── lanlink-cli.rs    # Linux / OpenWrt 交互菜单、无头 CLI 与私有中继管理
+│           └── lanlink-sign.rs   # Release 产物 Ed25519 签名与验签工具
 ├── app/                          # Flutter Material Design 3 跨端前端 (Windows + Android)
-│   ├── android_overlay/          # Android Manifest / VpnService / MainActivity / Release 签名配置
+│   ├── android_overlay/          # Android Manifest / VpnService / MainActivity / 签名配置
 │   └── lib/
-│       ├── main.dart             # MD3 桌面/移动自适应壳层、ThemeData 缓存与托盘生命周期
+│       ├── main.dart             # MD3 桌面/移动自适应壳层与托盘生命周期
 │       ├── services/             # CoreClient / DesktopWindowService / AndroidBridge
-│       ├── state/                # AppController 状态机与 0ms 乐观开关
-│       ├── widgets/              # 标题栏 / 房间与邀请弹窗 / 端口测试 / 提权助手 / 更新弹窗
-│       └── pages/                # 联机大厅 / 动态房间页 / 应用与端口 / 节点 / 设置
-├── launcher/                     # Rust 单文件 SFX 启动器 (Named Mutex + 缓存自愈 -> LanLink.exe)
-├── relays.json                   # 社区公共 EasyTier 节点列表（客户端自动同步）
-├── scripts/                      # Windows / Android 打包与构建脚本
+│       ├── state/                # AppController 状态机与乐观更新
+│       ├── widgets/              # 标题栏 / 房间弹窗 / 端口测试 / 远程唤醒 / 备份 / 更新
+│       └── pages/                # 联机大厅 / 实时房间 / 应用与端口 / 节点 / 设置
+├── launcher/                     # Rust 单文件 SFX 启动器（缓存自愈 + 单实例互斥 -> LanLink.exe）
+├── relays.json                   # 社区公共 EasyTier 节点清单（客户端自动同步）
+├── docker-compose.yml            # NAS 组网网关 & VPS 私有中继 Docker 编排模板
+├── scripts/                      # 跨平台打包与 Linux/OpenWrt 一键安装脚本
 └── .github/workflows/
     └── build-windows.yml         # 全平台 CI：Windows x64 + Android arm64 + Linux CLI (x86_64/arm64)
 ```
 
----
+</details>
 
-## 本地构建
+<details>
+<summary><b>🔨 本地构建命令（Windows x64 / Linux musl）</b></summary>
 
-### Windows x64（单文件 EXE + 绿色版 ZIP）
-环境要求：Rust (`stable`) + Flutter (`stable`, Windows desktop) + PowerShell。
+**Windows x64（单文件 EXE + 绿色版 ZIP）** — 需要 Rust (`stable`)、Flutter (`stable`) 与 PowerShell：
 
 ```powershell
 ./scripts/build-windows.ps1
 ```
 
-### Linux CLI（静态 musl）
-环境要求：Rust (`stable`) + `musl-tools`。
+**Linux CLI（静态 musl）** — 需要 Rust (`stable`) 与 `musl-tools`：
 
 ```bash
 cd core
-rustup target add x86_64-unknown-linux-musl   # ARM64 用 aarch64-unknown-linux-musl
+rustup target add x86_64-unknown-linux-musl   # ARM64 使用 aarch64-unknown-linux-musl
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --bin lanlink-cli --target x86_64-unknown-linux-musl
 ```
 
+</details>
+
 ---
 
-## 致谢
+## 🙏 致谢与协议
 
-- 底层组网引擎基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)**。
+- 底层虚拟组网引擎基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)**。
 - 文明 6 局域网搜房与桥接思路脱胎并重构自 **[Civilization-VI-online-helper](https://github.com/GWNEVERFADE/Civilization-VI-online-helper)**。
+- 本项目基于 **[MIT License](LICENSE)** 开源。
