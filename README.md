@@ -10,6 +10,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Android%20%7C%20Linux%20%7C%20OpenWrt-0EA5E9?style=flat-square)](#-快速下载)
 [![Tech](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Flutter%20MD3-F97316?style=flat-square)](#-项目架构与本地构建)
 [![Engine](https://img.shields.io/badge/Engine-EasyTier-10B981?style=flat-square)](https://github.com/EasyTier/EasyTier)
+[![Co-built with Gemini](https://img.shields.io/badge/Co--built%20with-Gemini%204%20Neon-8E75B2?style=flat-square&logo=googlegemini&logoColor=white)](#-致谢与协议)
 [![License](https://img.shields.io/github/license/x1BF52/LanLink?style=flat-square&color=6366F1)](LICENSE)
 
 [快速上手](#-三分钟上手) · [能做什么](#-它能帮你做什么) · [模式与特性](#-核心特性) · [Linux 与软路由](#-linux-与-nas-软路由部署) · [常见问题](#-常见问题) · [架构与构建](#-项目架构与本地构建)
@@ -325,4 +326,5 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --bin lanlink-cli --
 
 - 底层虚拟组网引擎基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)**。
 - 文明 6 局域网搜房与桥接思路脱胎并重构自 **[Civilization-VI-online-helper](https://github.com/GWNEVERFADE/Civilization-VI-online-helper)**。
+- 特别鸣谢 **Gemini 4 Neon** 在跨端架构重构、功能打磨与安全审计中的全程协作。
 - 本项目基于 **[MIT License](LICENSE)** 开源。
