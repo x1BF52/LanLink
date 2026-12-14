@@ -53,12 +53,11 @@ impl AppState {
             reachable: None,
             created_at: Utc::now(),
         };
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
+        self.mutate_persisted(|cfg| {
             cfg.relays.push(node.clone());
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+            Ok(())
+        })
+        .await?;
         self.mark_config_dirty_if_connected("已新增中继节点").await;
         self.append_log(
             "ok",
@@ -97,27 +96,27 @@ impl AppState {
         {
             return Err("节点备注最多 200 个字符且不能包含控制或隐藏格式字符".into());
         }
-        let (updated, uri_changed, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let node = cfg
-                .relays
-                .iter_mut()
-                .find(|r| r.id == id)
-                .ok_or_else(|| "未找到对应的节点".to_string())?;
-            if node.is_builtin || node.is_public {
-                return Err("社区公共节点不支持编辑，可新增自定义节点".into());
-            }
-            let uri_changed = node.uri != normalized_uri;
-            node.name = name;
-            node.uri = normalized_uri;
-            node.notes = notes;
-            if uri_changed {
-                node.last_rtt_ms = None;
-                node.reachable = None;
-            }
-            (node.clone(), uri_changed, cfg.clone())
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+        let (updated, uri_changed) = self
+            .mutate_persisted(|cfg| {
+                let node = cfg
+                    .relays
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| "未找到对应的节点".to_string())?;
+                if node.is_builtin || node.is_public {
+                    return Err("社区公共节点不支持编辑，可新增自定义节点".into());
+                }
+                let uri_changed = node.uri != normalized_uri;
+                node.name = name;
+                node.uri = normalized_uri;
+                node.notes = notes;
+                if uri_changed {
+                    node.last_rtt_ms = None;
+                    node.reachable = None;
+                }
+                Ok((node.clone(), uri_changed))
+            })
+            .await?;
         if uri_changed {
             self.mark_config_dirty_if_connected("自定义节点地址已更新")
                 .await;
@@ -133,19 +132,19 @@ impl AppState {
     }
 
     pub async fn remove_relay(&self, id: &str) -> Result<(), String> {
-        let (was_enabled, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let Some(pos) = cfg.relays.iter().position(|r| r.id == id) else {
-                return Err("未找到对应的节点".into());
-            };
-            if cfg.relays[pos].is_builtin {
-                return Err("内置公共节点不支持删除，请改为取消勾选禁用".into());
-            }
-            let was_enabled = cfg.relays[pos].enabled;
-            cfg.relays.remove(pos);
-            (was_enabled, cfg.clone())
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+        let was_enabled = self
+            .mutate_persisted(|cfg| {
+                let Some(pos) = cfg.relays.iter().position(|r| r.id == id) else {
+                    return Err("未找到对应的节点".into());
+                };
+                if cfg.relays[pos].is_builtin {
+                    return Err("内置公共节点不支持删除，请改为取消勾选禁用".into());
+                }
+                let was_enabled = cfg.relays[pos].enabled;
+                cfg.relays.remove(pos);
+                Ok(was_enabled)
+            })
+            .await?;
         if was_enabled {
             self.mark_config_dirty_if_connected("中继节点已移除").await;
         }
@@ -154,17 +153,17 @@ impl AppState {
     }
 
     pub async fn toggle_relay_enabled(&self, id: &str, enabled: bool) -> Result<RelayNode, String> {
-        let (updated, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let node = cfg
-                .relays
-                .iter_mut()
-                .find(|r| r.id == id)
-                .ok_or_else(|| "未找到对应的节点".to_string())?;
-            node.enabled = enabled;
-            (node.clone(), cfg.clone())
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+        let updated = self
+            .mutate_persisted(|cfg| {
+                let node = cfg
+                    .relays
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| "未找到对应的节点".to_string())?;
+                node.enabled = enabled;
+                Ok(node.clone())
+            })
+            .await?;
         self.mark_config_dirty_if_connected("中继节点勾选已变更")
             .await;
         self.broadcast_snapshot().await;
@@ -282,8 +281,7 @@ impl AppState {
 
         let (fetched_nodes, source_label) = fetch_relay_feed_racing(urls, is_custom_feed).await;
 
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
+        self.mutate_persisted(|cfg| {
             if !fetched_nodes.is_empty() {
                 let now = Utc::now();
                 // Preserve user's enabled toggle & last RTT for matching URIs across syncs.
@@ -359,9 +357,9 @@ impl AppState {
                     cfg.relays.push(builtin);
                 }
             }
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+            Ok(())
+        })
+        .await?;
 
         self.append_log(
             if fetched_nodes.is_empty() {

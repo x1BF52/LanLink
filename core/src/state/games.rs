@@ -485,54 +485,54 @@ impl AppState {
         let target_room_id = explicit_room_id
             .or_else(|| focused_slot.as_ref().and_then(|s| s.room_id.clone()));
 
-        let (rule, effective_room_id, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let effective_room_id = target_room_id.or_else(|| cfg.active_room_id.clone());
-            let rid_ref = effective_room_id.as_deref();
-            let room_rule_count = cfg
-                .port_forwards
-                .iter()
-                .filter(|r| r.room_id.as_deref() == rid_ref)
-                .count();
-            if room_rule_count >= 64 {
-                return Err("当前房间端口映射规则数量已达上限（最多 64 条）".into());
-            }
-            let conflicts = cfg.port_forwards.iter().any(|existing| {
-                existing.room_id.as_deref() == rid_ref
-                    && existing.enabled
-                    && existing.local_port == req.local_port
-                    && (existing.protocol == PortProtocol::Both
-                        || req.protocol == PortProtocol::Both
-                        || existing.protocol == req.protocol)
-            });
-            if conflicts {
-                return Err(format!(
-                    "本地端口 {} 在当前房间已被另一条规则占用，请先删除或更换本地端口",
-                    req.local_port
-                ));
-            }
-            let rule = PortForwardRule {
-                id: uuid::Uuid::new_v4().to_string(),
-                name,
-                protocol: req.protocol,
-                local_port: req.local_port,
-                remote_port: req.remote_port,
-                enabled: true,
-                preset_id: req.preset_id.clone(),
-                room_id: effective_room_id.clone(),
-                remote_ip: clean_remote_ip,
-            };
-            cfg.port_forwards.push(rule.clone());
-            if let (Some(ref rid), Some(ref pid)) = (&effective_room_id, &req.preset_id) {
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                    if !room.game_presets.iter().any(|p| p == pid) {
-                        room.game_presets.push(pid.clone());
+        let (rule, effective_room_id) = self
+            .mutate_persisted(|cfg| {
+                let effective_room_id = target_room_id.or_else(|| cfg.active_room_id.clone());
+                let rid_ref = effective_room_id.as_deref();
+                let room_rule_count = cfg
+                    .port_forwards
+                    .iter()
+                    .filter(|r| r.room_id.as_deref() == rid_ref)
+                    .count();
+                if room_rule_count >= 64 {
+                    return Err("当前房间端口映射规则数量已达上限（最多 64 条）".into());
+                }
+                let conflicts = cfg.port_forwards.iter().any(|existing| {
+                    existing.room_id.as_deref() == rid_ref
+                        && existing.enabled
+                        && existing.local_port == req.local_port
+                        && (existing.protocol == PortProtocol::Both
+                            || req.protocol == PortProtocol::Both
+                            || existing.protocol == req.protocol)
+                });
+                if conflicts {
+                    return Err(format!(
+                        "本地端口 {} 在当前房间已被另一条规则占用，请先删除或更换本地端口",
+                        req.local_port
+                    ));
+                }
+                let rule = PortForwardRule {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name,
+                    protocol: req.protocol,
+                    local_port: req.local_port,
+                    remote_port: req.remote_port,
+                    enabled: true,
+                    preset_id: req.preset_id.clone(),
+                    room_id: effective_room_id.clone(),
+                    remote_ip: clean_remote_ip,
+                };
+                cfg.port_forwards.push(rule.clone());
+                if let (Some(ref rid), Some(ref pid)) = (&effective_room_id, &req.preset_id) {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                        if !room.game_presets.iter().any(|p| p == pid) {
+                            room.game_presets.push(pid.clone());
+                        }
                     }
                 }
-            }
-            (rule, effective_room_id, cfg.clone())
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+                Ok((rule, effective_room_id))
+            })
+            .await?;
         self.broadcast_snapshot().await;
 
         let reload_sid = if let Some(ref rid) = effective_room_id {
@@ -584,33 +584,33 @@ impl AppState {
             }
         }
 
-        let (affected_room_id, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let removed_rule = cfg
-                .port_forwards
-                .iter()
-                .position(|r| r.id == id)
-                .map(|pos| cfg.port_forwards.remove(pos));
-            if removed_rule.is_none() {
-                return Err("未找到对应的端口映射规则".into());
-            }
-            let affected_room_id = removed_rule.as_ref().and_then(|r| r.room_id.clone());
-            if let Some(ref rule) = removed_rule {
-                if let (Some(ref rid), Some(ref pid)) = (&rule.room_id, &rule.preset_id) {
-                    let still_has_preset = cfg.port_forwards.iter().any(|x| {
-                        x.room_id.as_deref() == Some(rid.as_str())
-                            && x.preset_id.as_deref() == Some(pid.as_str())
-                    });
-                    if !still_has_preset {
-                        if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                            room.game_presets.retain(|p| p != pid);
+        let affected_room_id = self
+            .mutate_persisted(|cfg| {
+                let removed_rule = cfg
+                    .port_forwards
+                    .iter()
+                    .position(|r| r.id == id)
+                    .map(|pos| cfg.port_forwards.remove(pos));
+                if removed_rule.is_none() {
+                    return Err("未找到对应的端口映射规则".into());
+                }
+                let affected_room_id = removed_rule.as_ref().and_then(|r| r.room_id.clone());
+                if let Some(ref rule) = removed_rule {
+                    if let (Some(ref rid), Some(ref pid)) = (&rule.room_id, &rule.preset_id) {
+                        let still_has_preset = cfg.port_forwards.iter().any(|x| {
+                            x.room_id.as_deref() == Some(rid.as_str())
+                                && x.preset_id.as_deref() == Some(pid.as_str())
+                        });
+                        if !still_has_preset {
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                                room.game_presets.retain(|p| p != pid);
+                            }
                         }
                     }
                 }
-            }
-            (affected_room_id, cfg.clone())
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+                Ok(affected_room_id)
+            })
+            .await?;
         self.broadcast_snapshot().await;
 
         let reload_sid = if let Some(ref rid) = affected_room_id {
@@ -669,17 +669,16 @@ impl AppState {
             self.persisted.read().await.active_room_id.clone()
         };
         if let Some(ref rid) = target_room_id {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
+            self.mutate_persisted(|cfg| {
                 if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
                     room.broadcast_relay = enable;
                     if let Some(ref clean) = sanitized_custom {
                         room.broadcast_ports = clean.clone();
                     }
                 }
-                cfg.clone()
-            };
-            self.save_config_snapshot(cfg_clone).await?;
+                Ok(())
+            })
+            .await?;
         }
         if let Some(ref slot) = target_slot {
             let mut lr = slot.last_req.write().await;
@@ -801,14 +800,14 @@ impl AppState {
                     slot.last_req.write().await.broadcast_relay = false;
                     slot.info.write().await.broadcast_relay = false;
                     if let Some(ref rid) = target_room_id {
-                        let cfg_clone = {
-                            let mut cfg = self.persisted.write().await;
-                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                                room.broadcast_relay = false;
-                            }
-                            cfg.clone()
-                        };
-                        let _ = self.save_config_snapshot(cfg_clone).await;
+                        let _ = self
+                            .mutate_persisted(|cfg| {
+                                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                                    room.broadcast_relay = false;
+                                }
+                                Ok(())
+                            })
+                            .await;
                     }
                     self.broadcast_snapshot().await;
                     return Err(e);
@@ -891,20 +890,19 @@ impl AppState {
             self.persisted.read().await.active_room_id.clone()
         };
         let prev_room_civ6 = if let Some(ref rid) = target_room_id {
-            let mut cfg = self.persisted.write().await;
-            let prev = cfg
-                .rooms
-                .iter()
-                .find(|r| &r.id == rid)
-                .map(|r| r.civ6_addon)
-                .unwrap_or(false);
-            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                room.civ6_addon = enable;
-            }
-            let cfg_clone = cfg.clone();
-            drop(cfg);
-            self.save_config_snapshot(cfg_clone).await?;
-            prev
+            self.mutate_persisted(|cfg| {
+                let prev = cfg
+                    .rooms
+                    .iter()
+                    .find(|r| &r.id == rid)
+                    .map(|r| r.civ6_addon)
+                    .unwrap_or(false);
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                    room.civ6_addon = enable;
+                }
+                Ok(prev)
+            })
+            .await?
         } else {
             false
         };
@@ -1026,14 +1024,14 @@ impl AppState {
             slot.last_req.write().await.civ6_addon = prev_slot_civ6;
             slot.info.write().await.civ6_addon = prev_slot_civ6;
             if let Some(ref rid) = target_room_id {
-                let cfg_clone = {
-                    let mut cfg = self.persisted.write().await;
-                    if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                        room.civ6_addon = prev_room_civ6;
-                    }
-                    cfg.clone()
-                };
-                let _ = self.save_config_snapshot(cfg_clone).await;
+                let _ = self
+                    .mutate_persisted(|cfg| {
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                            room.civ6_addon = prev_room_civ6;
+                        }
+                        Ok(())
+                    })
+                    .await;
             }
             self.broadcast_snapshot().await;
             return Err(err);

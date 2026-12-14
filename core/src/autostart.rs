@@ -238,11 +238,7 @@ mod win_impl {
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
     };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use crate::win_util::{decode_windows_output, system32_tool, to_wide_null, CREATE_NO_WINDOW};
 
     pub fn query_registry_run() -> Option<(String, bool)> {
         let subkey = to_wide_null(REG_RUN_SUBKEY);
@@ -374,33 +370,6 @@ mod win_impl {
         } else {
             Err(format!("移除开机启动注册表项失败 (Win32 error {rc_del})"))
         }
-    }
-
-    fn decode_windows_output(bytes: &[u8]) -> String {
-        if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
-            let mut i = 2;
-            while i + 1 < bytes.len() {
-                units.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
-                i += 2;
-            }
-            return String::from_utf16_lossy(&units);
-        }
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-
-    fn system32_tool(name: &str) -> PathBuf {
-        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-        let mut buf = [0u16; 512];
-        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if len > 0 && len < buf.len() {
-            let sys_dir = String::from_utf16_lossy(&buf[..len]);
-            let candidate = PathBuf::from(sys_dir).join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        PathBuf::from(r"C:\Windows\System32").join(name)
     }
 
     pub fn query_scheduled_task() -> Option<(String, bool)> {

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::crypto::{constant_time_eq, hmac_sha256};
 use crate::models::{has_forbidden_control_or_format_chars, PokeEvent, WsEvent};
 
 /// Dedicated virtual-LAN UDP port for lightweight authenticated "Poke / Nudge" alerts.
@@ -36,49 +36,6 @@ struct PokePacket {
     nonce: String,
     ts: i64,
     mac: String,
-}
-
-/// Standard RFC 2104 HMAC-SHA256 (zero external crate dependencies beyond `sha2`).
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut res = [0u8; 32];
-    res.copy_from_slice(&out);
-    res
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn poke_sign_input(

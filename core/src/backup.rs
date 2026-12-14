@@ -20,6 +20,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::crypto::hmac_sha256;
 use crate::models::{NetworkMode, PortForwardRule, RelayNode, RoomProfile, UserSettings};
 
 pub const BACKUP_PREFIX: &str = "LLBAK1:";
@@ -149,38 +150,6 @@ pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
         return Err(format!("备份口令长度不能超过 {MAX_PASSPHRASE_CHARS} 位"));
     }
     Ok(())
-}
-
-/// RFC 2104 HMAC-SHA256.
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let digest = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&digest);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut res = [0u8; 32];
-    res.copy_from_slice(&out);
-    res
 }
 
 /// RFC 2898 PBKDF2-HMAC-SHA256 deriving a 32-byte key.

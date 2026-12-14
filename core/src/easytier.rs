@@ -5,6 +5,7 @@ use std::process::Stdio;
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 #[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -272,8 +273,10 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
                 return Some(strip_windows_verbatim_prefix(resolved));
             }
         }
-        // Fallback: check PATH on non-Windows or debug builds (avoid PATH hijack on Windows release)
-        #[cfg(any(not(windows), debug_assertions))]
+        // Fallback: only search PATH in debug/dev builds. Release builds rely exclusively on
+        // the explicit/bundled search_dirs above so a polluted PATH on Linux/macOS/Windows
+        // cannot hijack easytier-core/easytier-cli.
+        #[cfg(debug_assertions)]
         if let Ok(path_env) = std::env::var("PATH") {
             let sep = if cfg!(windows) { ';' } else { ':' };
             for p in path_env.split(sep) {
@@ -360,20 +363,85 @@ pub fn pick_free_local_udp_port() -> u16 {
         .unwrap_or(38670)
 }
 
-/// Safely escape a string for TOML basic string literals, stripping all control/newline chars
+/// Strip all control/newline chars from a string before handing it to the TOML serializer
 /// so user-supplied nicknames, room names, secrets, or URIs can never inject TOML keys/tables.
-fn sanitize_toml_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' | '\n' | '\0' => {}
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
+/// Quote/backslash escaping is delegated to `serde`/`toml` to avoid double escaping.
+fn sanitize_toml_text(s: &str) -> String {
+    s.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Serialize)]
+struct EasyTierTomlConfig {
+    instance_name: String,
+    hostname: String,
+    ipv4: String,
+    rpc_portal: String,
+    listeners: Vec<String>,
+    routes: Vec<String>,
+    ipv6_public_addr_auto: bool,
+    ipv6_public_addr_provider: bool,
+    network_identity: TomlNetworkIdentity,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peer: Vec<TomlPeer>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proxy_network: Vec<TomlProxyNetwork>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    port_forward: Vec<TomlPortForward>,
+    flags: TomlFlags,
+}
+
+#[derive(Debug, Serialize)]
+struct TomlNetworkIdentity {
+    network_name: String,
+    network_secret: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TomlPeer {
+    uri: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TomlProxyNetwork {
+    cidr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mapped_cidr: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TomlPortForward {
+    proto: String,
+    bind_addr: String,
+    dst_addr: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TomlFlags {
+    dev_name: String,
+    no_tun: bool,
+    enable_kcp_proxy: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    enable_quic_proxy: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    latency_first: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    disable_p2p: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    disable_udp_hole_punching: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    use_smoltcp: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtu: Option<u16>,
+    enable_encryption: bool,
+    enable_ipv6: bool,
+    enable_exit_node: bool,
+    accept_dns: bool,
+    bind_device: bool,
+    multi_thread: bool,
 }
 
 /// Remove orphaned `runtime/easytier-*.toml` files left behind by abnormal exits/crashes.
@@ -403,8 +471,7 @@ pub fn build_easytier_toml(
     civ6_notun_local_tunnel_port: Option<u16>,
     dev_name: &str,
 ) -> String {
-    let mut lines = Vec::new();
-    let esc = sanitize_toml_string;
+    let sanitize = sanitize_toml_text;
     let effective_dev = if dev_name.trim().is_empty() {
         "LanLink"
     } else {
@@ -418,12 +485,8 @@ pub fn build_easytier_toml(
         format!("{}-{rpc_port}", effective_dev.to_ascii_lowercase())
     };
 
-    lines.push(format!("instance_name = \"{}\"", esc(&effective_instance)));
-    lines.push(format!("hostname = \"{}\"", esc(&req.nickname)));
-    lines.push(format!("ipv4 = \"{virtual_ip}/24\""));
-    lines.push(format!("rpc_portal = \"127.0.0.1:{rpc_port}\""));
     let ipv6_bindable = std::net::UdpSocket::bind("[::]:0").is_ok();
-    if let Some(lp) = req.listen_port.filter(|&p| {
+    let listeners = if let Some(lp) = req.listen_port.filter(|&p| {
         p >= 1024
             && p != 1900
             && p != 5353
@@ -432,22 +495,29 @@ pub fn build_easytier_toml(
             && p != crate::wol::WOL_UDP_PORT
     }) {
         if ipv6_bindable {
-            lines.push(format!(
-                "listeners = [\"tcp://0.0.0.0:{lp}\", \"udp://0.0.0.0:{lp}\", \"tcp://[::]:{lp}\", \"udp://[::]:{lp}\"]"
-            ));
+            vec![
+                format!("tcp://0.0.0.0:{lp}"),
+                format!("udp://0.0.0.0:{lp}"),
+                format!("tcp://[::]:{lp}"),
+                format!("udp://[::]:{lp}"),
+            ]
         } else {
-            lines.push(format!(
-                "listeners = [\"tcp://0.0.0.0:{lp}\", \"udp://0.0.0.0:{lp}\"]"
-            ));
+            vec![format!("tcp://0.0.0.0:{lp}"), format!("udp://0.0.0.0:{lp}")]
         }
     } else if ipv6_bindable {
-        lines.push(
-            "listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\", \"tcp://[::]:0\", \"udp://[::]:0\"]"
-                .to_string(),
-        );
+        vec![
+            "tcp://0.0.0.0:0".to_string(),
+            "udp://0.0.0.0:0".to_string(),
+            "tcp://[::]:0".to_string(),
+            "udp://[::]:0".to_string(),
+        ]
     } else {
-        lines.push("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]".to_string());
-    }
+        vec![
+            "tcp://0.0.0.0:0".to_string(),
+            "udp://0.0.0.0:0".to_string(),
+        ]
+    };
+
     // Hard network-isolation guard: ALWAYS emit an explicit `routes = [...]` whitelist.
     // By default (`accept_routes` empty) this is `routes = []`, so EasyTier's ProxyCidrsMonitor
     // NEVER injects remote peers' advertised subnet/exit routes into the host OS routing table.
@@ -470,37 +540,22 @@ pub fn build_easytier_toml(
             }
         }
     }
-    if safe_routes.is_empty() {
-        lines.push("routes = []".to_string());
-    } else {
-        let joined = safe_routes
-            .iter()
-            .map(|r| format!("\"{}\"", esc(r)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("routes = [{joined}]"));
-    }
-    lines.push("ipv6_public_addr_auto = false".to_string());
-    lines.push("ipv6_public_addr_provider = false".to_string());
-    lines.push(String::new());
 
-    lines.push("[network_identity]".to_string());
-    lines.push(format!("network_name = \"{}\"", esc(&req.room_name)));
-    lines.push(format!("network_secret = \"{}\"", esc(&req.room_secret)));
-    lines.push(String::new());
-
-    for uri in &req.peer_uris {
-        let trimmed = uri.trim();
-        if !trimmed.is_empty() {
-            lines.push("[[peer]]".to_string());
-            lines.push(format!("uri = \"{}\"", esc(trimmed)));
-            lines.push(String::new());
-        }
-    }
+    let peers: Vec<TomlPeer> = req
+        .peer_uris
+        .iter()
+        .filter_map(|uri| {
+            let trimmed = uri.trim();
+            (!trimmed.is_empty()).then(|| TomlPeer {
+                uri: sanitize(trimmed),
+            })
+        })
+        .collect();
 
     // Opt-in per-room LAN subnet / single-device (`/32`) routing (`[[proxy_network]]` + optional `mapped_cidr`).
     // Strictly filtered to RFC1918 private IPv4 subnets/hosts (`/16..=/32`).
     let mut seen_proxy_cidrs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut proxy_networks: Vec<TomlProxyNetwork> = Vec::new();
     for rule in &req.proxy_networks {
         if seen_proxy_cidrs.len() >= 8 {
             break;
@@ -513,22 +568,27 @@ pub fn build_easytier_toml(
         if !seen_proxy_cidrs.insert(norm_cidr.clone()) {
             continue;
         }
-        lines.push("[[proxy_network]]".to_string());
-        lines.push(format!("cidr = \"{}\"", esc(&norm_cidr)));
-        if let Some(ref raw_mapped) = rule.mapped_cidr {
-            if let Ok((_, map_prefix, norm_map)) =
+        let mapped_cidr = rule.mapped_cidr.as_ref().and_then(|raw_mapped| {
+            let Ok((_, map_prefix, norm_map)) =
                 crate::network::validate_private_cidr_or_host_ip(raw_mapped, 16, 32)
-            {
-                if map_prefix == cidr_prefix && norm_map != norm_cidr {
-                    lines.push(format!("mapped_cidr = \"{}\"", esc(&norm_map)));
-                }
+            else {
+                return None;
+            };
+            if map_prefix == cidr_prefix && norm_map != norm_cidr {
+                Some(sanitize(&norm_map))
+            } else {
+                None
             }
-        }
-        lines.push(String::new());
+        });
+        proxy_networks.push(TomlProxyNetwork {
+            cidr: sanitize(&norm_cidr),
+            mapped_cidr,
+        });
     }
 
     // In No-TUN mode, register EasyTier native port forwards.
     // Callers strip rules/remote_ip in Simple Mode; in Pro Mode forwards work for any role & arbitrary private target IP.
+    let mut native_port_forwards: Vec<TomlPortForward> = Vec::new();
     if req.mode == NetworkMode::NoTun {
         let mut seen_binds: std::collections::HashSet<(&str, u16)> =
             std::collections::HashSet::new();
@@ -561,65 +621,79 @@ pub fn build_easytier_toml(
                 if !seen_binds.insert((proto, rule.local_port)) {
                     continue;
                 }
-                lines.push("[[port_forward]]".to_string());
-                lines.push(format!("proto = \"{proto}\""));
-                lines.push(format!("bind_addr = \"127.0.0.1:{}\"", rule.local_port));
-                lines.push(format!("dst_addr = \"{target_ip}:{}\"", rule.remote_port));
-                lines.push(String::new());
+                native_port_forwards.push(TomlPortForward {
+                    proto: proto.to_string(),
+                    bind_addr: format!("127.0.0.1:{}", rule.local_port),
+                    dst_addr: format!("{}:{}", sanitize(&target_ip), rule.remote_port),
+                });
             }
         }
 
         if req.role == RoomRole::Client {
             if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
                 if seen_binds.insert(("udp", local_civ6_port)) {
-                    lines.push("[[port_forward]]".to_string());
-                    lines.push("proto = \"udp\"".to_string());
-                    lines.push(format!("bind_addr = \"127.0.0.1:{local_civ6_port}\""));
-                    lines.push(format!(
-                        "dst_addr = \"{host_virtual_ip}:{CIV6_TUNNEL_PORT}\""
-                    ));
-                    lines.push(String::new());
+                    native_port_forwards.push(TomlPortForward {
+                        proto: "udp".to_string(),
+                        bind_addr: format!("127.0.0.1:{local_civ6_port}"),
+                        dst_addr: format!(
+                            "{}:{CIV6_TUNNEL_PORT}",
+                            sanitize(host_virtual_ip)
+                        ),
+                    });
                 }
             }
         }
     }
 
-    lines.push("[flags]".to_string());
-    lines.push(format!("dev_name = \"{}\"", esc(effective_dev)));
-    lines.push(format!("no_tun = {}", req.mode == NetworkMode::NoTun));
-    lines.push(format!("enable_kcp_proxy = {}", req.enable_kcp));
-    if req.enable_quic_proxy {
-        lines.push("enable_quic_proxy = true".to_string());
-    }
-    if req.latency_first {
-        lines.push("latency_first = true".to_string());
-    }
-    if req.force_relay {
+    let flags = TomlFlags {
+        dev_name: sanitize(effective_dev),
+        no_tun: req.mode == NetworkMode::NoTun,
+        enable_kcp_proxy: req.enable_kcp,
+        enable_quic_proxy: req.enable_quic_proxy,
+        latency_first: req.latency_first,
         // Disable both P2P and UDP hole punching so traffic immediately falls back to stable
         // TCP relay nodes when direct UDP P2P suffers severe ISP QoS packet loss.
-        lines.push("disable_p2p = true".to_string());
-        lines.push("disable_udp_hole_punching = true".to_string());
-    }
-    // Auto-enable user-space TCP/IP stack (`use_smoltcp`) whenever this node shares physical LAN
-    // `proxy_networks` (or when manually enabled in Pro mode), so subnet/single-device forwarding
-    // works out-of-the-box on Windows/Docker/Linux without kernel IP forwarding or router static routes.
-    if !seen_proxy_cidrs.is_empty() || req.use_smoltcp {
-        lines.push("use_smoltcp = true".to_string());
-    }
-    if let Some(m) = req.mtu.filter(|&v| (1200..=1420).contains(&v)) {
-        lines.push(format!("mtu = {m}"));
-    }
-    lines.push("enable_encryption = true".to_string());
-    lines.push("enable_ipv6 = true".to_string());
-    lines.push("enable_exit_node = false".to_string());
-    lines.push("accept_dns = false".to_string());
-    // Disable bind_device so EasyTier v2.6.4 on Windows does not synchronously attempt to
-    // bind() every APIPA (169.254.x.x) / disconnected virtual NIC (upstream issue #2735,
-    // causing OS 10049 spam and handshake timeouts when FlClash/virtual NICs are present).
-    lines.push("bind_device = false".to_string());
-    lines.push("multi_thread = true".to_string());
+        disable_p2p: req.force_relay,
+        disable_udp_hole_punching: req.force_relay,
+        // Auto-enable user-space TCP/IP stack (`use_smoltcp`) whenever this node shares physical LAN
+        // `proxy_networks` (or when manually enabled in Pro mode), so subnet/single-device forwarding
+        // works out-of-the-box on Windows/Docker/Linux without kernel IP forwarding or router static routes.
+        use_smoltcp: !seen_proxy_cidrs.is_empty() || req.use_smoltcp,
+        mtu: req.mtu.filter(|&v| (1200..=1420).contains(&v)),
+        enable_encryption: true,
+        enable_ipv6: true,
+        enable_exit_node: false,
+        accept_dns: false,
+        // Disable bind_device so EasyTier v2.6.4 on Windows does not synchronously attempt to
+        // bind() every APIPA (169.254.x.x) / disconnected virtual NIC (upstream issue #2735,
+        // causing OS 10049 spam and handshake timeouts when FlClash/virtual NICs are present).
+        bind_device: false,
+        multi_thread: true,
+    };
 
-    lines.join("\n")
+    let config = EasyTierTomlConfig {
+        instance_name: sanitize(&effective_instance),
+        hostname: sanitize(&req.nickname),
+        ipv4: format!("{}/24", sanitize(virtual_ip)),
+        rpc_portal: format!("127.0.0.1:{rpc_port}"),
+        listeners,
+        routes: safe_routes.into_iter().map(|r| sanitize(&r)).collect(),
+        ipv6_public_addr_auto: false,
+        ipv6_public_addr_provider: false,
+        network_identity: TomlNetworkIdentity {
+            network_name: sanitize(&req.room_name),
+            network_secret: sanitize(&req.room_secret),
+        },
+        peer: peers,
+        proxy_network: proxy_networks,
+        port_forward: native_port_forwards,
+        flags,
+    };
+
+    toml::to_string(&config).unwrap_or_else(|e| {
+        tracing::error!("序列化 EasyTier TOML 配置失败: {e}");
+        String::new()
+    })
 }
 
 /// Lightweight cloneable handle for querying EasyTier RPC without holding the runner Mutex.
@@ -696,6 +770,9 @@ impl EasyTierRunner {
             civ6_notun_local_tunnel_port,
             dev_name,
         );
+        if toml_content.trim().is_empty() {
+            return Err("EasyTier 配置序列化失败，已拒绝启动以保护宿主网络隔离".to_string());
+        }
 
         let runtime_dir = data_dir.join("runtime");
         std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("创建临时运行目录失败: {e}"))?;
@@ -903,6 +980,9 @@ impl EasyTierRunner {
             civ6_notun_local_tunnel_port,
             dev_name,
         );
+        if toml_content.trim().is_empty() {
+            return Err("EasyTier 配置序列化失败，已拒绝启动以保护宿主网络隔离".to_string());
+        }
         let toml_for_ffi = toml_content.clone();
         tokio::task::spawn_blocking(move || android_ffi::run_instance(&toml_for_ffi))
             .await

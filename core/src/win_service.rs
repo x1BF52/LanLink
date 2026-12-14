@@ -450,16 +450,15 @@ mod win_impl {
         SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
         SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
 
     use crate::autostart::{apply_autostart_os, parse_sid_from_whoami_csv};
     use crate::easytier::discover_easytier_binaries;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    use crate::win_util::{
+        system32_tool, to_wide_null, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    };
 
     struct ServiceBootConfig {
         port: u16,
@@ -471,23 +470,6 @@ mod win_impl {
     static SERVICE_SHUTDOWN: OnceLock<Arc<Notify>> = OnceLock::new();
     static SERVICE_STATUS_HANDLE_CELL: Mutex<usize> = Mutex::new(0);
     static SERVICE_CHECKPOINT: AtomicU32 = AtomicU32::new(1);
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn system32_tool(name: &str) -> PathBuf {
-        let mut buf = [0u16; 512];
-        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if len > 0 && len < buf.len() {
-            let sys_dir = String::from_utf16_lossy(&buf[..len]);
-            let candidate = PathBuf::from(sys_dir).join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        PathBuf::from(r"C:\Windows\System32").join(name)
-    }
 
     fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
         let resolved = system32_tool(program);

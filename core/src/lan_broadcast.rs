@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,6 +28,13 @@ const QUERY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUERY_SESSIONS: usize = 64;
 const MC_PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_MC_TCP_PROXIES: usize = 16;
+
+// Remote-peer -> local broadcast forwarding rate limits (sliding 1s window).
+const FORWARD_RATE_WINDOW: Duration = Duration::from_secs(1);
+const MAX_FORWARD_PACKETS_PER_PEER_PER_SEC: usize = 25;
+const MAX_FORWARD_PACKETS_GLOBAL_PER_SEC: usize = 120;
+const FORWARD_RATE_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_RATE_LIMIT_PEERS: usize = 256;
 
 /// Parse a Minecraft Java LAN multicast payload:
 /// `[MOTD]Alice's World[/MOTD][AD]54321[/AD]` -> `Some(("Alice's World", 54321))`.
@@ -87,6 +94,73 @@ pub struct LanBroadcastRelay {
     pub bound_ports: Vec<u16>,
     pub failed_ports: Vec<u16>,
     detected_games: DetectedGamesMap,
+}
+
+/// Lightweight sliding-window rate limiter for forwarding remote-peer broadcasts
+/// onto the local physical/virtual LAN, preventing one misbehaving peer from causing a broadcast storm.
+#[derive(Default)]
+struct BroadcastRateLimiter {
+    global: VecDeque<Instant>,
+    per_peer: HashMap<Ipv4Addr, VecDeque<Instant>>,
+    last_log: Option<Instant>,
+    suppressed: u64,
+}
+
+impl BroadcastRateLimiter {
+    fn prune_window(queue: &mut VecDeque<Instant>, now: Instant) {
+        while queue
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= FORWARD_RATE_WINDOW)
+        {
+            queue.pop_front();
+        }
+    }
+
+    fn allow(&mut self, peer: Ipv4Addr, now: Instant) -> bool {
+        Self::prune_window(&mut self.global, now);
+        if let Some(queue) = self.per_peer.get_mut(&peer) {
+            Self::prune_window(queue, now);
+        }
+
+        let peer_count = self.per_peer.get(&peer).map_or(0, VecDeque::len);
+        if self.global.len() >= MAX_FORWARD_PACKETS_GLOBAL_PER_SEC
+            || peer_count >= MAX_FORWARD_PACKETS_PER_PEER_PER_SEC
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            let should_log = self
+                .last_log
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= FORWARD_RATE_LOG_INTERVAL);
+            if should_log {
+                tracing::debug!(
+                    "LAN broadcast forwarding rate limit hit for peer {peer}: suppressed {} packet(s)",
+                    self.suppressed
+                );
+                self.last_log = Some(now);
+                self.suppressed = 0;
+            }
+            return false;
+        }
+
+        self.global.push_back(now);
+        self.per_peer.entry(peer).or_default().push_back(now);
+
+        if self.per_peer.len() > MAX_RATE_LIMIT_PEERS {
+            self.per_peer.retain(|_, queue| !queue.is_empty());
+            if self.per_peer.len() > MAX_RATE_LIMIT_PEERS {
+                if let Some(oldest_peer) = self
+                    .per_peer
+                    .iter()
+                    .filter_map(|(ip, queue)| queue.back().map(|ts| (*ip, *ts)))
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(ip, _)| ip)
+                {
+                    self.per_peer.remove(&oldest_peer);
+                }
+            }
+        }
+
+        true
+    }
 }
 
 struct QueryProxySession {
@@ -317,6 +391,7 @@ impl LanBroadcastRelay {
             let handle = tokio::spawn(async move {
                 let mut recent_hashes: HashMap<[u8; 8], Instant> = HashMap::new();
                 let mut injected_echoes: HashMap<[u8; 8], Instant> = HashMap::new();
+                let mut forward_rate_limiter = BroadcastRateLimiter::default();
                 let mut query_sessions: HashMap<(SocketAddrV4, Ipv4Addr), QueryProxySession> =
                     HashMap::new();
                 let mut mc_tcp_proxies: HashMap<(Ipv4Addr, u16), McTcpProxyEntry> = HashMap::new();
@@ -418,6 +493,12 @@ impl LanBroadcastRelay {
                                     continue;
                                 }
                                 recent_hashes.insert(peer_dedupe_key, now);
+
+                                // Protect the physical/local LAN from broadcast storms caused by
+                                // a misbehaving remote peer flooding forwarded packets.
+                                if !forward_rate_limiter.allow(src_v4, now) {
+                                    continue;
+                                }
 
                                 if port == 4445 {
                                     // Smart MC Java announce rewrite: spin up a local TCP proxy -> peer_vip:remote_port
@@ -757,5 +838,29 @@ mod tests {
 
         assert!(parse_mc_java_announce(b"[MOTD]Bad[/MOTD][AD]0[/AD]").is_none());
         assert!(parse_mc_java_announce(b"random udp noise").is_none());
+    }
+
+    #[test]
+    fn test_broadcast_rate_limiter_per_peer_and_global() {
+        let base = Instant::now();
+        let peer_a = Ipv4Addr::new(10, 144, 144, 2);
+        let peer_b = Ipv4Addr::new(10, 144, 144, 3);
+        let mut limiter = BroadcastRateLimiter::default();
+
+        for i in 0..MAX_FORWARD_PACKETS_PER_PEER_PER_SEC {
+            assert!(limiter.allow(peer_a, base + Duration::from_millis(i as u64)));
+        }
+        let after_peer_burst = base + Duration::from_millis(MAX_FORWARD_PACKETS_PER_PEER_PER_SEC as u64);
+        assert!(!limiter.allow(peer_a, after_peer_burst));
+        assert!(limiter.allow(peer_b, after_peer_burst));
+
+        let mut global_limiter = BroadcastRateLimiter::default();
+        for i in 0..MAX_FORWARD_PACKETS_GLOBAL_PER_SEC {
+            let peer = Ipv4Addr::new(10, 0, 0, (i + 1) as u8);
+            assert!(global_limiter.allow(peer, base + Duration::from_millis(10)));
+        }
+        let extra_peer = Ipv4Addr::new(10, 0, 1, 1);
+        assert!(!global_limiter.allow(extra_peer, base + Duration::from_millis(10)));
+        assert!(global_limiter.allow(extra_peer, base + Duration::from_secs(2)));
     }
 }

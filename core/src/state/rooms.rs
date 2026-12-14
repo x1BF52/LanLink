@@ -346,8 +346,7 @@ impl AppState {
         };
 
         let all_presets = self.all_game_presets();
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
+        self.mutate_persisted(|cfg| {
             if let Some(slot) = cfg.rooms.iter_mut().find(|r| r.id == id) {
                 *slot = stored;
                 // Only update active_room_id if none is currently selected (never hijack on background edit)
@@ -366,9 +365,9 @@ impl AppState {
                 &clean_presets,
                 &all_presets,
             );
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+            Ok(())
+        })
+        .await?;
         self.broadcast_snapshot().await;
 
         Ok(RoomProfile {
@@ -397,8 +396,7 @@ impl AppState {
 
     pub async fn select_room(&self, id: &str) -> Result<(), String> {
         let all_presets = self.all_game_presets();
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
+        self.mutate_persisted(|cfg| {
             let Some(room) = cfg.rooms.iter().find(|r| r.id == id).cloned() else {
                 return Err("未找到对应的房间配置".into());
             };
@@ -412,9 +410,9 @@ impl AppState {
                 &room.game_presets,
                 &all_presets,
             );
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+            Ok(())
+        })
+        .await?;
         self.broadcast_snapshot().await;
         Ok(())
     }
@@ -442,8 +440,7 @@ impl AppState {
             }
         }
 
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
+        self.mutate_persisted(|cfg| {
             cfg.rooms.retain(|r| r.id != id);
             cfg.port_forwards
                 .retain(|r| r.room_id.as_deref() != Some(id));
@@ -451,9 +448,9 @@ impl AppState {
             if cfg.active_room_id.as_deref() == Some(id) {
                 cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
             }
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+            Ok(())
+        })
+        .await?;
         self.broadcast_snapshot().await;
         Ok(())
     }

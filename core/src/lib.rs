@@ -5,6 +5,7 @@ pub mod api;
 pub mod autostart;
 pub mod backup;
 pub mod config;
+pub mod crypto;
 pub mod easytier;
 pub mod lan_broadcast;
 pub mod models;
@@ -14,6 +15,8 @@ pub mod process_guard;
 pub mod state;
 pub mod updater;
 pub mod win_service;
+#[cfg(windows)]
+pub mod win_util;
 pub mod wol;
 
 use std::net::SocketAddr;

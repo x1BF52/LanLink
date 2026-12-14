@@ -516,6 +516,33 @@ impl AppState {
             .map_err(|e| e.to_string())
     }
 
+    /// Mutate persisted config atomically and persist it off the async worker thread.
+    ///
+    /// The closure operates on a draft clone of the current config; if `f` returns `Err`,
+    /// no in-memory change is committed and nothing is written to disk. Disk writes are
+    /// serialized via `save_mutex` inside `save_config_snapshot` without holding `persisted`
+    /// across `.await`.
+    pub(crate) async fn mutate_persisted<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut PersistedConfig) -> Result<T, String>,
+    {
+        let value = {
+            let mut cfg = self.persisted.write().await;
+            let mut draft = cfg.clone();
+            let value = f(&mut draft)?;
+            *cfg = draft;
+            value
+        };
+        let _write_guard = self.save_mutex.lock().await;
+        let latest = self.persisted.read().await.clone();
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.save(&latest))
+            .await
+            .map_err(|e| format!("后台写盘任务异常: {e}"))?
+            .map_err(|e| e.to_string())?;
+        Ok(value)
+    }
+
     fn should_broadcast_repeat_count(count: u32) -> bool {
         matches!(count, 1 | 2 | 5 | 10 | 20 | 50) || (count > 50 && count.is_multiple_of(50))
     }

@@ -528,6 +528,10 @@ pub async fn start_notun_client_bridge(
                 _ = rx2.changed() => { if *rx2.borrow() { break; } }
                 res = f_sess2.recv_from(&mut buf) => {
                     let Ok((n, src)) = res else { continue };
+                    // Ignore any malformed source endpoint with an invalid port 0.
+                    if src.port() == 0 {
+                        continue;
+                    }
                     *game_addr2.write().await = Some(src);
                     let frame = encode_tunnel_frame(FRAME_SESSION, 0, 0, &buf[..n]);
                     if t_sock2.send_to(&frame, tunnel_dst).await.is_ok() {
@@ -575,10 +579,12 @@ pub async fn start_notun_client_bridge(
                             }
                         }
                         FRAME_SESSION => {
-                            let dst = game_addr3
-                                .read()
-                                .await
-                                .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, CIV6_SESSION_PORT)));
+                            // Only forward to a valid local Civ6 client endpoint learned from
+                            // actual game traffic; never fall back to a guessed port or port 0.
+                            let dst = *game_addr3.read().await;
+                            let Some(dst) = dst.filter(|addr| addr.port() != 0) else {
+                                continue;
+                            };
                             if f_sess3.send_to(payload, dst).await.is_ok() {
                                 c3.session_rx_packets.fetch_add(1, Ordering::Relaxed);
                             }
