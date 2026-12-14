@@ -64,25 +64,12 @@ pub fn set_lanlink_adapter_metric_win32(metric: u32) -> bool {
 
 #[cfg(windows)]
 fn resolve_windows_system_tool(program: &str) -> std::path::PathBuf {
-    let sys_root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| r"C:\Windows".to_string());
-    let candidate = match program.to_ascii_lowercase().as_str() {
-        "powershell" | "powershell.exe" => std::path::PathBuf::from(sys_root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe"),
-        "netsh" | "netsh.exe" => std::path::PathBuf::from(sys_root)
-            .join("System32")
-            .join("netsh.exe"),
-        _ => return std::path::PathBuf::from(program),
-    };
-    if candidate.is_file() {
-        candidate
-    } else {
-        std::path::PathBuf::from(program)
+    match program.to_ascii_lowercase().as_str() {
+        "powershell" | "powershell.exe" => {
+            crate::win_util::system32_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+        }
+        "netsh" | "netsh.exe" => crate::win_util::system32_tool("netsh.exe"),
+        _ => std::path::PathBuf::from(program),
     }
 }
 
@@ -93,7 +80,7 @@ async fn run_win_cmd_with_timeout(
     max_wait: Duration,
 ) -> Option<std::process::Output> {
     use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use tokio::time::timeout;
 
     let resolved = resolve_windows_system_tool(program);
     let mut cmd = tokio::process::Command::new(&resolved);
@@ -102,7 +89,7 @@ async fn run_win_cmd_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags(crate::win_util::CREATE_NO_WINDOW);
 
     match timeout(max_wait, cmd.output()).await {
         Ok(Ok(out)) => Some(out),
