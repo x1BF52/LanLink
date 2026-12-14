@@ -59,6 +59,7 @@ impl AppState {
             cfg.clone()
         };
         self.save_config_snapshot(cfg_clone).await?;
+        self.mark_config_dirty_if_connected("已新增中继节点").await;
         self.append_log(
             "ok",
             "relays",
@@ -132,16 +133,22 @@ impl AppState {
     }
 
     pub async fn remove_relay(&self, id: &str) -> Result<(), String> {
-        let cfg_clone = {
+        let (was_enabled, cfg_clone) = {
             let mut cfg = self.persisted.write().await;
-            let before = cfg.relays.len();
-            cfg.relays.retain(|r| r.id != id);
-            if cfg.relays.len() == before {
+            let Some(pos) = cfg.relays.iter().position(|r| r.id == id) else {
                 return Err("未找到对应的节点".into());
+            };
+            if cfg.relays[pos].is_builtin {
+                return Err("内置公共节点不支持删除，请改为取消勾选禁用".into());
             }
-            cfg.clone()
+            let was_enabled = cfg.relays[pos].enabled;
+            cfg.relays.remove(pos);
+            (was_enabled, cfg.clone())
         };
         self.save_config_snapshot(cfg_clone).await?;
+        if was_enabled {
+            self.mark_config_dirty_if_connected("中继节点已移除").await;
+        }
         self.broadcast_snapshot().await;
         Ok(())
     }

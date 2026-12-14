@@ -112,7 +112,13 @@ Future<void> showPortTestDialog(
             (s.t('星露谷', 'Stardew'), '24642', 'udp'),
           ];
 
+          final isCompactDialog = MediaQuery.sizeOf(ctx).width < 460;
+          final isCompactSheet = MediaQuery.sizeOf(ctx).width < 600;
           return AlertDialog(
+            insetPadding: EdgeInsets.symmetric(
+              horizontal: isCompactSheet ? 14 : 40,
+              vertical: isCompactSheet ? 20 : 24,
+            ),
             icon: const Icon(Icons.troubleshoot_rounded),
             title: Text(s.t('端口与延迟诊断', 'Port & Latency Diagnostics')),
             content: SizedBox(
@@ -129,11 +135,23 @@ Future<void> showPortTestDialog(
                         segments: [
                           ButtonSegment(
                             value: 'port',
-                            label: Text(s.t('端口连通性', 'Port Test')),
+                            label: Text(
+                              isCompactDialog
+                                  ? s.t('端口测试', 'Port')
+                                  : s.t('端口连通性', 'Port Test'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                           ButtonSegment(
                             value: 'ping',
-                            label: Text(s.t('连续延迟 / 丢包', 'Continuous Ping')),
+                            label: Text(
+                              isCompactDialog
+                                  ? s.t('延迟 · 丢包', 'Ping')
+                                  : s.t('连续延迟 / 丢包', 'Continuous Ping'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ],
                         selected: {diagTab},
@@ -158,6 +176,7 @@ Future<void> showPortTestDialog(
                         children: [
                           for (final preset in quickPresets)
                             ActionChip(
+                              visualDensity: VisualDensity.compact,
                               label: Text('${preset.$1} (${preset.$2})'),
                               onPressed: testing
                                   ? null

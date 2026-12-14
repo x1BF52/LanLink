@@ -60,13 +60,14 @@ lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" daemon --auto-reco
 DAEMON_PID=$!
 
 cleanup() {
+  code="${1:-0}"
   echo "[LanLink Docker] Received stop signal, shutting down cleanly..."
   lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" stop --daemon >/dev/null 2>&1 || true
   kill -TERM "$DAEMON_PID" 2>/dev/null || true
   wait "$DAEMON_PID" 2>/dev/null || true
-  exit 0
+  exit "$code"
 }
-trap cleanup TERM INT
+trap 'cleanup 0' TERM INT
 
 # Wait until local daemon API responds
 READY=0
@@ -85,8 +86,7 @@ while [ "$i" -lt 30 ]; do
 done
 if [ "$READY" -ne 1 ]; then
   echo "[LanLink Docker] Timed out waiting for daemon API readiness!" >&2
-  cleanup
-  exit 1
+  cleanup 1
 fi
 
 # Auto-enable Pro mode when any Pro networking env var is configured

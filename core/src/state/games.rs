@@ -63,7 +63,8 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|s| s.room_id.is_none());
 
-        let (changed, target_reload_sid, target_slot_for_broadcast) = if is_ephemeral_target {
+        let (changed, target_reload_sid, target_slot_for_broadcast, target_room_id_for_broadcast) =
+            if is_ephemeral_target {
             let slot = focused_slot.as_ref().unwrap();
             let mut changed = false;
             {
@@ -126,6 +127,7 @@ impl AppState {
                 changed,
                 Some(slot.session_id.clone()),
                 Some(Arc::clone(slot)),
+                None,
             )
         } else {
             let target_room_id_opt = explicit_room_id
@@ -224,7 +226,7 @@ impl AppState {
                 }
             }
             let reload_sid = matching_slot.as_ref().map(|s| s.session_id.clone());
-            (changed, reload_sid, matching_slot)
+            (changed, reload_sid, matching_slot, effective_room_id)
         };
 
         if enable {
@@ -251,7 +253,9 @@ impl AppState {
                             }
                         } else {
                             let cfg = self.persisted.read().await;
-                            let rid = cfg.active_room_id.as_deref();
+                            let rid = target_room_id_for_broadcast
+                                .as_deref()
+                                .or(cfg.active_room_id.as_deref());
                             rid.and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
                                 .filter(|r| r.broadcast_relay)
                                 .map(|r| r.broadcast_ports.clone())
@@ -302,7 +306,9 @@ impl AppState {
                         (needed, lr.broadcast_relay, lr.broadcast_ports.clone())
                     } else {
                         let cfg = self.persisted.read().await;
-                        let rid = cfg.active_room_id.as_deref();
+                        let rid = target_room_id_for_broadcast
+                            .as_deref()
+                            .or(cfg.active_room_id.as_deref());
                         if let Some(room) = rid.and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
                         {
                             let needed = room.game_presets.iter().any(|pid| {

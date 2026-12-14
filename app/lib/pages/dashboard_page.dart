@@ -360,11 +360,19 @@ class DashboardPage extends StatelessWidget {
                 ),
                 const SizedBox(width: 5),
                 Text(
-                  tunOn
-                      ? s.t('TUN 模式', 'TUN Mode')
-                      : (Platform.isAndroid
-                          ? s.t('免 VPN 模式', 'No-TUN')
-                          : s.t('免权限模式', 'No-TUN')),
+                  MediaQuery.sizeOf(context).width < 420
+                      ? (tunOn
+                          ? 'TUN'
+                          : (Platform.isAndroid
+                              ? s.t('免 VPN', 'No-VPN')
+                              : s.t('免权限', 'No-TUN')))
+                      : (tunOn
+                          ? s.t('TUN 模式', 'TUN Mode')
+                          : (Platform.isAndroid
+                              ? s.t('免 VPN 模式', 'No-TUN')
+                              : s.t('免权限模式', 'No-TUN'))),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: tt.labelLarge?.copyWith(
                     fontWeight: FontWeight.w600,
                     color: tunOn ? cs.primary : cs.onSurfaceVariant,
@@ -1568,106 +1576,195 @@ class DashboardPage extends StatelessWidget {
           ),
           Padding(
             padding: const EdgeInsets.only(top: 10),
-            child: Row(
-            children: [
-              IconButton(
-                tooltip: s.t('复制邀请口令', 'Copy Invite'),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  foregroundColor: mutedActionColor,
-                ),
-                onPressed: c.coreConnected
-                    ? () => copyFriendlyInviteMessage(
-                          context,
-                          c,
-                          roomId: r.id,
-                        )
-                    : null,
-                icon: const Icon(Icons.copy_rounded, size: 17),
-              ),
-              const SizedBox(width: 2),
-              IconButton(
-                tooltip: isLocked
-                    ? s.t('停止联机后可编辑', 'Stop to edit')
-                    : s.t('编辑', 'Edit'),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  foregroundColor: mutedActionColor,
-                ),
-                onPressed: (!c.coreConnected || isLocked)
-                    ? null
-                    : () => showRoomEditorDialog(context, c, existing: r),
-                icon: const Icon(Icons.edit_outlined, size: 18),
-              ),
-              const SizedBox(width: 2),
-              IconButton(
-                tooltip: isLocked
-                    ? s.t('停止联机后可删除', 'Stop to delete')
-                    : s.t('删除', 'Delete'),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                style: ButtonStyle(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  foregroundColor: WidgetStateProperty.resolveWith((states) {
-                    if (states.contains(WidgetState.disabled)) {
-                      return cs.onSurface.withValues(alpha: 0.30);
-                    }
-                    if (states.contains(WidgetState.hovered)) {
-                      return cs.error;
-                    }
-                    return mutedActionColor;
-                  }),
-                ),
-                onPressed: (!c.coreConnected || isLocked)
-                    ? null
-                    : () async {
-                        final confirmed = await showMd3ConfirmDeleteDialog(
-                          context: context,
-                          title: s.t('删除房间？', 'Delete Room?'),
-                          message: s.t(
-                            '删除「${r.label}」？此操作无法撤销。',
-                            'Delete "${r.label}"? This cannot be undone.',
+            child: Builder(
+              builder: (ctx) {
+                final isCompactCard = MediaQuery.sizeOf(ctx).width < 460;
+                Future<void> onDeleteRoom() async {
+                  final confirmed = await showMd3ConfirmDeleteDialog(
+                    context: context,
+                    title: s.t('删除房间？', 'Delete Room?'),
+                    message: s.t(
+                      '删除「${r.label}」？此操作无法撤销。',
+                      'Delete "${r.label}"? This cannot be undone.',
+                    ),
+                    confirmLabel: s.t('删除', 'Delete'),
+                    cancelLabel: s.t('取消', 'Cancel'),
+                  );
+                  if (!confirmed || !context.mounted) return;
+                  try {
+                    await c.deleteRoom(r.id);
+                  } catch (e) {
+                    if (context.mounted) context.showToast(e.toString());
+                  }
+                }
+
+                return Row(
+                  children: [
+                    IconButton(
+                      tooltip: s.t('复制邀请口令', 'Copy Invite'),
+                      padding: EdgeInsets.zero,
+                      constraints: BoxConstraints.tightFor(
+                        width: isCompactCard ? 38 : 34,
+                        height: isCompactCard ? 38 : 34,
+                      ),
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        foregroundColor: mutedActionColor,
+                      ),
+                      onPressed: c.coreConnected
+                          ? () => copyFriendlyInviteMessage(
+                                context,
+                                c,
+                                roomId: r.id,
+                              )
+                          : null,
+                      icon: Icon(
+                        Icons.copy_rounded,
+                        size: isCompactCard ? 18 : 17,
+                      ),
+                    ),
+                    if (isCompactCard) ...[
+                      const SizedBox(width: 4),
+                      PopupMenuButton<String>(
+                        tooltip: s.t('更多操作', 'More'),
+                        padding: EdgeInsets.zero,
+                        style: const ButtonStyle(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          minimumSize: WidgetStatePropertyAll(Size(38, 38)),
+                          fixedSize: WidgetStatePropertyAll(Size(38, 38)),
+                        ),
+                        icon: Icon(
+                          Icons.more_horiz_rounded,
+                          size: 20,
+                          color: mutedActionColor,
+                        ),
+                        onSelected: (action) {
+                          if (action == 'edit') {
+                            showRoomEditorDialog(context, c, existing: r);
+                          } else if (action == 'delete') {
+                            onDeleteRoom();
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem<String>(
+                            value: 'edit',
+                            enabled: c.coreConnected && !isLocked,
+                            child: Row(
+                              children: [
+                                const Icon(Icons.edit_outlined, size: 18),
+                                const SizedBox(width: 10),
+                                Text(
+                                  isLocked
+                                      ? s.t('停止联机后可编辑', 'Stop to edit')
+                                      : s.t('编辑房间', 'Edit Room'),
+                                ),
+                              ],
+                            ),
                           ),
-                          confirmLabel: s.t('删除', 'Delete'),
-                          cancelLabel: s.t('取消', 'Cancel'),
-                        );
-                        if (!confirmed || !context.mounted) return;
-                        try {
-                          await c.deleteRoom(r.id);
-                        } catch (e) {
-                          if (context.mounted) context.showToast(e.toString());
-                        }
-                      },
-                icon: const Icon(Icons.delete_outline_rounded, size: 18),
-              ),
-              const Spacer(),
-              FilledButton.tonal(
-                style: FilledButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: const Size(0, 36),
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 0),
-                ),
-                onPressed: (!c.coreConnected || c.busy)
-                    ? null
-                    : triggerConnectOrSwitch,
-                child: Text(
-                  isRunning
-                      ? s.t('进入', 'Open')
-                      : isStarting
-                          ? s.t('连接中', 'Starting')
-                          : anyConnected
-                              ? (canMultiConnect
-                                  ? s.t('连接', 'Join')
-                                  : s.t('切换', 'Switch'))
-                              : s.t('启动', 'Start'),
-                ),
-              ),
-            ],
-          ),
+                          PopupMenuItem<String>(
+                            value: 'delete',
+                            enabled: c.coreConnected && !isLocked,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 18,
+                                  color: (c.coreConnected && !isLocked)
+                                      ? cs.error
+                                      : null,
+                                ),
+                                const SizedBox(width: 10),
+                                Text(
+                                  isLocked
+                                      ? s.t('停止联机后可删除', 'Stop to delete')
+                                      : s.t('删除房间', 'Delete Room'),
+                                  style: (c.coreConnected && !isLocked)
+                                      ? TextStyle(color: cs.error)
+                                      : null,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ] else ...[
+                      const SizedBox(width: 2),
+                      IconButton(
+                        tooltip: isLocked
+                            ? s.t('停止联机后可编辑', 'Stop to edit')
+                            : s.t('编辑', 'Edit'),
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 34, height: 34),
+                        style: IconButton.styleFrom(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: mutedActionColor,
+                        ),
+                        onPressed: (!c.coreConnected || isLocked)
+                            ? null
+                            : () =>
+                                showRoomEditorDialog(context, c, existing: r),
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                      ),
+                      const SizedBox(width: 2),
+                      IconButton(
+                        tooltip: isLocked
+                            ? s.t('停止联机后可删除', 'Stop to delete')
+                            : s.t('删除', 'Delete'),
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 34, height: 34),
+                        style: ButtonStyle(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor:
+                              WidgetStateProperty.resolveWith((states) {
+                            if (states.contains(WidgetState.disabled)) {
+                              return cs.onSurface.withValues(alpha: 0.30);
+                            }
+                            if (states.contains(WidgetState.hovered)) {
+                              return cs.error;
+                            }
+                            return mutedActionColor;
+                          }),
+                        ),
+                        onPressed: (!c.coreConnected || isLocked)
+                            ? null
+                            : onDeleteRoom,
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 18,
+                        ),
+                      ),
+                    ],
+                    const Spacer(),
+                    FilledButton.tonal(
+                      style: FilledButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(0, 36),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 0,
+                        ),
+                      ),
+                      onPressed: (!c.coreConnected || c.busy)
+                          ? null
+                          : triggerConnectOrSwitch,
+                      child: Text(
+                        isRunning
+                            ? s.t('进入', 'Open')
+                            : isStarting
+                                ? s.t('连接中', 'Starting')
+                                : anyConnected
+                                    ? (canMultiConnect
+                                        ? s.t('连接', 'Join')
+                                        : s.t('切换', 'Switch'))
+                                    : s.t('启动', 'Start'),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
         ],
       ),

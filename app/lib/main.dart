@@ -805,10 +805,10 @@ class _LanLinkShellState extends State<LanLinkShell>
     final appBarActions = <Widget>[
       if (hasUpdate)
         Padding(
-          padding: const EdgeInsets.only(right: 6),
+          padding: EdgeInsets.only(right: isCompactWidth ? 2 : 6),
           child: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
-              minimumSize: const Size(0, 36),
+              minimumSize: Size(0, isCompactWidth ? 32 : 36),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               backgroundColor: cs.primaryContainer,
               foregroundColor: cs.onPrimaryContainer,
@@ -816,23 +816,32 @@ class _LanLinkShellState extends State<LanLinkShell>
                 color: cs.primary.withValues(alpha: 0.28),
                 width: 1,
               ),
-              padding: const EdgeInsets.fromLTRB(12, 0, 14, 0),
+              padding: isCompactWidth
+                  ? const EdgeInsets.fromLTRB(9, 0, 10, 0)
+                  : const EdgeInsets.fromLTRB(12, 0, 14, 0),
             ),
             onPressed: () => showUpdateDialog(
               context,
               c,
               onExitForUpdate: widget.onExitForUpdate,
             ),
-            icon: const Icon(Icons.arrow_circle_up_rounded, size: 17),
+            icon: Icon(
+              Icons.arrow_circle_up_rounded,
+              size: isCompactWidth ? 15 : 17,
+            ),
             label: Text(
               showActionLabels
                   ? s.t(
                       '新版 v${updateInfo.latestVersion}',
                       'v${updateInfo.latestVersion}',
                     )
-                  : 'v${updateInfo.latestVersion}',
-              style: const TextStyle(
-                fontSize: 13,
+                  : (screenWidth < 460
+                      ? s.t('更新', 'Update')
+                      : 'v${updateInfo.latestVersion}'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: isCompactWidth ? 12 : 13,
                 height: 1.0,
                 fontWeight: FontWeight.w700,
               ),
@@ -907,7 +916,10 @@ class _LanLinkShellState extends State<LanLinkShell>
       return Container(
         height: 56,
         color: cs.surface,
-        padding: const EdgeInsets.only(left: 18, right: 10),
+        padding: EdgeInsets.only(
+          left: isCompactWidth ? 14 : 18,
+          right: isCompactWidth ? 6 : 10,
+        ),
         child: Row(
           children: [
             Expanded(
@@ -920,11 +932,11 @@ class _LanLinkShellState extends State<LanLinkShell>
                       if (showInlineBrand) ...[
                         _buildAppLogo(
                           context,
-                          size: 26,
+                          size: isCompactWidth ? 24 : 26,
                           isConnected: isConnected,
                           ringColor: cs.surface,
                         ),
-                        const SizedBox(width: 10),
+                        SizedBox(width: isCompactWidth ? 8 : 10),
                       ],
                       Flexible(
                         child: Text(
@@ -932,7 +944,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleLarge?.copyWith(
-                            fontSize: 23,
+                            fontSize: isCompactWidth ? 20 : 23,
                             height: 1.15,
                             fontWeight: FontWeight.w700,
                             letterSpacing: -0.2,

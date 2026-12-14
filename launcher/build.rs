@@ -32,17 +32,20 @@ fn main() {
     fs::write(&out_zip, &payload_bytes).expect("Failed to write OUT_DIR/payload.zip");
     println!("cargo:rustc-env=LANLINK_PAYLOAD_HASH={hash_prefix}");
 
-    #[cfg(target_os = "windows")]
-    {
-        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let manifest_dir =
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
         let icon_path = manifest_dir.join("../assets/app_icon.ico");
         println!("cargo:rerun-if-changed={}", icon_path.display());
         if icon_path.is_file() {
-            let mut res = winresource::WindowsResource::new();
-            res.set_icon(icon_path.to_str().expect("Valid UTF-8 icon path"));
-            res.set("ProductName", "LanLink");
-            res.set("FileDescription", "LanLink — Universal LAN Multiplayer Tool");
-            res.compile().expect("Failed to embed Windows icon resource");
+            #[cfg(target_os = "windows")]
+            {
+                let mut res = winresource::WindowsResource::new();
+                res.set_icon(icon_path.to_str().expect("Valid UTF-8 icon path"));
+                res.set("ProductName", "LanLink");
+                res.set("FileDescription", "LanLink — Universal LAN Multiplayer Tool");
+                res.compile().expect("Failed to embed Windows icon resource");
+            }
         } else if env::var("LANLINK_PAYLOAD_ZIP").is_ok() {
             panic!("Missing required Windows icon at {}", icon_path.display());
         }

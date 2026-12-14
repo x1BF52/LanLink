@@ -139,13 +139,28 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
             .ok();
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         tokio::spawn(async move {
             let proc_path = format!("/proc/{parent_pid}");
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if !std::path::Path::new(&proc_path).exists() {
+                    shutdown_notify.notify_one();
+                    break;
+                }
+            }
+        });
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let alive = unsafe { libc::kill(parent_pid as libc::pid_t, 0) == 0 }
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
                     shutdown_notify.notify_one();
                     break;
                 }

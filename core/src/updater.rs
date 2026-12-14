@@ -1383,6 +1383,8 @@ fn download_and_apply_blocking(
             let script = format!(
                 "\u{FEFF}$src = '{src_esc}'\n\
                  $dst = '{dst_esc}'\n\
+                 $bak = \"$dst.bak\"\n\
+                 $tmp = \"$dst.new\"\n\
                  $guiPid = {gui_pid}\n\
                  if ($guiPid -gt 0) {{\n\
                      for ($w = 0; $w -lt 60; $w++) {{\n\
@@ -1394,12 +1396,24 @@ fn download_and_apply_blocking(
                      Start-Sleep -Milliseconds 1800\n\
                  }}\n\
                  $replaced = $false\n\
+                 $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
                  for ($i = 0; $i -lt 20; $i++) {{\n\
                      try {{\n\
-                         Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n\
+                         if (Test-Path -LiteralPath $dst) {{\n\
+                             Copy-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction SilentlyContinue\n\
+                         }}\n\
+                         Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop\n\
+                         $tmpHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash\n\
+                         if ($srcHash -and ($tmpHash -ne $srcHash)) {{ throw 'hash mismatch' }}\n\
+                         Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop\n\
+                         Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
                          $replaced = $true\n\
                          break\n\
                      }} catch {{\n\
+                         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue\n\
+                         if ((-not (Test-Path -LiteralPath $dst)) -and (Test-Path -LiteralPath $bak)) {{\n\
+                             Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
+                         }}\n\
                          Start-Sleep -Milliseconds 500\n\
                      }}\n\
                  }}\n\

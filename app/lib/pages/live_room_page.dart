@@ -99,7 +99,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     unawaited(HapticFeedback.mediumImpact());
 
     try {
-      await c.pokePeer(targetIp: p.virtualIp);
+      await c.pokePeer(
+        targetIp: p.virtualIp,
+        sessionId:
+            snap.session.sessionId.isNotEmpty ? snap.session.sessionId : null,
+      );
       if (mounted) {
         final rawName =
             p.hostname.trim().isNotEmpty ? p.hostname.trim() : p.virtualIp;
@@ -320,46 +324,76 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       color: cs.errorContainer,
       borderColor: cs.error.withValues(alpha: 0.5),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      child: Row(
-        children: [
-          Icon(
-            Icons.warning_amber_rounded,
-            size: 20,
-            color: cs.onErrorContainer,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              warning,
-              style: tt.bodySmall?.copyWith(
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final isCompact = box.maxWidth < 380;
+          final switchBtn = isHost
+              ? FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: c.busy
+                      ? null
+                      : () async {
+                          try {
+                            await c.switchActiveRoleToClient();
+                            if (context.mounted) {
+                              context.showToast(
+                                s.t(
+                                  '已切为加入者并重新分配虚拟 IP',
+                                  'Switched to Client & reconnected',
+                                ),
+                              );
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                          }
+                        },
+                  icon: const Icon(Icons.person_add_alt_1_rounded, size: 16),
+                  label: Text(s.t('切为加入者重连', 'Switch to Client')),
+                )
+              : null;
+          final infoRow = Row(
+            children: [
+              Icon(
+                Icons.warning_amber_rounded,
+                size: 20,
                 color: cs.onErrorContainer,
-                fontWeight: FontWeight.w600,
               ),
-            ),
-          ),
-          if (isHost) ...[
-            const SizedBox(width: 10),
-            FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-              onPressed: c.busy
-                  ? null
-                  : () async {
-                      try {
-                        await c.switchActiveRoleToClient();
-                        if (context.mounted) {
-                          context.showToast(
-                            s.t('已切为加入者并重新分配虚拟 IP', 'Switched to Client & reconnected'),
-                          );
-                        }
-                      } catch (e) {
-                        if (context.mounted) context.showToast(e.toString());
-                      }
-                    },
-              icon: const Icon(Icons.person_add_alt_1_rounded, size: 16),
-              label: Text(s.t('切为加入者重连', 'Switch to Client')),
-            ),
-          ],
-        ],
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  warning,
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onErrorContainer,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          );
+          if (isCompact && switchBtn != null) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                infoRow,
+                const SizedBox(height: 8),
+                Align(alignment: Alignment.centerRight, child: switchBtn),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: infoRow),
+              if (switchBtn != null) ...[
+                const SizedBox(width: 10),
+                switchBtn,
+              ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -373,23 +407,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       color: cs.secondaryContainer.withValues(alpha: 0.65),
       borderColor: cs.primary.withValues(alpha: 0.4),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      child: Row(
-        children: [
-          Icon(Icons.sync_problem_rounded, size: 18, color: cs.primary),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              s.t(
-                '$reason，需要重连一次才能生效。',
-                '$reason — reconnect to apply changes.',
-              ),
-              style: tt.bodySmall?.copyWith(
-                color: cs.onSecondaryContainer,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          FilledButton.tonalIcon(
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final isCompact = box.maxWidth < 380;
+          final reconnectBtn = FilledButton.tonalIcon(
             style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
             onPressed: c.busy
                 ? null
@@ -411,8 +432,43 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   },
             icon: const Icon(Icons.refresh_rounded, size: 16),
             label: Text(s.t('立即重连生效', 'Reconnect')),
-          ),
-        ],
+          );
+          final infoRow = Row(
+            children: [
+              Icon(Icons.sync_problem_rounded, size: 18, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '$reason，需要重连一次才能生效。',
+                    '$reason — reconnect to apply changes.',
+                  ),
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onSecondaryContainer,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          );
+          if (isCompact) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                infoRow,
+                const SizedBox(height: 8),
+                Align(alignment: Alignment.centerRight, child: reconnectBtn),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: infoRow),
+              const SizedBox(width: 8),
+              reconnectBtn,
+            ],
+          );
+        },
       ),
     );
   }
@@ -502,8 +558,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                                   ),
                                   const SizedBox(width: 6),
                                   ConstrainedBox(
-                                    constraints:
-                                        const BoxConstraints(maxWidth: 168),
+                                    constraints: BoxConstraints(
+                                      maxWidth:
+                                          MediaQuery.sizeOf(ctx).width < 460
+                                              ? 112
+                                              : 168,
+                                    ),
                                     child: Text(
                                       label,
                                       maxLines: 1,
@@ -841,6 +901,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           );
         },
       ),
+      if (session.forceRelay)
+        TonalBadge(
+          icon: Icons.swap_calls_rounded,
+          backgroundColor: cs.primaryContainer,
+          foregroundColor: cs.onPrimaryContainer,
+          label: s.t('强制中继', 'Relay Only'),
+        ),
       if (session.subnetAvoidedConflict)
         TonalBadge(
           icon: Icons.auto_fix_high_rounded,
@@ -1137,23 +1204,125 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ],
               ),
               const SizedBox(height: 10),
-              // Row 3: Full-width Invite CTA + compact action buttons (stack cleanly on narrow Pro mode)
-              if (box.maxWidth < 360 && c.isProMode) ...[
-                SizedBox(width: double.infinity, child: copyInviteBtn),
-                const SizedBox(height: 8),
+              // Row 3: Full-width Invite CTA + uncluttered mobile overflow menu (< 460px)
+              // or inline quick action buttons (460..679px).
+              if (box.maxWidth < 460)
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
                   children: [
-                    wolBtn,
-                    const SizedBox(width: 6),
-                    forceRelayBtn,
-                    const SizedBox(width: 6),
+                    Expanded(child: copyInviteBtn),
+                    const SizedBox(width: 8),
                     portTestBtn,
                     const SizedBox(width: 6),
-                    shareOptionsBtn,
+                    PopupMenuButton<String>(
+                      tooltip: s.t('更多房间操作', 'More Room Actions'),
+                      style: IconButton.styleFrom(
+                        fixedSize: const Size(40, 40),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        backgroundColor: session.forceRelay
+                            ? cs.primaryContainer
+                            : cs.secondaryContainer,
+                        foregroundColor: session.forceRelay
+                            ? cs.onPrimaryContainer
+                            : cs.onSecondaryContainer,
+                      ),
+                      icon: const Icon(Icons.more_horiz_rounded, size: 20),
+                      onSelected: (action) async {
+                        if (action == 'share') {
+                          await showShareInviteDialog(context, c);
+                        } else if (action == 'force_relay') {
+                          final nextForce = !session.forceRelay;
+                          try {
+                            await c.setSessionForceRelay(
+                              nextForce,
+                              sessionId: session.sessionId.isNotEmpty
+                                  ? session.sessionId
+                                  : null,
+                            );
+                            if (context.mounted) {
+                              context.showToast(
+                                nextForce
+                                    ? s.t(
+                                        '已切换至稳定中继模式',
+                                        'Switched to stable relay mode',
+                                      )
+                                    : s.t(
+                                        '已恢复 P2P 直连模式',
+                                        'Restored P2P direct mode',
+                                      ),
+                              );
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                          }
+                        } else if (action == 'wol') {
+                          await showWolWakeDialog(context, c);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        PopupMenuItem<String>(
+                          value: 'share',
+                          child: Row(
+                            children: [
+                              const Icon(Icons.share_rounded, size: 18),
+                              const SizedBox(width: 10),
+                              Text(s.t('分享链接与选项', 'Share Link & Options')),
+                            ],
+                          ),
+                        ),
+                        PopupMenuItem<String>(
+                          value: 'force_relay',
+                          enabled: c.coreConnected &&
+                              !c.busy &&
+                              session.isConnected,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.swap_calls_rounded,
+                                size: 18,
+                                color:
+                                    session.forceRelay ? cs.primary : null,
+                              ),
+                              const SizedBox(width: 10),
+                              Flexible(
+                                child: Text(
+                                  session.forceRelay
+                                      ? s.t('恢复 P2P 直连', 'Restore P2P Direct')
+                                      : s.t('切为稳定中继', 'Force Stable Relay'),
+                                ),
+                              ),
+                              if (session.forceRelay) ...[
+                                const SizedBox(width: 8),
+                                Icon(
+                                  Icons.check_rounded,
+                                  size: 16,
+                                  color: cs.primary,
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        if (c.isProMode)
+                          PopupMenuItem<String>(
+                            value: 'wol',
+                            enabled: c.coreConnected && session.isConnected,
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.power_settings_new_rounded,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 10),
+                                Text(s.t('远程唤醒 (WoL)', 'Wake-on-LAN')),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
                   ],
-                ),
-              ] else
+                )
+              else
                 Row(
                   children: [
                     Expanded(child: copyInviteBtn),
@@ -1170,8 +1339,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ],
                 ),
               const SizedBox(height: 10),
-              // Row 4: Wrapped metrics badges (zero horizontal clipping on phones)
-              metricsWrap,
+              // Row 4: Compact horizontal strip when > 4 badges on phone so Pro metrics don't
+              // push the player grid off-screen; clean wrapping otherwise.
+              (box.maxWidth < 460 && metricBadges.length > 4)
+                  ? metricsStrip
+                  : metricsWrap,
               if (discoveredStrip != null) discoveredStrip,
             ],
           );
@@ -1189,30 +1361,50 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       color: cs.tertiaryContainer.withValues(alpha: 0.45),
       borderColor: cs.tertiary.withValues(alpha: 0.35),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      child: Row(
-        children: [
-          Icon(Icons.alt_route_rounded, size: 18, color: cs.tertiary),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              s.t(
-                '检测到代理 TUN，部分成员正走中继。',
-                'Proxy TUN detected; some peers are relayed.',
-              ),
-              style: tt.bodySmall?.copyWith(
-                color: cs.onTertiaryContainer,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          TextButton.icon(
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final guideBtn = TextButton.icon(
             style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
             onPressed: () => showProxyTunGuideDialog(context, c),
             icon: const Icon(Icons.help_outline_rounded, size: 16),
             label: Text(s.t('共存指南', 'Guide')),
-          ),
-        ],
+          );
+          final infoRow = Row(
+            children: [
+              Icon(Icons.alt_route_rounded, size: 18, color: cs.tertiary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '检测到代理 TUN，部分成员正走中继。',
+                    'Proxy TUN detected; some peers are relayed.',
+                  ),
+                  style: tt.bodySmall?.copyWith(
+                    color: cs.onTertiaryContainer,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          );
+          if (box.maxWidth < 380) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                infoRow,
+                const SizedBox(height: 4),
+                Align(alignment: Alignment.centerRight, child: guideBtn),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: infoRow),
+              const SizedBox(width: 8),
+              guideBtn,
+            ],
+          );
+        },
       ),
     );
   }
@@ -1239,36 +1431,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           ? cs.secondary.withValues(alpha: 0.35)
           : cs.error.withValues(alpha: 0.35),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      child: Row(
-        children: [
-          Icon(
-            forced
-                ? Icons.swap_calls_rounded
-                : Icons.signal_wifi_bad_rounded,
-            size: 18,
-            color: forced ? cs.secondary : cs.error,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              forced
-                  ? (session.forceRelayReason ??
-                      s.t(
-                        '已切换至中继模式',
-                        'Switched to relay mode',
-                      ))
-                  : s.t(
-                      '与「$peerName」UDP 直连丢包 $lossPct%',
-                      'Direct UDP loss $lossPct% to $peerName',
-                    ),
-              style: tt.bodySmall?.copyWith(
-                color: forced ? cs.onSecondaryContainer : cs.onErrorContainer,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton.tonal(
+      child: LayoutBuilder(
+        builder: (ctx, box) {
+          final actionBtn = FilledButton.tonal(
             style: FilledButton.styleFrom(
               visualDensity: VisualDensity.compact,
               padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1299,8 +1464,56 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ? s.t('恢复直连', 'Restore P2P')
                   : s.t('立即切中继', 'Use Relay'),
             ),
-          ),
-        ],
+          );
+          final infoRow = Row(
+            children: [
+              Icon(
+                forced
+                    ? Icons.swap_calls_rounded
+                    : Icons.signal_wifi_bad_rounded,
+                size: 18,
+                color: forced ? cs.secondary : cs.error,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  forced
+                      ? (session.forceRelayReason ??
+                          s.t(
+                            '已切换至中继模式',
+                            'Switched to relay mode',
+                          ))
+                      : s.t(
+                          '与「$peerName」UDP 直连丢包 $lossPct%',
+                          'Direct UDP loss $lossPct% to $peerName',
+                        ),
+                  style: tt.bodySmall?.copyWith(
+                    color:
+                        forced ? cs.onSecondaryContainer : cs.onErrorContainer,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          );
+          if (box.maxWidth < 380) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                infoRow,
+                const SizedBox(height: 6),
+                Align(alignment: Alignment.centerRight, child: actionBtn),
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: infoRow),
+              const SizedBox(width: 8),
+              actionBtn,
+            ],
+          );
+        },
       ),
     );
   }
@@ -1552,17 +1765,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final showSearchTools = allPlayers.length >= 4 || _searchQuery.isNotEmpty;
 
     return CommonCard(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            alignment: WrapAlignment.spaceBetween,
-            children: [
-              Wrap(
+          LayoutBuilder(
+            builder: (ctx, headerBox) {
+              final isNarrowHeader = headerBox.maxWidth < 480;
+              final titleCluster = Wrap(
                 spacing: 8,
                 runSpacing: 6,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -1577,7 +1787,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                           '房间成员 (${allPlayers.length})',
                           'Room Members (${allPlayers.length})',
                         ),
-                        style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                        style: tt.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
                     ],
                   ),
@@ -1594,73 +1806,101 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       label: s.t('中继 $relayCount', 'Relay $relayCount'),
                     ),
                 ],
-              ),
-              if (showSearchTools)
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: 210,
-                      height: 36,
-                      child: TextField(
-                        controller: _searchCtrl,
-                        onChanged: (v) => setState(() => _searchQuery = v),
-                        style: tt.bodySmall,
-                        decoration: InputDecoration(
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          hintText: s.t('搜索昵称或 IP...', 'Search name/IP...'),
-                          prefixIcon: const Icon(Icons.search_rounded, size: 17),
-                          prefixIconConstraints: const BoxConstraints(
-                            minWidth: 34,
-                            minHeight: 34,
-                          ),
-                          suffixIcon: _searchQuery.isNotEmpty
-                              ? IconButton(
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(),
-                                  icon: const Icon(Icons.close_rounded, size: 15),
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    setState(() => _searchQuery = '');
-                                  },
-                                )
-                              : null,
-                        ),
-                      ),
-                    ),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: SegmentedButton<String>(
-                        showSelectedIcon: false,
-                        style: const ButtonStyle(
-                          visualDensity: VisualDensity.compact,
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        segments: [
-                          ButtonSegment(
-                            value: 'all',
-                            label: Text(s.t('全部', 'All')),
-                          ),
-                          const ButtonSegment(value: 'p2p', label: Text('P2P')),
-                          ButtonSegment(
-                            value: 'relay',
-                            label: Text(s.t('中继', 'Relay')),
-                          ),
-                        ],
-                        selected: {_routeFilter},
-                        onSelectionChanged: (v) =>
-                            setState(() => _routeFilter = v.first),
-                      ),
-                    ),
-                  ],
+              );
+
+              final searchField = TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() => _searchQuery = v),
+                style: tt.bodySmall,
+                decoration: InputDecoration(
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  hintText: s.t('搜索昵称或 IP...', 'Search name/IP...'),
+                  prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                  prefixIconConstraints: const BoxConstraints(
+                    minWidth: 34,
+                    minHeight: 34,
+                  ),
+                  suffixIcon: _searchQuery.isNotEmpty
+                      ? IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(),
+                          icon: const Icon(Icons.close_rounded, size: 15),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _searchQuery = '');
+                          },
+                        )
+                      : null,
                 ),
-            ],
+              );
+
+              final routeFilterControl = SegmentedButton<String>(
+                showSelectedIcon: false,
+                style: const ButtonStyle(
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                segments: [
+                  ButtonSegment(
+                    value: 'all',
+                    label: Text(s.t('全部', 'All')),
+                  ),
+                  const ButtonSegment(value: 'p2p', label: Text('P2P')),
+                  ButtonSegment(
+                    value: 'relay',
+                    label: Text(s.t('中继', 'Relay')),
+                  ),
+                ],
+                selected: {_routeFilter},
+                onSelectionChanged: (v) =>
+                    setState(() => _routeFilter = v.first),
+              );
+
+              if (isNarrowHeader) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    titleCluster,
+                    if (showSearchTools) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(height: 36, child: searchField),
+                      const SizedBox(height: 6),
+                      SizedBox(
+                        width: double.infinity,
+                        child: routeFilterControl,
+                      ),
+                    ],
+                  ],
+                );
+              }
+
+              return Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  titleCluster,
+                  if (showSearchTools)
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        SizedBox(width: 210, height: 36, child: searchField),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: routeFilterControl,
+                        ),
+                      ],
+                    ),
+                ],
+              );
+            },
           ),
           const SizedBox(height: 10),
           const Divider(),
@@ -2144,7 +2384,8 @@ class _LiveUptimeBadgeState extends State<_LiveUptimeBadge> {
   @override
   void didUpdateWidget(covariant _LiveUptimeBadge oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.active != widget.active) {
+    if (oldWidget.active != widget.active ||
+        oldWidget.startedAtIso != widget.startedAtIso) {
       _syncTimer();
     }
   }

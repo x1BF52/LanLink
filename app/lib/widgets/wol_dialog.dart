@@ -132,10 +132,11 @@ Future<void> showWolWakeDialog(
               }
             }
 
+          final isCompactDialog = MediaQuery.sizeOf(ctx).width < 600;
           return AlertDialog(
-            insetPadding: const EdgeInsets.symmetric(
-              horizontal: 20,
-              vertical: 24,
+            insetPadding: EdgeInsets.symmetric(
+              horizontal: isCompactDialog ? 14 : 20,
+              vertical: isCompactDialog ? 20 : 24,
             ),
             icon: const Icon(Icons.power_settings_new_rounded),
             title: Text(s.t('签名远程唤醒 (WoL)', 'Signed Wake-on-LAN')),
@@ -180,35 +181,42 @@ Future<void> showWolWakeDialog(
                                 color: cs.outlineVariant.withValues(alpha: 0.7),
                               ),
                             ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        devices[i].name,
-                                        style: tt.titleSmall?.copyWith(
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
+                            child: LayoutBuilder(
+                              builder: (ctx, devBox) {
+                                final stackActions = devBox.maxWidth < 330;
+                                final infoCol = Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      devices[i].name,
+                                      style: tt.titleSmall?.copyWith(
+                                        fontWeight: FontWeight.w600,
                                       ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        '${devices[i].mac} · ${s.t('代发', 'Via')} ${devices[i].relayIp ?? session.hostVirtualIp}',
-                                        style: tt.bodySmall?.copyWith(
-                                          color: cs.onSurfaceVariant,
-                                          fontFamily: 'Cascadia Mono',
-                                          fontSize: 11.5,
-                                        ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${devices[i].mac} · ${s.t('代发', 'Via')} ${devices[i].relayIp ?? session.hostVirtualIp}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: tt.bodySmall?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                        fontFamily: 'Cascadia Mono',
+                                        fontSize: 11.5,
                                       ),
-                                    ],
+                                    ),
+                                  ],
+                                );
+                                final wakeBtn = FilledButton.tonalIcon(
+                                  style: FilledButton.styleFrom(
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    minimumSize: const Size(0, 34),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 8),
-                                FilledButton.tonalIcon(
                                   onPressed: wakingKey != null
                                       ? null
                                       : () => triggerWake(
@@ -229,25 +237,57 @@ Future<void> showWolWakeDialog(
                                           size: 16,
                                         ),
                                   label: Text(s.t('唤醒', 'Wake')),
-                                ),
-                                if (savedRoom != null)
-                                  IconButton(
-                                    tooltip: s.t('删除', 'Remove'),
-                                    onPressed: savingDevice
-                                        ? null
-                                        : () {
-                                            final next =
-                                                List<WolDevice>.from(devices)
-                                                  ..removeAt(i);
-                                            persistDevices(next);
-                                          },
-                                    icon: Icon(
-                                      Icons.delete_outline_rounded,
-                                      size: 18,
-                                      color: cs.onSurfaceVariant,
-                                    ),
-                                  ),
-                              ],
+                                );
+                                final deleteBtn = savedRoom != null
+                                    ? IconButton(
+                                        tooltip: s.t('删除', 'Remove'),
+                                        visualDensity: VisualDensity.compact,
+                                        onPressed: savingDevice
+                                            ? null
+                                            : () {
+                                                final next =
+                                                    List<WolDevice>.from(
+                                                        devices)
+                                                      ..removeAt(i);
+                                                persistDevices(next);
+                                              },
+                                        icon: Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 18,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      )
+                                    : null;
+                                if (stackActions) {
+                                  return Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      infoCol,
+                                      const SizedBox(height: 8),
+                                      Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.end,
+                                        children: [
+                                          if (deleteBtn != null) ...[
+                                            deleteBtn,
+                                            const SizedBox(width: 4),
+                                          ],
+                                          wakeBtn,
+                                        ],
+                                      ),
+                                    ],
+                                  );
+                                }
+                                return Row(
+                                  children: [
+                                    Expanded(child: infoCol),
+                                    const SizedBox(width: 8),
+                                    wakeBtn,
+                                    if (deleteBtn != null) deleteBtn,
+                                  ],
+                                );
+                              },
                             ),
                           ),
                         ),

@@ -351,11 +351,17 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
                 );
                 continue;
             }
-            const FORBIDDEN_EXTERNAL_PORTS: &[u16] = &[53, 135, 139, 445, 5985, 5986, 17890];
+            const FORBIDDEN_EXTERNAL_PORTS: &[u16] =
+                &[53, 135, 139, 445, 5985, 5986, 17890, 17892, 17893];
+            let invalid_broadcast = p.broadcast_port.is_some_and(|bp| {
+                bp < 1024
+                    || matches!(bp, 1900 | 5353 | 17890 | 17892 | 17893)
+                    || FORBIDDEN_EXTERNAL_PORTS.contains(&bp)
+            });
             if p.ports
                 .iter()
                 .any(|port| port.port == 0 || FORBIDDEN_EXTERNAL_PORTS.contains(&port.port))
-                || p.broadcast_port == Some(0)
+                || invalid_broadcast
             {
                 tracing::warn!(
                     "Skipping external plugin `{id}` with invalid or reserved system port (file: {})",

@@ -265,20 +265,22 @@ class AppController extends ChangeNotifier {
     _busy = true;
     notifyListeners();
 
-    final ok = await _client.ensureDaemonRunning();
-    if (ok) {
-      await _syncInitialData();
-      unawaited(_connectWsLoop());
-    } else {
-      _coreConnected = false;
-      _connectionBannerError = Platform.isAndroid
-          ? '未连接到本地核心引擎 (127.0.0.1:17890)，请点击重试。'
-          : '未连接到本地引擎 (127.0.0.1:17890)。请确认 lanlink-core.exe 在程序目录中，或点击重试。';
-      _scheduleReconnect();
+    try {
+      final ok = await _client.ensureDaemonRunning();
+      if (ok) {
+        await _syncInitialData();
+        unawaited(_connectWsLoop());
+      } else {
+        _coreConnected = false;
+        _connectionBannerError = Platform.isAndroid
+            ? '未连接到本地核心引擎 (127.0.0.1:17890)，请点击重试。'
+            : '未连接到本地引擎 (127.0.0.1:17890)。请确认 lanlink-core.exe 在程序目录中，或点击重试。';
+        _scheduleReconnect();
+      }
+    } finally {
+      _busy = false;
+      notifyListeners();
     }
-
-    _busy = false;
-    notifyListeners();
   }
 
   void _onAndroidEvent(String event) {
@@ -300,9 +302,18 @@ class AppController extends ChangeNotifier {
         addLocalClientLog('warn', '系统已撤销 VPN 权限（可能被其他 VPN 应用接管），已断开联机');
       }
       if (_snapshot.session.isActive) {
-        unawaited(stopSession());
+        unawaited(_stopSessionAfterIdle());
       }
     }
+  }
+
+  Future<void> _stopSessionAfterIdle() async {
+    // Wait briefly if another user action holds `_busy` so we never race and stomp `_busy`.
+    for (var i = 0; i < 40 && _busy && !_disposed; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (_disposed || !_snapshot.session.isActive) return;
+    await stopSession();
   }
 
   void _syncAndroidVpnState(AppSnapshot snap) {
@@ -403,10 +414,11 @@ class AppController extends ChangeNotifier {
     _wsGeneration++;
     _reconnectTimer?.cancel();
     await _wsSub?.cancel();
+    // Stop EasyTier / core BEFORE closing Android's TUN fd so EasyTier never reads a closed/reused fd.
+    await _client.shutdownDaemonCleanly(forceStopExternal: forceStopExternal);
     if (AndroidBridge.instance.isAndroid) {
       await AndroidBridge.instance.stopVpn();
     }
-    await _client.shutdownDaemonCleanly(forceStopExternal: forceStopExternal);
   }
 
   /// In-place UAC elevation for `lanlink-core.exe` on Windows (GUI stays open, zero flicker).
@@ -1443,12 +1455,11 @@ class AppController extends ChangeNotifier {
     final baseIp =
         sess.virtualIp.isNotEmpty ? sess.virtualIp : sess.hostVirtualIp;
     final baseParts = baseIp.split('.');
-    if (baseParts.length == 4) {
-      if (parts[0] != baseParts[0] ||
-          parts[1] != baseParts[1] ||
-          parts[2] != baseParts[2]) {
-        return false;
-      }
+    if (baseParts.length != 4 ||
+        parts[0] != baseParts[0] ||
+        parts[1] != baseParts[1] ||
+        parts[2] != baseParts[2]) {
+      return false;
     }
     try {
       await Process.start(

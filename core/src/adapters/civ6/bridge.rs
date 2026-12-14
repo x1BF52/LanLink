@@ -255,6 +255,7 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
         .await;
 
     const MAX_PEER_SESSIONS: usize = 64;
+    const MAX_DISC_INFLIGHT: usize = 16;
     const PEER_SESSION_IDLE_TTL: Duration = Duration::from_secs(180);
     struct PeerSessionEntry {
         sock: Arc<UdpSocket>,
@@ -264,6 +265,7 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
 
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, PeerSessionEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let disc_sem = Arc::new(tokio::sync::Semaphore::new(MAX_DISC_INFLIGHT));
     let next_fake_octet = Arc::new(AtomicU64::new(1));
 
     let counters_loop = counters.clone();
@@ -289,6 +291,9 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                     match kind {
                         FRAME_DISC_REQ => {
                             counters_loop.discovery_requests.fetch_add(1, Ordering::Relaxed);
+                            let Ok(permit) = disc_sem.clone().try_acquire_owned() else {
+                                continue;
+                            };
                             let reply_sock = sock_loop.clone();
                             let c = counters_loop.clone();
                             let req_bytes = if payload.is_empty() {
@@ -297,6 +302,7 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                 payload.to_vec()
                             };
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Ok(local_s) = UdpSocket::bind("127.0.0.1:0").await {
                                     let _ = local_s
                                         .send_to(&req_bytes, SocketAddrV4::new(Ipv4Addr::LOCALHOST, CIV6_DISCOVERY_PORT))

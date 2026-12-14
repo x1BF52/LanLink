@@ -109,6 +109,10 @@ class _GamesPageState extends State<GamesPage> {
         notifiers: [nameCtrl, localPortCtrl, remotePortCtrl, remoteIpCtrl],
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
+            insetPadding: EdgeInsets.symmetric(
+              horizontal: MediaQuery.sizeOf(ctx).width < 600 ? 14 : 40,
+              vertical: MediaQuery.sizeOf(ctx).width < 600 ? 20 : 24,
+            ),
             icon: const Icon(Icons.add_road_rounded),
             title: Text(s.t('添加自定义端口转发', 'Add Custom Port Forward')),
             content: SizedBox(
@@ -125,15 +129,18 @@ class _GamesPageState extends State<GamesPage> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(value: 'tcp', label: Text('TCP')),
-                      ButtonSegment(value: 'udp', label: Text('UDP')),
-                      ButtonSegment(value: 'both', label: Text('TCP+UDP')),
-                    ],
-                    selected: {proto},
-                    onSelectionChanged: (v) =>
-                        setDialogState(() => proto = v.first),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'tcp', label: Text('TCP')),
+                        ButtonSegment(value: 'udp', label: Text('UDP')),
+                        ButtonSegment(value: 'both', label: Text('TCP+UDP')),
+                      ],
+                      selected: {proto},
+                      onSelectionChanged: (v) =>
+                          setDialogState(() => proto = v.first),
+                    ),
                   ),
                   const SizedBox(height: 12),
                   Row(
@@ -1384,73 +1391,154 @@ class _GamesPageState extends State<GamesPage> {
                       ),
                       subtitle: Text(
                         '$localEndpoint  →  $targetHost:${r.remotePort}',
-                        maxLines: 1,
+                        maxLines: isNarrow ? 2 : 1,
                         overflow: TextOverflow.ellipsis,
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
                           fontFeatures: kTabularFigures,
                         ),
                       ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: s.t(
-                              '复制本地地址 ($localEndpoint)',
-                              'Copy $localEndpoint',
-                            ),
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () async {
-                              await Clipboard.setData(
-                                ClipboardData(text: localEndpoint),
-                              );
-                              if (context.mounted) {
-                                context.showToast(
-                                  s.t(
-                                    '已复制 $localEndpoint',
-                                    'Copied $localEndpoint',
-                                  ),
-                                );
-                              }
-                            },
-                            icon: const Icon(Icons.copy_rounded, size: 17),
-                          ),
-                          IconButton(
-                            tooltip: s.t('删除规则', 'Delete'),
-                            visualDensity: VisualDensity.compact,
-                            onPressed: r.id.startsWith('opt-')
-                                ? null
-                                : () async {
-                                    final confirmed =
-                                        await showMd3ConfirmDeleteDialog(
-                                      context: context,
-                                      title: s.t(
-                                        '删除端口转发规则？',
-                                        'Delete Port Forward?',
+                      trailing: isNarrow
+                          ? PopupMenuButton<String>(
+                              tooltip: s.t('更多操作', 'More'),
+                              padding: EdgeInsets.zero,
+                              icon: Icon(
+                                Icons.more_vert_rounded,
+                                size: 20,
+                                color: cs.onSurfaceVariant,
+                              ),
+                              onSelected: (action) async {
+                                if (action == 'copy') {
+                                  await Clipboard.setData(
+                                    ClipboardData(text: localEndpoint),
+                                  );
+                                  if (context.mounted) {
+                                    context.showToast(
+                                      s.t(
+                                        '已复制 $localEndpoint',
+                                        'Copied $localEndpoint',
                                       ),
-                                      message: s.t(
-                                        '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
-                                        'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
-                                      ),
-                                      confirmLabel: s.t('删除', 'Delete'),
-                                      cancelLabel: s.t('取消', 'Cancel'),
                                     );
-                                    if (!confirmed || !context.mounted) return;
-                                    try {
-                                      await c.removePortForward(r.id);
-                                    } catch (e) {
-                                      if (context.mounted) {
-                                        context.showToast(e.toString());
-                                      }
+                                  }
+                                } else if (action == 'delete') {
+                                  final confirmed =
+                                      await showMd3ConfirmDeleteDialog(
+                                    context: context,
+                                    title: s.t(
+                                      '删除端口转发规则？',
+                                      'Delete Port Forward?',
+                                    ),
+                                    message: s.t(
+                                      '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                                      'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                                    ),
+                                    confirmLabel: s.t('删除', 'Delete'),
+                                    cancelLabel: s.t('取消', 'Cancel'),
+                                  );
+                                  if (!confirmed || !context.mounted) return;
+                                  try {
+                                    await c.removePortForward(r.id);
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      context.showToast(e.toString());
+                                    }
+                                  }
+                                }
+                              },
+                              itemBuilder: (_) => [
+                                PopupMenuItem<String>(
+                                  value: 'copy',
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.copy_rounded, size: 18),
+                                      const SizedBox(width: 10),
+                                      Text(s.t('复制本地地址', 'Copy Local Addr')),
+                                    ],
+                                  ),
+                                ),
+                                if (!r.id.startsWith('opt-'))
+                                  PopupMenuItem<String>(
+                                    value: 'delete',
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 18,
+                                          color: cs.error,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Text(
+                                          s.t('删除规则', 'Delete Rule'),
+                                          style: TextStyle(color: cs.error),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                            )
+                          : Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  tooltip: s.t(
+                                    '复制本地地址 ($localEndpoint)',
+                                    'Copy $localEndpoint',
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () async {
+                                    await Clipboard.setData(
+                                      ClipboardData(text: localEndpoint),
+                                    );
+                                    if (context.mounted) {
+                                      context.showToast(
+                                        s.t(
+                                          '已复制 $localEndpoint',
+                                          'Copied $localEndpoint',
+                                        ),
+                                      );
                                     }
                                   },
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              size: 19,
+                                  icon:
+                                      const Icon(Icons.copy_rounded, size: 17),
+                                ),
+                                IconButton(
+                                  tooltip: s.t('删除规则', 'Delete'),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: r.id.startsWith('opt-')
+                                      ? null
+                                      : () async {
+                                          final confirmed =
+                                              await showMd3ConfirmDeleteDialog(
+                                            context: context,
+                                            title: s.t(
+                                              '删除端口转发规则？',
+                                              'Delete Port Forward?',
+                                            ),
+                                            message: s.t(
+                                              '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                                              'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
+                                            ),
+                                            confirmLabel: s.t('删除', 'Delete'),
+                                            cancelLabel: s.t('取消', 'Cancel'),
+                                          );
+                                          if (!confirmed || !context.mounted) {
+                                            return;
+                                          }
+                                          try {
+                                            await c.removePortForward(r.id);
+                                          } catch (e) {
+                                            if (context.mounted) {
+                                              context.showToast(e.toString());
+                                            }
+                                          }
+                                        },
+                                  icon: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 19,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                        ],
-                      ),
                     );
                   },
                 ),
@@ -1747,10 +1835,13 @@ class _GamesPageState extends State<GamesPage> {
                                 decoration: InputDecoration(
                                   isDense: true,
                                   labelText: s.t(
-                                    '手动覆盖房主 IP，留空自动跟随 $effectiveHostIp',
-                                    'Override Host IP (blank = $effectiveHostIp)',
+                                    '覆盖房主 IP',
+                                    'Override Host IP',
                                   ),
-                                  hintText: effectiveHostIp,
+                                  hintText: s.t(
+                                    '留空跟随 $effectiveHostIp',
+                                    'Blank = $effectiveHostIp',
+                                  ),
                                   prefixIcon: const Icon(
                                     Icons.radar_rounded,
                                     size: 18,

@@ -635,7 +635,8 @@ impl AppState {
 
         // Pre-validation passed! Now safely tear down the replaced slot (or all slots for single-session start).
         if let Some(ref repl_id) = replace_slot_id {
-            self.stop_single_slot_locked(repl_id, false, false).await;
+            self.stop_single_slot_locked(repl_id, false, false, true)
+                .await;
         } else if !effective_concurrent {
             let had_any = !self.sessions.read().await.is_empty();
             if had_any {
@@ -1252,6 +1253,11 @@ impl AppState {
                         } else {
                             drop(guard);
                             *self.broadcast_owner_session_id.write().await = None;
+                            if let Some(prev_owner) = prev_owner_id {
+                                if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
+                                    prev_slot.info.write().await.broadcast_relay = false;
+                                }
+                            }
                         }
                         self.append_log("warn", "broadcast", format!("广播转发自动启动跳过: {e}"))
                             .await;
@@ -1486,7 +1492,12 @@ impl AppState {
                                 err_info.status = SessionStatus::Error;
                                 err_info.error_message = Some(restart_err);
                                 state_poll
-                                    .stop_single_slot_locked(&slot_poll.session_id, false, true)
+                                    .stop_single_slot_locked(
+                                        &slot_poll.session_id,
+                                        false,
+                                        true,
+                                        false,
+                                    )
                                     .await;
                                 if state_poll.sessions.read().await.is_empty() {
                                     *state_poll.last_error_session.write().await = Some(err_info);
@@ -1509,7 +1520,7 @@ impl AppState {
                     err_info.status = SessionStatus::Error;
                     err_info.error_message = Some(msg);
                     state_poll
-                        .stop_single_slot_locked(&slot_poll.session_id, false, true)
+                        .stop_single_slot_locked(&slot_poll.session_id, false, true, false)
                         .await;
                     if state_poll.sessions.read().await.is_empty() {
                         *state_poll.last_error_session.write().await = Some(err_info);
@@ -2364,7 +2375,8 @@ impl AppState {
         if stop_all {
             self.stop_all_sessions_locked(true).await;
         } else if let Some(slot) = self.find_slot(session_id).await {
-            self.stop_single_slot_locked(&slot.session_id, true, true).await;
+            self.stop_single_slot_locked(&slot.session_id, true, true, true)
+                .await;
         } else {
             self.broadcast_snapshot().await;
         }
@@ -2380,7 +2392,7 @@ impl AppState {
             .collect();
         let had_any = !ids.is_empty();
         for id in ids {
-            self.stop_single_slot_locked(&id, false, false).await;
+            self.stop_single_slot_locked(&id, false, false, true).await;
         }
         // Clean up legacy unscoped rule as well when 0 sessions remain
         if let Ok(_fw_guard) =
@@ -2400,13 +2412,19 @@ impl AppState {
         session_id: &str,
         emit_log_and_snapshot: bool,
         allow_handoff: bool,
+        abort_poller: bool,
     ) {
         let Some(slot) = self.remove_slot_from_list(session_id).await else {
             return;
         };
 
         if let Some(handle) = slot.poller_task.lock().await.take() {
-            handle.abort();
+            // Never abort the currently executing poller task itself, otherwise the very next
+            // `.await` cancels teardown (skipping EasyTier stop, firewall cleanup & error broadcast).
+            let is_current_task = tokio::task::try_id().is_some_and(|id| id == handle.id());
+            if abort_poller && !is_current_task {
+                handle.abort();
+            }
         }
         if let Some(listener) = slot.poke_listener.lock().await.take() {
             listener.stop();

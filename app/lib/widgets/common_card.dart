@@ -8,7 +8,7 @@ class CommonCard extends StatefulWidget {
     super.key,
     required this.child,
     this.onTap,
-    this.padding = const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+    this.padding,
     this.selected = false,
     this.color,
     this.borderColor,
@@ -18,7 +18,7 @@ class CommonCard extends StatefulWidget {
 
   final Widget child;
   final VoidCallback? onTap;
-  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry? padding;
   final bool selected;
   final Color? color;
   final Color? borderColor;
@@ -39,6 +39,10 @@ class _CommonCardState extends State<CommonCard> {
     final isDark = theme.brightness == Brightness.dark;
     final interactive = widget.onTap != null;
     final showHover = widget.enableHover && interactive && _hovered;
+    final effectivePadding = widget.padding ??
+        (MediaQuery.sizeOf(context).width < 600
+            ? const EdgeInsets.symmetric(horizontal: 14, vertical: 14)
+            : const EdgeInsets.symmetric(horizontal: 18, vertical: 16));
 
     final baseBg = widget.color ??
         (widget.selected
@@ -89,9 +93,9 @@ class _CommonCardState extends State<CommonCard> {
               ? InkWell(
                   onTap: widget.onTap,
                   borderRadius: BorderRadius.circular(widget.radius),
-                  child: Padding(padding: widget.padding, child: widget.child),
+                  child: Padding(padding: effectivePadding, child: widget.child),
                 )
-              : Padding(padding: widget.padding, child: widget.child),
+              : Padding(padding: effectivePadding, child: widget.child),
         ),
       ),
     );

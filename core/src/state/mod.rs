@@ -1212,7 +1212,12 @@ impl AppState {
     #[allow(dead_code)]
     pub fn update_auth_token(&self, token: Option<String>) {
         let normalized = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-        *self.auth_token.write().unwrap_or_else(|e| e.into_inner()) = normalized;
+        let mut guard = self.auth_token.write().unwrap_or_else(|e| e.into_inner());
+        // Never silently downgrade an authenticated core instance back to unauthenticated.
+        if normalized.is_none() && guard.is_some() {
+            return;
+        }
+        *guard = normalized;
     }
 
     pub async fn update_settings(&self, mut new_settings: UserSettings) -> Result<(), String> {

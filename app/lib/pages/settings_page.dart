@@ -316,13 +316,22 @@ class _SettingsPageState extends State<SettingsPage> {
     final autoStart = snap.autoStart;
     final svcStatus = snap.serviceStatus;
 
-    if (settings.nickname != _syncedNickname && !_nickFocus.hasFocus) {
-      _syncedNickname = settings.nickname;
-      _nicknameCtrl.text = _syncedNickname;
-    }
-    if (settings.listenPort != _syncedListenPort && !_listenPortFocus.hasFocus) {
-      _syncedListenPort = settings.listenPort;
-      _listenPortCtrl.text = _syncedListenPort?.toString() ?? '';
+    if ((settings.nickname != _syncedNickname && !_nickFocus.hasFocus) ||
+        (settings.listenPort != _syncedListenPort &&
+            !_listenPortFocus.hasFocus)) {
+      final nextNick = settings.nickname;
+      final nextPort = settings.listenPort;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (nextNick != _syncedNickname && !_nickFocus.hasFocus) {
+          _syncedNickname = nextNick;
+          _nicknameCtrl.text = _syncedNickname;
+        }
+        if (nextPort != _syncedListenPort && !_listenPortFocus.hasFocus) {
+          _syncedListenPort = nextPort;
+          _listenPortCtrl.text = _syncedListenPort?.toString() ?? '';
+        }
+      });
     }
 
     return LayoutBuilder(
@@ -2495,6 +2504,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     : s.t('检查更新', 'Check Update'),
                 maxLines: 1,
                 softWrap: false,
+                overflow: TextOverflow.ellipsis,
               ),
             ),
             if (info != null && info.hasUpdate)
@@ -2517,6 +2527,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                   maxLines: 1,
                   softWrap: false,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
           ],

@@ -1943,6 +1943,7 @@ fn do_join_command(
 
     let snap = client.snapshot()?;
     let label = name_override
+        .clone()
         .or_else(|| payload.label.clone())
         .unwrap_or_else(|| payload.room_name.clone());
 
@@ -1959,7 +1960,34 @@ fn do_join_command(
             .iter()
             .find(|r| r.room_name == payload.room_name && r.role == RoomRole::Client)
         {
-            existing.id.clone()
+            // Refresh existing saved Client room with the latest invite secret, mode, relay nodes & presets
+            // while preserving local-only Pro settings (pinned VIP, subnet routing, WoL devices).
+            let updated = client.update_room(
+                &existing.id,
+                &RoomProfileInput {
+                    label: name_override
+                        .clone()
+                        .unwrap_or_else(|| existing.label.clone()),
+                    role: RoomRole::Client,
+                    mode,
+                    room_name: payload.room_name.clone(),
+                    room_secret: secret.clone(),
+                    peer_uris: payload.peer_uris.clone(),
+                    use_public_relays: payload.use_public_relays,
+                    civ6_addon: existing.civ6_addon,
+                    broadcast_relay: payload.broadcast_relay,
+                    broadcast_ports: payload.broadcast_ports.clone(),
+                    game_presets: payload.game_presets.clone(),
+                    host_virtual_ip: Some(payload.host_virtual_ip.clone()),
+                    local_virtual_ip: existing.local_virtual_ip.clone(),
+                    proxy_networks: existing.proxy_networks.clone(),
+                    accept_routes: existing.accept_routes.clone(),
+                    allow_wol_relay: existing.allow_wol_relay,
+                    wol_whitelist_only: existing.wol_whitelist_only,
+                    wol_devices: existing.wol_devices.clone(),
+                },
+            )?;
+            updated.id
         } else {
             let saved = client.create_room(&RoomProfileInput {
                 label: label.clone(),
@@ -2871,8 +2899,15 @@ fn do_relay_server_command(
                     .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/lanlink"));
                 let exe_str = validate_service_path_arg(&exe, "可执行文件")?;
                 let data_str = validate_service_path_arg(data_dir, "数据目录")?;
+                let mut cmd_line = format!(
+                    "'{exe_str}' relay-server start --foreground --data-dir '{data_str}'"
+                );
+                if let Some(et) = easytier_dir {
+                    let et_str = validate_service_path_arg(et, "EasyTier 目录")?;
+                    cmd_line.push_str(&format!(" --easytier-dir '{et_str}'"));
+                }
                 let script = format!(
-                    "#!/bin/sh /etc/rc.common\nSTART=96\nSTOP=10\nUSE_PROCD=1\n\nstart_service() {{\n    procd_open_instance\n    procd_set_param command '{exe_str}' relay-server start --foreground --data-dir '{data_str}'\n    procd_set_param respawn 3600 5 5\n    procd_set_param stdout 1\n    procd_set_param stderr 1\n    procd_close_instance\n}}\n"
+                    "#!/bin/sh /etc/rc.common\nSTART=96\nSTOP=10\nUSE_PROCD=1\n\nstart_service() {{\n    procd_open_instance\n    procd_set_param command {cmd_line}\n    procd_set_param respawn 3600 5 5\n    procd_set_param stdout 1\n    procd_set_param stderr 1\n    procd_close_instance\n}}\n"
                 );
                 let init_path = Path::new("/etc/init.d/lanlink-relay");
                 fs::write(init_path, script)
@@ -3577,19 +3612,24 @@ fn menu_invite_and_peers(client: &DaemonClient, pal: Palette) -> io::Result<()> 
                     );
                 }
                 if let Some(pick) = prompt_sync("输入要戳的成员序号: ")? {
-                    if let Ok(idx) = pick.parse::<usize>() {
-                        if let Some(p) = remotes.get(idx.saturating_sub(1)) {
-                            match client.poke_peer(&PokePeerRequest {
-                                session_id: snap.focused_session_id.clone(),
-                                target_ip: p.virtual_ip.clone(),
-                            }) {
-                                Ok(t) => pal.ok(&format!(
-                                    "已戳一下「{}」！",
-                                    sanitize_for_terminal(&t)
-                                )),
-                                Err(e) => pal.err(&format_cli_error(&e)),
-                            }
+                    if let Some(p) = pick
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| idx.checked_sub(1))
+                        .and_then(|i| remotes.get(i))
+                    {
+                        match client.poke_peer(&PokePeerRequest {
+                            session_id: snap.focused_session_id.clone(),
+                            target_ip: p.virtual_ip.clone(),
+                        }) {
+                            Ok(t) => pal.ok(&format!(
+                                "已戳一下「{}」！",
+                                sanitize_for_terminal(&t)
+                            )),
+                            Err(e) => pal.err(&format_cli_error(&e)),
                         }
+                    } else {
+                        pal.warn("无效序号");
                     }
                 }
             }
@@ -3631,23 +3671,28 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
             if snap.rooms.is_empty() {
                 pal.warn("暂无已保存房间。");
             } else if let Some(s) = prompt_sync("输入房间序号: ")? {
-                if let Ok(idx) = s.parse::<usize>() {
-                    if let Some(room) = snap.rooms.get(idx.saturating_sub(1)) {
-                        let concurrent = if !snap.sessions.is_empty() {
-                            let c2 = prompt_sync("1=同时多连  2=替换当前 [1]: ")?
-                                .unwrap_or_default();
-                            c2 != "2"
-                        } else {
-                            false
-                        };
-                        match client.start_active_room(Some(&room.id), concurrent) {
-                            Ok(()) => pal.ok(&format!(
-                                "已启动房间「{}」",
-                                sanitize_for_terminal(&room.label)
-                            )),
-                            Err(e) => pal.err(&format_cli_error(&e)),
-                        }
+                if let Some(room) = s
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|i| snap.rooms.get(i))
+                {
+                    let concurrent = if !snap.sessions.is_empty() {
+                        let c2 = prompt_sync("1=同时多连  2=替换当前 [1]: ")?
+                            .unwrap_or_default();
+                        c2 != "2"
+                    } else {
+                        false
+                    };
+                    match client.start_active_room(Some(&room.id), concurrent) {
+                        Ok(()) => pal.ok(&format!(
+                            "已启动房间「{}」",
+                            sanitize_for_terminal(&room.label)
+                        )),
+                        Err(e) => pal.err(&format_cli_error(&e)),
                     }
+                } else {
+                    pal.warn("无效序号");
                 }
             }
         }
@@ -3665,13 +3710,18 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     );
                 }
                 if let Some(s) = prompt_sync("选择要切换为焦点的序号: ")? {
-                    if let Ok(idx) = s.parse::<usize>() {
-                        if let Some(sess) = snap.sessions.get(idx.saturating_sub(1)) {
-                            match client.focus_session(&sess.session_id) {
-                                Ok(()) => pal.ok("已切换焦点房间"),
-                                Err(e) => pal.err(&format_cli_error(&e)),
-                            }
+                    if let Some(sess) = s
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| idx.checked_sub(1))
+                        .and_then(|i| snap.sessions.get(i))
+                    {
+                        match client.focus_session(&sess.session_id) {
+                            Ok(()) => pal.ok("已切换焦点房间"),
+                            Err(e) => pal.err(&format_cli_error(&e)),
                         }
+                    } else {
+                        pal.warn("无效序号");
                     }
                 }
             }
@@ -3742,16 +3792,21 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
         }
         "4" => {
             if let Some(s) = prompt_sync("输入要删除的房间序号: ")? {
-                if let Ok(idx) = s.parse::<usize>() {
-                    if let Some(room) = snap.rooms.get(idx.saturating_sub(1)) {
-                        match client.delete_room(&room.id) {
-                            Ok(()) => pal.ok(&format!(
-                                "已删除房间「{}」",
-                                sanitize_for_terminal(&room.label)
-                            )),
-                            Err(e) => pal.err(&format_cli_error(&e)),
-                        }
+                if let Some(room) = s
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|i| snap.rooms.get(i))
+                {
+                    match client.delete_room(&room.id) {
+                        Ok(()) => pal.ok(&format!(
+                            "已删除房间「{}」",
+                            sanitize_for_terminal(&room.label)
+                        )),
+                        Err(e) => pal.err(&format_cli_error(&e)),
                     }
+                } else {
+                    pal.warn("无效序号");
                 }
             }
         }
@@ -3888,19 +3943,24 @@ fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                 );
             }
             if let Some(pick) = prompt_sync("输入预设序号: ")? {
-                if let Ok(idx) = pick.parse::<usize>() {
-                    if let Some(p) = presets.get(idx.saturating_sub(1)) {
-                        let act = prompt_sync("1=启用  2=关闭 [1]: ")?.unwrap_or_default();
-                        let enable = act != "2";
-                        match client.toggle_game_preset(&p.id, enable) {
-                            Ok(n) => pal.ok(&format!(
-                                "已{}预设「{}」(影响 {n} 条端口规则)",
-                                if enable { "启用" } else { "关闭" },
-                                sanitize_for_terminal(&p.name_zh)
-                            )),
-                            Err(e) => pal.err(&format_cli_error(&e)),
-                        }
+                if let Some(p) = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|i| presets.get(i))
+                {
+                    let act = prompt_sync("1=启用  2=关闭 [1]: ")?.unwrap_or_default();
+                    let enable = act != "2";
+                    match client.toggle_game_preset(&p.id, enable) {
+                        Ok(n) => pal.ok(&format!(
+                            "已{}预设「{}」(影响 {n} 条端口规则)",
+                            if enable { "启用" } else { "关闭" },
+                            sanitize_for_terminal(&p.name_zh)
+                        )),
+                        Err(e) => pal.err(&format_cli_error(&e)),
                     }
+                } else {
+                    pal.warn("无效序号");
                 }
             }
         }
@@ -3952,13 +4012,18 @@ fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     );
                 }
                 if let Some(pick) = prompt_sync("输入要删除的序号: ")? {
-                    if let Ok(idx) = pick.parse::<usize>() {
-                        if let Some(pf) = snap.port_forwards.get(idx.saturating_sub(1)) {
-                            match client.delete_port_forward(&pf.id) {
-                                Ok(()) => pal.ok("已删除规则"),
-                                Err(e) => pal.err(&format_cli_error(&e)),
-                            }
+                    if let Some(pf) = pick
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| idx.checked_sub(1))
+                        .and_then(|i| snap.port_forwards.get(i))
+                    {
+                        match client.delete_port_forward(&pf.id) {
+                            Ok(()) => pal.ok("已删除规则"),
+                            Err(e) => pal.err(&format_cli_error(&e)),
                         }
+                    } else {
+                        pal.warn("无效序号");
                     }
                 }
             }
@@ -4060,17 +4125,22 @@ fn menu_relays_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
         }
         "3" => {
             if let Some(pick) = prompt_sync("输入要切换启停的节点序号: ")? {
-                if let Ok(idx) = pick.parse::<usize>() {
-                    if let Some(r) = snap.relays.get(idx.saturating_sub(1)) {
-                        match client.toggle_relay(&r.id, !r.enabled) {
-                            Ok(()) => pal.ok(&format!(
-                                "节点「{}」已{}",
-                                sanitize_for_terminal(&r.name),
-                                if !r.enabled { "启用" } else { "停用" }
-                            )),
-                            Err(e) => pal.err(&format_cli_error(&e)),
-                        }
+                if let Some(r) = pick
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|i| snap.relays.get(i))
+                {
+                    match client.toggle_relay(&r.id, !r.enabled) {
+                        Ok(()) => pal.ok(&format!(
+                            "节点「{}」已{}",
+                            sanitize_for_terminal(&r.name),
+                            if !r.enabled { "启用" } else { "停用" }
+                        )),
+                        Err(e) => pal.err(&format_cli_error(&e)),
                     }
+                } else {
+                    pal.warn("无效序号");
                 }
             }
         }
@@ -4578,8 +4648,8 @@ fn main() {
                         None => None,
                         Some(t) => {
                             if let Ok(idx) = t.parse::<usize>() {
-                                snap.rooms
-                                    .get(idx.saturating_sub(1))
+                                idx.checked_sub(1)
+                                    .and_then(|i| snap.rooms.get(i))
                                     .map(|r| r.id.clone())
                                     .ok_or_else(|| format!("未找到序号为 {idx} 的房间"))?
                                     .into()
@@ -4654,7 +4724,13 @@ fn main() {
                     }
                 } else {
                     stop_daemon_service(&data_dir, None, pal);
-                    std::thread::sleep(Duration::from_millis(400));
+                    for _ in 0..20 {
+                        if DaemonClient::try_connect(&data_dir).is_none() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
                     DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).map(
                         |c| {
                             pal.ok(&format!("后台守护进程已重启 (PID {})", c.pid));
@@ -4664,7 +4740,13 @@ fn main() {
                 #[cfg(not(all(unix, not(target_os = "android"))))]
                 {
                     stop_daemon_service(&data_dir, None, pal);
-                    std::thread::sleep(Duration::from_millis(400));
+                    for _ in 0..20 {
+                        if DaemonClient::try_connect(&data_dir).is_none() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
                     DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).map(
                         |c| {
                             pal.ok(&format!("后台守护进程已重启 (PID {})", c.pid));

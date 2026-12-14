@@ -18,6 +18,7 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   bool _initialized = false;
   bool _windowRevealed = false;
+  bool _windowRevealCompleted = false;
   bool _startHidden = false;
   bool _trayReady = false;
   bool _isMaximized = false;
@@ -168,12 +169,14 @@ class DesktopWindowService with TrayListener, WindowListener {
       _initialized = true;
       if (startHidden) {
         _windowRevealed = true;
+        _windowRevealCompleted = true;
       } else {
-        // Safety net: guarantee window becomes visible & uncloaked even if post-frame hook is delayed.
-        Timer(const Duration(milliseconds: 900), () {
+        // Safety net: guarantee window becomes visible & uncloaked even if post-frame hook is delayed,
+        // without prematurely uncloaking while revealWindowAfterFirstFrame() is mid-flight.
+        Timer(const Duration(milliseconds: 1200), () {
           if (!_windowRevealed) {
             unawaited(revealWindowAfterFirstFrame());
-          } else {
+          } else if (!_windowRevealCompleted) {
             setWindowsCloaked(false);
           }
         });
@@ -198,6 +201,7 @@ class DesktopWindowService with TrayListener, WindowListener {
       await WidgetsBinding.instance.endOfFrame;
     } catch (_) {
     } finally {
+      _windowRevealCompleted = true;
       setWindowsCloaked(false);
     }
     try {
@@ -368,7 +372,11 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   @override
   void onWindowClose() {
-    _onCloseRequested?.call();
+    if (_onCloseRequested != null) {
+      _onCloseRequested!();
+    } else if (isDesktopWindowActive) {
+      unawaited(destroyAndExit());
+    }
   }
 
   @override

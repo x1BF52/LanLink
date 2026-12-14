@@ -657,7 +657,11 @@ class LanLinkVpnService : VpnService() {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
         val contentPi = PendingIntent.getActivity(this, 0, openIntent, piFlags)
 
         val stopIntent = Intent(this, LanLinkVpnService::class.java).apply {
@@ -680,11 +684,20 @@ class LanLinkVpnService : VpnService() {
             Notification.Builder(this)
         }
 
-        val disconnectAction = Notification.Action.Builder(
-            null as Icon?,
-            "断开联机",
-            stopPi
-        ).build()
+        val disconnectAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Notification.Action.Builder(
+                null as Icon?,
+                "断开联机",
+                stopPi
+            ).build()
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Action.Builder(
+                0,
+                "断开联机",
+                stopPi
+            ).build()
+        }
 
         return builder
             .setSmallIcon(R.drawable.ic_stat_lanlink)

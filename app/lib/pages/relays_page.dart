@@ -818,12 +818,12 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           const SizedBox(width: 6),
                           latencyBadge,
                         ],
-                        const SizedBox(width: 2),
+                        const SizedBox(width: 4),
                         IconButton(
                           padding: EdgeInsets.zero,
                           constraints: const BoxConstraints.tightFor(
-                            width: 28,
-                            height: 28,
+                            width: 34,
+                            height: 34,
                           ),
                           style: const ButtonStyle(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -840,47 +840,62 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                 )
                               : const Icon(
                                   Icons.network_ping_rounded,
-                                  size: 16,
+                                  size: 17,
                                 ),
                         ),
-                        if (!node.isBuiltin) ...[
-                          if (!node.isPublic)
-                            IconButton(
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints.tightFor(
-                                width: 28,
-                                height: 28,
-                              ),
-                              style: const ButtonStyle(
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              tooltip: s.t('编辑', 'Edit'),
-                              onPressed: _busyRelayIds.contains(node.id)
-                                  ? null
-                                  : () => _showAddRelayDialog(existing: node),
-                              icon: const Icon(
-                                Icons.edit_outlined,
-                                size: 16,
-                              ),
-                            ),
-                          IconButton(
+                        if (!node.isBuiltin)
+                          PopupMenuButton<String>(
                             padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints.tightFor(
-                              width: 28,
-                              height: 28,
+                            tooltip: s.t('更多操作', 'More'),
+                            enabled: !_busyRelayIds.contains(node.id),
+                            icon: Icon(
+                              Icons.more_horiz_rounded,
+                              size: 19,
+                              color: cs.onSurfaceVariant,
                             ),
                             style: const ButtonStyle(
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              minimumSize: WidgetStatePropertyAll(Size(34, 34)),
+                              fixedSize: WidgetStatePropertyAll(Size(34, 34)),
                             ),
-                            tooltip: s.t('删除', 'Delete'),
-                            onPressed:
-                                _busyRelayIds.contains(node.id) ? null : onDelete,
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              size: 16,
-                            ),
+                            onSelected: (action) {
+                              if (action == 'edit') {
+                                _showAddRelayDialog(existing: node);
+                              } else if (action == 'delete') {
+                                onDelete();
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              if (!node.isPublic)
+                                PopupMenuItem<String>(
+                                  value: 'edit',
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.edit_outlined, size: 18),
+                                      const SizedBox(width: 10),
+                                      Text(s.t('编辑节点', 'Edit Node')),
+                                    ],
+                                  ),
+                                ),
+                              PopupMenuItem<String>(
+                                value: 'delete',
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 18,
+                                      color: cs.error,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      s.t('删除节点', 'Delete Node'),
+                                      style: TextStyle(color: cs.error),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
                       ],
                     ),
                   ],

@@ -146,7 +146,7 @@ pub mod android_ffi {
         let mut buf = [KeyValuePair {
             key: std::ptr::null(),
             value: std::ptr::null(),
-        }; 8];
+        }; 32];
         let count = unsafe { (api.collect_network_infos)(buf.as_mut_ptr(), buf.len()) };
         if count <= 0 {
             return None;
@@ -1295,11 +1295,20 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
-        let cost = item
-            .get("cost")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
+        let cost_val = item.get("cost");
+        let cost = if let Some(s) = cost_val.and_then(|v| v.as_str()) {
+            s.to_ascii_lowercase()
+        } else if let Some(n) = cost_val.and_then(|v| v.as_i64()) {
+            if n == 0 {
+                "local".to_string()
+            } else if n == 1 {
+                "p2p".to_string()
+            } else {
+                format!("relay({n})")
+            }
+        } else {
+            "unknown".to_string()
+        };
         let is_self = cost == "local";
         let route_type = if is_self {
             "local".to_string()

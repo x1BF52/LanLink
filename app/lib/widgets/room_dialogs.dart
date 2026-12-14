@@ -237,10 +237,11 @@ Future<void> showRoomEditorDialog(
         builder: (ctx, setState) {
           final customRelays =
               controller.snapshot.relays.where((r) => !r.isPublic).toList();
+          final isCompactSheet = MediaQuery.sizeOf(ctx).width < 600;
           return AlertDialog(
-            insetPadding: const EdgeInsets.symmetric(
-              horizontal: 20,
-              vertical: 24,
+            insetPadding: EdgeInsets.symmetric(
+              horizontal: isCompactSheet ? 14 : 20,
+              vertical: isCompactSheet ? 20 : 24,
             ),
             contentPadding: const EdgeInsets.fromLTRB(26, 18, 16, 14),
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
@@ -454,7 +455,8 @@ Future<void> showRoomEditorDialog(
                                             parsed > 65535 ||
                                             parsed == 1900 ||
                                             parsed == 5353 ||
-                                            parsed == 17892) {
+                                            parsed == 17892 ||
+                                            parsed == 17893) {
                                           setState(() {
                                             submitError = s.t(
                                               '请输入 1024~65535 的非保留 UDP 端口号',
@@ -524,12 +526,15 @@ Future<void> showRoomEditorDialog(
                           collapsedShape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
                           ),
-                          tilePadding: const EdgeInsets.symmetric(
-                            horizontal: 14,
+                          tilePadding: EdgeInsets.symmetric(
+                            horizontal:
+                                MediaQuery.sizeOf(ctx).width < 460 ? 10 : 14,
                             vertical: 6,
                           ),
                           childrenPadding:
-                              const EdgeInsets.fromLTRB(14, 6, 14, 14),
+                              MediaQuery.sizeOf(ctx).width < 460
+                                  ? const EdgeInsets.fromLTRB(10, 6, 10, 12)
+                                  : const EdgeInsets.fromLTRB(14, 6, 14, 14),
                           initiallyExpanded: false,
                           leading: const Icon(Icons.tune_rounded, size: 20),
                           title: Text(
@@ -575,19 +580,32 @@ Future<void> showRoomEditorDialog(
                             const SizedBox(height: 8),
                           LayoutBuilder(
                             builder: (ctx, box) {
+                              final compactMode = box.maxWidth < 280;
                               final seg = SegmentedButton<String>(
                                 showSelectedIcon: false,
                                 segments: [
                                   ButtonSegment(
                                     value: 'tun',
-                                    label: Text(s.t('TUN 虚拟网', 'TUN')),
+                                    label: Text(
+                                      compactMode
+                                          ? 'TUN'
+                                          : s.t('TUN 虚拟网', 'TUN'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
                                   ButtonSegment(
                                     value: 'no_tun',
                                     label: Text(
-                                      Platform.isAndroid
-                                          ? s.t('免 VPN 模式', 'No-TUN')
-                                          : s.t('免权限隧道', 'No-TUN'),
+                                      compactMode
+                                          ? (Platform.isAndroid
+                                              ? s.t('免 VPN', 'No-VPN')
+                                              : s.t('免权限', 'No-TUN'))
+                                          : (Platform.isAndroid
+                                              ? s.t('免 VPN 模式', 'No-TUN')
+                                              : s.t('免权限隧道', 'No-TUN')),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                     ),
                                   ),
                                 ],
@@ -595,15 +613,14 @@ Future<void> showRoomEditorDialog(
                                 onSelectionChanged: (v) =>
                                     setState(() => mode = v.first),
                               );
-                              if (box.maxWidth < 280) {
-                                return SingleChildScrollView(
-                                  scrollDirection: Axis.horizontal,
+                              return SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    minWidth: box.maxWidth,
+                                  ),
                                   child: seg,
-                                );
-                              }
-                              return SizedBox(
-                                width: double.infinity,
-                                child: seg,
+                                ),
                               );
                             },
                           ),
@@ -811,37 +828,32 @@ Future<void> showRoomEditorDialog(
                             ),
                           ],
                           const SizedBox(height: 8),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: proxyCidrCtrl,
-                                  decoration: InputDecoration(
-                                    isDense: true,
-                                    labelText: s.t(
-                                      '分享设备 IP 或网段',
-                                      'Share IP or CIDR',
-                                    ),
-                                    hintText: '192.168.1.50 或 /24',
+                          LayoutBuilder(
+                            builder: (ctx, proxyBox) {
+                              final stackProxyInputs = proxyBox.maxWidth < 310;
+                              final cidrField = TextField(
+                                controller: proxyCidrCtrl,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: s.t(
+                                    '分享设备 IP 或网段',
+                                    'Share IP or CIDR',
                                   ),
+                                  hintText: '192.168.1.50 或 /24',
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: TextField(
-                                  controller: proxyMapCtrl,
-                                  decoration: InputDecoration(
-                                    isDense: true,
-                                    labelText: s.t(
-                                      '防冲突映射地址',
-                                      'Mapped IP/CIDR (Opt.)',
-                                    ),
-                                    hintText: '10.200.1.50',
+                              );
+                              final mappedField = TextField(
+                                controller: proxyMapCtrl,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: s.t(
+                                    '防冲突映射地址 (可选)',
+                                    'Mapped IP/CIDR (Opt.)',
                                   ),
+                                  hintText: '10.200.1.50',
                                 ),
-                              ),
-                              const SizedBox(width: 6),
-                              IconButton.filledTonal(
+                              );
+                              final addProxyBtn = IconButton.filledTonal(
                                 tooltip: s.t('添加共享设备/网段', 'Add Host/Subnet'),
                                 onPressed: () {
                                   final cidr = proxyCidrCtrl.text.trim();
@@ -860,8 +872,34 @@ Future<void> showRoomEditorDialog(
                                   });
                                 },
                                 icon: const Icon(Icons.add_rounded, size: 18),
-                              ),
-                            ],
+                              );
+                              if (stackProxyInputs) {
+                                return Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    cidrField,
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        Expanded(child: mappedField),
+                                        const SizedBox(width: 6),
+                                        addProxyBtn,
+                                      ],
+                                    ),
+                                  ],
+                                );
+                              }
+                              return Row(
+                                children: [
+                                  Expanded(child: cidrField),
+                                  const SizedBox(width: 8),
+                                  Expanded(child: mappedField),
+                                  const SizedBox(width: 6),
+                                  addProxyBtn,
+                                ],
+                              );
+                            },
                           ),
                           FutureBuilder<List<String>>(
                             future: localSubnetsFuture,

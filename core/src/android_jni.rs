@@ -31,10 +31,14 @@ fn core_handle_mutex() -> &'static Mutex<Option<EmbeddedCoreHandle>> {
     CORE_HANDLE.get_or_init(|| Mutex::new(None))
 }
 
-fn wait_for_exit(exit_done: &(Mutex<bool>, Condvar), timeout: Duration) {
+fn wait_for_exit(exit_done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
     let (lock, cvar) = exit_done;
-    if let Ok(guard) = lock.lock() {
-        let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+    match lock.lock() {
+        Ok(guard) => match cvar.wait_timeout_while(guard, timeout, |done| !*done) {
+            Ok((g, _)) => *g,
+            Err(e) => *e.into_inner().0,
+        },
+        Err(e) => *e.into_inner(),
     }
 }
 
@@ -105,7 +109,10 @@ fn start_core_impl(
             if existing.port == port_u16 {
                 // Seamlessly rotate in-process auth token when Android recreates MainActivity / FlutterEngine
                 // while keeping any active VpnService / EasyTier session alive without dropping the tunnel!
-                existing.state.update_auth_token(auth_token_opt);
+                // Never clear an existing non-empty token when an empty token is accidentally supplied.
+                if auth_token_opt.is_some() {
+                    existing.state.update_auth_token(auth_token_opt);
+                }
                 return 0;
             }
         }
@@ -113,22 +120,31 @@ fn start_core_impl(
     };
 
     if let Some(old) = old_handle {
-        old.shutdown.notify_waiters();
-        wait_for_exit(&old.exit_done, Duration::from_secs(2));
+        // Use notify_one() (stores permit) instead of notify_waiters() so shutdown is never lost
+        // if axum::serve has not yet polled shutdown_notify.notified().
+        old.shutdown.notify_one();
+        let _ = wait_for_exit(&old.exit_done, Duration::from_secs(2));
     }
 
-    let mut guard = match core_handle_mutex().lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    if let Some(existing) = guard.as_ref() {
-        if existing.port == port_u16 {
-            existing.state.update_auth_token(auth_token_opt);
-            return 0;
+    // Re-check once after stopping any previous instance without holding the mutex across spawn/recv_timeout.
+    {
+        let mut guard = match core_handle_mutex().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if let Some(existing) = guard.as_ref() {
+            if existing.port == port_u16 {
+                if auth_token_opt.is_some() {
+                    existing.state.update_auth_token(auth_token_opt);
+                }
+                return 0;
+            }
         }
-    }
-    if let Some(displaced) = guard.take() {
-        displaced.shutdown.notify_waiters();
+        if let Some(displaced) = guard.take() {
+            drop(guard);
+            displaced.shutdown.notify_one();
+            let _ = wait_for_exit(&displaced.exit_done, Duration::from_secs(2));
+        }
     }
 
     let my_gen = CORE_GENERATION.fetch_add(1, Ordering::SeqCst);
@@ -196,22 +212,35 @@ fn start_core_impl(
 
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok((state, runtime_handle))) => {
-            *guard = Some(EmbeddedCoreHandle {
-                generation: my_gen,
-                port: port_u16,
-                shutdown: shutdown_notify,
-                exit_done,
-                state,
-                runtime_handle,
-            });
+            let displaced = {
+                let mut guard = match core_handle_mutex().lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                guard.replace(EmbeddedCoreHandle {
+                    generation: my_gen,
+                    port: port_u16,
+                    shutdown: shutdown_notify,
+                    exit_done,
+                    state,
+                    runtime_handle,
+                })
+            };
+            if let Some(old) = displaced {
+                old.shutdown.notify_one();
+                let _ = wait_for_exit(&old.exit_done, Duration::from_secs(2));
+            }
             0
         }
         Ok(Err(e)) => {
             tracing::error!("LanLink Core failed to start: {e}");
+            let _ = wait_for_exit(&exit_done, Duration::from_secs(1));
             -3
         }
         Err(_) => {
             tracing::error!("Timed out waiting for embedded LanLink Core startup");
+            shutdown_notify.notify_one();
+            let _ = wait_for_exit(&exit_done, Duration::from_secs(2));
             -4
         }
     }
@@ -289,10 +318,15 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let taken = core_handle_mutex().lock().ok().and_then(|mut g| g.take());
         if let Some(handle) = taken {
-            handle.shutdown.notify_waiters();
-            wait_for_exit(&handle.exit_done, Duration::from_secs(2));
+            handle.shutdown.notify_one();
+            if wait_for_exit(&handle.exit_done, Duration::from_secs(2)) {
+                0
+            } else {
+                -2
+            }
+        } else {
+            0
         }
-        0
     }))
     .unwrap_or(-99)
 }
