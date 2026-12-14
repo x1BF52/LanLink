@@ -260,7 +260,29 @@ PY
 verify_sha256() {
   tar_path="$1"
   sha_path="$2"
-  expected="$(awk '{print tolower($1)}' "$sha_path" | head -n 1)"
+  target_name="${3:-}"
+  expected=""
+  if [ -n "$target_name" ]; then
+    expected="$(awk -v target="$target_name" '
+      NF >= 2 {
+        f = $2
+        sub(/^\*/, "", f)
+        sub(/^\.\//, "", f)
+        if (f == target) { print tolower($1); exit }
+      }
+    ' "$sha_path")"
+  fi
+  if [ -z "$expected" ]; then
+    case "$sha_path" in
+      */SHA256SUMS|SHA256SUMS)
+        err "SHA256SUMS 中未找到 ${target_name} 的校验条目"
+        return 1
+        ;;
+      *)
+        expected="$(awk 'NF >= 1 { print tolower($1); exit }' "$sha_path")"
+        ;;
+    esac
+  fi
   case "$expected" in
     *[!0-9a-f]*|"")
       err "SHA-256 校验文件格式无效"
@@ -379,12 +401,17 @@ do_install() {
     err "下载 ${tar_name} 失败，请检查网络或设置 LANLINK_MIRROR"
     exit 1
   fi
-  if ! download_with_mirrors "${base_url}/${tar_name}.sha256" "${tmp_dir}/${tar_name}.sha256"; then
-    err "下载校验文件 ${tar_name}.sha256 失败"
+  sha_file=""
+  if download_with_mirrors "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS"; then
+    sha_file="${tmp_dir}/SHA256SUMS"
+  elif download_with_mirrors "${base_url}/${tar_name}.sha256" "${tmp_dir}/${tar_name}.sha256"; then
+    sha_file="${tmp_dir}/${tar_name}.sha256"
+  else
+    err "下载校验文件 SHA256SUMS 失败"
     exit 1
   fi
 
-  verify_sha256 "${tmp_dir}/${tar_name}" "${tmp_dir}/${tar_name}.sha256"
+  verify_sha256 "${tmp_dir}/${tar_name}" "$sha_file" "$tar_name"
 
   info "正在解压并安装..."
   if ! tar -tzf "${tmp_dir}/${tar_name}" > "${tmp_dir}/tar.list"; then

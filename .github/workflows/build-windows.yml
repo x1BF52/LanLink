@@ -154,43 +154,15 @@ jobs:
           }
           Copy-Item -Path "launcher/target/release/lanlink-launcher.exe" -Destination "dist/LanLink.exe" -Force
           $sha = (Get-FileHash "dist/LanLink.exe" -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "dist/LanLink.exe.sha256" -Value "$sha  LanLink.exe" -NoNewline
-          Get-Item "dist/LanLink.exe", "dist/LanLink.exe.sha256", "dist/LanLink-windows-x64.zip" | Select-Object Name, Length
-
-      - name: Sign LanLink.exe with Ed25519 Release Key
-        shell: pwsh
-        env:
-          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
-          GITHUB_REF: ${{ github.ref }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:LANLINK_SIGNING_KEY)) {
-            if ($env:GITHUB_REF -like "refs/tags/v*") {
-              throw "Missing LANLINK_SIGNING_KEY secret for tagged release!"
-            }
-            Write-Host "LANLINK_SIGNING_KEY not set (non-tag build); skipping Ed25519 signature." -ForegroundColor Yellow
-            exit 0
-          }
-          & "core/target/release/lanlink-sign.exe" sign "dist/LanLink.exe" "dist/LanLink.exe.sig"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "core/target/release/lanlink-sign.exe" verify "dist/LanLink.exe" "dist/LanLink.exe.sig" "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -Path "scripts/install-linux.sh" -Destination "dist/install-linux.sh" -Force
-          & "core/target/release/lanlink-sign.exe" sign "dist/install-linux.sh" "dist/install-linux.sh.sig"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "core/target/release/lanlink-sign.exe" verify "dist/install-linux.sh" "dist/install-linux.sh.sig" "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "LanLink.exe SHA-256: $sha"
+          Get-Item "dist/LanLink.exe", "dist/LanLink-windows-x64.zip" | Select-Object Name, Length
 
       - name: Upload Single-File Portable EXE
         uses: actions/upload-artifact@v7
         with:
           name: LanLink-windows-x64-single-exe
-          path: |
-            dist/LanLink.exe
-            dist/LanLink.exe.sha256
-            dist/LanLink.exe.sig
-            dist/install-linux.sh
-            dist/install-linux.sh.sig
-          if-no-files-found: warn
+          path: dist/LanLink.exe
+          if-no-files-found: error
 
       - name: Upload Portable ZIP
         uses: actions/upload-artifact@v7
@@ -401,12 +373,12 @@ jobs:
           flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUM"
           rm -f /tmp/lanlink-release.p12
 
-      - name: Package Android Release APK & SHA-256
+      - name: Package Android Release APK
         run: |
           set -euo pipefail
           mkdir -p dist
           cp app/build/app/outputs/flutter-apk/app-release.apk dist/LanLink-android-arm64.apk
-          (cd dist && sha256sum LanLink-android-arm64.apk > LanLink-android-arm64.apk.sha256)
+          sha256sum dist/LanLink-android-arm64.apk
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
@@ -422,15 +394,13 @@ jobs:
               exit 1
             fi
           fi
-          ls -lh dist/LanLink-android-arm64.apk dist/LanLink-android-arm64.apk.sha256
+          ls -lh dist/LanLink-android-arm64.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v7
         with:
           name: LanLink-android-arm64-apk
-          path: |
-            dist/LanLink-android-arm64.apk
-            dist/LanLink-android-arm64.apk.sha256
+          path: dist/LanLink-android-arm64.apk
           if-no-files-found: error
 
   build-linux-cli:
@@ -476,7 +446,11 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            cargo build --release --bin lanlink-cli --bin lanlink-sign --target ${{ matrix.rust_target }}
+          else
+            cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
+          fi
           FILE_OUT=$(file target/${{ matrix.rust_target }}/release/lanlink-cli)
           echo "$FILE_OUT"
           echo "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"
@@ -580,8 +554,12 @@ jobs:
           EOF
           TAR_NAME="LanLink-cli-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/$TAR_NAME" -C dist "lanlink-cli-linux-${{ matrix.arch }}"
-          (cd dist && sha256sum "$TAR_NAME" > "$TAR_NAME.sha256")
-          cat "dist/$TAR_NAME.sha256"
+          sha256sum "dist/$TAR_NAME"
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            cp scripts/install-linux.sh dist/install-linux.sh
+            cp "core/target/${{ matrix.rust_target }}/release/lanlink-sign" dist/lanlink-sign
+            chmod +x dist/lanlink-sign
+          fi
 
       - name: Smoke test minimal Docker image (x86_64)
         if: matrix.arch == 'x86_64'
@@ -600,9 +578,17 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: LanLink-cli-linux-${{ matrix.arch }}
+          path: dist/LanLink-cli-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Release Helper & Install Script (x86_64)
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LanLink-release-helpers
           path: |
-            dist/LanLink-cli-linux-${{ matrix.arch }}.tar.gz
-            dist/LanLink-cli-linux-${{ matrix.arch }}.tar.gz.sha256
+            dist/install-linux.sh
+            dist/lanlink-sign
           if-no-files-found: error
 
   publish-release:
@@ -619,23 +605,37 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify all release assets exist
+      - name: Verify release assets, generate SHA256SUMS & sign with Ed25519
+        env:
+          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |
+          set -euo pipefail
           for f in \
             dist/LanLink.exe \
-            dist/LanLink.exe.sha256 \
-            dist/LanLink.exe.sig \
             dist/LanLink-windows-x64.zip \
             dist/LanLink-android-arm64.apk \
-            dist/LanLink-android-arm64.apk.sha256 \
             dist/LanLink-cli-linux-x86_64.tar.gz \
-            dist/LanLink-cli-linux-x86_64.tar.gz.sha256 \
             dist/LanLink-cli-linux-arm64.tar.gz \
-            dist/LanLink-cli-linux-arm64.tar.gz.sha256 \
             dist/install-linux.sh \
-            dist/install-linux.sh.sig; do
+            dist/lanlink-sign; do
             test -f "$f" || { echo "Missing release asset: $f"; exit 1; }
           done
+          if [ -z "${LANLINK_SIGNING_KEY:-}" ]; then
+            echo "::error::Missing LANLINK_SIGNING_KEY secret for tagged release!"
+            exit 1
+          fi
+          (cd dist && sha256sum \
+            LanLink.exe \
+            LanLink-windows-x64.zip \
+            LanLink-android-arm64.apk \
+            LanLink-cli-linux-x86_64.tar.gz \
+            LanLink-cli-linux-arm64.tar.gz \
+            install-linux.sh > SHA256SUMS)
+          echo "=== Unified SHA256SUMS ==="
+          cat dist/SHA256SUMS
+          chmod +x dist/lanlink-sign
+          ./dist/lanlink-sign sign dist/SHA256SUMS dist/SHA256SUMS.sig
+          ./dist/lanlink-sign verify dist/SHA256SUMS dist/SHA256SUMS.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
 
       - name: Publish GitHub Release (on tag push)
         uses: softprops/action-gh-release@v2
@@ -644,17 +644,13 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/LanLink.exe
-            dist/LanLink.exe.sha256
-            dist/LanLink.exe.sig
             dist/LanLink-windows-x64.zip
             dist/LanLink-android-arm64.apk
-            dist/LanLink-android-arm64.apk.sha256
             dist/LanLink-cli-linux-x86_64.tar.gz
-            dist/LanLink-cli-linux-x86_64.tar.gz.sha256
             dist/LanLink-cli-linux-arm64.tar.gz
-            dist/LanLink-cli-linux-arm64.tar.gz.sha256
             dist/install-linux.sh
-            dist/install-linux.sh.sig
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
           generate_release_notes: true
 
   publish-android-fix:
@@ -671,11 +667,16 @@ jobs:
           name: LanLink-android-arm64-apk
           path: dist
 
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && sha256sum LanLink-android-arm64.apk > SHA256SUMS)
+          cat dist/SHA256SUMS
+
       - name: Publish Android Fix Pre-release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: true
           files: |
             dist/LanLink-android-arm64.apk
-            dist/LanLink-android-arm64.apk.sha256
+            dist/SHA256SUMS
           generate_release_notes: true

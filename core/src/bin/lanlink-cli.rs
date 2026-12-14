@@ -3266,7 +3266,10 @@ fn resolve_signed_release_tag(agent: &ureq::Agent, requested: Option<&str>) -> R
                         .and_then(|v| v.as_array())
                         .is_some_and(|assets| {
                             assets.iter().any(|a| {
-                                a.get("name").and_then(|n| n.as_str()) == Some("install-linux.sh.sig")
+                                matches!(
+                                    a.get("name").and_then(|n| n.as_str()),
+                                    Some("SHA256SUMS.sig") | Some("install-linux.sh.sig")
+                                )
                             })
                         });
                     if !has_sig {
@@ -3289,6 +3292,20 @@ fn resolve_signed_release_tag(agent: &ureq::Agent, requested: Option<&str>) -> R
 }
 
 #[cfg(unix)]
+fn read_http_bytes_bounded(resp: ureq::Response, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[cfg(unix)]
 fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
 
@@ -3298,9 +3315,11 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String
         .build();
 
     let tag = resolve_signed_release_tag(&agent, version)?;
-    let script_canonical =
-        format!("https://github.com/x1BF52/LanLink/releases/download/{tag}/install-linux.sh");
-    let sig_canonical = format!("{script_canonical}.sig");
+    let base_canonical = format!("https://github.com/x1BF52/LanLink/releases/download/{tag}");
+    let script_canonical = format!("{base_canonical}/install-linux.sh");
+    let sums_canonical = format!("{base_canonical}/SHA256SUMS");
+    let sums_sig_canonical = format!("{base_canonical}/SHA256SUMS.sig");
+    let legacy_sig_canonical = format!("{script_canonical}.sig");
 
     let mut prefixes: Vec<String> = Vec::new();
     if let Ok(mirror) = std::env::var("LANLINK_MIRROR") {
@@ -3316,29 +3335,82 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String
     let mut last_err = "所有镜像均下载失败".to_string();
     for prefix in &prefixes {
         let script_url = format!("{prefix}{script_canonical}");
-        let sig_url = format!("{prefix}{sig_canonical}");
         let Ok(resp) = agent.get(&script_url).set("User-Agent", "LanLink-CLI").call() else {
             continue;
         };
-        let Ok(body) = resp.into_string() else {
+        let Some(body_bytes) = read_http_bytes_bounded(resp, 512 * 1024) else {
+            last_err = format!("镜像 {script_url} 返回的脚本体积异常");
             continue;
         };
-        if !body.starts_with("#!/usr/bin/env bash") || !body.contains("LanLink") {
+        let Ok(body_str) = std::str::from_utf8(&body_bytes) else {
+            last_err = format!("镜像 {script_url} 返回的内容非有效文本");
+            continue;
+        };
+        let valid_shebang =
+            body_str.starts_with("#!/bin/sh") || body_str.starts_with("#!/usr/bin/env bash");
+        if !valid_shebang || !body_str.contains("LanLink") {
             last_err = format!("镜像 {script_url} 返回的内容非有效安装脚本");
             continue;
         }
-        let Ok(sig_resp) = agent.get(&sig_url).set("User-Agent", "LanLink-CLI").call() else {
-            last_err = format!("未能下载签名文件 {sig_url}");
-            continue;
-        };
-        let Ok(sig_text) = sig_resp.into_string() else {
-            last_err = "读取签名文件内容失败".to_string();
-            continue;
-        };
-        let sha_hex = hex::encode(Sha256::digest(body.as_bytes()));
-        if let Err(e) = lanlink_core::updater::verify_release_signature(&sha_hex, &sig_text) {
-            last_err = format!("安装脚本 Ed25519 官方签名校验失败（已拒绝执行）: {e}");
-            continue;
+        let sha_hex = hex::encode(Sha256::digest(&body_bytes));
+
+        // 1. Prefer unified SHA256SUMS + SHA256SUMS.sig
+        let sums_url = format!("{prefix}{sums_canonical}");
+        let sums_sig_url = format!("{prefix}{sums_sig_canonical}");
+        let mut verified = false;
+        if let (Ok(m_resp), Ok(s_resp)) = (
+            agent.get(&sums_url).set("User-Agent", "LanLink-CLI").call(),
+            agent
+                .get(&sums_sig_url)
+                .set("User-Agent", "LanLink-CLI")
+                .call(),
+        ) {
+            if let (Some(sums_bytes), Ok(sig_text)) = (
+                read_http_bytes_bounded(m_resp, 256 * 1024),
+                s_resp.into_string(),
+            ) {
+                match lanlink_core::updater::verify_sha256sums_manifest(
+                    &sums_bytes,
+                    &sig_text,
+                    "install-linux.sh",
+                ) {
+                    Ok(expected_sha) if expected_sha == sha_hex => {
+                        verified = true;
+                    }
+                    Ok(_) => {
+                        last_err =
+                            "安装脚本 SHA-256 与官方签名清单 SHA256SUMS 不一致（已拒绝执行）"
+                                .to_string();
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err =
+                            format!("SHA256SUMS 官方 Ed25519 签名校验失败（已拒绝执行）: {e}");
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to legacy per-file install-linux.sh.sig (e.g. v0.9.1-rc15)
+        if !verified {
+            let legacy_sig_url = format!("{prefix}{legacy_sig_canonical}");
+            let Ok(sig_resp) = agent
+                .get(&legacy_sig_url)
+                .set("User-Agent", "LanLink-CLI")
+                .call()
+            else {
+                last_err = format!("未能下载官方签名文件 ({sums_sig_url})");
+                continue;
+            };
+            let Ok(sig_text) = sig_resp.into_string() else {
+                last_err = "读取签名文件内容失败".to_string();
+                continue;
+            };
+            if let Err(e) = lanlink_core::updater::verify_release_signature(&sha_hex, &sig_text) {
+                last_err = format!("安装脚本 Ed25519 官方签名校验失败（已拒绝执行）: {e}");
+                continue;
+            }
         }
 
         use std::os::unix::fs::OpenOptionsExt;
@@ -3351,7 +3423,7 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String
             .custom_flags(libc::O_NOFOLLOW)
             .open(&out)
             .map_err(|e| format!("创建临时更新脚本失败: {e}"))?;
-        file.write_all(body.as_bytes())
+        file.write_all(&body_bytes)
             .map_err(|e| format!("写入临时更新脚本失败: {e}"))?;
         let _ = file.sync_all();
         return Ok(out);
