@@ -203,8 +203,9 @@ Section: net
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6 (>= ${DEB_MIN_GLIBC}), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1, libepoxy0, libstdc++6
+Depends: libc6 (>= ${DEB_MIN_GLIBC}), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1, libepoxy0, libegl1, libgles2, libgl1, libstdc++6
 Recommends: libcap2-bin, pkexec | policykit-1
+Suggests: fonts-noto-cjk | fonts-wqy-zenhei
 Maintainer: LanLink <x1BF52@users.noreply.github.com>
 Homepage: https://github.com/x1BF52/LanLink
 Description: LanLink Desktop GUI — Lightweight Universal LAN Networking Tool

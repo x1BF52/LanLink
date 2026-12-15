@@ -702,10 +702,10 @@ jobs:
           REQUIRE_STATIC_CORE=1 MAX_ALLOWED_GLIBC=2.35 ./scripts/package-linux-gui.sh
           ls -lh dist/LanLink-linux-x64.tar.gz dist/LanLink-linux-x64.deb
 
-      - name: Smoke Test Installed .deb (Xvfb Window + Static Core Health)
+      - name: Smoke Test Installed .deb (Xvfb Window Render + Static Core Health)
         run: |
           set -euo pipefail
-          sudo apt-get install -y xvfb dbus-x11 libgl1-mesa-dri libcap2-bin
+          sudo apt-get install -y xvfb dbus-x11 x11-apps libgl1-mesa-dri libcap2-bin
           sudo apt-get install -y ./dist/LanLink-linux-x64.deb
 
           echo "=== Verify postinst setcap on easytier-core ==="
@@ -716,9 +716,14 @@ jobs:
           TMP_HOME="$(mktemp -d)"
           trap 'rm -rf "$TMP_HOME"' EXIT
 
-          echo "=== Launch /usr/bin/lanlink-gui under Xvfb + D-Bus (offline) ==="
-          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
-            env LIBGL_ALWAYS_SOFTWARE=1 \
+          echo "=== Launch /usr/bin/lanlink-gui under Xvfb (:99) + D-Bus (offline) ==="
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >"$TMP_HOME/xvfb.log" 2>&1 &
+          XVFB_PID=$!
+          sleep 1
+
+          dbus-run-session -- \
+            env DISPLAY=:99 \
+                LIBGL_ALWAYS_SOFTWARE=1 \
                 HOME="$TMP_HOME" \
                 XDG_CONFIG_HOME="$TMP_HOME/.config" \
                 XDG_DATA_HOME="$TMP_HOME/.local/share" \
@@ -726,12 +731,12 @@ jobs:
           GUI_WRAPPER_PID=$!
 
           python3 - "$GUI_WRAPPER_PID" "$TMP_HOME/gui.log" <<'PY'
-          import json, os, signal, subprocess, sys, time, urllib.request
+          import json, os, struct, subprocess, sys, time, urllib.request
 
           wrapper_pid = int(sys.argv[1])
           log_path = sys.argv[2]
           healthy = None
-          for i in range(50):
+          for _ in range(50):
               try:
                   with urllib.request.urlopen("http://127.0.0.1:17890/api/v1/health", timeout=2) as r:
                       if r.status == 200:
@@ -739,7 +744,6 @@ jobs:
                           break
               except Exception:
                   pass
-              # Fail fast if GUI exited prematurely
               if os.system(f"kill -0 {wrapper_pid} 2>/dev/null") != 0:
                   print("GUI exited prematurely! Log:")
                   print(open(log_path, errors="replace").read())
@@ -756,22 +760,50 @@ jobs:
           assert healthy.get("service") == "lanlink-core", f"unexpected service: {healthy}"
           assert healthy.get("auth_required") is True, f"expected auth_required=True: {healthy}"
 
-          # Confirm lanlink_app process is still alive after rendering initial frame + core connect
-          time.sleep(2)
+          # Wait for Flutter software rendering (llvmpipe) to paint a real non-solid frame on :99
+          distinct_colors = 0
+          for attempt in range(30):
+              raw = subprocess.check_output(["xwd", "-root", "-silent", "-display", ":99"])
+              header_size, file_ver, pixmap_fmt, depth, width, height = struct.unpack(">6I", raw[:24])
+              bpp = struct.unpack(">I", raw[44:48])[0]
+              ncolors = struct.unpack(">I", raw[76:80])[0]
+              pixel_offset = header_size + ncolors * 12
+              stride = max(1, bpp // 8)
+              pixels = raw[pixel_offset:]
+              colors = set()
+              step = stride * 19
+              for pos in range(0, len(pixels) - stride, step):
+                  colors.add(pixels[pos:pos + 3])
+                  if len(colors) >= 32:
+                      break
+              distinct_colors = len(colors)
+              if distinct_colors >= 16:
+                  print(f"Verified non-solid Flutter frame on :99 ({width}x{height}@{depth}bpp, >={distinct_colors} distinct colors, attempt={attempt+1})")
+                  break
+              time.sleep(0.5)
+
+          if distinct_colors < 16:
+              print(f"Rendered Xvfb screen stayed solid/blank (distinct_colors={distinct_colors})! GUI log:")
+              print(open(log_path, errors="replace").read())
+              raise SystemExit(1)
+
           app_pids = subprocess.check_output(["pgrep", "-x", "lanlink_app"], text=True).split()
           assert app_pids, "lanlink_app process disappeared!"
+          assert str(healthy.get("parent_pid")) in app_pids, f"parent_pid mismatch: {healthy.get('parent_pid')} vs {app_pids}"
           print(f"Verified lanlink_app alive (PIDs={app_pids}) and connected to lanlink-core (PID={healthy.get('pid')})")
           PY
 
           kill -TERM "$GUI_WRAPPER_PID" 2>/dev/null || true
           pkill -TERM -x lanlink_app 2>/dev/null || true
           wait "$GUI_WRAPPER_PID" 2>/dev/null || true
-          sleep 2
+          kill -TERM "$XVFB_PID" 2>/dev/null || true
+          wait "$XVFB_PID" 2>/dev/null || true
+          sleep 3
           if pgrep -x lanlink-core >/dev/null 2>&1; then
             echo "Warning: stopping leftover lanlink-core after Xvfb test"
             pkill -TERM -x lanlink-core || true
           fi
-          echo "=== Xvfb GUI + Core Smoke Test PASSED ==="
+          echo "=== Xvfb GUI Render + Core Smoke Test PASSED ==="
 
       - name: Upload Linux GUI Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
