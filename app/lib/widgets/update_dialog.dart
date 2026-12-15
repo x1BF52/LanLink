@@ -91,9 +91,26 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   Future<void> _onApply() async {
     if (Platform.isAndroid || Platform.isLinux) {
       final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
-      final url = info.downloadUrl.isNotEmpty
-          ? info.downloadUrl
-          : info.releaseUrl;
+      String? url;
+      for (final candidate in [info.downloadUrl, info.releaseUrl]) {
+        final trimmed = candidate.trim();
+        if (trimmed.startsWith('https://') &&
+            trimmed.length > 'https://'.length) {
+          url = trimmed;
+          break;
+        }
+      }
+      if (url == null) {
+        if (mounted) {
+          context.showToast(
+            t(
+              '暂无可用下载链接，请前往 GitHub Releases 手动下载',
+              'No download URL available',
+            ),
+          );
+        }
+        return;
+      }
       await widget.controller.openExternalUrl(url);
       if (mounted) Navigator.pop(context);
       return;
@@ -556,10 +573,15 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                             ),
                           )
                         : Text(
-                            t(
-                              '自动择优下载并校验签名，完成后重启生效。',
-                              'Races mirrors automatically, verifies the official Ed25519 signature, and restarts cleanly.',
-                            ),
+                            Platform.isLinux
+                                ? t(
+                                    '点击下方按钮前往下载最新 Linux 安装包（.deb / .tar.gz）',
+                                    'Download the latest Linux package (.deb / .tar.gz).',
+                                  )
+                                : t(
+                                    '自动择优下载并校验签名，完成后重启生效。',
+                                    'Races mirrors automatically, verifies the official Ed25519 signature, and restarts cleanly.',
+                                  ),
                             style: tt.bodySmall?.copyWith(
                               color: cs.onSurfaceVariant,
                               height: 1.45,

@@ -1265,6 +1265,12 @@ fn download_and_apply_blocking(
     relaunch_headless: bool,
     on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
+    if cfg!(target_os = "linux") {
+        return Err(
+            "Linux 桌面版请通过浏览器下载最新 .deb / .tar.gz 安装包升级；Linux CLI 请运行 `lanlink upgrade`"
+                .to_string(),
+        );
+    }
     #[cfg(not(windows))]
     let _ = relaunch_headless;
     let emit = |downloaded_bytes: u64,

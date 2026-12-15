@@ -259,6 +259,7 @@ class DesktopWindowService with TrayListener, WindowListener {
     required VoidCallback onStopSessionRequested,
     required Future<void> Function() onCloseRequested,
     required Future<void> Function() onExitAppRequested,
+    bool initialIsZh = true,
   }) async {
     _onShowRequested = onShowRequested;
     _onStopSessionRequested = onStopSessionRequested;
@@ -277,7 +278,7 @@ class DesktopWindowService with TrayListener, WindowListener {
         isConnected: false,
         roomLabel: null,
         playerCount: 0,
-        isZh: true,
+        isZh: initialIsZh,
       );
     } catch (_) {
       trayManager.removeListener(this);

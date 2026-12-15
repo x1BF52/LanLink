@@ -822,6 +822,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (version tag consistency guard)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Verify release tag matches Cargo/pubspec/expectedCoreVersion
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_BASE="${TAG_VER%%-*}"
+          CORE_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' core/Cargo.toml)"
+          LAUNCHER_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' launcher/Cargo.toml)"
+          PUBSPEC_VER="$(awk '/^version:/{sub(/\+.*/,"",$2); print $2; exit}' app/pubspec.yaml)"
+          CLIENT_VER="$(sed -n "s/.*expectedCoreVersion = '\([^']*\)'.*/\1/p" app/lib/services/core_client.dart | head -n1)"
+          echo "Tag=${GITHUB_REF_NAME} (base=${TAG_BASE}) | core=${CORE_VER} | launcher=${LAUNCHER_VER} | pubspec=${PUBSPEC_VER} | client=${CLIENT_VER}"
+          for v in "$CORE_VER" "$LAUNCHER_VER" "$PUBSPEC_VER" "$CLIENT_VER"; do
+            if [ "$v" != "$TAG_BASE" ]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} does not match source version (${v} != ${TAG_BASE})!"
+              exit 1
+            fi
+          done
+
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:

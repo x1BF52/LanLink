@@ -107,7 +107,7 @@ if [ "$IS_ROOT" -eq 1 ]; then
     LIB_DIR="/usr/local/lib/lanlink"
   else
     BIN_DIR="/usr/bin"
-    LIB_DIR="/usr/lib/lanlink"
+    LIB_DIR="/usr/lib/lanlink-cli"
   fi
   DATA_DIR="/etc/lanlink"
   UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"

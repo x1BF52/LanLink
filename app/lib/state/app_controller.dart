@@ -90,6 +90,7 @@ class AppController extends ChangeNotifier {
   final Map<String, DateTime> _confirmedAdapterUntil = <String, DateTime>{};
   DateTime? _confirmedSelectRoomUntil;
   DateTime? _confirmedFocusSessionUntil;
+  DateTime? _confirmedSettingsUntil;
 
   bool _coreConnected;
   int _busyDepth = 0;
@@ -644,6 +645,7 @@ class AppController extends ChangeNotifier {
     _confirmedSelectRoomUntil = null;
     _pendingFocusSessionId = null;
     _confirmedFocusSessionUntil = null;
+    _confirmedSettingsUntil = null;
   }
 
   bool _presetSnapshotMatches(AppSnapshot snap, String presetId, bool want) {
@@ -1012,8 +1014,18 @@ class AppController extends ChangeNotifier {
 
   void _reapplyOptimisticFromServer() {
     _pruneConfirmedOptimistic(_lastServerSnapshot);
+    final now = DateTime.now();
+    if (_confirmedSettingsUntil != null &&
+        now.isAfter(_confirmedSettingsUntil!)) {
+      _confirmedSettingsUntil = null;
+    }
+    final settingsConfirmed =
+        _confirmedSettingsUntil != null &&
+        !now.isAfter(_confirmedSettingsUntil!);
     final preservedSettings =
-        (_pendingOfflineSettings != null || _settingsWritesInFlight > 0)
+        (_pendingOfflineSettings != null ||
+                _settingsWritesInFlight > 0 ||
+                settingsConfirmed)
             ? _snapshot.settings
             : _lastServerSnapshot.settings;
     final preservedUpdateInfo =
@@ -2171,6 +2183,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> updateSettings(UserSettings next) async {
+    _confirmedSettingsUntil = null;
     final myRev = ++_settingsRevision;
     _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
     notifyListeners();
@@ -2193,6 +2206,8 @@ class AppController extends ChangeNotifier {
       _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: next);
       if (_settingsRevision == myRev) {
         _pendingOfflineSettings = null;
+        _confirmedSettingsUntil =
+            DateTime.now().add(_optimisticConfirmWindow);
       }
     });
     _settingsWriteChain = op.catchError((_) {});

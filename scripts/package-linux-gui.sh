@@ -133,12 +133,13 @@ if [ -z "$BASE_DATA_DIR" ]; then
 fi
 APPS_DIR="${BASE_DATA_DIR}/applications"
 mkdir -p "$APPS_DIR"
+SELF_EXEC_ESC="$(printf '%s' "$SELF_DIR" | sed 's/[\\"`$]/\\&/g')"
 cat > "${APPS_DIR}/lanlink.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=LanLink
 Comment=Lightweight Universal LAN Multiplayer & Virtual Networking
-Exec=${SELF_DIR}/lanlink
+Exec="${SELF_EXEC_ESC}/lanlink"
 Icon=${SELF_DIR}/lanlink.png
 Terminal=false
 Categories=Network;Game;
@@ -224,7 +225,11 @@ for cand in /usr/sbin/setcap /sbin/setcap /usr/bin/setcap; do
   fi
 done
 if [ -n "$SETCAP_BIN" ] && [ -f /usr/lib/lanlink/bin/easytier-core ]; then
-  "$SETCAP_BIN" cap_net_admin,cap_net_bind_service+eip /usr/lib/lanlink/bin/easytier-core || true
+  if ! "$SETCAP_BIN" cap_net_admin,cap_net_bind_service+eip /usr/lib/lanlink/bin/easytier-core; then
+    echo "lanlink-gui: warning: setcap failed; TUN mode will prompt via pkexec on first use." >&2
+  fi
+else
+  echo "lanlink-gui: note: setcap not found (install libcap2-bin for passwordless TUN mode)." >&2
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
@@ -235,6 +240,23 @@ fi
 exit 0
 EOF
 chmod 755 "${DEB_ROOT}/DEBIAN/postinst"
+
+cat > "${DEB_ROOT}/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+case "${1:-}" in
+  remove|purge|upgrade|disappear)
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "${DEB_ROOT}/DEBIAN/postrm"
 
 dpkg-deb --root-owner-group --build "$DEB_ROOT" "${DIST_DIR}/LanLink-linux-x64.deb"
 echo "Packaged ${DIST_DIR}/LanLink-linux-x64.deb"

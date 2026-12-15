@@ -153,15 +153,20 @@ class CoreClient {
     Duration timeout = const Duration(seconds: 4),
   }) async {
     try {
+      final deadline = DateTime.now().add(timeout);
       final uri = Uri.parse('$baseUrl/api/v1/games/presets');
-      final req = await _http.openUrl('GET', uri).timeout(timeout);
+      final req = await _http
+          .openUrl('GET', uri)
+          .timeout(_remainingTimeout(deadline));
       req.headers.set('X-LanLink-Token', _authToken);
-      final resp = await req.close().timeout(timeout);
-      await resp.drain<void>().timeout(timeout);
+      final resp = await req.close().timeout(_remainingTimeout(deadline));
+      await resp.drain<void>().timeout(_remainingTimeout(deadline));
       if (resp.statusCode == 200) {
         return _AuthProbeResult.ok;
       }
-      if (resp.statusCode == 401 || resp.statusCode == 403) {
+      if (resp.statusCode == 401 ||
+          resp.statusCode == 403 ||
+          resp.statusCode == 404) {
         return _AuthProbeResult.unauthorized;
       }
       return _AuthProbeResult.transientError;
@@ -238,6 +243,20 @@ class CoreClient {
     } catch (_) {}
   }
 
+  /// Verifies on Linux that `/proc/<pid>/cmdline` still belongs to `lanlink-core`,
+  /// failing closed if unreadable or missing to prevent accidental kills after PID reuse.
+  Future<bool> _linuxCoreCmdlineMatches(int targetPid) async {
+    if (!Platform.isLinux) return true;
+    final procFile = File('/proc/$targetPid/cmdline');
+    try {
+      if (!await procFile.exists()) return false;
+      final raw = await procFile.readAsString();
+      return raw.contains('lanlink-core');
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Last-resort cleanup on Linux/macOS when a stale/hung `lanlink-core` cannot be stopped
   /// via `/api/v1/shutdown`. Targets ONLY the exact verified PID (never other live GUIs).
   Future<void> _forceStopStaleUnixCore(
@@ -249,7 +268,16 @@ class CoreClient {
     final targetPid = staleInfo.pid ?? (allowOwnChild ? _daemonProcess?.pid : null);
     if (targetPid == null || targetPid <= 0 || targetPid == pid) return;
     try {
+      if (Platform.isLinux && !await _linuxCoreCmdlineMatches(targetPid)) {
+        return;
+      }
       Process.killPid(targetPid, ProcessSignal.sigterm);
+      if (Platform.isLinux) {
+        await Future<void>.delayed(const Duration(milliseconds: 450));
+        if (!await Directory('/proc/$targetPid').exists()) return;
+        if (!await _linuxCoreCmdlineMatches(targetPid)) return;
+        Process.killPid(targetPid, ProcessSignal.sigkill);
+      }
     } catch (_) {}
   }
 
@@ -599,8 +627,20 @@ class CoreClient {
         'pkexec',
         [setcapBin, 'cap_net_admin,cap_net_bind_service+eip', targetPath],
         runInShell: false,
+      ).timeout(const Duration(seconds: 60));
+      if (res.exitCode == 0) return true;
+      if (res.exitCode == 126 || res.exitCode == 127) return false;
+      final stderrRaw = (res.stderr ?? '').toString().trim();
+      final brief = stderrRaw.length > 300
+          ? '${stderrRaw.substring(0, 300)}…'
+          : stderrRaw;
+      throw CoreApiException(
+        brief.isEmpty
+            ? '授予 TUN 权限失败 (exit ${res.exitCode})'
+            : '授予 TUN 权限失败 (exit ${res.exitCode}): $brief',
       );
-      return res.exitCode == 0;
+    } on CoreApiException {
+      rethrow;
     } catch (_) {
       return false;
     }
@@ -672,21 +712,32 @@ class CoreClient {
     _http.close(force: true);
   }
 
+  Duration _remainingTimeout(DateTime deadline) {
+    final left = deadline.difference(DateTime.now());
+    return left < const Duration(milliseconds: 200)
+        ? const Duration(milliseconds: 200)
+        : left;
+  }
+
   Future<dynamic> _request(
     String method,
     String path, {
     Object? body,
     Duration timeout = const Duration(seconds: 15),
   }) async {
+    final deadline = DateTime.now().add(timeout);
     final uri = Uri.parse('$baseUrl$path');
-    final req = await _http.openUrl(method, uri);
+    final req = await _http
+        .openUrl(method, uri)
+        .timeout(_remainingTimeout(deadline));
     req.headers.contentType = ContentType.json;
     req.headers.set('X-LanLink-Token', _authToken);
     if (body != null) {
       req.write(jsonEncode(body));
     }
-    final resp = await req.close().timeout(timeout);
-    final raw = await utf8.decodeStream(resp).timeout(timeout);
+    final resp = await req.close().timeout(_remainingTimeout(deadline));
+    final raw =
+        await utf8.decodeStream(resp).timeout(_remainingTimeout(deadline));
     dynamic decoded;
     if (raw.isNotEmpty) {
       try {

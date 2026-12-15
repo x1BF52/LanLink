@@ -707,7 +707,10 @@ async fn sync_public_relays(State(state): State<Arc<AppState>>) -> impl IntoResp
 }
 
 async fn get_game_presets(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.all_game_presets())
+    let presets = tokio::task::spawn_blocking(move || state.all_game_presets())
+        .await
+        .unwrap_or_default();
+    Json(presets)
 }
 
 async fn get_plugins_dir(State(state): State<Arc<AppState>>) -> impl IntoResponse {

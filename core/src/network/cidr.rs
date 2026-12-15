@@ -58,8 +58,14 @@ pub(crate) fn parse_vfs_cap_has_net_admin(raw: &[u8]) -> bool {
     }
     let magic_etc = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let rev = magic_etc & VFS_CAP_REVISION_MASK;
-    if rev != VFS_CAP_REVISION_2 && rev != VFS_CAP_REVISION_3 {
-        return false;
+    match rev {
+        VFS_CAP_REVISION_2 => {}
+        VFS_CAP_REVISION_3 => {
+            if raw.len() < 24 {
+                return false;
+            }
+        }
+        _ => return false,
     }
     if (magic_etc & VFS_CAP_FLAGS_EFFECTIVE) == 0 {
         return false;
@@ -701,6 +707,9 @@ mod tests {
         let mut wrong_cap = valid_v2;
         wrong_cap[4..8].copy_from_slice(&(1u32 << 10).to_le_bytes());
         assert!(!parse_vfs_cap_has_net_admin(&wrong_cap));
+
+        // Truncated v3 (20 bytes instead of required 24 bytes) -> false
+        assert!(!parse_vfs_cap_has_net_admin(&valid_v3[..20]));
 
         // Truncated buffer -> false
         assert!(!parse_vfs_cap_has_net_admin(&valid_v2[..12]));

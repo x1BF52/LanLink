@@ -38,7 +38,7 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                       child: InkWell(
                         borderRadius: BorderRadius.circular(999),
                         onTap: () => _applySettings(
-                          settings.copyWith(
+                          controller.settings.copyWith(
                             seedColorHex: preset.hex,
                           ),
                         ),
@@ -140,7 +140,7 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                     ],
                     selected: {settings.themeMode},
                     onSelectionChanged: (v) => _applySettings(
-                      settings.copyWith(themeMode: v.first),
+                      controller.settings.copyWith(themeMode: v.first),
                     ),
                   ),
                 ),
@@ -170,12 +170,12 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                     ],
                     selected: {settings.language},
                     onSelectionChanged: (v) => _applySettings(
-                      settings.copyWith(language: v.first),
+                      controller.settings.copyWith(language: v.first),
                     ),
                   ),
                 ),
               ),
-              if (Platform.isWindows) ...[
+              if (Platform.isWindows || Platform.isLinux) ...[
                 const Divider(height: 1),
                 _buildSettingControlRow(
                   context,
@@ -245,7 +245,7 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                       _nearestUiScaleOption(settings.uiScale),
                     },
                     onSelectionChanged: (v) => _applySettings(
-                      settings.copyWith(uiScale: v.first),
+                      controller.settings.copyWith(uiScale: v.first),
                     ),
                   ),
                 ),
@@ -315,7 +315,7 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                     onSelectionChanged: (v) async {
                       final nextPro = v.first;
                       final ok = await _applySettings(
-                        settings.copyWith(proMode: nextPro),
+                        controller.settings.copyWith(proMode: nextPro),
                       );
                       if (!ok || !mounted) return;
                       context.showToast(

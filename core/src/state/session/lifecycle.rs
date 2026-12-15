@@ -21,12 +21,12 @@ use crate::poke::PokeListener;
 use crate::wol::{parse_and_normalize_mac, WolRelayListener};
 use crate::network::{
     cleanup_windows_virtual_lan_firewall_rule_for, detect_occupied_ipv4_networks,
-    pick_non_conflicting_host_vip_cidr, suggest_room_host_vip, Ipv4Network,
+    has_linux_tun_capability, is_elevated_admin, pick_non_conflicting_host_vip_cidr,
+    suggest_room_host_vip, Ipv4Network,
 };
 #[cfg(windows)]
 use crate::network::{
-    fix_windows_firewall_for_lanlink_adapter, is_elevated_admin,
-    set_lanlink_adapter_metric_win32_for,
+    fix_windows_firewall_for_lanlink_adapter, set_lanlink_adapter_metric_win32_for,
 };
 
 use crate::state::{AppState, SessionSlot, SessionTrafficTracker, MAX_CONCURRENT_SESSIONS};
@@ -920,6 +920,7 @@ impl AppState {
                 if self.is_shutting_down() {
                     candidate.stop().await;
                     self.remove_slot_from_list(&slot.session_id).await;
+                    self.broadcast_snapshot().await;
                     return Err("核心引擎正在退出，已中止启动".to_string());
                 }
                 if let Some(exit_err) = candidate.try_check_exited() {
@@ -967,12 +968,17 @@ impl AppState {
 
             if let Some((exit_elapsed, exit_err)) = exited_early {
                 candidate.stop().await;
-                let is_elevated = self.diagnostics.read().await.is_elevated_admin;
+                let has_tun_priv = is_elevated_admin()
+                    || bins
+                        .core_path
+                        .as_deref()
+                        .is_some_and(has_linux_tun_capability)
+                    || self.diagnostics.read().await.is_elevated_admin;
                 let can_retry_rpc_race = spawn_attempt == 0
                     && !cfg!(target_os = "android")
                     && exit_elapsed < Duration::from_secs(1)
                     && !exit_err.contains("0xc0000135")
-                    && (normalized_req.mode != NetworkMode::Tun || is_elevated);
+                    && (normalized_req.mode != NetworkMode::Tun || has_tun_priv);
                 if can_retry_rpc_race {
                     self.append_log(
                         "warn",
@@ -984,7 +990,7 @@ impl AppState {
                     continue;
                 }
                 let friendly = if normalized_req.mode == NetworkMode::Tun
-                    && !self.diagnostics.read().await.is_elevated_admin
+                    && !has_tun_priv
                     && !exit_err.contains("0xc0000135")
                 {
                     format!("{exit_err}（虚拟局域网 TUN 模式需要授权，可在联机页打开 TUN 开关完成授权或改用免权限模式）")

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
 import '../services/android_bridge.dart';
+import '../services/core_client.dart';
 import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
@@ -207,7 +208,13 @@ Future<String?> _resolveLinuxTunMode(
     var granted = false;
     try {
       granted = await controller.grantLinuxTunCapability();
-    } catch (_) {
+    } catch (e) {
+      if (e is CoreApiException) {
+        if (context.mounted) {
+          context.showToast(e.message);
+        }
+        return null;
+      }
       granted = false;
     }
     if (granted) {

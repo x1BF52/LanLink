@@ -46,8 +46,9 @@
 | 平台 | 推荐文件 | 亮点说明 |
 |---|---|---|
 | **Windows x64** | `LanLink.exe` *(单文件便携)*<br>`LanLink-windows-x64.zip` *(绿色解压)* | 双击即用，发给朋友只需一个文件；支持 4 房并发、一键远程桌面、Windows 系统服务开机自连与国内镜像加速热更新 |
+| **Linux 桌面 (x64)** | `LanLink-linux-x64.deb` *(Debian / Ubuntu)*<br>`LanLink-linux-x64.tar.gz` *(通用便携)* | 原生 GTK3 + MD3 桌面端；内置静态 `musl` 核心，最低仅需 `glibc >= 2.34`（兼容 Ubuntu 22.04+ / Debian 12+ / SteamOS）；`.deb` 安装自动授权免密 TUN |
 | **Android arm64** | `LanLink-android-arm64.apk` | 原生内嵌 Rust 核心；支持标准系统 VPN 虚拟局域网（无需 Root），也可切换 **免 VPN 模式** 与外部代理共存 |
-| **Linux / OpenWrt**<br>*(x86_64 & arm64)* | 一键脚本或 `LanLink-cli-linux-*.tar.gz` | 零依赖静态 `musl` 二进制，适配主流 Linux、群晖/飞牛 NAS、树莓派、VPS 与 OpenWrt 软路由 |
+| **Linux CLI / OpenWrt**<br>*(x86_64 & arm64)* | 一键脚本或 `LanLink-cli-linux-*.tar.gz` | 零依赖静态 `musl` 二进制，适配无头 Linux、群晖/飞牛 NAS、树莓派、VPS 与 OpenWrt 软路由 |
 
 ---
 
@@ -65,7 +66,17 @@
 2. 开房或复制邀请口令打开 App 即可一键加入；同意一次系统 VPN 授权即可互通（仅转发虚拟局域网流量）。
 3. 如果手机同时开着其他 VPN 代理，可在房间设置里切到 **「免 VPN 模式」** 配合端口转发使用。
 
-### 🐧 Linux / OpenWrt（一键安装）
+### 🐧 Linux 桌面版（GUI）
+
+- **Debian 12 / 13、Ubuntu 22.04 / 24.04 及衍生版（推荐 `.deb`）**：自动补齐 GTK3 / Ayatana 托盘 / EGL 依赖并自动为 `easytier-core` 赋予 `CAP_NET_ADMIN` 能力，普通用户无需 `sudo` 即可直开 TUN：
+  ```bash
+  sudo apt install ./LanLink-linux-x64.deb
+  lanlink-gui
+  ```
+- **其他发行版 / SteamOS（通用便携 `.tar.gz`）**：解压后直接运行 `./lanlink`；如需创建桌面图标或一次性授予免密 TUN 权限，运行 `./install-desktop.sh --grant-tun`（或首次开启 TUN 时在 GUI 内点击 **「一键授权 TUN」** 通过 `pkexec` 授权一次即可）。
+- **与 Linux CLI 共存**：桌面版命令为 `lanlink-gui`（数据目录 `~/.local/share/lanlink`），CLI 命令为 `lanlink`（系统服务数据目录 `/etc/lanlink`），两者安装目录完全隔离互不覆盖。
+
+### 🐧 Linux CLI / OpenWrt（一键安装）
 
 脚本严格兼容 POSIX `sh`（支持 OpenWrt 默认环境），自动识别 `x86_64` / `arm64` 并注册 `systemd` 或 OpenWrt `procd` 后台服务：
 
@@ -100,7 +111,7 @@ sh -c "$(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF5
 - ⚡ **双栈穿透与社区节点测速**：默认启用 IPv4 + IPv6 双栈 P2P 打洞，打洞失败自动回退低延迟中继；内置并发测速并自动同步本仓库 [relays.json](relays.json) 公共节点，也支持随时添加私有节点。
 - 🔐 **处处到位的安全设计**：
   - 本地房间密码与敏感配置使用 **ChaCha20-Poly1305** 加密保存，支持导出 **口令加密 `.llbak` 备份** 跨设备无痛迁移。
-  - Windows 与 Linux CLI 均通过内置 **Ed25519 官方数字签名** 校验更新产物，走国内加速镜像同样防篡改、防降级。
+  - Windows 热更新与 Linux CLI `lanlink update` 均通过内置 **Ed25519 官方数字签名** 校验 `SHA256SUMS.sig`，走国内加速镜像同样防篡改、防降级；Linux 桌面版与 Android 在线检测新版后跳转官方 Release 页面下载升级。
   - 本地守护进程仅监听 `127.0.0.1`，严格校验 `Host`/`Origin` 与随机 256-bit Token；子网路由仅允许 RFC1918 私网段，杜绝误接管公网流量。
 - 🔌 **按房间隔离的扩展能力**：局域网广播转发（支持 MC Java 随机端口重写）、端口转发规则、文明 6 搜房桥接均严格绑定到单个房间，且支持放入自定义 JSON 文件扩展应用预设。
 
@@ -230,7 +241,7 @@ P2P 直连取决于双方宽带/移动网络的 NAT 类型。运营商蜂窝流�
 <details>
 <summary><b>🔌 自定义外部应用插件（JSON 示例）</b></summary>
 
-在「应用」页点击 **「打开插件目录」**（Windows：`%LOCALAPPDATA%\LanLink\plugins\`，Linux：`~/.config/lanlink/plugins/`），放入任意 `.json` 文件后点击刷新即可生效：
+在「应用」页点击 **「打开插件目录」**（Windows：`%LOCALAPPDATA%\LanLink\plugins\`，Linux GUI：`~/.local/share/lanlink/plugins/`，Linux 非 root CLI：`~/.config/lanlink/plugins/`），放入任意 `.json` 文件后点击刷新即可生效：
 
 ```json
 {
@@ -254,7 +265,7 @@ P2P 直连取决于双方宽带/移动网络的 NAT 类型。运营商蜂窝流�
 
 ```mermaid
 flowchart LR
-    UI["Flutter MD3 界面<br/>Windows / Android"] <-->|127.0.0.1 HTTP + WS<br/>256-bit Token| CORE["lanlink-core (Rust)<br/>房间状态 · 加密配置 · 广播 · WoL · 热更新"]
+    UI["Flutter MD3 界面<br/>Windows / Linux / Android"] <-->|127.0.0.1 HTTP + WS<br/>256-bit Token| CORE["lanlink-core (Rust)<br/>房间状态 · 加密配置 · 广播 · WoL · 热更新"]
     CLI["lanlink CLI<br/>Linux / OpenWrt"] <-->|127.0.0.1 HTTP<br/>0600 daemon.json| CORE
     CORE <-->|子进程 / Android FFI| ET["EasyTier 组网引擎<br/>P2P 打洞 · KCP/QUIC · TUN/免权限"]
     ET <-->|加密虚拟局域网| PEER["远端好友 / 家里 NAS / 软路由"]
@@ -285,7 +296,7 @@ flowchart LR
 │       └── bin/
 │           ├── lanlink-cli/      # Linux / OpenWrt 交互菜单、无头 CLI 与私有中继模块化源码
 │           └── lanlink-sign.rs   # Release 产物 Ed25519 签名与验签工具
-├── app/                          # Flutter Material Design 3 跨端前端 (Windows + Android)
+├── app/                          # Flutter Material Design 3 跨端前端 (Windows + Linux + Android)
 │   ├── android_overlay/          # Android Manifest / VpnService / MainActivity / 签名配置
 │   └── lib/
 │       ├── main.dart             # MD3 桌面/移动自适应壳层与托盘生命周期
@@ -297,20 +308,29 @@ flowchart LR
 ├── launcher/                     # Rust 单文件 SFX 启动器（缓存自愈 + 单实例互斥 -> LanLink.exe）
 ├── relays.json                   # 社区公共 EasyTier 节点清单（客户端自动同步）
 ├── docker-compose.yml            # NAS 组网网关 & VPS 私有中继 Docker 编排模板
-├── scripts/                      # 跨平台打包与 Linux/OpenWrt 一键安装脚本
+├── scripts/                      # 跨平台打包 (Windows / Linux GUI .deb+.tar.gz) 与 Linux/OpenWrt 一键安装脚本
 └── .github/workflows/
-    └── build-windows.yml         # 全平台 CI：Windows x64 + Android arm64 + Linux CLI (x86_64/arm64)
+    ├── build-windows.yml         # 全平台 CI：Windows x64 + Linux GUI (.deb/.tar.gz) + Android arm64 + Linux CLI
+    └── sign-relays.yml           # relays.json 自动 Ed25519 签名工作流
 ```
 
 </details>
 
 <details>
-<summary><b>🔨 本地构建命令（Windows x64 / Linux musl）</b></summary>
+<summary><b>🔨 本地构建命令（Windows x64 / Linux GUI / Linux CLI）</b></summary>
 
 **Windows x64（单文件 EXE + 绿色版 ZIP）** — 需要 Rust (`stable`)、Flutter (`stable`) 与 PowerShell：
 
 ```powershell
 ./scripts/build-windows.ps1
+```
+
+**Linux 桌面 GUI（`.deb` + `.tar.gz`）** — 需要 Rust (`stable` + `musl-tools`)、Flutter (`stable`)、GTK3/Ayatana 开发头文件：
+
+```bash
+cd core && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --bin lanlink-core --target x86_64-unknown-linux-musl
+cd ../app && flutter build linux --release
+cd .. && REQUIRE_STATIC_CORE=1 MAX_ALLOWED_GLIBC=2.35 ./scripts/package-linux-gui.sh
 ```
 
 **Linux CLI（静态 musl）** — 需要 Rust (`stable`) 与 `musl-tools`：

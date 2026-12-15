@@ -141,11 +141,32 @@ pub fn spawn_parent_watchdog(parent_pid: u32, shutdown_notify: Arc<Notify>) {
 
     #[cfg(target_os = "linux")]
     {
+        // Parse `(state, starttime)` from `/proc/<pid>/stat` (fields 3 and 22; field 2 `comm`
+        // may contain spaces/parentheses so always anchor on the LAST `')'`).
+        fn read_proc_state_and_starttime(pid: u32) -> Option<(char, u64)> {
+            let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let close_paren = raw.rfind(')')?;
+            let rest = raw.get(close_paren + 2..)?;
+            let mut fields = rest.split_ascii_whitespace();
+            let state = fields.next()?.chars().next()?;
+            // After `comm)`, `state` is field 3; field 22 (`starttime`) is 19 tokens later (index 18).
+            let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+            Some((state, starttime))
+        }
+
+        let initial_starttime = read_proc_state_and_starttime(parent_pid).map(|(_, st)| st);
         tokio::spawn(async move {
-            let proc_path = format!("/proc/{parent_pid}");
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if !std::path::Path::new(&proc_path).exists() {
+                let still_same_live_parent = match read_proc_state_and_starttime(parent_pid) {
+                    Some((state, st)) => {
+                        state != 'Z'
+                            && state != 'X'
+                            && initial_starttime.is_none_or(|init_st| init_st == st)
+                    }
+                    None => false,
+                };
+                if !still_same_live_parent {
                     shutdown_notify.notify_one();
                     break;
                 }

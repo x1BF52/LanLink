@@ -200,7 +200,10 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
           },
           onCloseRequested: _handleWindowCloseButton,
           onExitAppRequested: _exitAppCompletely,
-        ),
+          initialIsZh: _controller.strings.isZh,
+        ).then((_) {
+          if (mounted) _syncTrayStatus();
+        }),
       );
     }
   }

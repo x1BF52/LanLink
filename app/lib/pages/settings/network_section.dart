@@ -328,7 +328,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                   ),
                 ),
               ],
-              if (Platform.isWindows) ...[
+              if (Platform.isWindows || Platform.isLinux) ...[
                 const Divider(height: 1),
                 _buildSettingSwitchRow(
                   context,
@@ -374,7 +374,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (Platform.isWindows && !diag.isElevatedAdmin)
+                if ((Platform.isWindows || Platform.isLinux) &&
+                    !diag.isElevatedAdmin)
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -388,6 +389,24 @@ extension _SettingsNetworkSection on _SettingsPageState {
                         ? null
                         : () async {
                             try {
+                              if (Platform.isLinux) {
+                                final ok = await controller
+                                    .grantLinuxTunCapability();
+                                if (context.mounted) {
+                                  context.showToast(
+                                    ok
+                                        ? s.t(
+                                            '已为 easytier-core 授予 TUN 权限，今后可直接开启 TUN',
+                                            'Linux TUN capability granted',
+                                          )
+                                        : s.t(
+                                            '未授予 TUN 权限（已取消或授权失败）',
+                                            'TUN authorization cancelled or failed',
+                                          ),
+                                  );
+                                }
+                                return;
+                              }
                               final ok = await controller
                                   .elevateCoreInPlaceWindows();
                               if (context.mounted) {
