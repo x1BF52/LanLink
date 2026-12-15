@@ -30,7 +30,8 @@ use crate::models::{
     UpdateAutoStartRequest, UpdateInfo, UserSettings, WindowsServiceStatus, WsEvent,
 };
 use crate::network::{
-    fix_windows_firewall_for_lanlink_adapter, is_elevated_admin, run_diagnostics,
+    fix_windows_firewall_for_lanlink_adapter, has_linux_tun_capability, is_elevated_admin,
+    run_diagnostics,
 };
 use crate::poke::PokeListener;
 use crate::updater::{check_for_update, download_and_apply_update, ApplyUpdateResponse};
@@ -394,8 +395,13 @@ impl AppState {
             .ok();
 
         let init_bins = discover_easytier_binaries(easytier_dir.as_deref());
+        let init_tun_ready = is_elevated_admin()
+            || init_bins
+                .core_path
+                .as_deref()
+                .is_some_and(has_linux_tun_capability);
         let init_diag = DiagnosticReport {
-            is_elevated_admin: is_elevated_admin(),
+            is_elevated_admin: init_tun_ready,
             easytier_found: init_bins.core_path.is_some(),
             easytier_path: init_bins.core_path.map(|p| p.display().to_string()),
             easytier_cli_found: init_bins.cli_path.is_some(),
@@ -1061,7 +1067,8 @@ impl AppState {
         tokio::spawn(async move {
             // Brief settle delay so Windows Wi-Fi / DHCP settles right after logon
             tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-            let is_elevated = is_elevated_admin();
+            let is_elevated =
+                is_elevated_admin() || state.diagnostics.read().await.is_elevated_admin;
             let mut connected = 0usize;
             for (rid, label, mode) in targets {
                 if state.is_shutting_down() {

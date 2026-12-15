@@ -6,7 +6,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLE_DIR="${ROOT_DIR}/app/build/linux/x64/release/bundle"
-CORE_BIN="${ROOT_DIR}/core/target/release/lanlink-core"
+if [ -z "${CORE_BIN:-}" ]; then
+  if [ -f "${ROOT_DIR}/core/target/x86_64-unknown-linux-musl/release/lanlink-core" ]; then
+    CORE_BIN="${ROOT_DIR}/core/target/x86_64-unknown-linux-musl/release/lanlink-core"
+  else
+    CORE_BIN="${ROOT_DIR}/core/target/release/lanlink-core"
+  fi
+fi
 EASYTIER_DIR="${ROOT_DIR}/linux-bin"
 ICON_PNG="${ROOT_DIR}/app/assets/app_icon.png"
 DIST_DIR="${ROOT_DIR}/dist"
@@ -39,6 +45,59 @@ cp -f "${EASYTIER_DIR}/easytier-cli" "${PORTABLE_DIR}/bin/easytier-cli"
 cp -f "$ICON_PNG" "${PORTABLE_DIR}/lanlink.png"
 chmod 755 "${PORTABLE_DIR}/lanlink_app" "${PORTABLE_DIR}/lanlink-core" \
   "${PORTABLE_DIR}/bin/easytier-core" "${PORTABLE_DIR}/bin/easytier-cli"
+
+# ==================== 1b. ELF ABI / GLIBC Floor Audit ====================
+# Inspect every ELF binary and shared library in the bundle so the .deb libc6 dependency
+# truthfully reflects the exact binary floor (and CI can enforce GLIBC <= 2.35 + static core).
+DEB_MIN_GLIBC="$(python3 - "$PORTABLE_DIR" "${MAX_ALLOWED_GLIBC:-}" "${REQUIRE_STATIC_CORE:-0}" <<'PY'
+import os, re, subprocess, sys
+
+root = sys.argv[1]
+max_allowed = sys.argv[2].strip()
+require_static_core = sys.argv[3].strip() == "1"
+
+def ver_tuple(v: str):
+    return tuple(int(x) for x in v.split("."))
+
+overall_max = (0, 0)
+overall_str = "2.34"
+
+print("=== Linux GUI ELF Symbol Version Audit ===", file=sys.stderr)
+for dirpath, _, filenames in os.walk(root):
+    for fn in sorted(filenames):
+        p = os.path.join(dirpath, fn)
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        with open(p, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                continue
+        rel = os.path.relpath(p, root)
+        out_v = subprocess.check_output(["readelf", "-V", p], text=True, stderr=subprocess.DEVNULL)
+        glibcs = sorted(set(re.findall(r"GLIBC_([0-9.]+)", out_v)), key=ver_tuple)
+        glibcxxs = sorted(set(re.findall(r"GLIBCXX_([0-9.]+)", out_v)), key=ver_tuple)
+        max_g = glibcs[-1] if glibcs else "STATIC"
+        max_cxx = glibcxxs[-1] if glibcxxs else "-"
+        print(f"  {rel:42s} | GLIBC={max_g:8s} | GLIBCXX={max_cxx}", file=sys.stderr)
+        if rel == "lanlink-core" and require_static_core and glibcs:
+            raise SystemExit(f"ERROR: lanlink-core must be statically linked (musl), found GLIBC_{max_g}")
+        if glibcs:
+            vt = ver_tuple(max_g)
+            if vt > overall_max:
+                overall_max = vt
+                overall_str = max_g
+            if max_allowed and vt > ver_tuple(max_allowed):
+                raise SystemExit(
+                    f"ERROR: {rel} requires GLIBC_{max_g}, exceeding MAX_ALLOWED_GLIBC={max_allowed}"
+                )
+
+print(f"Computed package GLIBC floor: {overall_str}", file=sys.stderr)
+print(overall_str)
+PY
+)"
+if [ -z "$DEB_MIN_GLIBC" ]; then
+  echo "Error: failed to determine package GLIBC floor" >&2
+  exit 1
+fi
 
 cat > "${PORTABLE_DIR}/lanlink" <<'EOF'
 #!/usr/bin/env sh
@@ -144,7 +203,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
-Depends: libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1 | libappindicator3-1, libepoxy0, libstdc++6
+Depends: libc6 (>= ${DEB_MIN_GLIBC}), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1, libepoxy0, libstdc++6
 Recommends: libcap2-bin, pkexec | policykit-1
 Maintainer: LanLink <x1BF52@users.noreply.github.com>
 Homepage: https://github.com/x1BF52/LanLink
