@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUNDLE_DIR="${ROOT_DIR}/app/build/linux/x64/release/bundle"
 CORE_BIN="${ROOT_DIR}/core/target/release/lanlink-core"
 EASYTIER_DIR="${ROOT_DIR}/linux-bin"
-ICON_PNG="${ROOT_DIR}/assets/app_icon.png"
+ICON_PNG="${ROOT_DIR}/app/assets/app_icon.png"
 DIST_DIR="${ROOT_DIR}/dist"
 
 VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "${ROOT_DIR}/core/Cargo.toml")"

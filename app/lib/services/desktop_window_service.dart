@@ -53,7 +53,7 @@ class DesktopWindowService with TrayListener, WindowListener {
         final home = Platform.environment['HOME'];
         if (home == null || home.isEmpty) return null;
         return File(
-          '$home${sep}.config${sep}lanlink${sep}window_state.json',
+          '$home$sep.config${sep}lanlink${sep}window_state.json',
         );
       }
       final appData = Platform.environment['APPDATA'];

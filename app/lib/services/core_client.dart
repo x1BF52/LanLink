@@ -176,7 +176,7 @@ class CoreClient {
       }
       final home = Platform.environment['HOME'];
       if (home != null && home.isNotEmpty) {
-        return '$home${sep}.local${sep}share${sep}lanlink';
+        return '$home$sep.local${sep}share${sep}lanlink';
       }
     }
     return null;
