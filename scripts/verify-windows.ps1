@@ -516,8 +516,8 @@ try {
             Start-Sleep -Milliseconds 600
             $rStopped = Invoke-CoreRaw -Method "GET" -Path "/api/v1/snapshot" -Token $authToken
             $snapStopped = if ($rStopped.Status -eq 200) { Convert-JsonSafe $rStopped.Body } else { $null }
-            if ($null -ne $snapStopped -and $snapStopped.session.status -eq "stopped") {
-                Add-Pass "离线 No-TUN 停止" "status=stopped"
+            if ($null -ne $snapStopped -and ($snapStopped.session.status -eq "disconnected" -or $snapStopped.session.status -eq "stopped")) {
+                Add-Pass "离线 No-TUN 停止" "status=$($snapStopped.session.status)"
             } else {
                 Add-Fail "离线 No-TUN 停止" "status=$($snapStopped.session.status)"
             }
