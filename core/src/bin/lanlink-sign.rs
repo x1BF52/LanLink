@@ -9,6 +9,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 const RELEASE_SIGN_DOMAIN: &[u8] = b"LanLink-Release-v1\n";
+const RELAYS_SIGN_DOMAIN: &[u8] = b"LanLink-Relays-v1\n";
 
 fn sha256_file_hex(path: &Path) -> io::Result<String> {
     let mut f = File::open(path)?;
@@ -24,9 +25,9 @@ fn sha256_file_hex(path: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn build_signed_payload(sha256_hex: &str) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(RELEASE_SIGN_DOMAIN.len() + sha256_hex.len());
-    msg.extend_from_slice(RELEASE_SIGN_DOMAIN);
+fn build_signed_payload(domain: &[u8], sha256_hex: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(domain.len() + sha256_hex.len());
+    msg.extend_from_slice(domain);
     msg.extend_from_slice(sha256_hex.to_ascii_lowercase().as_bytes());
     msg
 }
@@ -60,7 +61,12 @@ fn main() {
             println!("LANLINK_SIGNING_KEY={}", B64.encode(signing.to_bytes()));
             println!("LANLINK_PUBLIC_KEY={}", B64.encode(verifying.to_bytes()));
         }
-        Some("sign") if args.len() == 3 => {
+        Some(cmd @ ("sign" | "sign-relays")) if args.len() == 3 => {
+            let domain = if cmd == "sign-relays" {
+                RELAYS_SIGN_DOMAIN
+            } else {
+                RELEASE_SIGN_DOMAIN
+            };
             let key_env = std::env::var("LANLINK_SIGNING_KEY").unwrap_or_else(|_| {
                 eprintln!("Error: LANLINK_SIGNING_KEY environment variable is not set");
                 std::process::exit(1);
@@ -77,7 +83,7 @@ fn main() {
                 eprintln!("Error hashing {}: {e}", input_path.display());
                 std::process::exit(1);
             });
-            let payload = build_signed_payload(&sha_hex);
+            let payload = build_signed_payload(domain, &sha_hex);
             let sig: Signature = signing.sign(&payload);
             let sig_b64 = B64.encode(sig.to_bytes());
             let content = format!("v1:{sig_b64}\n");
@@ -86,14 +92,20 @@ fn main() {
                 std::process::exit(1);
             });
             println!(
-                "Signed {} (sha256={}) -> {} (pubkey={})",
+                "Signed {} (domain={}, sha256={}) -> {} (pubkey={})",
                 input_path.display(),
+                String::from_utf8_lossy(domain).trim(),
                 sha_hex,
                 output_sig_path.display(),
                 B64.encode(signing.verifying_key().to_bytes())
             );
         }
-        Some("verify") if args.len() == 4 => {
+        Some(cmd @ ("verify" | "verify-relays")) if args.len() == 4 => {
+            let domain = if cmd == "verify-relays" {
+                RELAYS_SIGN_DOMAIN
+            } else {
+                RELEASE_SIGN_DOMAIN
+            };
             let input_path = Path::new(&args[1]);
             let sig_path = Path::new(&args[2]);
             let pub_bytes = parse_32_byte_key(&args[3]).unwrap_or_else(|e| {
@@ -122,18 +134,23 @@ fn main() {
                 eprintln!("Error hashing {}: {e}", input_path.display());
                 std::process::exit(1);
             });
-            let payload = build_signed_payload(&sha_hex);
+            let payload = build_signed_payload(domain, &sha_hex);
             verifying.verify(&payload, &sig).unwrap_or_else(|e| {
                 eprintln!("Signature verification FAILED: {e}");
                 std::process::exit(1);
             });
-            println!("OK: signature verified (sha256={sha_hex})");
+            println!(
+                "OK: signature verified (domain={}, sha256={sha_hex})",
+                String::from_utf8_lossy(domain).trim()
+            );
         }
         _ => {
             eprintln!("Usage:");
             eprintln!("  lanlink-sign keygen");
-            eprintln!("  lanlink-sign sign <file> <out.sig>   (requires LANLINK_SIGNING_KEY env)");
+            eprintln!("  lanlink-sign sign <file> <out.sig>          (requires LANLINK_SIGNING_KEY env)");
             eprintln!("  lanlink-sign verify <file> <in.sig> <pubkey_b64>");
+            eprintln!("  lanlink-sign sign-relays <file> <out.sig>   (requires LANLINK_SIGNING_KEY env)");
+            eprintln!("  lanlink-sign verify-relays <file> <in.sig> <pubkey_b64>");
             std::process::exit(2);
         }
     }

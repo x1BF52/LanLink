@@ -1440,6 +1440,17 @@ class AppController extends ChangeNotifier {
 
   Future<void> deleteRoom(String id) => _client.deleteRoom(id);
 
+  Future<RotateRoomSecretResult> rotateRoomSecret(String id) async {
+    _enterBusy(BusyAction.switching);
+    notifyListeners();
+    try {
+      return await _client.rotateRoomSecret(id);
+    } finally {
+      _leaveBusy();
+      notifyListeners();
+    }
+  }
+
   Future<String> generateInvite({
     required bool includeSecret,
     required bool includeRelays,

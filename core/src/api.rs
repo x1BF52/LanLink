@@ -218,6 +218,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/rooms/start-active", post(start_active_room))
         .route("/api/v1/rooms/:id", put(update_room).delete(delete_room))
         .route("/api/v1/rooms/:id/select", post(select_room))
+        .route(
+            "/api/v1/rooms/:id/rotate-secret",
+            post(rotate_room_secret),
+        )
         .route("/api/v1/session/start", post(start_session))
         .route("/api/v1/session/quick-host", post(start_quick_ephemeral_host))
         .route("/api/v1/session/save-current", post(save_current_session))
@@ -379,6 +383,19 @@ async fn select_room(
 ) -> impl IntoResponse {
     match state.select_room(&id).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn rotate_room_secret(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let res = tokio::spawn(async move { state.rotate_room_secret(&id).await })
+        .await
+        .unwrap_or_else(|_| Err("重置房间密钥任务意外中断".to_string()));
+    match res {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -1516,6 +1533,56 @@ mod tests {
         state.remove_relay(&relay.id).await.unwrap();
         state.remove_port_forward(&rule.id).await.unwrap();
         state.delete_room(&quick.id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_rotate_room_secret_updates_secret_and_invite() {
+        let dir = std::env::temp_dir().join(format!("lanlink_rotate_test_{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(dir.clone(), None, Arc::new(Notify::new())).unwrap();
+        let room = state
+            .create_random_room(Some("重置密钥测试".into()), None)
+            .await
+            .unwrap();
+
+        let old_inv = state
+            .generate_invite(GenerateInviteRequest {
+                include_secret: true,
+                include_relays: true,
+                room_id: Some(room.id.clone()),
+            })
+            .await
+            .unwrap();
+        let old_secret = decode_invite(&old_inv.invite_code)
+            .unwrap()
+            .room_secret
+            .expect("旧邀请码应包含密码");
+
+        let rotated = state.rotate_room_secret(&room.id).await.unwrap();
+        assert!(!rotated.reloaded);
+        let new_secret = decode_invite(&rotated.invite_code)
+            .unwrap()
+            .room_secret
+            .expect("新邀请码应包含密码");
+        assert!(!new_secret.is_empty());
+        assert_ne!(new_secret, old_secret);
+
+        assert!(state.rotate_room_secret("unknown-room-id").await.is_err());
+
+        let latest_inv = state
+            .generate_invite(GenerateInviteRequest {
+                include_secret: true,
+                include_relays: true,
+                room_id: Some(room.id.clone()),
+            })
+            .await
+            .unwrap();
+        let latest_secret = decode_invite(&latest_inv.invite_code)
+            .unwrap()
+            .room_secret
+            .expect("重新生成的邀请码应包含密码");
+        assert_eq!(latest_secret, new_secret);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

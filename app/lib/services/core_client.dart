@@ -730,6 +730,14 @@ class CoreClient {
     await _request('DELETE', '/api/v1/rooms/$id');
   }
 
+  Future<RotateRoomSecretResult> rotateRoomSecret(String id) async {
+    final data = _expectMap(
+      await _request('POST', '/api/v1/rooms/$id/rotate-secret'),
+      'rotateRoomSecret',
+    );
+    return RotateRoomSecretResult.fromJson(data);
+  }
+
   Future<void> startActiveRoom({String? roomId, bool concurrent = false}) async {
     await _request('POST', '/api/v1/rooms/start-active', body: {
       if (roomId != null) 'room_id': roomId,

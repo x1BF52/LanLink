@@ -1,0 +1,64 @@
+name: Sign Official relays.json
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'relays.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sign-relays-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sign-relays:
+    name: Sign relays.json (Ed25519)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: core
+
+      - name: Build lanlink-sign & sign relays.json
+        env:
+          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LANLINK_SIGNING_KEY:-}" ]; then
+            echo "::error::Missing LANLINK_SIGNING_KEY secret"
+            exit 1
+          fi
+          cargo build --manifest-path core/Cargo.toml --bin lanlink-sign
+          SIGN_BIN="./core/target/debug/lanlink-sign"
+          if [ -f relays.json.sig ] && "$SIGN_BIN" verify-relays relays.json relays.json.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="; then
+            echo "relays.json.sig is already valid and up to date."
+            exit 0
+          fi
+          "$SIGN_BIN" sign-relays relays.json relays.json.sig
+          "$SIGN_BIN" verify-relays relays.json relays.json.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+
+      - name: Commit updated relays.json.sig
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain -- relays.json.sig)" ]; then
+            echo "No signature changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add relays.json.sig
+          git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
+          git push origin HEAD:main

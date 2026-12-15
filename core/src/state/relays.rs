@@ -279,7 +279,8 @@ impl AppState {
                 .collect()
         };
 
-        let (fetched_nodes, source_label) = fetch_relay_feed_racing(urls, is_custom_feed).await;
+        let (fetched_nodes, source_label, sig_rejections) =
+            fetch_relay_feed_racing(urls, is_custom_feed, !is_custom_feed).await;
 
         self.mutate_persisted(|cfg| {
             if !fetched_nodes.is_empty() {
@@ -381,6 +382,8 @@ impl AppState {
                         source_label
                     )
                 }
+            } else if sig_rejections > 0 {
+                "在线拉取社区节点失败或官方签名校验未通过，已保留本地缓存节点并测速".to_string()
             } else {
                 "在线拉取社区节点超时，已保留本地缓存节点并测速".to_string()
             },
@@ -479,14 +482,25 @@ fn custom_feed_dns_resolves_safely(url: &str) -> bool {
 }
 
 /// Race candidate feed URLs in parallel and return the first valid non-empty parsed relay list.
+/// When `require_official_sig` is true (official GitHub `relays.json`), each mirror must also serve
+/// a valid Ed25519 signature at `{url}.sig` signed under `LanLink-Relays-v1\n` before its payload is accepted.
 async fn fetch_relay_feed_racing(
     urls: Vec<String>,
     strict_custom_ssrf: bool,
-) -> (Vec<ParsedFeedNode>, String) {
+    require_official_sig: bool,
+) -> (Vec<ParsedFeedNode>, String, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const MAX_FEED_BYTES: usize = 256 * 1024;
+    const MAX_SIG_BYTES: usize = 512;
+
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<ParsedFeedNode>, String)>(urls.len().max(1));
+    let sig_rejections = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
         let tx = tx.clone();
+        let sig_rejections = Arc::clone(&sig_rejections);
         handles.push(tokio::task::spawn_blocking(move || {
             if strict_custom_ssrf && !custom_feed_dns_resolves_safely(&url) {
                 return;
@@ -507,17 +521,58 @@ async fn fetch_relay_feed_racing(
                 return;
             };
             // Cap response size to 256 KB so a hostile/broken mirror can never exhaust memory
-            let mut body = String::new();
+            let mut raw_bytes = Vec::new();
             use std::io::Read;
-            let _ = resp.into_reader().take(256 * 1024).read_to_string(&mut body);
+            if resp
+                .into_reader()
+                .take((MAX_FEED_BYTES + 1) as u64)
+                .read_to_end(&mut raw_bytes)
+                .is_err()
+                || raw_bytes.len() > MAX_FEED_BYTES
+            {
+                return;
+            }
+            let host = url
+                .split("://")
+                .nth(1)
+                .and_then(|s| s.split('/').next())
+                .unwrap_or("github")
+                .to_string();
+
+            if require_official_sig {
+                let sig_url = format!("{url}.sig");
+                let Ok(sig_resp) = agent
+                    .get(&sig_url)
+                    .set("User-Agent", &ua)
+                    .set("Cache-Control", "no-cache")
+                    .call()
+                else {
+                    sig_rejections.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("Rejected official relay feed from {host}: failed to fetch {sig_url}");
+                    return;
+                };
+                let mut sig_text = String::new();
+                if sig_resp
+                    .into_reader()
+                    .take(MAX_SIG_BYTES as u64)
+                    .read_to_string(&mut sig_text)
+                    .is_err()
+                {
+                    sig_rejections.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if let Err(err) = crate::updater::verify_relays_signature(&raw_bytes, &sig_text) {
+                    sig_rejections.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("Rejected official relay feed from {host}: {err}");
+                    return;
+                }
+            }
+
+            let Ok(body) = String::from_utf8(raw_bytes) else {
+                return;
+            };
             let nodes = parse_relay_feed_body(&body);
             if !nodes.is_empty() {
-                let host = url
-                    .split("://")
-                    .nth(1)
-                    .and_then(|s| s.split('/').next())
-                    .unwrap_or("github")
-                    .to_string();
                 let _ = tx.blocking_send((nodes, host));
             }
         }));
@@ -531,7 +586,11 @@ async fn fetch_relay_feed_racing(
     for h in handles {
         h.abort();
     }
-    winner.unwrap_or_else(|| (Vec::new(), String::new()))
+    let rejections = sig_rejections.load(Ordering::Relaxed);
+    match winner {
+        Some((nodes, host)) => (nodes, host, rejections),
+        None => (Vec::new(), String::new(), rejections),
+    }
 }
 
 /// Parse newline-separated EasyTier URIs or JSON list (`["tcp://..."]`, `[{"name":..., "uri":..., "notes":...}]`,

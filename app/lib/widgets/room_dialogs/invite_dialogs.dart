@@ -706,6 +706,58 @@ Future<void> showImportInviteDialog(
   }
 }
 
+/// Confirm and rotate a saved room's password (secret), optionally copying the fresh invite.
+Future<RotateRoomSecretResult?> confirmAndRotateRoomSecret(
+  BuildContext context,
+  AppController controller, {
+  required String roomId,
+  required String roomLabel,
+  bool isLive = false,
+  bool copyToClipboard = true,
+}) async {
+  final s = controller.strings;
+  final confirmed = await showMd3ConfirmDeleteDialog(
+    context: context,
+    title: s.t('重置房间密钥？', 'Reset Room Password?'),
+    message: isLive
+        ? s.t(
+            '重置「$roomLabel」的密钥后，旧邀请码将立即失效，当前联机将自动热重载，其他成员需使用新邀请码重新加入。',
+            'Resetting "$roomLabel" invalidates the old invite immediately and reloads your live session. Peers must rejoin with the new invite.',
+          )
+        : s.t(
+            '重置「$roomLabel」的密钥后，旧邀请码将立即失效，后续需将新邀请码分享给好友。',
+            'Resetting "$roomLabel" invalidates the old invite immediately. Share the new invite with friends.',
+          ),
+    confirmLabel: s.t('重置密钥', 'Reset Password'),
+    cancelLabel: s.t('取消', 'Cancel'),
+  );
+  if (!confirmed || !context.mounted) return null;
+  try {
+    final result = await controller.rotateRoomSecret(roomId);
+    if (copyToClipboard && result.inviteCode.isNotEmpty) {
+      controller.markInviteCopied(result.inviteCode);
+      final msg = buildFriendlyInviteMessage(
+        result.inviteCode,
+        isZh: s.isZh,
+        roomLabel: result.room.label,
+      );
+      await Clipboard.setData(ClipboardData(text: msg));
+      if (context.mounted) {
+        context.showToast(
+          s.t(
+            '密钥已重置，新邀请口令已复制到剪贴板',
+            'Password reset & new invite copied',
+          ),
+        );
+      }
+    }
+    return result;
+  } catch (e) {
+    if (context.mounted) context.showToast(e.toString());
+    return null;
+  }
+}
+
 /// Share Invite dialog showing everything packed into the link (mode, presets, broadcast, relays).
 Future<void> showShareInviteDialog(
   BuildContext context,
@@ -734,6 +786,13 @@ Future<void> showShareInviteDialog(
   if (!context.mounted) return;
 
   final snap = controller.snapshot;
+  final resolvedRoomId = (roomId != null && roomId.isNotEmpty)
+      ? roomId
+      : (snap.session.isActive
+          ? ((snap.session.roomId != null && snap.session.roomId!.isNotEmpty)
+              ? snap.session.roomId
+              : null)
+          : snap.activeRoom?.id);
   final isLive = snap.session.isActive;
   final activePresets = controller.activeGenericPresets;
   final broadcastOn = isLive
@@ -898,6 +957,30 @@ Future<void> showShareInviteDialog(
             ),
           ),
           actions: [
+            if (resolvedRoomId != null)
+              TextButton.icon(
+                onPressed: (regenerating || controller.busy)
+                    ? null
+                    : () async {
+                        final res = await confirmAndRotateRoomSecret(
+                          ctx,
+                          controller,
+                          roomId: resolvedRoomId,
+                          roomLabel: resolveInviteRoomLabel(
+                                controller,
+                                roomId: resolvedRoomId,
+                              ) ??
+                              '',
+                          isLive: isLive,
+                          copyToClipboard: true,
+                        );
+                        if (res != null && ctx.mounted) {
+                          await regen();
+                        }
+                      },
+                icon: const Icon(Icons.key_rounded, size: 18),
+                label: Text(s.t('重置密钥', 'Reset Key')),
+              ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: Text(s.t('关闭', 'Close')),

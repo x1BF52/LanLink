@@ -434,6 +434,28 @@ class RoomProfile {
   }
 }
 
+class RotateRoomSecretResult {
+  const RotateRoomSecretResult({
+    required this.room,
+    required this.inviteCode,
+    required this.reloaded,
+  });
+
+  final RoomProfile room;
+  final String inviteCode;
+  final bool reloaded;
+
+  factory RotateRoomSecretResult.fromJson(Map<String, dynamic> json) {
+    return RotateRoomSecretResult(
+      room: RoomProfile.fromJson(
+        (json['room'] as Map<String, dynamic>?) ?? const {},
+      ),
+      inviteCode: (json['invite_code'] as String?) ?? '',
+      reloaded: (json['reloaded'] as bool?) ?? false,
+    );
+  }
+}
+
 class PeerInfo {
   const PeerInfo({
     required this.id,

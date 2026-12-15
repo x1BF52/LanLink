@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use chrono::Utc;
 
@@ -7,7 +8,7 @@ use crate::easytier::HOST_DEFAULT_VIP;
 use crate::models::{
     GenerateInviteRequest, GenerateInviteResponse, InvitePayload, InvitePortForward, NetworkMode,
     PortForwardRule, ProxyNetworkRule, RelayNode, RoomProfile, RoomProfileInput, RoomRole,
-    SessionStatus, StoredRoomProfile, WolDevice,
+    RotateRoomSecretResponse, SessionStatus, StoredRoomProfile, WolDevice,
 };
 use crate::network::{
     cidr_contains_ipv4, detect_occupied_ipv4_networks, suggest_room_host_vip,
@@ -463,6 +464,136 @@ impl AppState {
         .await?;
         self.broadcast_snapshot().await;
         Ok(())
+    }
+
+    /// Rotate a saved room's secret in one click, hot-reloading any live session backed by it.
+    pub async fn rotate_room_secret(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<RotateRoomSecretResponse, String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        let (_, new_secret) = generate_random_room_credentials();
+        let new_secret_enc = self
+            .store
+            .encrypt_secret(&new_secret)
+            .map_err(|e| format!("加密新房间密码失败: {e}"))?;
+
+        let (updated_room, room_label, prev_secret_enc, prev_updated_at) = self
+            .mutate_persisted(|cfg| {
+                let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == id) else {
+                    return Err("未找到对应的房间".into());
+                };
+                let prev_secret_enc = room.encrypted_secret.clone();
+                let prev_updated_at = room.updated_at;
+                room.encrypted_secret = new_secret_enc.clone();
+                room.updated_at = Utc::now();
+                let public_room = RoomProfile {
+                    id: room.id.clone(),
+                    label: room.label.clone(),
+                    role: room.role,
+                    mode: room.mode,
+                    room_name: room.room_name.clone(),
+                    room_secret: new_secret.clone(),
+                    peer_uris: room.peer_uris.clone(),
+                    use_public_relays: room.use_public_relays,
+                    civ6_addon: room.civ6_addon,
+                    broadcast_relay: room.broadcast_relay,
+                    broadcast_ports: room.broadcast_ports.clone(),
+                    game_presets: room.game_presets.clone(),
+                    host_virtual_ip: room.host_virtual_ip.clone(),
+                    local_virtual_ip: room.local_virtual_ip.clone(),
+                    proxy_networks: room.proxy_networks.clone(),
+                    accept_routes: room.accept_routes.clone(),
+                    allow_wol_relay: room.allow_wol_relay,
+                    wol_whitelist_only: room.wol_whitelist_only,
+                    wol_devices: room.wol_devices.clone(),
+                    updated_at: room.updated_at,
+                };
+                Ok((
+                    public_room,
+                    room.label.clone(),
+                    prev_secret_enc,
+                    prev_updated_at,
+                ))
+            })
+            .await?;
+
+        let live_slot = {
+            let slots = self.sessions.read().await.clone();
+            let mut matched = None;
+            for slot in slots {
+                if slot.room_id.as_deref() != Some(id) {
+                    continue;
+                }
+                let status = slot.info.read().await.status;
+                if matches!(status, SessionStatus::Connected | SessionStatus::Starting) {
+                    matched = Some(slot);
+                    break;
+                }
+            }
+            matched
+        };
+
+        let mut reloaded = false;
+        if let Some(slot) = live_slot {
+            let mut reload_req = slot.last_req.read().await.clone();
+            reload_req.room_secret = new_secret.clone();
+            if let Err(e) = self
+                .start_session_locked(
+                    reload_req,
+                    slot.is_ephemeral,
+                    false,
+                    Some(slot.session_id.clone()),
+                )
+                .await
+            {
+                let _ = self
+                    .mutate_persisted(|cfg| {
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == id) {
+                            room.encrypted_secret = prev_secret_enc.clone();
+                            room.updated_at = prev_updated_at;
+                        }
+                        Ok(())
+                    })
+                    .await;
+                self.append_log(
+                    "warn",
+                    "rooms",
+                    format!("重置房间「{room_label}」密钥后热重载失败，已回滚: {e}"),
+                )
+                .await;
+                self.broadcast_snapshot().await;
+                return Err(e);
+            }
+            reloaded = true;
+        }
+
+        let invite = self
+            .generate_invite(GenerateInviteRequest {
+                include_secret: true,
+                include_relays: true,
+                room_id: Some(id.to_string()),
+            })
+            .await?;
+        self.append_log(
+            "ok",
+            "rooms",
+            format!(
+                "已重置房间「{room_label}」密钥，旧邀请码已失效{}",
+                if reloaded {
+                    "（已自动热重载联机）"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .await;
+        self.broadcast_snapshot().await;
+        Ok(RotateRoomSecretResponse {
+            room: updated_room,
+            invite_code: invite.invite_code,
+            reloaded,
+        })
     }
 
     /// Generate a shareable `lanlink://v1/...` invite link.

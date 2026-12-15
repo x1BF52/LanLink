@@ -23,6 +23,7 @@ const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/x1BF52/LanLink/release
 /// regardless of which mirror or proxy delivered the binary.
 pub const LANLINK_RELEASE_PUBLIC_KEY_B64: &str = "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ=";
 const RELEASE_SIGN_DOMAIN: &[u8] = b"LanLink-Release-v1\n";
+pub const RELAYS_SIGN_DOMAIN: &[u8] = b"LanLink-Relays-v1\n";
 
 /// Verified public GitHub acceleration mirrors + direct GitHub for concurrent racing.
 const DEFAULT_GH_DOWNLOAD_MIRRORS: &[(&str, &str)] = &[
@@ -199,9 +200,9 @@ pub fn parse_release_signature(raw: &str) -> Option<Signature> {
     Some(Signature::from_bytes(&arr))
 }
 
-/// Verify an Ed25519 release signature against the embedded `LANLINK_RELEASE_PUBLIC_KEY_B64`
-/// (or a custom key in tests) over `b"LanLink-Release-v1\n" || sha256_hex_lowercase`.
-pub fn verify_release_signature_with_key(
+/// Verify a domain-separated Ed25519 signature over `domain || sha256_hex_lowercase`.
+pub fn verify_domain_signature_with_key(
+    domain: &[u8],
     sha256_hex: &str,
     sig_text: &str,
     pubkey_b64: &str,
@@ -216,16 +217,40 @@ pub fn verify_release_signature_with_key(
         VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("内置公钥无效: {e}"))?;
     let sig = parse_release_signature(sig_text).ok_or_else(|| "签名文件格式无效".to_string())?;
     let normalized_hex = sha256_hex.trim().to_ascii_lowercase();
-    let mut payload = Vec::with_capacity(RELEASE_SIGN_DOMAIN.len() + normalized_hex.len());
-    payload.extend_from_slice(RELEASE_SIGN_DOMAIN);
+    let mut payload = Vec::with_capacity(domain.len() + normalized_hex.len());
+    payload.extend_from_slice(domain);
     payload.extend_from_slice(normalized_hex.as_bytes());
     verifying
         .verify(&payload, &sig)
-        .map_err(|_| "Ed25519 官方数字签名校验不通过（安装包可能已被篡改）".to_string())
+        .map_err(|_| "Ed25519 官方数字签名校验不通过（文件可能已被篡改）".to_string())
+}
+
+/// Verify an Ed25519 release signature against the embedded `LANLINK_RELEASE_PUBLIC_KEY_B64`
+/// (or a custom key in tests) over `b"LanLink-Release-v1\n" || sha256_hex_lowercase`.
+pub fn verify_release_signature_with_key(
+    sha256_hex: &str,
+    sig_text: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    verify_domain_signature_with_key(RELEASE_SIGN_DOMAIN, sha256_hex, sig_text, pubkey_b64)
 }
 
 pub fn verify_release_signature(sha256_hex: &str, sig_text: &str) -> Result<(), String> {
     verify_release_signature_with_key(sha256_hex, sig_text, LANLINK_RELEASE_PUBLIC_KEY_B64)
+}
+
+/// Verify an Ed25519 signature for official `relays.json` over `b"LanLink-Relays-v1\n" || sha256_hex_lowercase`.
+pub fn verify_relays_signature_with_key(
+    relays_bytes: &[u8],
+    sig_text: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    let sha_hex = hex::encode(Sha256::digest(relays_bytes));
+    verify_domain_signature_with_key(RELAYS_SIGN_DOMAIN, &sha_hex, sig_text, pubkey_b64)
+}
+
+pub fn verify_relays_signature(relays_bytes: &[u8], sig_text: &str) -> Result<(), String> {
+    verify_relays_signature_with_key(relays_bytes, sig_text, LANLINK_RELEASE_PUBLIC_KEY_B64)
 }
 
 fn is_pinned_release_url(url: &str) -> bool {
@@ -1906,6 +1931,34 @@ mod tests {
             &pub_b64
         )
         .is_err());
+
+        // Official relays.json domain-separated verification (LanLink-Relays-v1\n)
+        let relays_payload = br#"[{"name":"Test","uri":"tcp://1.2.3.4:11010"}]"#;
+        let relays_sha = hex::encode(Sha256::digest(relays_payload));
+        let mut relays_msg = Vec::new();
+        relays_msg.extend_from_slice(RELAYS_SIGN_DOMAIN);
+        relays_msg.extend_from_slice(relays_sha.as_bytes());
+        let relays_sig = format!("v1:{}", B64.encode(signing.sign(&relays_msg).to_bytes()));
+        assert!(verify_relays_signature_with_key(relays_payload, &relays_sig, &pub_b64).is_ok());
+        // Tampered relays.json MUST fail
+        assert!(verify_relays_signature_with_key(
+            br#"[{"name":"Evil","uri":"tcp://9.9.9.9:11010"}]"#,
+            &relays_sig,
+            &pub_b64
+        )
+        .is_err());
+        // Cross-domain replay (Release signature replayed as Relays signature) MUST fail
+        let mut release_domain_msg = Vec::new();
+        release_domain_msg.extend_from_slice(RELEASE_SIGN_DOMAIN);
+        release_domain_msg.extend_from_slice(relays_sha.as_bytes());
+        let release_domain_sig = format!(
+            "v1:{}",
+            B64.encode(signing.sign(&release_domain_msg).to_bytes())
+        );
+        assert!(
+            verify_relays_signature_with_key(relays_payload, &release_domain_sig, &pub_b64)
+                .is_err()
+        );
     }
 
     #[test]

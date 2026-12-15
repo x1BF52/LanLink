@@ -1627,6 +1627,16 @@ class DashboardPage extends StatelessWidget {
                   }
                 }
 
+                Future<void> onRotateSecret() =>
+                    confirmAndRotateRoomSecret(
+                      context,
+                      c,
+                      roomId: r.id,
+                      roomLabel: r.label,
+                      isLive: isRunning,
+                      copyToClipboard: true,
+                    );
+
                 return Row(
                   children: [
                     IconButton(
@@ -1670,6 +1680,8 @@ class DashboardPage extends StatelessWidget {
                         onSelected: (action) {
                           if (action == 'edit') {
                             showRoomEditorDialog(context, c, existing: r);
+                          } else if (action == 'rotate_secret') {
+                            onRotateSecret();
                           } else if (action == 'delete') {
                             onDeleteRoom();
                           }
@@ -1686,6 +1698,19 @@ class DashboardPage extends StatelessWidget {
                                   isLocked
                                       ? s.t('停止联机后可编辑', 'Stop to edit')
                                       : s.t('编辑房间', 'Edit Room'),
+                                ),
+                              ],
+                            ),
+                          ),
+                          PopupMenuItem<String>(
+                            value: 'rotate_secret',
+                            enabled: c.coreConnected && !c.busy && !isStarting,
+                            child: Row(
+                              children: [
+                                const Icon(Icons.key_rounded, size: 18),
+                                const SizedBox(width: 10),
+                                Text(
+                                  s.t('重置密钥', 'Reset Password'),
                                 ),
                               ],
                             ),
@@ -1734,6 +1759,24 @@ class DashboardPage extends StatelessWidget {
                             : () =>
                                 showRoomEditorDialog(context, c, existing: r),
                         icon: const Icon(Icons.edit_outlined, size: 18),
+                      ),
+                      const SizedBox(width: 2),
+                      IconButton(
+                        tooltip: s.t(
+                          '重置房间密钥（令旧邀请码失效）',
+                          'Reset room password',
+                        ),
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 34, height: 34),
+                        style: IconButton.styleFrom(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: mutedActionColor,
+                        ),
+                        onPressed: (!c.coreConnected || c.busy || isStarting)
+                            ? null
+                            : onRotateSecret,
+                        icon: const Icon(Icons.key_rounded, size: 18),
                       ),
                       const SizedBox(width: 2),
                       IconButton(

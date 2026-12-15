@@ -212,7 +212,7 @@ impl AppState {
     /// - When `replace_slot_id` is `Some(id)`: replaces ONLY that slot (used by mode switch / hot-reload).
     /// - When `req.concurrent` is `true` (Desktop only): keeps existing active slots running and adds a new slot.
     /// - Otherwise: tears down existing active slots first (single-room behavior).
-    pub(super) async fn start_session_locked(
+    pub(crate) async fn start_session_locked(
         self: &Arc<Self>,
         mut req: StartSessionRequest,
         is_ephemeral: bool,

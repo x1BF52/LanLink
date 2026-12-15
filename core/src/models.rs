@@ -675,6 +675,13 @@ pub struct GenerateInviteResponse {
     pub payload: InvitePayload,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotateRoomSecretResponse {
+    pub room: RoomProfile,
+    pub invite_code: String,
+    pub reloaded: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ParseInviteRequest {
     pub invite_code: String,

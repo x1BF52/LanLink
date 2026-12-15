@@ -23,15 +23,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             core
@@ -85,7 +85,7 @@ jobs:
           echo "$(cygpath -w "$RUNNER_TEMP/ci-bin")" >> "$GITHUB_PATH"
 
       - name: Setup Flutter (Stable)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: 'stable'
           cache: true
@@ -158,14 +158,14 @@ jobs:
           Get-Item "dist/LanLink.exe", "dist/LanLink-windows-x64.zip" | Select-Object Name, Length
 
       - name: Upload Single-File Portable EXE
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LanLink-windows-x64-single-exe
           path: dist/LanLink.exe
           if-no-files-found: error
 
       - name: Upload Portable ZIP
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LanLink-windows-x64-zip
           path: dist/LanLink-windows-x64.zip
@@ -176,10 +176,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Java 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -195,13 +195,13 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
 
       - name: Setup Rust toolchain (Android arm64)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-linux-android
 
       - name: Cache cargo-ndk binary
         id: cache-cargo-ndk
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.cargo/bin/cargo-ndk
           key: cargo-ndk-linux-x64-v3.5.4
@@ -211,21 +211,21 @@ jobs:
         run: cargo install cargo-ndk --version 3.5.4 --locked
 
       - name: Cache Cargo dependencies (LanLink Core Android)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core
           key: android-arm64
 
       - name: Cache prebuilt libeasytier_ffi.so (EasyTier v2.6.4)
         id: cache-easytier-android
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: .cache/easytier-android
           key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-v2
 
       - name: Setup protoc (for EasyTier FFI build)
         if: steps.cache-easytier-android.outputs.cache-hit != 'true'
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -309,7 +309,7 @@ jobs:
           ls -lh target/aarch64-linux-android/release/liblanlink_core.so
 
       - name: Setup Flutter (Stable)
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: 'stable'
           cache: true
@@ -342,24 +342,25 @@ jobs:
             --ndk-version 26.3.11579264 \
             "${SO_ARGS[@]}"
 
-      - name: Derive Stable Android Release Keystore (from LANLINK_SIGNING_KEY)
+      - name: Derive Stable Android Release Keystore (from LANLINK_ANDROID_KEYSTORE_SEED)
         if: github.event_name != 'pull_request'
         env:
-          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
+          LANLINK_ANDROID_KEYSTORE_SEED: ${{ secrets.LANLINK_ANDROID_KEYSTORE_SEED }}
         run: |
           set -euo pipefail
-          if [ -n "${LANLINK_SIGNING_KEY:-}" ]; then
-            KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_SIGNING_KEY}" | sha256sum | cut -c1-32)"
+          if [ -n "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
+            KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
             echo "::add-mask::$KS_PASS"
             python3 scripts/derive-android-keystore.py \
               --out /tmp/lanlink-release.p12 \
               --alias lanlink \
-              --password "$KS_PASS"
+              --password "$KS_PASS" \
+              --secret-env LANLINK_ANDROID_KEYSTORE_SEED
             echo "LANLINK_ANDROID_KEYSTORE=/tmp/lanlink-release.p12" >> "$GITHUB_ENV"
             echo "LANLINK_ANDROID_KEY_ALIAS=lanlink" >> "$GITHUB_ENV"
             echo "LANLINK_ANDROID_KEY_PASS=$KS_PASS" >> "$GITHUB_ENV"
           else
-            echo "LANLINK_SIGNING_KEY secret unavailable (e.g. forked PR); using debug signing."
+            echo "LANLINK_ANDROID_KEYSTORE_SEED secret unavailable (e.g. forked PR); using debug signing."
           fi
 
       - name: Analyze, Test & Build Flutter Android Release APK (arm64-v8a)
@@ -398,7 +399,7 @@ jobs:
           ls -lh dist/LanLink-android-arm64.apk
 
       - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LanLink-android-arm64-apk
           path: dist/LanLink-android-arm64.apk
@@ -423,7 +424,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install musl static toolchain
         run: |
@@ -431,12 +432,12 @@ jobs:
           sudo apt-get install -y musl-tools unzip curl python3
 
       - name: Setup Rust toolchain (${{ matrix.rust_target }})
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.rust_target }}
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core
           key: linux-cli-${{ matrix.arch }}
@@ -576,7 +577,7 @@ jobs:
           docker image ls lanlink:ci-test
 
       - name: Upload Linux CLI (${{ matrix.arch }}) artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LanLink-cli-linux-${{ matrix.arch }}
           path: dist/LanLink-cli-linux-${{ matrix.arch }}.tar.gz
@@ -584,7 +585,7 @@ jobs:
 
       - name: Upload Release Helper & Install Script (x86_64)
         if: matrix.arch == 'x86_64'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LanLink-release-helpers
           path: |
@@ -601,7 +602,7 @@ jobs:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
@@ -639,7 +640,7 @@ jobs:
           ./dist/lanlink-sign verify dist/SHA256SUMS dist/SHA256SUMS.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
 
       - name: Publish GitHub Release (on tag push)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ contains(github.ref, '-') }}
           fail_on_unmatched_files: true
@@ -663,7 +664,7 @@ jobs:
       contents: write
     steps:
       - name: Download Android APK artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: LanLink-android-arm64-apk
           path: dist
@@ -674,7 +675,7 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Publish Android Fix Pre-release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: true
           files: |
