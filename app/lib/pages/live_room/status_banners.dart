@@ -243,26 +243,28 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                                     ),
                                   ),
                                   const SizedBox(width: 6),
-                                  ConstrainedBox(
-                                    constraints: BoxConstraints(
-                                      maxWidth:
-                                          AppBreakpoints.isCompactToolbar(
-                                            MediaQuery.sizeOf(ctx).width,
-                                          )
-                                              ? 112
-                                              : 168,
-                                    ),
-                                    child: Text(
-                                      label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: tt.labelMedium?.copyWith(
-                                        fontWeight: isFocused
-                                            ? FontWeight.w700
-                                            : FontWeight.w600,
-                                        color: isFocused
-                                            ? cs.onPrimaryContainer
-                                            : cs.onSurface,
+                                  Flexible(
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxWidth:
+                                            AppBreakpoints.isCompactToolbar(
+                                              MediaQuery.sizeOf(ctx).width,
+                                            )
+                                                ? 112
+                                                : 168,
+                                      ),
+                                      child: Text(
+                                        label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: tt.labelMedium?.copyWith(
+                                          fontWeight: isFocused
+                                              ? FontWeight.w700
+                                              : FontWeight.w600,
+                                          color: isFocused
+                                              ? cs.onPrimaryContainer
+                                              : cs.onSurface,
+                                        ),
                                       ),
                                     ),
                                   ),

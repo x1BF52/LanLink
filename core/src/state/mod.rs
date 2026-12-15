@@ -526,20 +526,26 @@ impl AppState {
     where
         F: FnOnce(&mut PersistedConfig) -> Result<T, String>,
     {
-        let value = {
+        // Keep lock order consistent with `save_config_snapshot`: save_mutex -> persisted.
+        let _write_guard = self.save_mutex.lock().await;
+        let (value, prev) = {
             let mut cfg = self.persisted.write().await;
+            let prev = cfg.clone();
             let mut draft = cfg.clone();
             let value = f(&mut draft)?;
             *cfg = draft;
-            value
+            (value, prev)
         };
-        let _write_guard = self.save_mutex.lock().await;
         let latest = self.persisted.read().await.clone();
         let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.save(&latest))
+        let save_res = tokio::task::spawn_blocking(move || store.save(&latest))
             .await
-            .map_err(|e| format!("后台写盘任务异常: {e}"))?
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("后台写盘任务异常: {e}"))
+            .and_then(|res| res.map_err(|e| e.to_string()));
+        if let Err(err) = save_res {
+            *self.persisted.write().await = prev;
+            return Err(err);
+        }
         Ok(value)
     }
 
@@ -1345,10 +1351,17 @@ impl AppState {
 
         let mut rooms = Vec::with_capacity(cfg.rooms.len());
         for stored in &cfg.rooms {
-            let room_secret = self
-                .store
-                .decrypt_secret(&stored.encrypted_secret)
-                .unwrap_or_default();
+            let room_secret = match self.store.decrypt_secret(&stored.encrypted_secret) {
+                Ok(secret) if !secret.trim().is_empty() => secret,
+                _ => {
+                    tracing::warn!(
+                        "导出备份时跳过无法解密或密码为空的损坏房间 `{}` ({})",
+                        stored.label,
+                        stored.id
+                    );
+                    continue;
+                }
+            };
             rooms.push(crate::models::RoomProfile {
                 id: stored.id.clone(),
                 label: stored.label.clone(),
@@ -1593,15 +1606,9 @@ impl AppState {
                 });
             }
 
-            let mut broadcast_ports: Vec<u16> = raw_room
-                .broadcast_ports
-                .iter()
-                .copied()
-                .filter(|&p| p >= 1024 && p != 17890)
-                .take(8)
-                .collect();
-            broadcast_ports.sort_unstable();
-            broadcast_ports.dedup();
+            let mut broadcast_ports =
+                crate::config::sanitize_broadcast_ports(&raw_room.broadcast_ports, self.listen_port);
+            broadcast_ports.truncate(8);
 
             let encrypted_secret = self
                 .store

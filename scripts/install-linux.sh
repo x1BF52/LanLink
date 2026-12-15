@@ -422,6 +422,25 @@ do_install() {
     err "压缩包包含非法路径，已拒绝解压"
     exit 1
   fi
+  if ! tar -tvzf "${tmp_dir}/${tar_name}" > "${tmp_dir}/tar.verbose"; then
+    err "压缩包已损坏，无法读取详细目录列表"
+    exit 1
+  fi
+  pkg_dir_name="lanlink-cli-linux-${arch}"
+  if ! awk -v pkgdir="$pkg_dir_name" '
+    /^h/ { exit 2 }
+    /^l/ {
+      # Normalize spacing around "->" to handle both GNU tar ("a -> b") and BusyBox tar ("a->b")
+      line = $0
+      gsub(/[[:space:]]*->[[:space:]]*/, " -> ", line)
+      if (line !~ ("(^|[[:space:]])(\\.\\/)?" pkgdir "\\/lanlink-cli -> lanlink$")) {
+        exit 2
+      }
+    }
+  ' "${tmp_dir}/tar.verbose"; then
+    err "压缩包包含非法链接条目（仅允许 lanlink-cli -> lanlink 软链），已拒绝解压"
+    exit 1
+  fi
   tar -xzf "${tmp_dir}/${tar_name}" -C "$tmp_dir"
   extracted="${tmp_dir}/lanlink-cli-linux-${arch}"
   src_bin=""
@@ -439,11 +458,55 @@ do_install() {
   fi
 
   # Gracefully stop running daemon before replacing binaries (preserve autostart_rooms.json!)
+  # Record previous service state so we can roll back and restart on failure
+  was_systemd_active=0
+  was_procd_active=0
+
+  rollback_binaries() {
+    warn "安装新版本二进制失败，正在回滚旧版本并恢复服务..."
+    for _rollback_target in "${BIN_DIR}/lanlink" "${LIB_DIR}/bin/easytier-core" "${LIB_DIR}/bin/easytier-cli"; do
+      rm -f "${_rollback_target}.new" || true
+      if [ -f "${_rollback_target}.bak" ]; then
+        mv -f "${_rollback_target}.bak" "${_rollback_target}" 2>/dev/null || true
+      elif [ -f "${_rollback_target}.absent" ]; then
+        rm -f "${_rollback_target}" || true
+        rm -f "${_rollback_target}.absent" || true
+      fi
+    done
+    if [ "$was_systemd_active" -eq 1 ]; then
+      systemctl start "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    fi
+    if [ "$was_procd_active" -eq 1 ] && [ -n "${PROCD_INIT:-}" ] && [ -f "$PROCD_INIT" ]; then
+      "$PROCD_INIT" start >/dev/null 2>&1 || true
+    fi
+  }
+
+  stage_binary() {
+    _stage_src="$1"
+    _stage_dst="$2"
+    cp -f "$_stage_src" "$_stage_dst" 2>/dev/null || return 1
+    chmod 0755 "$_stage_dst" 2>/dev/null || return 1
+  }
+
+  commit_binary() {
+    _commit_dst="$1"
+    if [ -e "$_commit_dst" ] || [ -L "$_commit_dst" ]; then
+      mv -f "$_commit_dst" "${_commit_dst}.bak" 2>/dev/null || return 1
+    else
+      : > "${_commit_dst}.absent" 2>/dev/null || return 1
+    fi
+    mv -f "${_commit_dst}.new" "$_commit_dst" 2>/dev/null || return 1
+  }
+
   if has_systemd && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+    was_systemd_active=1
     info "正在停止旧版 systemd 服务以执行平滑升级..."
     systemctl stop "${SERVICE_NAME}" || true
   elif has_procd && [ -f "$PROCD_INIT" ]; then
-    info "正在停止旧版 OpenWrt procd 服务以执行平滑升级..."
+    if pidof lanlink >/dev/null 2>&1 || "$PROCD_INIT" running >/dev/null 2>&1; then
+      was_procd_active=1
+      info "正在停止旧版 OpenWrt procd 服务以执行平滑升级..."
+    fi
     "$PROCD_INIT" stop >/dev/null 2>&1 || true
   elif [ -x "${BIN_DIR}/lanlink" ]; then
     "${BIN_DIR}/lanlink" stop --daemon >/dev/null 2>&1 || true
@@ -451,11 +514,28 @@ do_install() {
 
   mkdir -p "$BIN_DIR" "${LIB_DIR}/bin" "$DATA_DIR"
   chmod 700 "$DATA_DIR" 2>/dev/null || true
+  rm -f "${BIN_DIR}/lanlink.bak" "${BIN_DIR}/lanlink.absent" "${LIB_DIR}/bin/easytier-core.bak" "${LIB_DIR}/bin/easytier-core.absent" "${LIB_DIR}/bin/easytier-cli.bak" "${LIB_DIR}/bin/easytier-cli.absent"
 
-  install_exec "$src_bin" "${BIN_DIR}/lanlink"
-  ln -sf "${BIN_DIR}/lanlink" "${BIN_DIR}/lanlink-cli"
-  install_exec "${extracted}/bin/easytier-core" "${LIB_DIR}/bin/easytier-core"
-  install_exec "${extracted}/bin/easytier-cli" "${LIB_DIR}/bin/easytier-cli"
+  if ! stage_binary "$src_bin" "${BIN_DIR}/lanlink.new" ||
+     ! stage_binary "${extracted}/bin/easytier-core" "${LIB_DIR}/bin/easytier-core.new" ||
+     ! stage_binary "${extracted}/bin/easytier-cli" "${LIB_DIR}/bin/easytier-cli.new"; then
+    rollback_binaries
+    exit 1
+  fi
+
+  if ! commit_binary "${BIN_DIR}/lanlink" ||
+     ! commit_binary "${LIB_DIR}/bin/easytier-core" ||
+     ! commit_binary "${LIB_DIR}/bin/easytier-cli"; then
+    rollback_binaries
+    exit 1
+  fi
+
+  if ! ln -sf "${BIN_DIR}/lanlink" "${BIN_DIR}/lanlink-cli"; then
+    rollback_binaries
+    exit 1
+  fi
+
+  rm -f "${BIN_DIR}/lanlink.bak" "${BIN_DIR}/lanlink.absent" "${LIB_DIR}/bin/easytier-core.bak" "${LIB_DIR}/bin/easytier-core.absent" "${LIB_DIR}/bin/easytier-cli.bak" "${LIB_DIR}/bin/easytier-cli.absent"
 
   # Cache a local copy of this installer for instant offline uninstall
   if [ -f "${extracted}/install-linux.sh" ]; then

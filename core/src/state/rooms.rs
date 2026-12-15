@@ -120,21 +120,31 @@ impl AppState {
             Ok(ip)
         };
 
-        let mut host_virtual_ip = input
+        let parsed_host_virtual_ip = match input
             .host_virtual_ip
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
-            .map(|ip| ip.to_string())
-            .or_else(|| {
-                if !is_editing && input.role == RoomRole::Host {
-                    let occupied = detect_occupied_ipv4_networks();
-                    Some(suggest_room_host_vip(&room_name, &occupied))
-                } else {
-                    None
-                }
-            });
+        {
+            Some(raw) => Some(
+                parse_private_host_ipv4(raw)
+                    .map_err(|_| {
+                        format!(
+                            "房主虚拟 IP 必须是私有内网单播地址（10.x.x.x / 172.16-31.x.x / 192.168.x.x，末位 1~254）：`{raw}`"
+                        )
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let mut host_virtual_ip = parsed_host_virtual_ip.or_else(|| {
+            if !is_editing && input.role == RoomRole::Host {
+                let occupied = detect_occupied_ipv4_networks();
+                Some(suggest_room_host_vip(&room_name, &occupied))
+            } else {
+                None
+            }
+        });
 
         let local_virtual_ip = match input
             .local_virtual_ip
@@ -653,17 +663,27 @@ impl AppState {
                     (presets, custom, use_pub, peers, lbl)
                 };
             let live_bports = if session.broadcast_relay && session.mode == NetworkMode::Tun {
-                let bound = self
-                    .broadcast_relay
-                    .lock()
+                let is_broadcast_owner = self
+                    .broadcast_owner_session_id
+                    .read()
                     .await
-                    .as_ref()
-                    .map(|r| r.bound_ports.clone())
-                    .unwrap_or_default();
-                if !bound.is_empty() {
-                    bound
-                } else {
+                    .as_deref()
+                    == Some(slot.session_id.as_str());
+                if !is_broadcast_owner {
                     bports_for_slot
+                } else {
+                    let bound = self
+                        .broadcast_relay
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|r| r.bound_ports.clone())
+                        .unwrap_or_default();
+                    if !bound.is_empty() {
+                        bound
+                    } else {
+                        bports_for_slot
+                    }
                 }
             } else {
                 Vec::new()

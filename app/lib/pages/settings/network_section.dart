@@ -77,31 +77,27 @@ extension _SettingsNetworkSection on _SettingsPageState {
                               );
                               return;
                             }
-                            try {
-                              await controller.updateSettings(
-                                settings.copyWith(
-                                  nickname: name,
-                                  nicknameCustomized: true,
-                                ),
+                            final ok = await _applySettings(
+                              settings.copyWith(
+                                nickname: name,
+                                nicknameCustomized: true,
+                              ),
+                            );
+                            if (!ok) return;
+                            _syncedNickname = name;
+                            _nicknameCtrl.text = name;
+                            if (context.mounted) {
+                              context.showToast(
+                                snap.session.isActive
+                                    ? s.t(
+                                        '昵称已保存为「$name」，重连后生效',
+                                        'Saved "$name" (applies on reconnect)',
+                                      )
+                                    : s.t(
+                                        '昵称已更新为「$name」',
+                                        'Nickname saved: $name',
+                                      ),
                               );
-                              _syncedNickname = name;
-                              if (context.mounted) {
-                                context.showToast(
-                                  snap.session.isActive
-                                      ? s.t(
-                                          '昵称已保存为「$name」，重连后生效',
-                                          'Saved "$name" (applies on reconnect)',
-                                        )
-                                      : s.t(
-                                          '昵称已更新为「$name」',
-                                          'Nickname saved: $name',
-                                        ),
-                                );
-                              }
-                            } catch (e) {
-                              if (context.mounted) {
-                                context.showToast(e.toString());
-                              }
                             }
                           },
                     child: Text(s.t('保存', 'Save')),
@@ -289,19 +285,18 @@ extension _SettingsNetworkSection on _SettingsPageState {
                             : () async {
                                 final raw = _listenPortCtrl.text.trim();
                                 if (raw.isEmpty) {
-                                  await _applySettings(
+                                  final ok = await _applySettings(
                                     settings.copyWith(
                                       clearListenPort: true,
                                     ),
                                   );
-                                  if (mounted) {
-                                    context.showToast(
-                                      s.t(
-                                        '已恢复自动随机监听端口',
-                                        'Restored random listener port',
-                                      ),
-                                    );
-                                  }
+                                  if (!ok || !mounted) return;
+                                  context.showToast(
+                                    s.t(
+                                      '已恢复自动随机监听端口',
+                                      'Restored random listener port',
+                                    ),
+                                  );
                                   return;
                                 }
                                 final p = int.tryParse(raw);
@@ -316,17 +311,16 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                   }
                                   return;
                                 }
-                                await _applySettings(
+                                final ok = await _applySettings(
                                   settings.copyWith(listenPort: p),
                                 );
-                                if (mounted) {
-                                  context.showToast(
-                                    s.t(
-                                      '已保存固定监听端口 $p',
-                                      'Saved listener port $p',
-                                    ),
-                                  );
-                                }
+                                if (!ok || !mounted) return;
+                                context.showToast(
+                                  s.t(
+                                    '已保存固定监听端口 $p',
+                                    'Saved listener port $p',
+                                  ),
+                                );
                               },
                         child: Text(s.t('应用', 'Apply')),
                       ),

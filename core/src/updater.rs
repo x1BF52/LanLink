@@ -234,6 +234,50 @@ fn is_pinned_release_url(url: &str) -> bool {
         && !url.chars().any(char::is_control)
 }
 
+/// Strictly require a release URL to live under the exact `/releases/download/{tag}/`
+/// path of the currently announced release tag (blocks cross-tag downgrade links).
+fn is_pinned_release_url_for_tag(url: &str, tag: &str) -> bool {
+    if tag.is_empty()
+        || tag.contains('/')
+        || tag.contains("..")
+        || tag.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let prefix = format!("{ALLOWED_DOWNLOAD_PREFIX}{tag}/");
+    is_pinned_release_url(url) && url.starts_with(&prefix) && url.len() > prefix.len()
+}
+
+fn validate_update_release_urls(
+    download_url: &str,
+    sig_url: Option<&str>,
+    latest_version: &str,
+) -> Result<(), String> {
+    let dl = download_url.trim();
+    let tag = dl
+        .strip_prefix(ALLOWED_DOWNLOAD_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(tag, _)| tag)
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| {
+            "更新下载地址未通过安全校验（仅允许官方 GitHub Release 路径）".to_string()
+        })?;
+    if !is_pinned_release_url_for_tag(dl, tag) {
+        return Err("更新下载地址未通过安全校验（仅允许官方 GitHub Release 路径）".into());
+    }
+    let url_version = tag.trim_start_matches(['v', 'V']);
+    let announced_version = latest_version.trim().trim_start_matches(['v', 'V']);
+    if !announced_version.is_empty() && url_version != announced_version {
+        return Err("更新下载地址与目标版本不一致，已拒绝跨版本降级链接".into());
+    }
+    if let Some(sig) = sig_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_pinned_release_url_for_tag(sig, tag) {
+            return Err("更新签名地址与下载地址不属于同一 Release 版本路径，已拒绝".into());
+        }
+    }
+    Ok(())
+}
+
 fn parse_content_range_total(header: &str) -> Option<u64> {
     // e.g. "bytes 0-262143/29850123"
     let (_, total_part) = header.trim().rsplit_once('/')?;
@@ -380,7 +424,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
             .find(|a| a.name.eq_ignore_ascii_case(target_asset));
         let download_url = exe_asset
             .map(|a| a.browser_download_url.clone())
-            .filter(|u| is_pinned_release_url(u))
+            .filter(|u| is_pinned_release_url_for_tag(u, &tag))
             .unwrap_or(canonical_asset_url);
 
         // Only trust API-inline digest when it came directly from official GitHub API!
@@ -403,7 +447,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
                     .find(|a| a.name.eq_ignore_ascii_case(&legacy_sha_name))
             })
             .map(|a| a.browser_download_url.clone())
-            .filter(|u| is_pinned_release_url(u))
+            .filter(|u| is_pinned_release_url_for_tag(u, &tag))
             .or_else(|| {
                 Some(format!(
                     "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS"
@@ -421,7 +465,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
                         .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe.sig"))
                 })
                 .map(|a| a.browser_download_url.clone())
-                .filter(|u| is_pinned_release_url(u))
+                .filter(|u| is_pinned_release_url_for_tag(u, &tag))
                 .or_else(|| {
                     Some(format!(
                         "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.sig"
@@ -1207,9 +1251,11 @@ fn download_and_apply_blocking(
             });
         }
     };
-    if !is_pinned_release_url(info.download_url.trim()) {
-        return Err("更新下载地址未通过安全校验（仅允许官方 GitHub Release 路径）".into());
-    }
+    validate_update_release_urls(
+        &info.download_url,
+        info.sig_url.as_deref(),
+        &info.latest_version,
+    )?;
     if !is_newer_version(env!("CARGO_PKG_VERSION"), &info.latest_version) {
         return Err(format!(
             "目标版本 v{} 不高于当前版本 v{}，已拒绝降级安装",
@@ -1337,6 +1383,7 @@ fn download_and_apply_blocking(
 
     let mut used_mirror = String::new();
     let mut verify_tag = "";
+    let mut verified_sha256 = String::new();
     let mut last_err = String::from("所有下载镜像均失败");
 
     // 3. Prefer 4-thread Range chunked download when verified Range mirrors responded
@@ -1368,6 +1415,7 @@ fn download_and_apply_blocking(
                             Ok(()) => {
                                 used_mirror = label;
                                 verify_tag = tag;
+                                verified_sha256 = actual_sha.clone();
                             }
                             Err(e) => last_err = e,
                         },
@@ -1503,6 +1551,7 @@ fn download_and_apply_blocking(
                             Ok(()) => {
                                 used_mirror = cand.label;
                                 verify_tag = tag;
+                                verified_sha256 = actual_sha.clone();
                                 break;
                             }
                             Err(e) => last_err = e,
@@ -1552,57 +1601,13 @@ fn download_and_apply_blocking(
                 "apply-update-{}.ps1",
                 uuid::Uuid::new_v4().simple()
             ));
-            let src_esc = final_path.to_string_lossy().replace('\'', "''");
-            let dst_esc = target_exe.to_string_lossy().replace('\'', "''");
-            let gui_pid = parent_gui_pid.unwrap_or(0);
-            let ps_arg_list = if relaunch_headless {
-                "@('--after-update','--headless','--autostart')"
-            } else {
-                "'--after-update'"
-            };
             // Write with UTF-8 BOM so Windows PowerShell 5.1 decodes Chinese paths reliably!
-            let script = format!(
-                "\u{FEFF}$src = '{src_esc}'\n\
-                 $dst = '{dst_esc}'\n\
-                 $bak = \"$dst.bak\"\n\
-                 $tmp = \"$dst.new\"\n\
-                 $guiPid = {gui_pid}\n\
-                 if ($guiPid -gt 0) {{\n\
-                     for ($w = 0; $w -lt 60; $w++) {{\n\
-                         if (-not (Get-Process -Id $guiPid -ErrorAction SilentlyContinue)) {{ break }}\n\
-                         Start-Sleep -Milliseconds 300\n\
-                     }}\n\
-                     Start-Sleep -Milliseconds 300\n\
-                 }} else {{\n\
-                     Start-Sleep -Milliseconds 1800\n\
-                 }}\n\
-                 $replaced = $false\n\
-                 $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
-                 for ($i = 0; $i -lt 20; $i++) {{\n\
-                     try {{\n\
-                         if (Test-Path -LiteralPath $dst) {{\n\
-                             Copy-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction SilentlyContinue\n\
-                         }}\n\
-                         Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop\n\
-                         $tmpHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash\n\
-                         if ($srcHash -and ($tmpHash -ne $srcHash)) {{ throw 'hash mismatch' }}\n\
-                         Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop\n\
-                         Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
-                         $replaced = $true\n\
-                         break\n\
-                     }} catch {{\n\
-                         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue\n\
-                         if ((-not (Test-Path -LiteralPath $dst)) -and (Test-Path -LiteralPath $bak)) {{\n\
-                             Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
-                         }}\n\
-                         Start-Sleep -Milliseconds 500\n\
-                     }}\n\
-                 }}\n\
-                 if ($replaced) {{\n\
-                     Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
-                 }} else {{\n\
-                     Start-Process -FilePath $src -ArgumentList {ps_arg_list}\n\
-                 }}\n"
+            let script = build_apply_update_powershell_script(
+                &verified_sha256,
+                &final_path,
+                &target_exe,
+                parent_gui_pid.unwrap_or(0),
+                relaunch_headless,
             );
             let script_arg = script_path.to_string_lossy().into_owned();
             let wrote_script = OpenOptions::new()
@@ -1689,7 +1694,7 @@ fn download_and_apply_blocking(
 
     #[cfg(not(windows))]
     {
-        let _ = (launcher_exe_override, parent_gui_pid);
+        let _ = (launcher_exe_override, parent_gui_pid, &verified_sha256);
         let message = format!(
             "已通过 {used_mirror} 下载新版{verify_tag}至 {}",
             final_path.display()
@@ -1702,6 +1707,76 @@ fn download_and_apply_blocking(
             message,
         })
     }
+}
+
+#[cfg(windows)]
+fn build_apply_update_powershell_script(
+    verified_sha256: &str,
+    src: &Path,
+    target_exe: &Path,
+    gui_pid: u32,
+    relaunch_headless: bool,
+) -> String {
+    let verified_sha256 = verified_sha256.trim().to_ascii_lowercase();
+    let src_esc = src.to_string_lossy().replace('\'', "''");
+    let dst_esc = target_exe.to_string_lossy().replace('\'', "''");
+    let expected_hash_esc = verified_sha256.replace('\'', "''");
+    let ps_arg_list = if relaunch_headless {
+        "@('--after-update','--headless','--autostart')"
+    } else {
+        "'--after-update'"
+    };
+    format!(
+        "\u{FEFF}$src = '{src_esc}'\n\
+         $dst = '{dst_esc}'\n\
+         $bak = \"$dst.bak\"\n\
+         $tmp = \"$dst.new\"\n\
+         $guiPid = {gui_pid}\n\
+         $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
+         if (-not $srcHash -or ($srcHash.ToLower() -ne '{expected_hash_esc}')) {{\n\
+             exit 1\n\
+         }}\n\
+         if ($guiPid -gt 0) {{\n\
+             for ($w = 0; $w -lt 60; $w++) {{\n\
+                 if (-not (Get-Process -Id $guiPid -ErrorAction SilentlyContinue)) {{ break }}\n\
+                 Start-Sleep -Milliseconds 300\n\
+             }}\n\
+             Start-Sleep -Milliseconds 300\n\
+         }} else {{\n\
+             Start-Sleep -Milliseconds 1800\n\
+         }}\n\
+         $replaced = $false\n\
+         for ($i = 0; $i -lt 20; $i++) {{\n\
+             try {{\n\
+                 if (Test-Path -LiteralPath $dst) {{\n\
+                     Copy-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction SilentlyContinue\n\
+                 }}\n\
+                 Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop\n\
+                 $tmpHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash\n\
+                 if ($tmpHash.ToLower() -ne '{expected_hash_esc}') {{ throw 'hash mismatch' }}\n\
+                 Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop\n\
+                 Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
+                 $replaced = $true\n\
+                 break\n\
+             }} catch {{\n\
+                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue\n\
+                 if ((-not (Test-Path -LiteralPath $dst)) -and (Test-Path -LiteralPath $bak)) {{\n\
+                     Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
+                 }}\n\
+                 Start-Sleep -Milliseconds 500\n\
+             }}\n\
+         }}\n\
+         if ($replaced) {{\n\
+             Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
+         }} else {{\n\
+             Start-Process -FilePath $src -ArgumentList {ps_arg_list}\n\
+         }}\n",
+        src_esc = src_esc,
+        dst_esc = dst_esc,
+        expected_hash_esc = expected_hash_esc,
+        gui_pid = gui_pid,
+        ps_arg_list = ps_arg_list,
+    )
 }
 
 #[cfg(test)]
@@ -1739,6 +1814,26 @@ mod tests {
             parse_content_range_total("bytes 0-262143/29850123"),
             Some(29850123)
         );
+    }
+
+    #[test]
+    fn test_cross_tag_downgrade_url_rejected() {
+        let good_dl =
+            "https://github.com/x1BF52/LanLink/releases/download/v0.9.0/LanLink.exe";
+        let good_sig =
+            "https://github.com/x1BF52/LanLink/releases/download/v0.9.0/SHA256SUMS.sig";
+        assert!(validate_update_release_urls(good_dl, Some(good_sig), "0.9.0").is_ok());
+        assert!(is_pinned_release_url_for_tag(good_dl, "v0.9.0"));
+        assert!(!is_pinned_release_url_for_tag(good_dl, "v0.8.1"));
+
+        let cross_tag_sig =
+            "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/SHA256SUMS.sig";
+        assert!(validate_update_release_urls(good_dl, Some(cross_tag_sig), "0.9.0").is_err());
+
+        let downgrade_dl =
+            "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/LanLink.exe";
+        assert!(validate_update_release_urls(downgrade_dl, Some(good_sig), "0.9.0").is_err());
+        assert!(validate_update_release_urls(downgrade_dl, None, "0.9.0").is_err());
     }
 
     #[test]

@@ -37,6 +37,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _searchQuery = '';
   String _routeFilter = 'all'; // 'all' | 'p2p' | 'relay'
+  String? _lastFocusedSessionId;
   String? _runningActionKey;
 
   // Hidden peer-poke tap burst state (zero visible text hints — discovered organically).
@@ -174,6 +175,19 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final visiblePlayers =
         _filteredAndSortedPeers(allPlayers, session.hostVirtualIp);
 
+    final focusedSessionId = snap.focusedSessionId;
+    if (_lastFocusedSessionId != focusedSessionId) {
+      _lastFocusedSessionId = focusedSessionId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _searchCtrl.clear();
+        _updateState(() {
+          _searchQuery = '';
+          _routeFilter = 'all';
+        });
+      });
+    }
+
     return LayoutBuilder(
       builder: (outerCtx, outerBox) {
         final isCompact = AppBreakpoints.isMobileWidth(outerBox.maxWidth);
@@ -185,9 +199,51 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               constraints: const BoxConstraints(maxWidth: 980),
               child: LayoutBuilder(
                 builder: (ctx, box) {
-              // On very short viewports (e.g. 560x420 min window), allow whole-page vertical scroll
-              // instead of squeezing the members panel below 0px and triggering overflow stripes.
+              // On very short viewports (e.g. 560x420 min window) or when many header banners
+              // stack up, allow whole-page vertical scroll instead of squeezing the members
+              // panel below 0px and triggering overflow stripes.
               final compactHeight = box.maxHeight < 420;
+              final proxyTunRelayTipVisible = snap.diagnostics.proxyTunDetected &&
+                  !session.forceRelay &&
+                  allPlayers.any((p) => !p.isSelf && p.routeType != 'p2p');
+              PeerInfo? worstLossyUdp;
+              for (final p in allPlayers) {
+                if (p.isSelf || p.routeType != 'p2p') continue;
+                final proto = p.tunnelProto.toLowerCase();
+                final isUdp = proto.contains('udp') ||
+                    proto.contains('wg') ||
+                    proto.contains('quic');
+                final lr = p.lossRate ?? 0.0;
+                if (isUdp && lr >= 5.0) {
+                  if (worstLossyUdp == null ||
+                      lr > (worstLossyUdp.lossRate ?? 0.0)) {
+                    worstLossyUdp = p;
+                  }
+                }
+              }
+              final showRelayBar =
+                  session.forceRelay || worstLossyUdp != null;
+              final showAddonStrip = (snap.broadcastRelay.enabled &&
+                      (snap.broadcastRelay.ownerSessionId == null ||
+                          snap.broadcastRelay.ownerSessionId ==
+                              session.sessionId)) ||
+                  snap.adapters.any(
+                    (a) =>
+                        a.enabled &&
+                        (a.ownerSessionId == null ||
+                            a.ownerSessionId == session.sessionId),
+                  );
+              final activeHeaderBannerCount = <bool>[
+                if (snap.sessions.length >= 2) true,
+                if (session.ipConflictWarning != null) true,
+                if (session.configDirtyReason != null) true,
+                if (proxyTunRelayTipVisible) true,
+                if (showRelayBar) true,
+                if (showAddonStrip) true,
+              ].length;
+              final useWholePageScroll = compactHeight ||
+                  box.maxHeight < 520 ||
+                  activeHeaderBannerCount >= 4;
               final headerItems = <Widget>[
                 if (snap.sessions.length >= 2) ...[
                   _buildMultiSessionBar(context, snap),
@@ -216,57 +272,25 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   ),
                 ),
                 Md3FadeSlideReveal(
-                  visible: snap.diagnostics.proxyTunDetected &&
-                      !session.forceRelay &&
-                      allPlayers.any((p) => !p.isSelf && p.routeType != 'p2p'),
+                  visible: proxyTunRelayTipVisible,
                   child: Padding(
                     padding: const EdgeInsets.only(top: 10),
                     child: _buildProxyTunRelayTip(context),
                   ),
                 ),
-                Builder(
-                  builder: (ctx) {
-                    PeerInfo? worstLossyUdp;
-                    for (final p in allPlayers) {
-                      if (p.isSelf || p.routeType != 'p2p') continue;
-                      final proto = p.tunnelProto.toLowerCase();
-                      final isUdp = proto.contains('udp') ||
-                          proto.contains('wg') ||
-                          proto.contains('quic');
-                      final lr = p.lossRate ?? 0.0;
-                      if (isUdp && lr >= 5.0) {
-                        if (worstLossyUdp == null ||
-                            lr > (worstLossyUdp.lossRate ?? 0.0)) {
-                          worstLossyUdp = p;
-                        }
-                      }
-                    }
-                    final showRelayBar =
-                        session.forceRelay || worstLossyUdp != null;
-                    return Md3FadeSlideReveal(
-                      visible: showRelayBar,
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 10),
-                        child: _buildUdpRelayFallbackBar(
-                          ctx,
-                          session,
-                          worstLossyUdp,
-                        ),
-                      ),
-                    );
-                  },
+                Md3FadeSlideReveal(
+                  visible: showRelayBar,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _buildUdpRelayFallbackBar(
+                      context,
+                      session,
+                      worstLossyUdp,
+                    ),
+                  ),
                 ),
                 Md3FadeSlideReveal(
-                  visible: (snap.broadcastRelay.enabled &&
-                          (snap.broadcastRelay.ownerSessionId == null ||
-                              snap.broadcastRelay.ownerSessionId ==
-                                  session.sessionId)) ||
-                      snap.adapters.any(
-                        (a) =>
-                            a.enabled &&
-                            (a.ownerSessionId == null ||
-                                a.ownerSessionId == session.sessionId),
-                      ),
+                  visible: showAddonStrip,
                   child: Padding(
                     padding: const EdgeInsets.only(top: 10),
                     child: _buildActiveAddonStrip(context, snap),
@@ -275,7 +299,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 const SizedBox(height: 12),
               ];
 
-              if (compactHeight) {
+              if (useWholePageScroll) {
                 return SingleChildScrollView(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,

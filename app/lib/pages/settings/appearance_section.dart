@@ -314,22 +314,21 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                     selected: {settings.proMode},
                     onSelectionChanged: (v) async {
                       final nextPro = v.first;
-                      await _applySettings(
+                      final ok = await _applySettings(
                         settings.copyWith(proMode: nextPro),
                       );
-                      if (mounted) {
-                        context.showToast(
-                          nextPro
-                              ? s.t(
-                                  '已切换至专业组网模式',
-                                  'Switched to Pro Network mode',
-                                )
-                              : s.t(
-                                  '已切换至简洁联机模式',
-                                  'Switched to Simple mode',
-                                ),
-                        );
-                      }
+                      if (!ok || !mounted) return;
+                      context.showToast(
+                        nextPro
+                            ? s.t(
+                                '已切换至专业组网模式',
+                                'Switched to Pro Network mode',
+                              )
+                            : s.t(
+                                '已切换至简洁联机模式',
+                                'Switched to Simple mode',
+                              ),
+                      );
                     },
                   ),
                 ),

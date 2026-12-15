@@ -315,6 +315,29 @@ impl AppState {
             }
         }
 
+        // Never accept routes that overlap this host's physical LAN (covers direct API start
+        // as well as automatic hot-reload after Wi-Fi / network changes).
+        let mut conflicting_accept_routes: Vec<String> = Vec::new();
+        req.accept_routes.retain(|r| {
+            if crate::network::cidr_overlaps_local_physical_lan(r) {
+                conflicting_accept_routes.push(r.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !conflicting_accept_routes.is_empty() {
+            self.append_log(
+                "warn",
+                "session",
+                format!(
+                    "已自动跳过与本机物理局域网冲突的远端路由: {}",
+                    conflicting_accept_routes.join(", ")
+                ),
+            )
+            .await;
+        }
+
         let trimmed_room_name = req.room_name.trim().to_string();
         if trimmed_room_name.is_empty() {
             return Err("房间名称不能为空".into());
@@ -1390,12 +1413,14 @@ impl AppState {
             let mut cds = self.poke_cooldowns.lock().await;
             cds.retain(|(sid, _), _| sid != session_id);
         }
-        if let Some(mut r) = slot.runner.lock().await.take() {
+        let runner_opt = slot.runner.lock().await.take();
+        if let Some(mut r) = runner_opt {
             r.stop().await;
         }
 
         // Remove this slot's scoped firewall rule if no other active TUN slot shares the same subnet
-        if let Some(cidr) = slot.fw_subnet_cidr.write().await.take() {
+        let fw_cidr_opt = slot.fw_subnet_cidr.write().await.take();
+        if let Some(cidr) = fw_cidr_opt {
             let still_used = self.any_active_tun_uses_subnet(&cidr, None).await;
             if !still_used {
                 if let Ok(_fw_guard) =

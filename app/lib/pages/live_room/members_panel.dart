@@ -203,9 +203,9 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                 final cols = box.maxWidth >= 680 ? 2 : 1;
                 final tileWidth = (box.maxWidth - (cols - 1) * 10) / cols;
                 // Keep normal 2-column desktop tiles slim (68px); expand to 94px whenever card
-                // inner width drops below 360px (tileWidth < 384px) so the 3-line compact layout
-                // never overflows on either mobile or narrow Windows tiles with mstsc button.
-                final tileExtent = tileWidth < 384 ? 94.0 : 68.0;
+                // inner width drops below 360px ((tileWidth - 26) < 360px), matching CommonCard's
+                // 24px horizontal padding + 2px border so the compact layout never overflows.
+                final tileExtent = (tileWidth - 26) < 360 ? 94.0 : 68.0;
                 final rows = (visiblePlayers.length / cols).ceil();
                 final contentHeight = rows * tileExtent + (rows - 1) * 8;
                 final needsFabPad = contentHeight > box.maxHeight - 88;

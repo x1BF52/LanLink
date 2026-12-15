@@ -198,10 +198,9 @@ fn start_core_impl(
                 }
             });
 
-            if let Ok(mut g) = core_handle_mutex().lock() {
-                if g.as_ref().is_some_and(|h| h.generation == my_gen) {
-                    *g = None;
-                }
+            let mut g = core_handle_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|h| h.generation == my_gen) {
+                *g = None;
             }
             mark_exited(&exit_done_for_thread);
         });

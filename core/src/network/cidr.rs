@@ -43,6 +43,17 @@ pub fn is_elevated_admin() -> bool {
     }
 }
 
+/// Returns true if `ip` belongs to one of LanLink's reserved `/24` virtual LAN subnets:
+/// `10.144.{10..=249}.*` (covering both default `10.144.144.0/24` and `suggest_room_host_vip`),
+/// `10.{145..=220}.144.*`, `172.{24..=31}.{144..=148}.*`, or `192.168.{144..=220}.*`.
+pub(crate) fn is_lanlink_virtual_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    (a == 10 && b == 144 && (10..=249).contains(&c))
+        || (a == 10 && (145..=220).contains(&b) && c == 144)
+        || (a == 172 && (24..=31).contains(&b) && (144..=148).contains(&c))
+        || (a == 192 && b == 168 && (144..=220).contains(&c))
+}
+
 /// Represents an active IPv4 interface address together with its true subnet mask (CIDR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ipv4Network {
@@ -382,8 +393,7 @@ pub(super) fn parse_proc_net_arp(
         if !ip.is_private() || is_proxy_fake_ipv4(ip) {
             continue;
         }
-        let o = ip.octets();
-        if o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+        if is_lanlink_virtual_ipv4(ip) {
             continue;
         }
         let Ok((_, norm_mac)) = crate::wol::parse_and_normalize_mac(mac_str) else {
@@ -441,11 +451,11 @@ pub fn detect_physical_private_lan_cidrs() -> Vec<String> {
         }
         let cand = format!("{}/{p}", net.network_addr());
         if let Ok((norm_net, norm_p, norm_str)) = validate_and_normalize_private_cidr(&cand, 16, 30) {
-            // Skip LanLink's own typical virtual subnet block (10.144..220.144.0/24)
-            let o = norm_net.octets();
-            if norm_p == 24 && o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+            // Skip LanLink's own reserved /24 virtual subnet blocks (never skip real /16 LANs)
+            if norm_p == 24 && is_lanlink_virtual_ipv4(norm_net) {
                 continue;
             }
+            let o = norm_net.octets();
             let priority = if o[0] == 192 && o[1] == 168 {
                 0
             } else if o[0] == 172 {
@@ -477,8 +487,7 @@ pub fn detect_physical_broadcast_addrs() -> Vec<Ipv4Addr> {
         if !net.ip.is_private() || is_proxy_fake_ipv4(net.ip) {
             continue;
         }
-        let o = Ipv4Addr::from(net_u32).octets();
-        if p == 24 && o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+        if p == 24 && is_lanlink_virtual_ipv4(Ipv4Addr::from(net_u32)) {
             continue;
         }
         if !out.contains(&bcast) {
@@ -599,4 +608,15 @@ pub fn suggest_room_host_vip(room_name: &str, occupied: &[Ipv4Network]) -> Strin
     let pref = format!("10.144.{third}.1");
     let (chosen, _) = pick_non_conflicting_host_vip_cidr(Some(&pref), occupied);
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_lanlink_virtual_ipv4() {
+        assert!(is_lanlink_virtual_ipv4(Ipv4Addr::new(10, 144, 42, 1)));
+        assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 1, 50)));
+    }
 }

@@ -222,11 +222,18 @@ impl ConfigStore {
                 Utc::now().timestamp()
             ));
             match fs::copy(&self.key_path, &backup) {
-                Ok(_) => tracing::error!(
-                    "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
-                    raw.len(),
-                    backup.display()
-                ),
+                Ok(_) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+                    }
+                    tracing::error!(
+                        "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
+                        raw.len(),
+                        backup.display()
+                    );
+                }
                 Err(be) => tracing::error!(
                     "密钥文件 `.secret.key` 长度异常 ({} 字节)，尝试备份失败 ({be})，将重新生成",
                     raw.len()
@@ -279,6 +286,10 @@ impl ConfigStore {
                             return Ok(existing);
                         }
                     }
+                    return Err(ConfigError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "密钥文件 `.secret.key` 已存在但无法读取有效的 32 字节密钥",
+                    )));
                 }
                 Err(e) => return Err(e.into()),
             }

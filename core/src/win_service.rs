@@ -21,17 +21,39 @@ pub struct ServiceMeta {
     pub user_data_dir: String,
     #[serde(default)]
     pub installer_sid: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 /// Root directory for Windows Service deployment (`C:\ProgramData\LanLink`).
 pub fn service_root_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Ok(pd) = std::env::var("PROGRAMDATA") {
-            let trimmed = pd.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("LanLink");
+        use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+        // Never trust the mutable `%PROGRAMDATA%` environment variable for a SYSTEM service
+        // deployment root; derive it from the OS-reported Windows directory drive instead.
+        let mut size: u32 = 260;
+        for _ in 0..2 {
+            let mut buf = vec![0u16; size as usize];
+            let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), size) };
+            if len == 0 {
+                break;
             }
+            let len_usize = len as usize;
+            if len_usize < buf.len() {
+                let win_dir = String::from_utf16_lossy(&buf[..len_usize]);
+                let trimmed = win_dir.trim();
+                let bytes = trimmed.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    let drive = (bytes[0] as char).to_ascii_uppercase();
+                    return PathBuf::from(format!("{drive}:\\ProgramData\\LanLink"));
+                }
+                break;
+            }
+            if len_usize > 32_768 {
+                break;
+            }
+            size = len;
         }
         PathBuf::from(r"C:\ProgramData\LanLink")
     }
@@ -597,6 +619,42 @@ mod win_impl {
         }
     }
 
+    fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let parent = dst.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "目标路径缺少父目录")
+        })?;
+        let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("deploy");
+        let tmp = parent.join(format!(
+            ".{file_name}.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Err(e) = fs::copy(src, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn current_process_port() -> Option<u16> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if arg == "--port" {
+                return args.get(i + 1).and_then(|v| v.parse::<u16>().ok());
+            }
+            if let Some(v) = arg.strip_prefix("--port=") {
+                return v.parse::<u16>().ok();
+            }
+            i += 1;
+        }
+        None
+    }
+
     fn spawn_detached_helper(exe: &Path, flag: &str, pid_arg: u32) -> Result<(), String> {
         Command::new(exe)
             .args([flag, &pid_arg.to_string()])
@@ -659,8 +717,13 @@ mod win_impl {
         fs::create_dir_all(&svc_data)
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
+        // Lock the binary directory ACL BEFORE writing any executables/DLLs so they are never
+        // briefly exposed under inherited broad Users permissions.
+        restrict_service_bin_dir_acl(&svc_dir);
+
         // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
         // skipping unchanged files via SHA-256 to avoid redundant Defender scans.
+        // Each file is deployed atomically via temp-file + rename inside the locked directory.
         let target_core = svc_dir.join("lanlink-core.exe");
         if active_run_mode != "service" {
             if !files_identical_sha256(&cur_exe, &target_core) {
@@ -673,7 +736,7 @@ mod win_impl {
                     }
                     std::thread::sleep(Duration::from_millis(120));
                 }
-                fs::copy(&cur_exe, &target_core)
+                copy_file_atomically(&cur_exe, &target_core)
                     .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
             }
             let entries = fs::read_dir(et_dir)
@@ -693,7 +756,7 @@ mod win_impl {
                 if should_copy {
                     let dst_f = svc_et_dir.join(fname);
                     if !files_identical_sha256(&src_f, &dst_f) {
-                        fs::copy(&src_f, &dst_f)
+                        copy_file_atomically(&src_f, &dst_f)
                             .map_err(|e| format!("复制 {fname} 到服务目录失败: {e}"))?;
                     }
                 }
@@ -713,8 +776,7 @@ mod win_impl {
             sync_data_dir_files(current_data_dir, &svc_data)?;
         }
 
-        // Harden directory ACLs before writing token & registering SYSTEM service
-        restrict_service_bin_dir_acl(&svc_dir);
+        // Harden data directory ACL before writing token & registering SYSTEM service
         restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref());
 
         // Preserve existing valid token if upgrading in place, otherwise mint a fresh 256-bit token
@@ -726,10 +788,14 @@ mod win_impl {
             .map(|m| m.user_data_dir.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| current_data_dir.to_string_lossy().into_owned());
+        let service_port = current_process_port()
+            .or_else(|| prev_meta.as_ref().and_then(|m| m.port))
+            .unwrap_or(17890);
         let meta = ServiceMeta {
             version: env!("CARGO_PKG_VERSION").to_string(),
             user_data_dir: user_data_dir_str,
             installer_sid: installer_sid.clone(),
+            port: Some(service_port),
         };
         let meta_bytes =
             serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化服务元数据失败: {e}"))?;
@@ -860,7 +926,9 @@ mod win_impl {
 
     pub fn helper_start_service(wait_pid: u32) -> Result<(), String> {
         wait_pid_exit(wait_pid, 16_000);
-        let listen_port = SERVICE_BOOT_CFG.get().map(|c| c.port).unwrap_or(17890);
+        let listen_port = read_service_meta()
+            .and_then(|m| m.port)
+            .unwrap_or(17890);
         // Ensure listen port is released before starting LanLinkService so bind() never races.
         for _ in 0..25 {
             if std::net::TcpStream::connect_timeout(

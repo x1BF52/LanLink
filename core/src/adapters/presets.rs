@@ -282,6 +282,25 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            tracing::warn!("Skipping unreadable game plugin path: {}", path.display());
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            tracing::warn!(
+                "Skipping non-regular or symlink game plugin: {}",
+                path.display()
+            );
+            continue;
+        }
+        if meta.len() > 256 * 1024 {
+            tracing::warn!(
+                "Skipping oversized game plugin ({} bytes > 262144): {}",
+                meta.len(),
+                path.display()
+            );
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -352,7 +371,7 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
                 continue;
             }
             const FORBIDDEN_EXTERNAL_PORTS: &[u16] =
-                &[53, 135, 139, 445, 5985, 5986, 17890, 17892, 17893];
+                &[53, 135, 139, 445, 1900, 5353, 5985, 5986, 17890, 17892, 17893];
             let invalid_broadcast = p.broadcast_port.is_some_and(|bp| {
                 bp < 1024
                     || matches!(bp, 1900 | 5353 | 17890 | 17892 | 17893)

@@ -62,6 +62,9 @@ DAEMON_PID=$!
 cleanup() {
   code="${1:-0}"
   echo "[LanLink Docker] Received stop signal, shutting down cleanly..."
+  if [ -n "${TAIL_PID:-}" ]; then
+    kill "$TAIL_PID" 2>/dev/null || true
+  fi
   lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" stop --daemon >/dev/null 2>&1 || true
   kill -TERM "$DAEMON_PID" 2>/dev/null || true
   wait "$DAEMON_PID" 2>/dev/null || true
@@ -163,7 +166,7 @@ if [ -n "${LANLINK_INVITE:-}" ]; then
 elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   if [ -z "${LANLINK_ROOM_SECRET:-}" ]; then
     echo "[LanLink Docker] ERROR: LANLINK_ROOM_SECRET is required when LANLINK_ROOM_NAME is set." >&2
-    cleanup
+    cleanup 1
   fi
   set -- --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" host \
     --mode "$MODE_ARG" \

@@ -17,11 +17,22 @@ class _LiveUptimeBadge extends StatefulWidget {
 
 class _LiveUptimeBadgeState extends State<_LiveUptimeBadge> {
   Timer? _timer;
+  bool _tickerEnabled = true;
 
   @override
   void initState() {
     super.initState();
     _syncTimer();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.of(context);
+    if (enabled != _tickerEnabled) {
+      _tickerEnabled = enabled;
+      _syncTimer();
+    }
   }
 
   @override
@@ -36,9 +47,9 @@ class _LiveUptimeBadgeState extends State<_LiveUptimeBadge> {
   void _syncTimer() {
     _timer?.cancel();
     _timer = null;
-    if (widget.active) {
+    if (widget.active && _tickerEnabled) {
       _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (mounted) setState(() {});
+        if (mounted && _tickerEnabled) setState(() {});
       });
     }
   }
@@ -234,6 +245,7 @@ Future<void> showAddConcurrentRoomDialog(
                         child: InkWell(
                           onTap: () async {
                             Navigator.pop(ctx);
+                            if (!context.mounted) return;
                             try {
                               final ready = await ensureCoreElevatedForRoom(
                                 context,
@@ -313,6 +325,7 @@ Future<void> showAddConcurrentRoomDialog(
                       ),
                       onPressed: () {
                         Navigator.pop(ctx);
+                        if (!context.mounted) return;
                         joinFriendOneClick(context, c);
                       },
                       icon: const Icon(
@@ -330,6 +343,7 @@ Future<void> showAddConcurrentRoomDialog(
                       ),
                       onPressed: () async {
                         Navigator.pop(ctx);
+                        if (!context.mounted) return;
                         try {
                           final resolved =
                               await resolveElevatedModeForTemporarySession(

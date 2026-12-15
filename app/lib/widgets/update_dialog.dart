@@ -27,6 +27,7 @@ Future<void> showUpdateDialog(
 
   await showMd3Dialog<void>(
     context: context,
+    barrierDismissible: false,
     builder: (ctx) => _UpdateDialogContent(
       controller: controller,
       initialInfo: info,
@@ -275,9 +276,11 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
 
-    return ListenableBuilder(
-      listenable: widget.controller,
-      builder: (context, _) {
+    return PopScope(
+      canPop: !_downloading,
+      child: ListenableBuilder(
+        listenable: widget.controller,
+        builder: (context, _) {
         final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
         final progress = widget.controller.updateProgress;
         final stage = progress?.stage ?? 'racing';
@@ -316,8 +319,8 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
           if (mirrorPart.isNotEmpty) mirrorPart,
         ].join(' · ');
 
-        return AlertDialog(
-          contentPadding: const EdgeInsets.fromLTRB(26, 18, 18, 14),
+          return AlertDialog(
+            contentPadding: const EdgeInsets.fromLTRB(26, 18, 18, 14),
           icon: Container(
             width: 48,
             height: 48,
@@ -615,8 +618,9 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
               ),
             ),
           ],
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

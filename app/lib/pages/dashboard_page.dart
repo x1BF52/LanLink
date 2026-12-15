@@ -446,6 +446,8 @@ class DashboardPage extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final active = c.activeRoom;
+    final activeRunning = active != null &&
+        (snap.isRoomRunning(active) || snap.isRoomStarting(active));
 
     return CommonCard(
       selected: true,
@@ -526,14 +528,11 @@ class DashboardPage extends StatelessWidget {
                       icon: const Icon(Icons.copy_rounded, size: 18),
                     ),
                     IconButton(
-                      tooltip: (snap.session.isActive &&
-                              snap.session.roomId == active.id)
+                      tooltip: activeRunning
                           ? s.t('停止联机后可编辑', 'Stop to edit')
                           : s.t('编辑房间', 'Edit Room'),
                       visualDensity: VisualDensity.compact,
-                      onPressed: (c.coreConnected &&
-                              !(snap.session.isActive &&
-                                  snap.session.roomId == active.id))
+                      onPressed: (c.coreConnected && !activeRunning)
                           ? () => showRoomEditorDialog(context, c, existing: active)
                           : null,
                       icon: const Icon(Icons.edit_outlined, size: 18),
@@ -1162,6 +1161,34 @@ class DashboardPage extends StatelessWidget {
                   return;
                 }
                 concurrent = choice == 'concurrent';
+              } else if (anyActiveNow) {
+                final choice = await showMd3Dialog<String>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    icon: const Icon(Icons.bolt_rounded),
+                    title: Text(s.t('切换到临时房间？', 'Switch to Quick Room?')),
+                    content: SizedBox(
+                      width: responsiveDialogWidth(ctx, 460),
+                      child: Text(
+                        s.t(
+                          '将断开当前正在连接的房间。',
+                          'This will disconnect the currently connected room.',
+                        ),
+                      ),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'cancel'),
+                        child: Text(s.t('取消', 'Cancel')),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => Navigator.pop(ctx, 'switch'),
+                        child: Text(s.t('断开并切换', 'Disconnect & Switch')),
+                      ),
+                    ],
+                  ),
+                );
+                if (choice != 'switch' || !context.mounted) return;
               }
               try {
                 final resolved = await resolveElevatedModeForTemporarySession(

@@ -343,6 +343,7 @@ jobs:
             "${SO_ARGS[@]}"
 
       - name: Derive Stable Android Release Keystore (from LANLINK_SIGNING_KEY)
+        if: github.event_name != 'pull_request'
         env:
           LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |

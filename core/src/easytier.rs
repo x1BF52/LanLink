@@ -535,6 +535,12 @@ pub fn build_easytier_toml(
             if virtual_v4.is_some_and(|vip| crate::network::cidr_contains_ipv4(net, prefix, vip)) {
                 continue;
             }
+            // Defense in depth: never accept routes overlapping this host's physical LAN.
+            // Disabled under unit tests so test CIDRs are not affected by the CI host's NICs.
+            #[cfg(not(test))]
+            if crate::network::cidr_overlaps_local_physical_lan(&norm) {
+                continue;
+            }
             if !safe_routes.contains(&norm) {
                 safe_routes.push(norm);
             }
@@ -776,14 +782,32 @@ impl EasyTierRunner {
 
         let runtime_dir = data_dir.join("runtime");
         std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("创建临时运行目录失败: {e}"))?;
-        let config_file = runtime_dir.join(format!("easytier-{}.toml", uuid::Uuid::new_v4()));
-        std::fs::write(&config_file, toml_content)
-            .map_err(|e| format!("写入 EasyTier 配置失败: {e}"))?;
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("设置临时运行目录权限失败: {e}"))?;
+        }
+        let config_file = runtime_dir.join(format!("easytier-{}.toml", uuid::Uuid::new_v4()));
+        let mut create_opts = std::fs::OpenOptions::new();
+        create_opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            create_opts.mode(0o600);
+        }
+        let write_result = (|| -> Result<(), String> {
+            use std::io::Write;
+            let mut f = create_opts
+                .open(&config_file)
+                .map_err(|e| format!("创建 EasyTier 配置文件失败: {e}"))?;
+            f.write_all(toml_content.as_bytes())
+                .map_err(|e| format!("写入 EasyTier 配置失败: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&config_file);
+            return Err(e);
         }
 
         let mut cmd = Command::new(core_path);
@@ -813,9 +837,13 @@ impl EasyTierRunner {
             cmd.creation_flags(0x0800_0000);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 easytier-core 失败: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = std::fs::remove_file(&config_file);
+                return Err(format!("启动 easytier-core 失败: {e}"));
+            }
+        };
 
         let job_guard = ChildJobGuard::new();
         if let (Some(ref guard), Some(pid)) = (&job_guard, child.id()) {

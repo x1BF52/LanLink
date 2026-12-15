@@ -985,6 +985,45 @@ impl AppState {
         };
 
         let prev_owner_id = self.civ6_owner_session_id.read().await.clone();
+        // Capture the previous owner's rebuild parameters before `enable()` calls `disable()`
+        // on the shared bridge, so a failed room switch can restore the live old-owner bridge.
+        let prev_owner_restore = if let Some(ref oid) = prev_owner_id {
+                if let Some(prev_slot) = self.find_slot(Some(oid)).await {
+                    let (prev_mode, prev_role, prev_local, prev_host) = {
+                        let s = prev_slot.info.read().await;
+                        let prev_host_str = if s.host_virtual_ip.is_empty() {
+                            HOST_DEFAULT_VIP.to_string()
+                        } else {
+                            s.host_virtual_ip.clone()
+                        };
+                        let prefix = parse_subnet_prefix(&prev_host_str);
+                        let prev_host = prev_host_str
+                            .parse::<Ipv4Addr>()
+                            .unwrap_or_else(|_| Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
+                        let prev_local = if s.virtual_ip.is_empty() {
+                            Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 2)
+                        } else {
+                            s.virtual_ip
+                                .parse::<Ipv4Addr>()
+                                .unwrap_or_else(|_| Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 2))
+                        };
+                        (s.mode, s.role, prev_local, prev_host)
+                    };
+                    let prev_port = *prev_slot.civ6_notun_tunnel_port.read().await;
+                    Some((
+                        oid.clone(),
+                        prev_mode,
+                        prev_role,
+                        prev_local,
+                        prev_host,
+                        prev_port,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
         if session.mode == NetworkMode::NoTun
             && session.role == RoomRole::Client
@@ -1018,9 +1057,6 @@ impl AppState {
         };
         if let Err(err) = enable_res {
             // Roll back persisted & live flags cleanly to their previous state if bind failed
-            if prev_owner_id.as_deref() != Some(slot.session_id.as_str()) {
-                self.civ6.lock().await.disable();
-            }
             slot.last_req.write().await.civ6_addon = prev_slot_civ6;
             slot.info.write().await.civ6_addon = prev_slot_civ6;
             if let Some(ref rid) = target_room_id {
@@ -1032,6 +1068,55 @@ impl AppState {
                         Ok(())
                     })
                     .await;
+            }
+            // Try to restore the previously owning room's live bridge that `enable()` tore down.
+            let restored_prev_owner = if let Some((
+                ref prev_oid,
+                prev_mode,
+                prev_role,
+                prev_local,
+                prev_host,
+                prev_port,
+            )) = prev_owner_restore
+            {
+                let mut civ6 = self.civ6.lock().await;
+                civ6.set_target_host_ip(prev_host.to_string());
+                match civ6
+                    .enable(
+                        prev_mode,
+                        prev_role,
+                        &prev_local.to_string(),
+                        &prev_host.to_string(),
+                        prev_port,
+                    )
+                    .await
+                {
+                    Ok(()) => Some(prev_oid.clone()),
+                    Err(restore_err) => {
+                        tracing::warn!(
+                            "恢复旧房间文明 6 桥接失败 (session {prev_oid}): {restore_err}"
+                        );
+                        civ6.disable();
+                        None
+                    }
+                }
+            } else {
+                self.civ6.lock().await.disable();
+                None
+            };
+            if let Some(prev_oid) = restored_prev_owner {
+                *self.civ6_owner_session_id.write().await = Some(prev_oid.clone());
+                if let Some(prev_slot) = self.find_slot(Some(&prev_oid)).await {
+                    prev_slot.info.write().await.civ6_addon = true;
+                }
+            } else {
+                // Never leave a ghost owner whose UI says enabled while the live bridge is dead.
+                *self.civ6_owner_session_id.write().await = None;
+                if let Some(prev_oid) = prev_owner_id.as_deref() {
+                    if let Some(prev_slot) = self.find_slot(Some(prev_oid)).await {
+                        prev_slot.info.write().await.civ6_addon = false;
+                    }
+                }
             }
             self.broadcast_snapshot().await;
             return Err(err);

@@ -531,10 +531,16 @@ async fn set_session_force_relay_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<crate::models::ForceRelayRequest>,
 ) -> impl IntoResponse {
-    match state
-        .set_session_force_relay(req.force_relay, req.session_id.as_deref(), None)
-        .await
-    {
+    let force_relay = req.force_relay;
+    let session_id = req.session_id;
+    let res = tokio::spawn(async move {
+        state
+            .set_session_force_relay(force_relay, session_id.as_deref(), None)
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换稳定中继任务异常: {e}")));
+    match res {
         Ok(()) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "force_relay": req.force_relay})),
@@ -572,7 +578,10 @@ async fn toggle_accept_route_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToggleAcceptRouteRequest>,
 ) -> impl IntoResponse {
-    match state.toggle_accept_route(req).await {
+    let res = tokio::spawn(async move { state.toggle_accept_route(req).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("切换远端网段任务异常: {e}")));
+    match res {
         Ok(routes) => (
             StatusCode::OK,
             Json(serde_json::json!({ "ok": true, "accept_routes": routes })),
@@ -703,7 +712,10 @@ async fn add_port_forward(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddPortForwardRequest>,
 ) -> impl IntoResponse {
-    match state.add_port_forward(req).await {
+    let res = tokio::spawn(async move { state.add_port_forward(req).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("添加端口转发任务异常: {e}")));
+    match res {
         Ok(rule) => (StatusCode::OK, Json(rule)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -750,10 +762,14 @@ async fn toggle_game_preset(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TogglePresetRequest>,
 ) -> impl IntoResponse {
-    match state
-        .toggle_game_preset_for_room(&req.preset_id, req.enable, req.room_id.as_deref())
-        .await
-    {
+    let res = tokio::spawn(async move {
+        state
+            .toggle_game_preset_for_room(&req.preset_id, req.enable, req.room_id.as_deref())
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换游戏预设任务异常: {e}")));
+    match res {
         Ok(changed) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "changed": changed})),
@@ -783,7 +799,10 @@ async fn delete_port_forward(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.remove_port_forward(&id).await {
+    let res = tokio::spawn(async move { state.remove_port_forward(&id).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("删除端口转发任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -821,10 +840,14 @@ async fn toggle_civ6(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToggleCiv6Request>,
 ) -> impl IntoResponse {
-    match state
-        .toggle_civ6_addon(req.enable, req.target_host_ip, req.session_id.as_deref())
-        .await
-    {
+    let res = tokio::spawn(async move {
+        state
+            .toggle_civ6_addon(req.enable, req.target_host_ip, req.session_id.as_deref())
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换 Civ6 适配器任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -854,10 +877,14 @@ async fn toggle_generic_adapter(
     Path(id): Path<String>,
     Json(req): Json<ToggleCiv6Request>,
 ) -> impl IntoResponse {
-    match state
-        .toggle_adapter(&id, req.enable, req.target_host_ip, req.session_id.as_deref())
-        .await
-    {
+    let res = tokio::spawn(async move {
+        state
+            .toggle_adapter(&id, req.enable, req.target_host_ip, req.session_id.as_deref())
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换适配器任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -1027,7 +1054,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
         return err_resp(StatusCode::TOO_MANY_REQUESTS, "本地 WebSocket 连接数已达上限")
             .into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    // Construct the guard BEFORE upgrade so even if the handshake fails and the
+    // on_upgrade callback future is dropped without running, Drop decrements the counter.
+    let guard = WsConnGuard(Arc::clone(&state));
+    ws.on_upgrade(move |socket| handle_ws(socket, state, guard))
         .into_response()
 }
 
@@ -1040,8 +1070,7 @@ impl Drop for WsConnGuard {
     }
 }
 
-async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
-    let _conn_guard = WsConnGuard(Arc::clone(&state));
+async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>, _conn_guard: WsConnGuard) {
     let send_timeout = std::time::Duration::from_secs(10);
     // Subscribe BEFORE snapshotting so no state broadcast between initial frame and loop is lost
     let mut rx = state.ws_tx.subscribe();

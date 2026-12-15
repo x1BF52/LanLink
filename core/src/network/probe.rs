@@ -148,10 +148,13 @@ fn run_single_icmp_ping(ip: &str) -> Option<f64> {
     };
     #[cfg(not(windows))]
     let output = {
-        std::process::Command::new("ping")
-            .args(["-c", "1", "-W", "1", ip])
-            .output()
-            .ok()?
+        let mut cmd = std::process::Command::new("ping");
+        cmd.args(["-c", "1"]);
+        #[cfg(target_os = "macos")]
+        cmd.args(["-W", "1000"]);
+        #[cfg(not(target_os = "macos"))]
+        cmd.args(["-W", "1"]);
+        cmd.arg(ip).output().ok()?
     };
     if !output.status.success() {
         return None;
@@ -191,6 +194,10 @@ pub(super) fn parse_ping_time_ms(text: &str) -> Option<f64> {
 fn is_allowed_port_test_target(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            // Explicitly reject Alibaba Cloud metadata endpoint (100.100.100.200)
+            if v4 == Ipv4Addr::new(100, 100, 100, 200) {
+                return false;
+            }
             // Explicitly block link-local / cloud metadata (169.254.0.0/16)
             if v4.is_link_local() {
                 return false;

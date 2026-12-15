@@ -61,28 +61,38 @@ struct NamedMutexGuard {
 }
 
 #[cfg(windows)]
+enum MutexAcquireResult {
+    Acquired(NamedMutexGuard),
+    TimedOut,
+    Failed,
+}
+
+#[cfg(windows)]
 impl NamedMutexGuard {
-    fn acquire(name: &str) -> Option<Self> {
+    fn acquire(name: &str, timeout_ms: u32) -> MutexAcquireResult {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-        use windows_sys::Win32::System::Threading::{
-            CreateMutexW, WaitForSingleObject, INFINITE,
-        };
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         const WAIT_OBJECT_0: u32 = 0x0000_0000;
         const WAIT_ABANDONED: u32 = 0x0000_0080;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             if handle.is_null() {
-                return None;
+                return MutexAcquireResult::Failed;
             }
             let already_existed = GetLastError() == ERROR_ALREADY_EXISTS;
-            let wait_res = WaitForSingleObject(handle, INFINITE);
+            let wait_res = WaitForSingleObject(handle, timeout_ms);
             if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED {
                 CloseHandle(handle);
-                return None;
+                return if wait_res == WAIT_TIMEOUT {
+                    MutexAcquireResult::TimedOut
+                } else {
+                    MutexAcquireResult::Failed
+                };
             }
-            Some(Self {
+            MutexAcquireResult::Acquired(Self {
                 handle,
                 already_existed,
             })
@@ -250,7 +260,16 @@ fn is_bundle_intact(target_dir: &Path) -> bool {
 fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
     // Global runtime mutex serializes extraction & version cleanup across different versions.
     #[cfg(windows)]
-    let _extract_lock = NamedMutexGuard::acquire("Local\\LanLink_Runtime_Lock_v1");
+    let _extract_lock = match NamedMutexGuard::acquire("Local\\LanLink_Runtime_Lock_v1", 30_000) {
+        MutexAcquireResult::Acquired(g) => Some(g),
+        MutexAcquireResult::TimedOut => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for another LanLink instance to finish extracting runtime",
+            ));
+        }
+        MutexAcquireResult::Failed => None,
+    };
 
     let target_dir = root.join(PAYLOAD_HASH);
     let app_exe = target_dir.join(if cfg!(windows) {
@@ -310,7 +329,14 @@ fn main() {
         .collect();
 
     #[cfg(windows)]
-    let _launch_guard = NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1");
+    let _launch_guard = match NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1", 20_000) {
+        MutexAcquireResult::Acquired(g) => Some(g),
+        MutexAcquireResult::TimedOut => {
+            show_error_dialog("另一个 LanLink 实例正在启动或更新中，请稍候片刻后再试。");
+            std::process::exit(1);
+        }
+        MutexAcquireResult::Failed => None,
+    };
 
     if is_headless {
         #[cfg(windows)]

@@ -8,7 +8,7 @@ use crate::easytier::parse_subnet_prefix;
 use crate::models::{
     ContinuousPingReport, ContinuousPingRequest, NetworkMode, PokePeerRequest, PortForwardRule,
     RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest,
-    ToggleAcceptRouteRequest, WakeWolRequest, WakeWolResponse,
+    ToggleAcceptRouteRequest, WakeWolRequest, WakeWolResponse, WolDevice,
 };
 use crate::network::{detect_occupied_ipv4_networks, suggest_room_host_vip, Ipv4Network};
 use crate::poke::{send_poke_udp, OUTGOING_PER_TARGET_COOLDOWN};
@@ -118,13 +118,13 @@ impl AppState {
                 .find(|r| r.room_name == session.room_name)
                 .map(|r| r.id.clone())
         };
-        if let Some(existing_id) = existing {
+        let existing_room = if let Some(existing_id) = existing {
             let cfg = self.persisted.read().await;
             let decrypted = self.store.decrypt_rooms(&cfg.rooms);
-            if let Some(found) = decrypted.into_iter().find(|r| r.id == existing_id) {
-                return Ok(found);
-            }
-        }
+            decrypted.into_iter().find(|r| r.id == existing_id)
+        } else {
+            None
+        };
         let label = custom_label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -135,71 +135,118 @@ impl AppState {
                     .unwrap_or(&session.room_name);
                 format!("联机房 · {suffix}")
             });
-        let (saved_presets, saved_peers, saved_bports, saved_use_public) = {
+        let (
+            saved_presets,
+            saved_peers,
+            saved_bports,
+            saved_use_public,
+            saved_wol_whitelist_only,
+            saved_wol_devices,
+        ) = {
             let lr = slot.last_req.read().await;
+            let wol_devices = lr
+                .wol_allowed_macs
+                .as_ref()
+                .map(|macs| {
+                    macs.iter()
+                        .filter_map(|m| {
+                            let (_, norm) = parse_and_normalize_mac(m).ok()?;
+                            let tail = &norm[norm.len().saturating_sub(5)..];
+                            Some(WolDevice {
+                                id: String::new(),
+                                name: format!("设备 {tail}"),
+                                mac: norm,
+                                relay_ip: None,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             (
                 lr.game_presets.clone(),
                 lr.peer_uris.clone(),
                 lr.broadcast_ports.clone(),
                 lr.use_public_relays.unwrap_or(true),
+                lr.wol_allowed_macs.is_some(),
+                wol_devices,
             )
         };
-        let is_civ6_owner =
-            self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
-        let civ6_addon_active = is_civ6_owner && self.civ6.lock().await.is_enabled();
-        let saved = self
-            .upsert_room(
-                None,
-                RoomProfileInput {
-                    label,
-                    role: session.role,
-                    mode: session.mode,
-                    room_name: session.room_name.clone(),
-                    room_secret: secret,
-                    peer_uris: saved_peers,
-                    use_public_relays: saved_use_public,
-                    civ6_addon: civ6_addon_active,
-                    broadcast_relay: session.broadcast_relay,
-                    broadcast_ports: saved_bports,
-                    game_presets: saved_presets,
-                    host_virtual_ip: (!session.host_virtual_ip.is_empty())
-                        .then_some(session.host_virtual_ip.clone()),
-                    local_virtual_ip: None,
-                    proxy_networks: session.proxy_networks.clone(),
-                    accept_routes: session.accept_routes.clone(),
-                    allow_wol_relay: session.allow_wol_relay,
-                    wol_whitelist_only: false,
-                    wol_devices: Vec::new(),
-                },
-            )
-            .await?;
-        // Migrate any custom ephemeral port forwards onto the newly saved room.
-        let custom_ephemeral: Vec<PortForwardRule> = slot
-            .ephemeral_port_forwards
-            .read()
-            .await
-            .iter()
-            .filter(|r| r.preset_id.is_none())
-            .cloned()
-            .collect();
-        if !custom_ephemeral.is_empty() {
-            let cfg_clone = {
+        let (saved, created_new) = if let Some(found) = existing_room {
+            (found, false)
+        } else {
+            let is_civ6_owner = self
+                .civ6_owner_session_id
+                .read()
+                .await
+                .as_deref()
+                == Some(slot.session_id.as_str());
+            let civ6_addon_active = is_civ6_owner && self.civ6.lock().await.is_enabled();
+            let saved = self
+                .upsert_room(
+                    None,
+                    RoomProfileInput {
+                        label,
+                        role: session.role,
+                        mode: session.mode,
+                        room_name: session.room_name.clone(),
+                        room_secret: secret,
+                        peer_uris: saved_peers,
+                        use_public_relays: saved_use_public,
+                        civ6_addon: civ6_addon_active,
+                        broadcast_relay: session.broadcast_relay,
+                        broadcast_ports: saved_bports,
+                        game_presets: saved_presets,
+                        host_virtual_ip: (!session.host_virtual_ip.is_empty())
+                            .then_some(session.host_virtual_ip.clone()),
+                        local_virtual_ip: None,
+                        proxy_networks: session.proxy_networks.clone(),
+                        accept_routes: session.accept_routes.clone(),
+                        allow_wol_relay: session.allow_wol_relay,
+                        wol_whitelist_only: saved_wol_whitelist_only,
+                        wol_devices: saved_wol_devices,
+                    },
+                )
+                .await?;
+            (saved, true)
+        };
+        // Migrate ephemeral port forwards onto the saved room, deduplicating by
+        // (room_id, preset_id, local_port, remote_port, protocol).
+        let ephemeral_forwards: Vec<PortForwardRule> =
+            slot.ephemeral_port_forwards.read().await.clone();
+        if !ephemeral_forwards.is_empty() {
+            let migrated_cfg = {
                 let mut cfg = self.persisted.write().await;
-                for mut rule in custom_ephemeral {
+                let mut changed = false;
+                for mut rule in ephemeral_forwards {
+                    let duplicate = cfg.port_forwards.iter().any(|existing| {
+                        existing.room_id.as_deref() == Some(saved.id.as_str())
+                            && existing.preset_id == rule.preset_id
+                            && existing.local_port == rule.local_port
+                            && existing.remote_port == rule.remote_port
+                            && existing.protocol == rule.protocol
+                    });
+                    if duplicate {
+                        continue;
+                    }
                     rule.room_id = Some(saved.id.clone());
                     cfg.port_forwards.push(rule);
+                    changed = true;
                 }
-                cfg.clone()
+                changed.then(|| cfg.clone())
             };
-            let _ = self.save_config_snapshot(cfg_clone).await;
-            self.broadcast_snapshot().await;
+            if let Some(cfg_clone) = migrated_cfg {
+                let _ = self.save_config_snapshot(cfg_clone).await;
+                self.broadcast_snapshot().await;
+            }
         }
-        self.append_log(
-            "ok",
-            "room",
-            format!("已将当前临时房间保存为常用房间「{}」", saved.label),
-        )
-        .await;
+        if created_new {
+            self.append_log(
+                "ok",
+                "room",
+                format!("已将当前临时房间保存为常用房间「{}」", saved.label),
+            )
+            .await;
+        }
         Ok(saved)
     }
 
@@ -456,8 +503,9 @@ impl AppState {
             }
         }
 
-        let (updated_routes, reload_req) = {
+        let (previous_routes, updated_routes, reload_req) = {
             let mut lr = slot.last_req.write().await;
+            let previous_routes = lr.accept_routes.clone();
             if req.accept {
                 if !lr.accept_routes.contains(&norm_cidr) {
                     if lr.accept_routes.len() >= 16 {
@@ -468,13 +516,13 @@ impl AppState {
             } else {
                 lr.accept_routes.retain(|c| c != &norm_cidr);
             }
-            (lr.accept_routes.clone(), lr.clone())
+            (previous_routes, lr.accept_routes.clone(), lr.clone())
         };
 
-        if let Some(rid) = room_id {
+        if let Some(ref rid) = room_id {
             let cfg_clone = {
                 let mut cfg = self.persisted.write().await;
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid) {
+                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid.as_str()) {
                     room.accept_routes = updated_routes.clone();
                     room.updated_at = Utc::now();
                 }
@@ -504,8 +552,26 @@ impl AppState {
                 )
                 .await
             {
-                self.append_log("warn", "session", format!("热重载失败: {e}"))
-                    .await;
+                slot.last_req.write().await.accept_routes = previous_routes.clone();
+                if let Some(ref rid) = room_id {
+                    let cfg_clone = {
+                        let mut cfg = self.persisted.write().await;
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid.as_str()) {
+                            room.accept_routes = previous_routes.clone();
+                            room.updated_at = Utc::now();
+                        }
+                        cfg.clone()
+                    };
+                    let _ = self.save_config_snapshot(cfg_clone).await;
+                }
+                self.append_log(
+                    "warn",
+                    "session",
+                    format!("热重载失败，已回滚远端网段变更: {e}"),
+                )
+                .await;
+                self.broadcast_snapshot().await;
+                return Err(e);
             }
         }
         Ok(updated_routes)

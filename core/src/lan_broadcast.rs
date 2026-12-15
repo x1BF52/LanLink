@@ -202,8 +202,8 @@ async fn spawn_mc_local_tcp_proxy(
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -401,8 +401,8 @@ impl LanBroadcastRelay {
 
                 loop {
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
@@ -435,7 +435,8 @@ impl LanBroadcastRelay {
                             };
                             if n == 0 { continue; }
                             if n >= buf.len() {
-                                tracing::warn!("LAN broadcast packet on UDP :{port} hit {}B buffer cap and may be truncated", buf.len());
+                                tracing::warn!("LAN broadcast packet on UDP :{port} hit {}B buffer cap and was truncated; dropping packet", buf.len());
+                                continue;
                             }
                             let payload = &buf[..n];
 
@@ -532,7 +533,6 @@ impl LanBroadcastRelay {
                                         } else {
                                             None
                                         };
-
                                         {
                                             let mut map = detected_ref.write().await;
                                             map.retain(|_, (_, ts)| now.duration_since(*ts) < MC_PROXY_IDLE_TIMEOUT);
@@ -552,9 +552,21 @@ impl LanBroadcastRelay {
                                             );
                                         }
 
-                                        let inject_bytes = local_proxy_port
-                                            .and_then(|lp| rewrite_mc_java_announce_port(payload, lp))
-                                            .unwrap_or_else(|| payload.to_vec());
+                                        let Some(local_proxy_port) = local_proxy_port else {
+                                            tracing::warn!(
+                                                "MC local TCP proxy unavailable for {src_v4}:{remote_port} (table full or bind failed); skipping injection of unrewritten port"
+                                            );
+                                            continue;
+                                        };
+
+                                        let Some(inject_bytes) =
+                                            rewrite_mc_java_announce_port(payload, local_proxy_port)
+                                        else {
+                                            tracing::warn!(
+                                                "Failed to rewrite MC Java announce port for {src_v4}:{remote_port}; dropping announce"
+                                            );
+                                            continue;
+                                        };
                                         let inject_key = short_payload_hash(port, &inject_bytes);
                                         injected_echoes.insert(key, now);
                                         injected_echoes.insert(inject_key, now);
@@ -667,8 +679,8 @@ impl LanBroadcastRelay {
                                                         let mut rbuf = [0u8; 8192];
                                                         loop {
                                                             tokio::select! {
-                                                                _ = pump_rx.changed() => {
-                                                                    if *pump_rx.borrow() { break; }
+                                                                res = pump_rx.changed() => {
+                                                                    if res.is_err() || *pump_rx.borrow() { break; }
                                                                 }
                                                                 r = tokio::time::timeout(
                                                                     QUERY_SESSION_IDLE_TIMEOUT,

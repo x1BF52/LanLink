@@ -42,7 +42,10 @@ class MainActivity : FlutterActivity() {
 
         fun emitAndroidEvent(event: String) {
             mainHandler.post {
-                eventSink?.success(event)
+                try {
+                    eventSink?.success(event)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -122,8 +125,13 @@ class MainActivity : FlutterActivity() {
                     result.success(false)
                 } else {
                     pendingVpnResult = result
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(prepareIntent, REQ_VPN_PREPARE)
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(prepareIntent, REQ_VPN_PREPARE)
+                    } catch (_: Throwable) {
+                        pendingVpnResult = null
+                        result.success(false)
+                    }
                 }
             }
 
@@ -304,7 +312,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun detectExternalVpnActive(): Boolean {
-        if (LanLinkVpnService.isServiceActive()) {
+        if (LanLinkVpnService.isInstancePresent()) {
             return false
         }
         return try {

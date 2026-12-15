@@ -62,6 +62,9 @@ class CoreClient {
 
   static const String expectedCoreVersion = '0.9.1';
 
+  static final RegExp _externalTokenFormatRe =
+      RegExp(r'^[0-9a-fA-F]{32,128}$');
+
   /// Optional client-side log hook so daemon launch failures / early exits are captured
   /// in diagnostic exports even if `lanlink-core.exe` never came online.
   void Function(String level, String message)? onClientLog;
@@ -249,8 +252,8 @@ class CoreClient {
         return null;
       }
       if (!file.existsSync()) return null;
-      final raw = file.readAsStringSync().trim();
-      return raw.length >= 32 ? raw : null;
+      final raw = file.readAsStringSync();
+      return _externalTokenFormatRe.hasMatch(raw) ? raw : null;
     } catch (_) {
       return null;
     }
@@ -500,7 +503,7 @@ class CoreClient {
     final ws = await WebSocket.connect(
       wsUrl,
       headers: {'X-LanLink-Token': _authToken},
-    );
+    ).timeout(const Duration(seconds: 5));
     _ws = ws;
     return ws;
   }

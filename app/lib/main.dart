@@ -125,6 +125,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   late final AppLifecycleListener _lifecycleListener;
   bool _exitDialogOpen = false;
   bool _exiting = false;
+  (bool, String, int, bool)? _lastTrayStatusKey;
   String? _cachedSeedHex;
   ThemeData? _cachedLightTheme;
   ThemeData? _cachedDarkTheme;
@@ -204,17 +205,23 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     if (!DesktopWindowService.instance.isTrayReady) return;
     final snap = _controller.snapshot;
     final activeCount = snap.activeSessionCount;
+    final isConnected = activeCount > 0 || snap.session.isConnected;
     final roomLabel = activeCount > 1
         ? _controller.strings.t('$activeCount 个房间运行中', '$activeCount rooms live')
         : (snap.session.label.isNotEmpty
             ? snap.session.label
             : (snap.activeRoom?.label ?? snap.session.roomName));
+    final playerCount = snap.playerPeers.length;
+    final isZh = _controller.strings.isZh;
+    final key = (isConnected, roomLabel, playerCount, isZh);
+    if (_lastTrayStatusKey == key) return;
+    _lastTrayStatusKey = key;
     unawaited(
       DesktopWindowService.instance.updateTrayStatus(
-        isConnected: activeCount > 0 || snap.session.isConnected,
+        isConnected: isConnected,
         roomLabel: roomLabel,
-        playerCount: snap.playerPeers.length,
-        isZh: _controller.strings.isZh,
+        playerCount: playerCount,
+        isZh: isZh,
       ),
     );
   }
@@ -251,36 +258,40 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     if (ctx == null || !ctx.mounted || _exitDialogOpen) return;
     _exitDialogOpen = true;
     final s = _controller.strings;
-    final choice = await showMd3Dialog<String>(
-      context: ctx,
-      builder: (dCtx) => AlertDialog(
-        icon: const Icon(Icons.power_settings_new_rounded),
-        title: Text(s.t('正在联机，关闭窗口？', 'Close while connected?')),
-        content: Text(
-          s.t(
-            '可缩至系统托盘保持后台联机，或断开连接并退出。',
-            'Hide to the system tray to stay connected, or disconnect and exit.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dCtx, 'cancel'),
-            child: Text(s.t('保持打开', 'Keep Open')),
-          ),
-          if (DesktopWindowService.instance.isTrayReady)
-            FilledButton.tonalIcon(
-              onPressed: () => Navigator.pop(dCtx, 'tray'),
-              icon: const Icon(Icons.south_east_rounded, size: 17),
-              label: Text(s.t('最小化到托盘', 'Hide to Tray')),
+    final String? choice;
+    try {
+      choice = await showMd3Dialog<String>(
+        context: ctx,
+        builder: (dCtx) => AlertDialog(
+          icon: const Icon(Icons.power_settings_new_rounded),
+          title: Text(s.t('正在联机，关闭窗口？', 'Close while connected?')),
+          content: Text(
+            s.t(
+              '可缩至系统托盘保持后台联机，或断开连接并退出。',
+              'Hide to the system tray to stay connected, or disconnect and exit.',
             ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dCtx, 'exit'),
-            child: Text(s.t('断开并退出', 'Disconnect & Exit')),
           ),
-        ],
-      ),
-    );
-    _exitDialogOpen = false;
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dCtx, 'cancel'),
+              child: Text(s.t('保持打开', 'Keep Open')),
+            ),
+            if (DesktopWindowService.instance.isTrayReady)
+              FilledButton.tonalIcon(
+                onPressed: () => Navigator.pop(dCtx, 'tray'),
+                icon: const Icon(Icons.south_east_rounded, size: 17),
+                label: Text(s.t('最小化到托盘', 'Hide to Tray')),
+              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dCtx, 'exit'),
+              child: Text(s.t('断开并退出', 'Disconnect & Exit')),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _exitDialogOpen = false;
+    }
 
     if (choice == 'tray') {
       await DesktopWindowService.instance.hideToTray();

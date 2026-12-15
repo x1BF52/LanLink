@@ -153,8 +153,8 @@ pub fn start_tun_l3_discovery_helper(local_vip: Ipv4Addr, host_vip: Ipv4Addr) ->
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -277,8 +277,8 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
         let mut buf = [0u8; 8192];
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -340,9 +340,24 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                         removed.reader_task.abort();
                                     }
                                 }
-                                if let Some(entry) = map.get_mut(&client_addr) {
-                                    entry.last_seen = now;
-                                    Some(entry.sock.clone())
+                                let reusable = if map
+                                    .get(&client_addr)
+                                    .is_some_and(|entry| !entry.reader_task.is_finished())
+                                {
+                                    if let Some(entry) = map.get_mut(&client_addr) {
+                                        entry.last_seen = now;
+                                        Some(entry.sock.clone())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    if let Some(stale) = map.remove(&client_addr) {
+                                        stale.reader_task.abort();
+                                    }
+                                    None
+                                };
+                                if let Some(existing_sock) = reusable {
+                                    Some(existing_sock)
                                 } else {
                                     if map.len() >= MAX_PEER_SESSIONS {
                                         if let Some(oldest_key) = map
@@ -382,8 +397,8 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                             let mut sbuf = [0u8; 8192];
                                             loop {
                                                 tokio::select! {
-                                                    _ = s_rx.changed() => {
-                                                        if *s_rx.borrow() { break; }
+                                                    res = s_rx.changed() => {
+                                                        if res.is_err() || *s_rx.borrow() { break; }
                                                     }
                                                     r = reader_s.recv_from(&mut sbuf) => {
                                                         let Ok((sn, _)) = r else { break };
@@ -478,7 +493,7 @@ pub async fn start_notun_client_bridge(
         let mut req_seq = 1u32;
         loop {
             tokio::select! {
-                _ = rx1.changed() => { if *rx1.borrow() { break; } }
+                res = rx1.changed() => { if res.is_err() || *rx1.borrow() { break; } }
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {
                     let insp = inspect_local_civ6();
                     if !insp.running {
@@ -525,7 +540,7 @@ pub async fn start_notun_client_bridge(
         let mut buf = [0u8; 8192];
         loop {
             tokio::select! {
-                _ = rx2.changed() => { if *rx2.borrow() { break; } }
+                res = rx2.changed() => { if res.is_err() || *rx2.borrow() { break; } }
                 res = f_sess2.recv_from(&mut buf) => {
                     let Ok((n, src)) = res else { continue };
                     // Ignore any malformed source endpoint with an invalid port 0.
@@ -555,7 +570,7 @@ pub async fn start_notun_client_bridge(
         let mut buf = [0u8; 8192];
         loop {
             tokio::select! {
-                _ = rx3.changed() => { if *rx3.borrow() { break; } }
+                res = rx3.changed() => { if res.is_err() || *rx3.borrow() { break; } }
                 res = t_sock3.recv_from(&mut buf) => {
                     let Ok((n, src)) = res else { continue };
                     // Only accept frames coming from the local EasyTier tunnel endpoint

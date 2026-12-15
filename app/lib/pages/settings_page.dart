@@ -91,11 +91,13 @@ class _SettingsPageState extends State<SettingsPage> {
     _lastSvcInstalledFlag = widget.controller.snapshot.serviceStatus.installed;
   }
 
-  Future<void> _applySettings(UserSettings next) async {
+  Future<bool> _applySettings(UserSettings next) async {
     try {
       await widget.controller.updateSettings(next);
+      return true;
     } catch (e) {
       if (mounted) context.showToast(e.toString());
+      return false;
     }
   }
 

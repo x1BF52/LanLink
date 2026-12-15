@@ -92,7 +92,7 @@ class AppController extends ChangeNotifier {
   DateTime? _confirmedFocusSessionUntil;
 
   bool _coreConnected;
-  bool _busy = false;
+  int _busyDepth = 0;
   BusyAction _busyAction = BusyAction.none;
   bool _checkingUpdate = false;
   bool _applyingUpdate = false;
@@ -106,6 +106,7 @@ class AppController extends ChangeNotifier {
   Timer? _reconnectTimer;
   StreamSubscription<dynamic>? _wsSub;
   int _wsGeneration = 0;
+  bool _wsParseErrorLogged = false;
   bool _disposed = false;
 
   /// Tracks invite links copied by THIS user so the auto-clipboard detector
@@ -204,8 +205,18 @@ class AppController extends ChangeNotifier {
   bool get coreConnected => _coreConnected;
   bool get isAttachedToExternalCore => _client.isAttachedToExternalCore;
   String get attachedCoreMode => _client.attachedCoreMode;
-  bool get busy => _busy;
+  bool get busy => _busyDepth > 0;
   BusyAction get busyAction => _busyAction;
+
+  void _enterBusy([BusyAction? action]) {
+    _busyDepth++;
+    if (action != null) _busyAction = action;
+  }
+
+  void _leaveBusy() {
+    if (_busyDepth > 0) _busyDepth--;
+    if (_busyDepth == 0) _busyAction = BusyAction.none;
+  }
   bool get checkingUpdate => _checkingUpdate;
   bool get applyingUpdate => _applyingUpdate;
   UpdateProgress? get updateProgress => _updateProgress;
@@ -270,7 +281,7 @@ class AppController extends ChangeNotifier {
     if (AndroidBridge.instance.isAndroid && _androidEventSub == null) {
       _androidEventSub = AndroidBridge.instance.events.listen(_onAndroidEvent);
     }
-    _busy = true;
+    _enterBusy();
     notifyListeners();
 
     try {
@@ -287,7 +298,7 @@ class AppController extends ChangeNotifier {
         _scheduleReconnect();
       }
     } finally {
-      _busy = false;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -317,8 +328,8 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _stopSessionAfterIdle() async {
-    // Wait briefly if another user action holds `_busy` so we never race and stomp `_busy`.
-    for (var i = 0; i < 40 && _busy && !_disposed; i++) {
+    // Wait briefly if another user action holds `busy` so we never race and stomp it.
+    for (var i = 0; i < 40 && busy && !_disposed; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     if (_disposed || !_snapshot.session.isActive) return;
@@ -364,40 +375,52 @@ class AppController extends ChangeNotifier {
       if (_activeAndroidVpnKey != vpnKey) {
         _activeAndroidVpnKey = vpnKey;
         _activeAndroidNotifKey = notifKey;
-        _androidVpnOp = _androidVpnOp.then((_) async {
+        _androidVpnOp = _androidVpnOp.catchError((_) {}).then((_) async {
           if (_disposed || _activeAndroidVpnKey != vpnKey) return;
-          final ok = await AndroidBridge.instance.startVpn(
-            virtualIp: vip,
-            roomName: displayTitle,
-            subtitle: subtitle,
-            isTun: isTun,
-            acceptRoutes: session.acceptRoutes,
-          );
-          if (!ok && !_disposed && _activeAndroidVpnKey == vpnKey) {
-            _activeAndroidVpnKey = null;
-            _activeAndroidNotifKey = null;
-            _androidVpnFailedKey = vpnKey;
-            addLocalClientLog(
-              'error',
-              isTun
-                  ? 'Android VPN 服务启动失败（可能缺少 VPN 授权）'
-                  : 'Android 后台保活服务启动失败，息屏后联机可能中断',
+          try {
+            final ok = await AndroidBridge.instance.startVpn(
+              virtualIp: vip,
+              roomName: displayTitle,
+              subtitle: subtitle,
+              isTun: isTun,
+              acceptRoutes: session.acceptRoutes,
             );
-            if (isTun) {
-              await stopSession();
+            if (!ok && !_disposed && _activeAndroidVpnKey == vpnKey) {
+              _activeAndroidVpnKey = null;
+              _activeAndroidNotifKey = null;
+              _androidVpnFailedKey = vpnKey;
+              addLocalClientLog(
+                'error',
+                isTun
+                    ? 'Android VPN 服务启动失败（可能缺少 VPN 授权）'
+                    : 'Android 后台保活服务启动失败，息屏后联机可能中断',
+              );
+              if (isTun) {
+                try {
+                  await stopSession();
+                } catch (e) {
+                  addLocalClientLog('warn', '启动失败后停止会话异常: $e');
+                }
+              }
             }
+          } catch (e) {
+            addLocalClientLog('warn', 'Android VPN 启动操作异常: $e');
           }
         });
       } else if (_activeAndroidNotifKey != notifKey) {
         _activeAndroidNotifKey = notifKey;
-        _androidVpnOp = _androidVpnOp.then((_) async {
+        _androidVpnOp = _androidVpnOp.catchError((_) {}).then((_) async {
           if (_disposed || _activeAndroidNotifKey != notifKey) return;
-          await AndroidBridge.instance.updateVpnNotification(
-            virtualIp: vip,
-            roomName: displayTitle,
-            subtitle: subtitle,
-            isTun: isTun,
-          );
+          try {
+            await AndroidBridge.instance.updateVpnNotification(
+              virtualIp: vip,
+              roomName: displayTitle,
+              subtitle: subtitle,
+              isTun: isTun,
+            );
+          } catch (e) {
+            addLocalClientLog('warn', '更新 Android VPN 通知异常: $e');
+          }
         });
       }
     } else if (!session.isActive) {
@@ -405,9 +428,13 @@ class AppController extends ChangeNotifier {
       if (_activeAndroidVpnKey != null) {
         _activeAndroidVpnKey = null;
         _activeAndroidNotifKey = null;
-        _androidVpnOp = _androidVpnOp.then((_) async {
+        _androidVpnOp = _androidVpnOp.catchError((_) {}).then((_) async {
           if (_activeAndroidVpnKey != null) return;
-          await AndroidBridge.instance.stopVpn();
+          try {
+            await AndroidBridge.instance.stopVpn();
+          } catch (e) {
+            addLocalClientLog('warn', '停止 Android VPN 服务异常: $e');
+          }
         });
       }
     }
@@ -426,6 +453,7 @@ class AppController extends ChangeNotifier {
     // Stop EasyTier / core BEFORE closing Android's TUN fd so EasyTier never reads a closed/reused fd.
     await _client.shutdownDaemonCleanly(forceStopExternal: forceStopExternal);
     if (AndroidBridge.instance.isAndroid) {
+      await _androidVpnOp.catchError((_) {});
       await AndroidBridge.instance.stopVpn();
     }
   }
@@ -434,7 +462,7 @@ class AppController extends ChangeNotifier {
   Future<bool> elevateCoreInPlaceWindows() async {
     if (!Platform.isWindows) return false;
     _reconnectTimer?.cancel();
-    _busy = true;
+    _enterBusy();
     notifyListeners();
     try {
       _wsGeneration++;
@@ -457,7 +485,7 @@ class AppController extends ChangeNotifier {
       }
       rethrow;
     } finally {
-      _busy = false;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -567,7 +595,12 @@ class AppController extends ChangeNotifier {
               );
               onPokeReceived?.call(poke);
             }
-          } catch (_) {}
+          } catch (e) {
+            if (!_wsParseErrorLogged) {
+              _wsParseErrorLogged = true;
+              addLocalClientLog('warn', 'WS 快照解析异常: $e');
+            }
+          }
         },
         onError: (_) => _onWsClosed(gen),
         onDone: () => _onWsClosed(gen),
@@ -1107,27 +1140,23 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> startActiveRoom({String? roomId, bool concurrent = false}) async {
-    _busy = true;
-    _busyAction = BusyAction.starting;
+    _enterBusy(BusyAction.starting);
     notifyListeners();
     try {
       await _client.startActiveRoom(roomId: roomId, concurrent: concurrent);
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
 
   Future<void> stopSession({String? sessionId, bool stopAll = false}) async {
-    _busy = true;
-    _busyAction = BusyAction.stopping;
+    _enterBusy(BusyAction.stopping);
     notifyListeners();
     try {
       await _client.stopSession(sessionId: sessionId, stopAll: stopAll);
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -1158,14 +1187,12 @@ class AppController extends ChangeNotifier {
 
   /// Switch between `tun` and `no_tun`, automatically restarting EasyTier if running.
   Future<bool> switchNetworkMode(String mode, {String? sessionId}) async {
-    _busy = true;
-    _busyAction = BusyAction.switching;
+    _enterBusy(BusyAction.switching);
     notifyListeners();
     try {
       return await _client.switchNetworkMode(mode, sessionId: sessionId);
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -1179,14 +1206,12 @@ class AppController extends ChangeNotifier {
       );
 
   Future<void> switchActiveRoleToClient() async {
-    _busy = true;
-    _busyAction = BusyAction.switching;
+    _enterBusy(BusyAction.switching);
     notifyListeners();
     try {
       await _client.switchActiveRoleToClient();
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -1195,14 +1220,12 @@ class AppController extends ChangeNotifier {
     bool forceRelay, {
     String? sessionId,
   }) async {
-    _busy = true;
-    _busyAction = BusyAction.switching;
+    _enterBusy(BusyAction.switching);
     notifyListeners();
     try {
       await _client.setSessionForceRelay(forceRelay, sessionId: sessionId);
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -1616,8 +1639,7 @@ class AppController extends ChangeNotifier {
 
     // Temporary session presets/port-forwards are scoped strictly inside `startTemporarySession`
     // via `gamePresets` so joining an invite never pollutes saved rooms' port forwards.
-    _busy = true;
-    _busyAction = BusyAction.starting;
+    _enterBusy(BusyAction.starting);
     notifyListeners();
     try {
       await startTemporarySession(
@@ -1637,8 +1659,7 @@ class AppController extends ChangeNotifier {
         customPortForwards: payload.customPortForwards,
       );
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -1648,14 +1669,12 @@ class AppController extends ChangeNotifier {
     String? mode,
     bool concurrent = false,
   }) async {
-    _busy = true;
-    _busyAction = BusyAction.starting;
+    _enterBusy(BusyAction.starting);
     notifyListeners();
     try {
       await _client.startQuickTemporaryHost(mode: mode, concurrent: concurrent);
     } finally {
-      _busy = false;
-      _busyAction = BusyAction.none;
+      _leaveBusy();
       notifyListeners();
     }
   }
@@ -1870,12 +1889,12 @@ class AppController extends ChangeNotifier {
       _client.probeCiv6(targetHostIp: targetHostIp);
 
   Future<void> runDiagnostics() async {
-    _busy = true;
+    _enterBusy();
     notifyListeners();
     try {
       await _client.runDiagnostics();
     } finally {
-      _busy = false;
+      _leaveBusy();
       notifyListeners();
     }
   }

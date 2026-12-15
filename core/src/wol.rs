@@ -467,7 +467,7 @@ impl WolRelayListener {
                             Duration::from_secs(2)
                         };
                         tokio::select! {
-                            _ = stop_rx.changed() => { return; }
+                            res = stop_rx.changed() => { if res.is_err() || *stop_rx.borrow() { return; } }
                             _ = tokio::time::sleep(backoff) => {}
                         }
                     }
@@ -487,8 +487,8 @@ impl WolRelayListener {
 
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
                             break;
                         }
                     }
