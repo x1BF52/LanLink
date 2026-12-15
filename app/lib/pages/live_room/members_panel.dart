@@ -1,7 +1,7 @@
 part of '../live_room_page.dart';
 
 extension _LiveRoomMembers on _LiveRoomPageState {
-  /// Full remaining-height scrollable Squad Members panel with search, filter, and 2-column grid.
+  /// Scrollable room members panel with search, filter, and responsive grid.
   Widget _buildMembersPanel(
     BuildContext context,
     AppSnapshot snap, {
@@ -73,7 +73,7 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                     horizontal: 10,
                     vertical: 8,
                   ),
-                  hintText: s.t('搜索昵称或 IP...', 'Search name/IP...'),
+                  hintText: s.t('搜索昵称或 IP…', 'Search name/IP…'),
                   prefixIcon: const Icon(Icons.search_rounded, size: 17),
                   prefixIconConstraints: const BoxConstraints(
                     minWidth: 34,
@@ -309,7 +309,7 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                 isHost
                     ? s.t(
                         '1. 复制邀请口令发送给好友，打开 LanLink 即可加入；\n'
-                        '2. 在游戏或应用中连接房主 IP：$gameIp',
+                        '2. 在游戏或应用中连接房主 IP：$gameIp，或在应用页开启广播转发。',
                         '1. Share the invite link — friends join automatically in LanLink;\n'
                         '2. Connect to host IP ($gameIp) in games or remote tools, or enable broadcast relay in Apps.',
                       )
@@ -423,19 +423,16 @@ extension _LiveRoomMembers on _LiveRoomPageState {
     final protoRaw = p.tunnelProto.trim();
     final hasProto = protoRaw.isNotEmpty && protoRaw != '-';
     String buildSubtitle({required bool compactCard}) {
-      final protoSegment = p.isSelf
-          ? s.t('本机', 'Local')
-          : hasProto
-              ? protoRaw.toUpperCase()
-              : (isP2p
-                  ? 'P2P'
-                  : (compactCard
-                      ? s.t('中继', 'Relay')
-                      : s.t('中继转发', 'Relayed')));
       final natLabel =
           _formatNatLabel(p.natType, isZh: s.isZh, compact: compactCard);
       final sep = compactCard ? ' · ' : '  ·  ';
-      if (loss >= 1.0 && !p.isSelf) {
+      if (p.isSelf) {
+        return '${p.virtualIp}$sep$natLabel';
+      }
+      final protoSegment = hasProto
+          ? protoRaw.toUpperCase()
+          : (isP2p ? 'P2P' : s.t('中继', 'Relay'));
+      if (loss >= 1.0) {
         return '${p.virtualIp}$sep$protoSegment$sep${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%';
       }
       return '${p.virtualIp}$sep$protoSegment$sep$natLabel';
@@ -560,14 +557,13 @@ extension _LiveRoomMembers on _LiveRoomPageState {
       radius: 14,
       child: LayoutBuilder(
         builder: (cardCtx, cardBox) {
-          // On compact tiles (< 360px inner width), badges + latency share a dedicated line
-          // so the subtitle row (`IP · UDP · NAT`) keeps full width and never clips into `...`.
+          // On compact tiles (< 360px inner width), badges + latency share a line so the
+          // subtitle row keeps full width without clipping.
           final compactCard = cardBox.maxWidth < 360;
           final leftIdentity = buildLeftIdentity(compactCard: compactCard);
           return Row(
             children: [
-              // Only the front identity section (avatar + name) accepts the hidden multi-tap poke,
-              // completely isolated from right-side Copy IP button so mis-taps never trigger it.
+              // Only the identity section accepts the hidden multi-tap poke, isolated from the copy button.
               Expanded(
                 child: p.isSelf
                     ? leftIdentity
@@ -592,7 +588,7 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                 ),
               ],
           IconButton(
-            tooltip: s.t('复制虚拟 IP', 'Copy IP'),
+            tooltip: s.t('复制虚拟 IP', 'Copy Virtual IP'),
             visualDensity: VisualDensity.compact,
             onPressed: () async {
               await Clipboard.setData(ClipboardData(text: p.virtualIp));

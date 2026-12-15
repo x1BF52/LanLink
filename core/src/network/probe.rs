@@ -224,21 +224,21 @@ async fn probe_tcp_port(addr: SocketAddr) -> PortTestResponse {
             PortTestResponse {
                 reachable: true,
                 latency_ms: Some(rtt),
-                detail: format!("TCP {addr} 连接成功（{rtt:.1} ms）！网络与房主游戏端口均畅通。"),
+                detail: format!("TCP {addr} 连接成功（{rtt:.1} ms），网络与目标端口畅通。"),
             }
         }
         Ok(Err(e)) => PortTestResponse {
             reachable: false,
             latency_ms: None,
             detail: format!(
-                "TCP {addr} 被拒绝或不可达（{e}）：请确认房主已在游戏内开启房间，或检查房主 Windows 防火墙是否拦截。"
+                "TCP {addr} 被拒绝或不可达（{e}）：请确认目标服务已启动，或检查房主防火墙是否放行。"
             ),
         },
         Err(_) => PortTestResponse {
             reachable: false,
             latency_ms: None,
             detail: format!(
-                "TCP {addr} 连接超时（3s）：常见原因是房主防火墙拦截了虚拟网卡入站，建议房主在「设置 → 一键修复防火墙」。"
+                "TCP {addr} 连接超时（3s）：请检查目标端口或房主防火墙是否放行虚拟网卡入站。"
             ),
         },
     }
@@ -273,21 +273,21 @@ async fn probe_udp_port(addr: SocketAddr) -> PortTestResponse {
             PortTestResponse {
                 reachable: true,
                 latency_ms: Some(rtt),
-                detail: format!("UDP {addr} 收到远端响应（{rtt:.1} ms），通路畅通！"),
+                detail: format!("UDP {addr} 收到响应（{rtt:.1} ms），通路畅通。"),
             }
         }
         Ok(Err(e)) => PortTestResponse {
             reachable: false,
             latency_ms: None,
             detail: format!(
-                "UDP {addr} 返回端口不可达（{e}）：房主游戏可能尚未在该端口开房。"
+                "UDP {addr} 端口不可达（{e}）：目标服务可能尚未在该端口监听。"
             ),
         },
         Err(_) => PortTestResponse {
             reachable: false,
             latency_ms: None,
             detail: format!(
-                "UDP {addr} 在 800ms 内未收到回包（可能是防火墙拦截，或该游戏服务端会静默丢弃空探测包；若游戏内连不上请房主点「一键修复防火墙」）。"
+                "UDP {addr} 无响应：可能被防火墙拦截，或服务端会静默丢弃空探测包。"
             ),
         },
     }

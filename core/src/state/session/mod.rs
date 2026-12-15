@@ -84,7 +84,7 @@ pub(super) fn expand_protocols(p: PortProtocol) -> &'static [PortProtocol] {
     }
 }
 
-/// Allocate the first unused Wintun device name (`LanLink`, `LanLink-2`, `LanLink-3`, `LanLink-4`, ...).
+/// Allocate the first unused TUN device name (`LanLink`, `LanLink-2`, `LanLink-3`, `LanLink-4`, ...).
 pub(super) fn pick_free_dev_name(used: &[String]) -> String {
     if cfg!(target_os = "android") {
         return "LanLink".to_string();

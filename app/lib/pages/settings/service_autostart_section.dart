@@ -45,9 +45,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                 ? cs.onPrimaryContainer
                                 : cs.onSecondaryContainer,
                             label: autoStart.headless
-                                ? s.t('无头自启', 'Headless Boot')
+                                ? s.t('无头启动', 'Headless Start')
                                 : (autoStart.isTaskScheduler
-                                    ? s.t('计划任务 · 免 UAC', 'Task · No UAC')
+                                    ? s.t('计划任务自启', 'Scheduled Task')
                                     : s.t('已开启', 'Enabled')),
                           )
                         : null)),
@@ -94,8 +94,8 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                   _buildSettingSwitchRow(
                     context,
                     title: s.t(
-                      '无头后台启动',
-                      'Headless Boot',
+                      '无头启动',
+                      'Headless Start',
                     ),
                     subtitle: s.t(
                       '仅启动核心服务，不打开主窗口，关闭界面不断连',
@@ -199,7 +199,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                 settings.autoStartRoomIds.contains(room.id);
                             final modeTag = room.mode == 'tun'
                                 ? 'TUN'
-                                : s.t('免权限', 'No-TUN');
+                                : s.t('免权限', 'No admin');
                             return FilterChip(
                               selected: selected,
                               visualDensity: VisualDensity.compact,
@@ -257,7 +257,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      color: cs.tertiaryContainer.withValues(alpha: 0.65),
+                      color: cs.tertiaryContainer,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Row(
@@ -298,7 +298,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                     preferElevated: true,
                                   ),
                           child: Text(
-                            s.t('升级计划任务', 'Upgrade'),
+                            s.t('升级计划任务', 'Upgrade to Scheduled Task'),
                           ),
                         ),
                       ],
@@ -314,7 +314,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      color: cs.errorContainer.withValues(alpha: 0.55),
+                      color: cs.errorContainer,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Row(
@@ -362,7 +362,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                   ),
                 ],
               ],
-              // Optional Windows Service Mode (Pro mode, or always visible as escape hatch if already installed!)
+              // Optional Windows Service mode (Pro, or always shown once installed).
               if (settings.proMode || svcStatus.installed) ...[
                 const Divider(height: 1),
                 Builder(
@@ -385,6 +385,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                         _updatingAutoStart && _serviceActionKind == 'install';
                     final isUninstallBusy = _updatingAutoStart &&
                         _serviceActionKind == 'uninstall';
+                    final svcVer = svcStatus.installedVersion != null
+                        ? ' v${svcStatus.installedVersion}'
+                        : '';
                     return Padding(
                       padding: const EdgeInsets.only(top: 12, bottom: 4),
                       child: Container(
@@ -392,12 +395,8 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: needsRepair
-                              ? cs.errorContainer.withValues(alpha: 0.40)
-                              : (svcStatus.installed
-                                  ? cs.primaryContainer
-                                      .withValues(alpha: 0.35)
-                                  : cs.surfaceContainerHighest
-                                      .withValues(alpha: 0.45)),
+                              ? cs.errorContainer
+                              : cs.surfaceContainerHigh,
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Column(
@@ -411,7 +410,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                       : Icons.dns_outlined,
                                   size: 18,
                                   color: needsRepair
-                                      ? cs.error
+                                      ? cs.onErrorContainer
                                       : (svcStatus.installed
                                           ? cs.primary
                                           : cs.onSurfaceVariant),
@@ -426,6 +425,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                     style: tt.titleSmall?.copyWith(
                                       fontSize: 14,
                                       fontWeight: FontWeight.w600,
+                                      color: needsRepair
+                                          ? cs.onErrorContainer
+                                          : cs.onSurface,
                                     ),
                                   ),
                                 ),
@@ -440,8 +442,8 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                     )
                                   : (svcStatus.installed
                                       ? s.t(
-                                          '已安装 LanLinkService${svcStatus.installedVersion != null ? " v${svcStatus.installedVersion}" : ""}，锁屏前自动连接${needsUpgrade ? "（检测到新版程序，可一键同步升级）" : ""}',
-                                          'LanLinkService is installed. Connects before sign-in and stays online when closed.',
+                                          '已安装 LanLinkService$svcVer，锁屏前自动连接${needsUpgrade ? '，可同步升级到新版' : ''}',
+                                          'LanLinkService$svcVer is installed. Connects before sign-in${needsUpgrade ? '; update available' : ''}.',
                                         )
                                       : s.t(
                                           '锁屏界面即可自动组网，适合远程桌面或无人值守主机',
@@ -533,7 +535,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                                   )
                                                 : s.t(
                                                     '同步升级服务至 v${snap.coreVersion}',
-                                                    'Upgrade Service',
+                                                    'Upgrade Service to v${snap.coreVersion}',
                                                   )),
                                       ),
                                     ),
@@ -546,7 +548,28 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                     ),
                                     onPressed: _updatingAutoStart
                                         ? null
-                                        : _uninstallService,
+                                        : () async {
+                                            final confirmed =
+                                                await showMd3ConfirmDeleteDialog(
+                                              context: context,
+                                              icon: Icons
+                                                  .miscellaneous_services_rounded,
+                                              title: s.t(
+                                                '卸载系统服务？',
+                                                'Uninstall Windows Service?',
+                                              ),
+                                              message: s.t(
+                                                '卸载后开机自启与锁屏自动连接将停止工作，需重新安装才能恢复。',
+                                                'Auto-start and pre-sign-in connectivity will stop working until the service is reinstalled.',
+                                              ),
+                                              confirmLabel: s.t('卸载', 'Uninstall'),
+                                              cancelLabel: s.t('取消', 'Cancel'),
+                                            );
+                                            if (!confirmed || !context.mounted) {
+                                              return;
+                                            }
+                                            await _uninstallService();
+                                          },
                                     icon: isUninstallBusy
                                         ? const SizedBox(
                                             width: 14,

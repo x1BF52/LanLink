@@ -7,7 +7,6 @@ import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
 /// Focused MD3 dialog for testing virtual-LAN game port reachability (TCP/UDP/Both).
-/// Scrollable so it never overflows on minimum 560x420 desktop windows.
 Future<void> showPortTestDialog(
   BuildContext context,
   AppController controller,
@@ -20,6 +19,7 @@ Future<void> showPortTestDialog(
   var diagTab = 'port'; // 'port' | 'ping'
   var proto = 'tcp';
   bool testing = false;
+  String? portError;
   PortTestResult? result;
   ContinuousPingReport? pingReport;
 
@@ -69,16 +69,17 @@ Future<void> showPortTestDialog(
 
             final p = int.tryParse(portCtrl.text.trim()) ?? 0;
             if (p <= 0 || p > 65535) {
-              setDialogState(
-                () => result = PortTestResult(
-                  reachable: false,
-                  detail: s.t('请输入有效端口号 (1~65535)', 'Invalid port (1-65535)'),
-                ),
-              );
+              setDialogState(() {
+                portError = s.t(
+                  '请输入 1–65535 之间的端口',
+                  'Enter a port between 1 and 65535',
+                );
+              });
               return;
             }
             setDialogState(() {
               testing = true;
+              portError = null;
               result = null;
             });
             try {
@@ -175,12 +176,13 @@ Future<void> showPortTestDialog(
                           for (final preset in quickPresets)
                             ActionChip(
                               visualDensity: VisualDensity.compact,
-                              label: Text('${preset.$1} (${preset.$2})'),
+                              label: Text('${preset.$1} · ${preset.$2}'),
                               onPressed: testing
                                   ? null
                                   : () {
                                       setDialogState(() {
                                         portCtrl.text = preset.$2;
+                                        portError = null;
                                         proto = preset.$3;
                                       });
                                     },
@@ -205,8 +207,14 @@ Future<void> showPortTestDialog(
                             child: TextField(
                               controller: portCtrl,
                               keyboardType: TextInputType.number,
+                              onChanged: (_) {
+                                if (portError != null) {
+                                  setDialogState(() => portError = null);
+                                }
+                              },
                               decoration: InputDecoration(
                                 labelText: s.t('目标端口', 'Port'),
+                                errorText: portError,
                               ),
                             ),
                           ),
@@ -214,6 +222,7 @@ Future<void> showPortTestDialog(
                       ),
                       const SizedBox(height: 10),
                       SegmentedButton<String>(
+                        showSelectedIcon: false,
                         segments: const [
                           ButtonSegment(value: 'tcp', label: Text('TCP')),
                           ButtonSegment(value: 'udp', label: Text('UDP')),
@@ -224,28 +233,52 @@ Future<void> showPortTestDialog(
                             ? null
                             : (v) => setDialogState(() => proto = v.first),
                       ),
-                      if (result != null) ...[
-                        const SizedBox(height: 12),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: result!.reachable
-                                ? cs.primaryContainer
-                                : cs.errorContainer,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Text(
-                            result!.detail,
-                            style: tt.bodySmall?.copyWith(
-                              color: result!.reachable
-                                  ? cs.onPrimaryContainer
-                                  : cs.onErrorContainer,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                      ],
+                      AnimatedSize(
+                        duration: kMd3MediumDuration,
+                        curve: Curves.easeOutCubic,
+                        child: result == null
+                            ? const SizedBox.shrink()
+                            : Padding(
+                                padding: const EdgeInsets.only(top: 12),
+                                child: Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: result!.reachable
+                                        ? cs.primaryContainer
+                                        : cs.errorContainer,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Icon(
+                                        result!.reachable
+                                            ? Icons.check_circle_outline_rounded
+                                            : Icons.error_outline_rounded,
+                                        size: 18,
+                                        color: result!.reachable
+                                            ? cs.onPrimaryContainer
+                                            : cs.onErrorContainer,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          result!.detail,
+                                          style: tt.bodySmall?.copyWith(
+                                            color: result!.reachable
+                                                ? cs.onPrimaryContainer
+                                                : cs.onErrorContainer,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                      ),
                     ] else ...[
                       Text(
                         s.t(
@@ -280,78 +313,112 @@ Future<void> showPortTestDialog(
                           ),
                         ],
                       ),
-                      if (pingReport != null) ...[
-                        const SizedBox(height: 12),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: pingReport!.received > 0
-                                ? cs.primaryContainer.withValues(alpha: 0.65)
-                                : cs.errorContainer,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                pingReport!.detail,
-                                style: tt.bodySmall?.copyWith(
-                                  color: pingReport!.received > 0
-                                      ? cs.onPrimaryContainer
-                                      : cs.onErrorContainer,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              if (pingReport!.routeType != null) ...[
-                                const SizedBox(height: 4),
-                                Text(
-                                  s.t(
-                                    '当前通道：${pingReport!.routeType == "p2p" ? "P2P 直连" : "中继转发"} · 协议 ${pingReport!.tunnelProto ?? "-"} · 探测方式 ${pingReport!.method}',
-                                    'Route: ${pingReport!.routeType} · Proto: ${pingReport!.tunnelProto ?? "-"} · ${pingReport!.method}',
+                      AnimatedSize(
+                        duration: kMd3MediumDuration,
+                        curve: Curves.easeOutCubic,
+                        child: pingReport == null
+                            ? const SizedBox.shrink()
+                            : Padding(
+                                padding: const EdgeInsets.only(top: 12),
+                                child: Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: pingReport!.received > 0
+                                        ? cs.primaryContainer
+                                            .withValues(alpha: 0.65)
+                                        : cs.errorContainer,
+                                    borderRadius: BorderRadius.circular(12),
                                   ),
-                                  style: tt.labelSmall?.copyWith(
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                              if (pingReport!.samplesMs.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 6,
-                                  children: [
-                                    for (var i = 0;
-                                        i < pingReport!.samplesMs.length;
-                                        i++)
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 8,
-                                          vertical: 4,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: pingReport!.samplesMs[i] != null
-                                              ? cs.surface
-                                              : cs.errorContainer,
-                                          borderRadius:
-                                              BorderRadius.circular(8),
-                                        ),
-                                        child: Text(
-                                          pingReport!.samplesMs[i] != null
-                                              ? '#${i + 1} ${pingReport!.samplesMs[i]!.toStringAsFixed(1)}ms'
-                                              : '#${i + 1} ${s.t("超时", "Timeout")}',
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Icon(
+                                            pingReport!.received > 0
+                                                ? Icons
+                                                    .check_circle_outline_rounded
+                                                : Icons.error_outline_rounded,
+                                            size: 18,
+                                            color: pingReport!.received > 0
+                                                ? cs.onPrimaryContainer
+                                                : cs.onErrorContainer,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              pingReport!.detail,
+                                              style: tt.bodySmall?.copyWith(
+                                                color:
+                                                    pingReport!.received > 0
+                                                        ? cs.onPrimaryContainer
+                                                        : cs.onErrorContainer,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      if (pingReport!.routeType != null) ...[
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          s.t(
+                                            '当前通道：${pingReport!.routeType == "p2p" ? "P2P 直连" : "中继转发"} · 协议 ${pingReport!.tunnelProto ?? "-"} · 探测方式 ${pingReport!.method}',
+                                            'Route: ${pingReport!.routeType} · Proto: ${pingReport!.tunnelProto ?? "-"} · ${pingReport!.method}',
+                                          ),
                                           style: tt.labelSmall?.copyWith(
-                                            fontWeight: FontWeight.w600,
+                                            color: cs.onSurfaceVariant,
                                           ),
                                         ),
-                                      ),
-                                  ],
+                                      ],
+                                      if (pingReport!.samplesMs.isNotEmpty) ...[
+                                        const SizedBox(height: 8),
+                                        Wrap(
+                                          spacing: 6,
+                                          runSpacing: 6,
+                                          children: [
+                                            for (var i = 0;
+                                                i <
+                                                    pingReport!
+                                                        .samplesMs.length;
+                                                i++)
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 4,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: pingReport!
+                                                              .samplesMs[i] !=
+                                                          null
+                                                      ? cs.surfaceContainerHighest
+                                                      : cs.errorContainer,
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                ),
+                                                child: Text(
+                                                  pingReport!.samplesMs[i] !=
+                                                          null
+                                                      ? '#${i + 1} ${pingReport!.samplesMs[i]!.toStringAsFixed(1)}ms'
+                                                      : '#${i + 1} ${s.t("超时", "Timeout")}',
+                                                  style: tt.labelSmall?.copyWith(
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ],
+                                    ],
+                                  ),
                                 ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ],
+                              ),
+                      ),
                     ],
                   ],
                 ),

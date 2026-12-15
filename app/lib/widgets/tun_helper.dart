@@ -9,10 +9,10 @@ import '../state/app_controller.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
-/// Direct one-click TUN mode switcher (no redundant extra confirmation dialog before Windows UAC):
-/// - While disconnected: toggles the room to TUN immediately without nagging; UAC is requested
-///   automatically the moment the user clicks "启动联机".
-/// - While connected: triggers in-place Windows UAC directly if not yet elevated, then restarts
+/// Direct one-click TUN mode switcher (no redundant extra confirmation dialog before system authorization):
+/// - While disconnected: toggles the room to TUN immediately without nagging; authorization is
+///   requested automatically the moment the user clicks "启动联机".
+/// - While connected: triggers in-place system elevation directly if not yet elevated, then restarts
 ///   EasyTier seamlessly so TUN <-> No-TUN takes effect right away.
 Future<void> handleTunToggle(
   BuildContext context,
@@ -24,17 +24,21 @@ Future<void> handleTunToggle(
     if (!enable) {
       final restarted = await controller.switchNetworkMode('no_tun');
       if (context.mounted) {
-        final modeName = Platform.isAndroid ? '免 VPN 模式' : '免权限模式';
+        final modeNameZh = Platform.isAndroid ? '免 VPN 模式' : '免权限模式';
+        final modeNameEn = Platform.isAndroid ? 'No-VPN' : 'No-TUN';
         context.showToast(
           restarted
-              ? s.t('已切回$modeName并重连', 'Switched to No-TUN & reconnected')
-              : s.t('已切回$modeName', 'Switched to No-TUN'),
+              ? s.t(
+                  '已切回$modeNameZh并重连',
+                  'Switched to $modeNameEn & reconnected',
+                )
+              : s.t('已切回$modeNameZh', 'Switched to $modeNameEn'),
         );
       }
       return;
     }
 
-    // Remember whether a session was running BEFORE UAC restarts the core daemon!
+    // Remember whether a session was running before elevation restarts the core daemon.
     final wasActive = controller.snapshot.session.isActive;
     final wasTempRoom = controller.snapshot.isRunningTemporaryRoom;
     final prevRole = controller.snapshot.session.role;
@@ -47,7 +51,11 @@ Future<void> handleTunToggle(
       if (!granted) {
         if (context.mounted) {
           context.showToast(
-            s.t('未授予 VPN 权限，保持免 VPN 模式', 'VPN permission denied; staying in No-TUN'),
+            s.t(
+              '已取消授权，保持免 VPN 模式',
+              'Authorization cancelled; staying in No-VPN mode',
+            ),
+            tone: ToastTone.info,
           );
         }
         return;
@@ -70,21 +78,22 @@ Future<void> handleTunToggle(
         if (context.mounted) {
           context.showToast(
             s.t(
-              '未授予 Linux TUN 权限，保持免权限模式',
-              'Linux TUN permission denied; staying in No-TUN mode',
+              '已取消授权，保持免权限模式',
+              'Authorization cancelled; staying in No-TUN mode',
             ),
+            tone: ToastTone.info,
           );
         }
         return;
       }
     }
 
-    // If currently connected on Windows without admin rights, elevate directly via native UAC
+    // If currently connected on Windows without admin rights, elevate directly via native UAC.
     if (wasActive &&
         Platform.isWindows &&
         !controller.snapshot.diagnostics.isElevatedAdmin) {
-      // Snapshot ephemeral room credentials BEFORE UAC restarts the core daemon so we can
-      // seamlessly reconnect the same temporary room in TUN mode afterwards!
+      // Snapshot ephemeral room credentials before elevation restarts the core daemon so we can
+      // seamlessly reconnect the same temporary room in TUN mode afterwards.
       if (wasTempRoom) {
         try {
           final code = await controller.generateInvite(
@@ -99,7 +108,11 @@ Future<void> handleTunToggle(
       if (!elevated) {
         if (context.mounted) {
           context.showToast(
-            s.t('已取消系统授权，保持免权限隧道模式', 'UAC cancelled; staying in No-TUN mode'),
+            s.t(
+              '已取消授权，保持免权限模式',
+              'Authorization cancelled; staying in No-TUN mode',
+            ),
+            tone: ToastTone.info,
           );
         }
         return;
@@ -109,7 +122,7 @@ Future<void> handleTunToggle(
 
     var restarted = await controller.switchNetworkMode('tun');
     // Elevating core restarted the daemon (which cleanly stopped the old No-TUN session),
-    // so reconnect automatically — supporting BOTH saved rooms and temporary rooms!
+    // so reconnect automatically for both saved rooms and temporary rooms.
     if (wasActive && elevatedNow && !restarted) {
       if (wasTempRoom &&
           tempRecoveryPayload != null &&
@@ -162,8 +175,8 @@ Future<String?> _resolveLinuxTunMode(
         width: responsiveDialogWidth(ctx, 500),
         child: Text(
           s.t(
-            'Linux 虚拟局域网 (TUN) 需要为 easytier-core 授予一次 CAP_NET_ADMIN 能力（仅需输一次系统密码，之后永久免密）；也可改用「免权限模式」直接连接。',
-            'Linux TUN mode needs one-time CAP_NET_ADMIN capability on easytier-core via pkexec (passwordless afterwards), or you can use No-TUN mode.',
+            'Linux TUN 模式需要为 easytier-core 授予一次 CAP_NET_ADMIN 能力，仅需输入一次系统密码；也可改用「免权限模式」直接连接。',
+            'Linux TUN mode needs one-time CAP_NET_ADMIN capability on easytier-core via pkexec; you can also use No-TUN mode.',
           ),
         ),
       ),
@@ -172,7 +185,7 @@ Future<String?> _resolveLinuxTunMode(
           onPressed: () => Navigator.pop(ctx, 'cancel'),
           child: Text(s.t('取消', 'Cancel')),
         ),
-        FilledButton.icon(
+        OutlinedButton.icon(
           onPressed: () => Navigator.pop(ctx, 'no_tun'),
           icon: const Icon(Icons.swap_horiz_rounded, size: 18),
           label: Text(s.t('免权限模式继续', 'Continue in No-TUN')),
@@ -232,14 +245,51 @@ Future<String?> _resolveLinuxTunMode(
           'sudo setcap cap_net_admin,cap_net_bind_service+eip $easytierPath';
       context.showToast(
         s.t(
-          '授权失败或被取消。可执行 `$cmd`，或改用免权限模式。',
-          'Authorization failed or cancelled. Run `$cmd`, or use No-TUN mode.',
+          '授权失败或被取消。可执行 $cmd，或改用免权限模式。',
+          'Authorization failed or cancelled. Run $cmd, or use No-TUN mode.',
         ),
       );
     }
     return null;
   }
   return null;
+}
+
+/// Shows the shared fallback prompt when TUN authorization is unavailable or denied.
+Future<bool> _showNoTunFallbackDialog(
+  BuildContext context,
+  AppController controller, {
+  required String body,
+}) async {
+  final s = controller.strings;
+  final isAndroid = Platform.isAndroid;
+  final choice = await showMd3Dialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: const Icon(Icons.admin_panel_settings_outlined),
+      title: Text(s.t('无法开启 TUN 模式', 'Unable to Enable TUN')),
+      content: SizedBox(
+        width: responsiveDialogWidth(ctx, 480),
+        child: Text(body),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text(s.t('取消', 'Cancel')),
+        ),
+        FilledButton.icon(
+          onPressed: () => Navigator.pop(ctx, true),
+          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+          label: Text(
+            isAndroid
+                ? s.t('用免 VPN 模式继续', 'Continue in No-VPN')
+                : s.t('用免权限模式继续', 'Continue in No-TUN'),
+          ),
+        ),
+      ],
+    ),
+  );
+  return choice == true;
 }
 
 /// Requests Windows in-place UAC elevation for a desired mode (`tun` / `no_tun`) without mutating
@@ -257,34 +307,15 @@ Future<String?> resolveElevatedModeForTemporarySession(
     final granted = await AndroidBridge.instance.prepareVpn();
     if (granted) return 'tun';
     if (!context.mounted) return null;
-    final fallbackNoTun = await showMd3Dialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.vpn_lock_outlined),
-        title: Text(s.t('未授予 VPN 权限', 'VPN Permission Needed')),
-        content: SizedBox(
-          width: responsiveDialogWidth(ctx, 480),
-          child: Text(
-            s.t(
-              '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
-              'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also join in No-TUN mode.',
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(s.t('取消', 'Cancel')),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(ctx, true),
-            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-            label: Text(s.t('免 VPN 模式加入', 'Join in No-TUN Mode')),
-          ),
-        ],
+    final fallbackNoTun = await _showNoTunFallbackDialog(
+      context,
+      controller,
+      body: s.t(
+        '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
+        'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also join in No-TUN mode.',
       ),
     );
-    if (fallbackNoTun == true) {
+    if (fallbackNoTun) {
       try {
         await controller.updateSettings(
           controller.settings.copyWith(preferredMode: 'no_tun'),
@@ -317,34 +348,15 @@ Future<String?> resolveElevatedModeForTemporarySession(
   }
   if (!context.mounted) return null;
 
-  final fallbackNoTun = await showMd3Dialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      icon: const Icon(Icons.admin_panel_settings_outlined),
-      title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
-      content: SizedBox(
-        width: responsiveDialogWidth(ctx, 480),
-        child: Text(
-          s.t(
-            '未获取到管理员权限。可改用「免权限模式」直接连接。',
-            'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: Text(s.t('取消', 'Cancel')),
-        ),
-        FilledButton.icon(
-          onPressed: () => Navigator.pop(ctx, true),
-          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-          label: Text(s.t('免权限模式加入', 'Join in No-TUN Mode')),
-        ),
-      ],
+  final fallbackNoTun = await _showNoTunFallbackDialog(
+    context,
+    controller,
+    body: s.t(
+      '未获取到管理员权限。可改用「免权限模式」直接连接。',
+      'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
     ),
   );
-  if (fallbackNoTun == true) {
+  if (fallbackNoTun) {
     try {
       await controller.updateSettings(
         controller.settings.copyWith(preferredMode: 'no_tun'),
@@ -391,39 +403,20 @@ Future<bool> ensureCoreElevatedForRoom(
     final granted = await AndroidBridge.instance.prepareVpn();
     if (granted) return true;
     if (!context.mounted) return false;
-    final fallbackNoTun = await showMd3Dialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        icon: const Icon(Icons.vpn_lock_outlined),
-        title: Text(s.t('未授予 VPN 权限', 'VPN Permission Needed')),
-        content: SizedBox(
-          width: responsiveDialogWidth(ctx, 480),
-          child: Text(
-            s.t(
-              '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
-              'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also connect in No-TUN mode.',
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(s.t('取消', 'Cancel')),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(ctx, true),
-            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-            label: Text(s.t('免 VPN 模式继续', 'Continue in No-TUN')),
-          ),
-        ],
+    final fallbackNoTun = await _showNoTunFallbackDialog(
+      context,
+      controller,
+      body: s.t(
+        '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
+        'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also connect in No-TUN mode.',
       ),
     );
-    if (fallbackNoTun == true) {
+    if (fallbackNoTun) {
       try {
         await controller.downgradeRoomToNoTun(roomId: roomId);
         if (context.mounted) {
           context.showToast(
-            s.t('已切换为免 VPN 模式并继续连接', 'Switched to No-TUN mode'),
+            s.t('已切换为免 VPN 模式并继续连接', 'Switched to No-VPN mode'),
           );
         }
         return true;
@@ -458,36 +451,17 @@ Future<bool> ensureCoreElevatedForRoom(
   }
   if (!context.mounted) return false;
 
-  // Seamless fallback for non-admin accounts or cancelled UAC: offer 1-click No-TUN join!
-  final fallbackNoTun = await showMd3Dialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      icon: const Icon(Icons.admin_panel_settings_outlined),
-      title: Text(s.t('无法开启虚拟局域网 (TUN)', 'Unable to Enable TUN')),
-      content: SizedBox(
-        width: responsiveDialogWidth(ctx, 480),
-        child: Text(
-          s.t(
-            '未获取到管理员权限。可改用「免权限模式」直接连接。',
-            'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: Text(s.t('取消', 'Cancel')),
-        ),
-        FilledButton.icon(
-          onPressed: () => Navigator.pop(ctx, true),
-          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-          label: Text(s.t('免权限模式加入', 'Join in No-TUN Mode')),
-        ),
-      ],
+  // Seamless fallback for non-admin accounts or cancelled UAC: offer 1-click No-TUN join.
+  final fallbackNoTun = await _showNoTunFallbackDialog(
+    context,
+    controller,
+    body: s.t(
+      '未获取到管理员权限。可改用「免权限模式」直接连接。',
+      'Administrator access was unavailable or cancelled. You can connect in No-TUN mode without admin rights.',
     ),
   );
 
-  if (fallbackNoTun == true) {
+  if (fallbackNoTun) {
     try {
       await controller.downgradeRoomToNoTun(roomId: roomId);
       if (context.mounted) {

@@ -33,41 +33,58 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                         settings.seedColorHex.toUpperCase() ==
                             preset.hex.toUpperCase();
                     final label = s.isZh ? preset.nameZh : preset.nameEn;
-                    return Tooltip(
-                      message: label,
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(999),
-                        onTap: () => _applySettings(
-                          controller.settings.copyWith(
-                            seedColorHex: preset.hex,
-                          ),
-                        ),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          width: 28,
-                          height: 28,
-                          padding: const EdgeInsets.all(2),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: selected
-                                  ? preset.color
-                                  : cs.outlineVariant.withValues(alpha: 0.45),
-                              width: selected ? 2.0 : 1.0,
+                    final checkColor =
+                        ThemeData.estimateBrightnessForColor(preset.color) ==
+                                Brightness.dark
+                            ? Colors.white
+                            : Colors.black;
+                    return Semantics(
+                      button: true,
+                      selected: selected,
+                      label: label,
+                      child: Tooltip(
+                        message: label,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => _applySettings(
+                            controller.settings.copyWith(
+                              seedColorHex: preset.hex,
                             ),
                           ),
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: preset.color,
-                              shape: BoxShape.circle,
+                          child: SizedBox(
+                            width: 36,
+                            height: 36,
+                            child: Center(
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 180),
+                                width: 28,
+                                height: 28,
+                                padding: const EdgeInsets.all(2),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: selected
+                                        ? preset.color
+                                        : cs.outlineVariant
+                                            .withValues(alpha: 0.45),
+                                    width: selected ? 2.0 : 1.0,
+                                  ),
+                                ),
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: preset.color,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: selected
+                                      ? Icon(
+                                          Icons.check_rounded,
+                                          size: 14,
+                                          color: checkColor,
+                                        )
+                                      : null,
+                                ),
+                              ),
                             ),
-                            child: selected
-                                ? const Icon(
-                                    Icons.check_rounded,
-                                    size: 14,
-                                    color: Colors.white,
-                                  )
-                                : null,
                           ),
                         ),
                       ),
@@ -200,7 +217,7 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                         final h = sz.height.round();
                         context.showToast(
                           s.t(
-                            '已还原默认窗口大小 ($w×$h)',
+                            '已还原默认窗口大小（$w×$h）',
                             'Window size reset to $w×$h',
                           ),
                         );
@@ -279,12 +296,12 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                 label: s.t('功能层级', 'Experience'),
                 subtitle: settings.proMode
                     ? s.t(
-                        '显示子网路由、远程唤醒、系统服务等高级选项',
+                        '显示子网路由、远程唤醒、系统服务与传输调优等高级选项',
                         'Unlocks subnet routing, Wake-on-LAN, system service, and transport tuning',
                       )
                     : s.t(
                         '隐藏高级选项，已保存的配置会保留',
-                        'Hides advanced networking options while preserving saved Pro configs',
+                        'Hides advanced options while preserving saved Pro configs',
                       ),
                 minInlineWidth: 420,
                 control: SingleChildScrollView(

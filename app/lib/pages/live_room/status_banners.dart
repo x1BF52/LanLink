@@ -163,9 +163,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
     );
   }
 
-  /// Compact multi-room switcher strip — appears when >= 2 rooms are connected concurrently
-  /// on Desktop. Uses concise room chips inside a wrapping layout so up to 4 rooms never
-  /// clip or get stuck behind an unscrollable horizontal bar.
+  /// Compact multi-room switcher strip shown when 2+ rooms are connected concurrently.
   Widget _buildMultiSessionBar(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
@@ -332,7 +330,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                             ),
                             const SizedBox(width: 3),
                             Text(
-                              s.t('多连', 'Add'),
+                              s.t('多连', 'Add Room'),
                               style: tt.labelMedium?.copyWith(
                                 fontWeight: FontWeight.w600,
                                 color: cs.primary,
@@ -357,6 +355,18 @@ extension _LiveRoomBanners on _LiveRoomPageState {
             onPressed: c.busy
                 ? null
                 : () async {
+                    final confirmed = await showMd3ConfirmDeleteDialog(
+                      context: context,
+                      icon: Icons.link_off_rounded,
+                      title: s.t('断开全部房间？', 'Disconnect All Rooms?'),
+                      message: s.t(
+                        '将断开当前全部 ${snap.sessions.length} 个房间连接。',
+                        'This will disconnect all ${snap.sessions.length} active rooms.',
+                      ),
+                      confirmLabel: s.t('全部断开', 'Disconnect All'),
+                      cancelLabel: s.t('取消', 'Cancel'),
+                    );
+                    if (!confirmed || !context.mounted) return;
                     try {
                       await c.stopSession(stopAll: true);
                     } catch (e) {
@@ -385,7 +395,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
             style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
             onPressed: () => showProxyTunGuideDialog(context, c),
             icon: const Icon(Icons.help_outline_rounded, size: 16),
-            label: Text(s.t('共存指南', 'Guide')),
+            label: Text(s.t('冲突处理指南', 'Conflict Guide')),
           );
           final infoRow = Row(
             children: [
@@ -427,7 +437,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
     );
   }
 
-  /// Shown ONLY when force-relay fallback is active OR a direct UDP P2P peer has >= 5% packet loss.
+  /// Shown when force-relay is active or a direct UDP P2P peer has >= 5% packet loss.
   Widget _buildUdpRelayFallbackBar(
     BuildContext context,
     ActiveSessionInfo session,
@@ -458,25 +468,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
             ),
             onPressed: c.busy
                 ? null
-                : () async {
-                    try {
-                      await c.setSessionForceRelay(
-                        !forced,
-                        sessionId: session.sessionId.isNotEmpty
-                            ? session.sessionId
-                            : null,
-                      );
-                      if (context.mounted) {
-                        context.showToast(
-                          !forced
-                              ? s.t('已切换稳定中继模式', 'Switched to stable relay')
-                              : s.t('已恢复 P2P 直连模式', 'Restored P2P direct mode'),
-                        );
-                      }
-                    } catch (e) {
-                      if (context.mounted) context.showToast(e.toString());
-                    }
-                  },
+                : () => _setForceRelay(context, session, !forced),
             child: Text(
               forced
                   ? s.t('恢复直连', 'Restore P2P')
@@ -536,8 +528,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
     );
   }
 
-  /// Slim strip shown ONLY when LAN Broadcast Relay or any optional game adapter is active.
-  /// Displays auto-sniffed Minecraft Java random-port LAN worlds with 1-click copy fallback!
+  /// Strip shown when LAN Broadcast Relay or an optional game adapter is active.
   Widget _buildActiveAddonStrip(BuildContext context, AppSnapshot snap) {
     final c = widget.controller;
     final s = c.strings;
@@ -642,7 +633,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                                   },
                             child: Text(
                               busyThis
-                                  ? '...'
+                                  ? '…'
                                   : (s.isZh ? act.labelZh : act.labelEn),
                             ),
                           );
@@ -660,12 +651,9 @@ extension _LiveRoomBanners on _LiveRoomPageState {
               children: relay.detectedGames.map((g) {
                 final directAddr = '${g.hostIp}:${g.remotePort}';
                 final statusHint = g.isLocal
-                    ? s.t('本机开放 · 已广播给成员', 'Local Host · Broadcasted')
+                    ? s.t('本机开放 · 已广播给成员', 'Local host · Broadcast to room')
                     : (g.localProxyPort != null
-                        ? s.t(
-                            '已自动刷入游戏多人列表',
-                            'Auto-injected to LAN list',
-                          )
+                        ? s.t('已加入局域网列表', 'Added to LAN list')
                         : s.t('可复制直连', 'Copy to Join'));
                 return Container(
                   padding: const EdgeInsets.symmetric(

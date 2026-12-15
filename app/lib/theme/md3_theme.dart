@@ -20,7 +20,7 @@ class SeedColorPreset {
 const List<SeedColorPreset> kSeedColorPresets = [
   SeedColorPreset(
     hex: '#1A73E8',
-    nameZh: '经典蓝',
+    nameZh: '海洋蓝',
     nameEn: 'Ocean Blue',
     color: Color(0xFF1A73E8),
   ),
@@ -33,7 +33,7 @@ const List<SeedColorPreset> kSeedColorPresets = [
   SeedColorPreset(
     hex: '#6750A4',
     nameZh: '极光紫',
-    nameEn: 'Material Violet',
+    nameEn: 'Violet',
     color: Color(0xFF6750A4),
   ),
   SeedColorPreset(
@@ -44,13 +44,13 @@ const List<SeedColorPreset> kSeedColorPresets = [
   ),
   SeedColorPreset(
     hex: '#B3261E',
-    nameZh: '绯红岩',
+    nameZh: '绯红',
     nameEn: 'Crimson',
     color: Color(0xFFB3261E),
   ),
   SeedColorPreset(
     hex: '#386A20',
-    nameZh: '森系绿',
+    nameZh: '森林绿',
     nameEn: 'Forest Green',
     color: Color(0xFF386A20),
   ),
@@ -147,7 +147,7 @@ Color _softenDarkTone(Color c, {double satScale = 0.78, double? maxLightness}) {
 /// steel-blue cast) with whisper-subtle hairline outlines avoids glare on calibrated sRGB
 /// displays across all 6 theme colors.
 ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
-  final calmSurface = Color.lerp(const Color(0xFF121316), raw.surface, 0.06)!;
+  const calmSurface = Color(0xFF121316);
   final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.62, maxLightness: 0.64);
   final calmPrimaryContainer =
       _softenDarkTone(raw.primaryContainer, satScale: 0.58, maxLightness: 0.25);
@@ -158,13 +158,13 @@ ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
   return raw.copyWith(
     surface: calmSurface,
     surfaceContainerLowest:
-        Color.lerp(const Color(0xFF17191D), raw.surfaceContainerLow, 0.06),
+        Color.lerp(const Color(0xFF0E0F12), raw.surfaceContainerLowest, 0.06),
     surfaceContainerLow:
-        Color.lerp(const Color(0xFF1B1D22), raw.surfaceContainer, 0.06),
+        Color.lerp(const Color(0xFF17191D), raw.surfaceContainerLow, 0.06),
     surfaceContainer:
-        Color.lerp(const Color(0xFF202228), raw.surfaceContainerHigh, 0.06),
+        Color.lerp(const Color(0xFF1D1F25), raw.surfaceContainer, 0.06),
     surfaceContainerHigh:
-        Color.lerp(const Color(0xFF252830), raw.surfaceContainerHighest, 0.06),
+        Color.lerp(const Color(0xFF24272F), raw.surfaceContainerHigh, 0.06),
     surfaceContainerHighest:
         Color.lerp(const Color(0xFF2C2F38), raw.surfaceContainerHighest, 0.06),
     onSurface: const Color(0xFFD8DBE2),
@@ -189,8 +189,7 @@ ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
   );
 }
 
-/// FlClash 0.8.x-inspired Material Design 3 theme:
-/// Full readable desktop typography, crisp tonal surfaces, transparent AppBar tint, and clean outlines.
+/// LanLink Material Design 3 theme.
 ThemeData buildLanLinkTheme({
   required Color seedColor,
   required Brightness brightness,
@@ -226,7 +225,7 @@ ThemeData buildLanLinkTheme({
       scrolledUnderElevation: 0,
       elevation: 0,
       surfaceTintColor: colorScheme.surface.withValues(alpha: 0),
-      toolbarHeight: 54,
+      toolbarHeight: 56,
       backgroundColor: colorScheme.surface,
       foregroundColor: colorScheme.onSurface,
       titleTextStyle: TextStyle(
@@ -240,7 +239,9 @@ ThemeData buildLanLinkTheme({
     ),
     cardTheme: CardThemeData(
       elevation: 0,
-      color: colorScheme.surfaceContainerLowest,
+      color: isDark
+          ? colorScheme.surfaceContainerLow
+          : colorScheme.surfaceContainerLowest,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(

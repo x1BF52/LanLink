@@ -219,9 +219,9 @@ impl AppState {
         force_civ6_addon: bool,
         replace_slot_id: Option<String>,
     ) -> Result<(), String> {
-        // Strict Simple <-> Pro mode runtime isolation:
-        // In Simple Mode (`pro_mode == false`), all Pro overrides are ignored at runtime without
-        // deleting saved room config, so switching back to Simple Mode guarantees clean defaults!
+        // Simple <-> Pro runtime isolation:
+        // In Simple Mode (`pro_mode == false`), Pro-only overrides (pinned VIP, subnet routes,
+        // smoltcp, custom listen port, MTU) are ignored at runtime without deleting saved config.
         let (pro_mode, cfg_kcp, cfg_quic, cfg_latency_first, cfg_smoltcp, cfg_listen_port, cfg_mtu) = {
             let s = &self.persisted.read().await.settings;
             (
@@ -993,7 +993,7 @@ impl AppState {
                     && !has_tun_priv
                     && !exit_err.contains("0xc0000135")
                 {
-                    format!("{exit_err}（虚拟局域网 TUN 模式需要授权，可在联机页打开 TUN 开关完成授权或改用免权限模式）")
+                    "TUN 模式需要授权：请在联机页打开 TUN 开关完成授权，或改用免权限模式。".to_string()
                 } else {
                     exit_err
                 };
@@ -1021,13 +1021,17 @@ impl AppState {
             let waited_secs = (rpc_wait_elapsed_ms as f64) / 1000.0;
             runner.stop().await;
             let err_msg = if cfg!(target_os = "android") {
-                format!(
-                    "EasyTier 引擎在 {waited_secs:.1} 秒内未就绪，请检查网络或重试。"
-                )
+                format!("EasyTier 引擎在 {waited_secs:.1} 秒内未就绪，请检查网络或重试。")
             } else {
-                format!(
-                    "EasyTier 子进程仍在运行，但本地 RPC (127.0.0.1:{rpc_port}) 在 {waited_secs:.1} 秒内未就绪（可能是系统负载较高启动偏慢，或本地端口受限），请重试。"
+                self.append_log(
+                    "error",
+                    "session",
+                    format!(
+                        "EasyTier 子进程仍在运行，但本地 RPC 127.0.0.1:{rpc_port} 在 {waited_secs:.1} 秒内未就绪"
+                    ),
                 )
+                .await;
+                format!("引擎启动超时（{waited_secs:.1} 秒未就绪），请重试或查看日志。")
             };
             self.fail_and_remove_starting_slot(&slot, err_msg.clone())
                 .await;

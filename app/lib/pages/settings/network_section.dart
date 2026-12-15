@@ -31,9 +31,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                       maxLength: 24,
                       decoration: InputDecoration(
                         labelText: s.t('联机昵称', 'Display Nickname'),
-                        hintText: isCompact
-                            ? s.t('输入昵称', 'Nickname')
-                            : s.t('输入你在房间内显示的昵称', 'Enter your nickname'),
+                        hintText: s.t('输入昵称', 'Nickname'),
                         prefixIcon: const Icon(
                           Icons.badge_outlined,
                           size: 20,
@@ -110,8 +108,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 context,
                 label: s.t('弱网加速', 'TCP Acceleration'),
                 subtitle: s.t(
-                  '优化 TCP 联机与串流，KCP 偏低延迟、QUIC 偏高带宽',
-                  'Accelerates TCP over lossy links. KCP favors low latency; QUIC favors higher throughput',
+                  '优化弱网 TCP 联机与串流，KCP 偏低延迟、QUIC 偏高带宽',
+                  'Accelerates TCP gaming and streaming on lossy links. KCP favors low latency; QUIC favors higher throughput',
                 ),
                 minInlineWidth: 420,
                 control: SingleChildScrollView(
@@ -184,7 +182,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                     'User-Space Stack',
                   ),
                   subtitle: s.t(
-                    '遇防火墙拦截转发时可手动开启',
+                    '子网共享时自动开启；遇严格防火墙可手动开启',
                     'Auto-enabled for subnet sharing; toggle manually for strict firewalls',
                   ),
                   value: settings.useSmoltcp,
@@ -261,8 +259,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
                               'Listener Port',
                             ),
                             hintText: s.t(
-                              '留空自动分配 (1024-65535)',
-                              'Auto (1024-65535)',
+                              '留空自动分配（1024–65535）',
+                              'Auto (1024–65535)',
                             ),
                             prefixIcon: const Icon(
                               Icons.settings_ethernet_rounded,
@@ -304,8 +302,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                   if (mounted) {
                                     context.showToast(
                                       s.t(
-                                        '请输入 1024~65535 之间的有效端口',
-                                        'Port must be 1024-65535',
+                                        '请输入 1024–65535 之间的有效端口',
+                                        'Port must be 1024–65535',
                                       ),
                                     );
                                   }
@@ -333,12 +331,12 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 _buildSettingSwitchRow(
                   context,
                   title: s.t(
-                    '联机时关闭窗口缩至托盘',
+                    '联机时最小化到托盘',
                     'Minimize to tray while connected',
                   ),
                   subtitle: s.t(
-                    '联机中点 × 保持后台运行，未联机则直接退出',
-                    'Stays connected in tray; idle close exits cleanly',
+                    '联机时关闭窗口将最小化到托盘，未联机则直接退出',
+                    'Closing the window minimizes to tray while connected; exits directly when idle',
                   ),
                   value: settings.closeToTray,
                   onChanged: (v) => _applySettings(
@@ -361,6 +359,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
     final s = controller.strings;
     final cs = Theme.of(context).colorScheme;
     final diag = controller.snapshot.diagnostics;
+    final coreName =
+        Platform.isWindows ? 'easytier-core.exe' : 'easytier-core';
 
     return CommonCard(
       child: Column(
@@ -513,8 +513,10 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 ? ''
                 : diag.easytierFound
                     ? (diag.easytierPath ?? 'OK')
-                    : s.t('未找到 easytier-core.exe', 'Missing easytier-core'),
+                    : s.t('未找到 $coreName', 'Missing $coreName'),
             ok: Platform.isAndroid || diag.easytierFound,
+            warning: !Platform.isAndroid && !diag.easytierFound,
+            copyable: !Platform.isAndroid && diag.easytierFound,
             indent: subIndent,
             titleBadge: Platform.isAndroid
                 ? TonalBadge(
@@ -525,18 +527,19 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 : null,
           ),
           if (!Platform.isAndroid) ...[
-            const Divider(),
+            Divider(indent: subIndent + 27, endIndent: 2),
             _diagRow(
               context,
               s.t('TUN 授权状态', 'TUN Authorization'),
               diag.isElevatedAdmin
                   ? s.t('已授权', 'Authorized')
-                  : s.t('标准权限', 'Standard'),
+                  : s.t('未授权', 'Not authorized'),
               ok: diag.isElevatedAdmin,
+              warning: !diag.isElevatedAdmin,
               indent: subIndent,
             ),
           ],
-          const Divider(),
+          Divider(indent: subIndent + 27, endIndent: 2),
           _diagRow(
             context,
             s.t('公网 IPv6', 'Public IPv6'),
@@ -544,6 +547,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 ? diag.localIpv6s.first
                 : s.t('未检测到，使用 IPv4', 'Not detected, using IPv4'),
             ok: diag.hasPublicIpv6,
+            copyable: diag.hasPublicIpv6 && diag.localIpv6s.isNotEmpty,
             indent: subIndent,
             titleBadge: diag.hasPublicIpv6
                 ? TonalBadge(
@@ -558,7 +562,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                   )
                 : null,
           ),
-          const Divider(),
+          Divider(indent: subIndent + 27, endIndent: 2),
           _diagRow(
             context,
             s.t('公网出口 / NAT', 'Public Endpoint / NAT'),
@@ -566,11 +570,12 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 ? '${diag.stunPublicAddr}  ·  ${diag.natHint}'
                 : (diag.natHint.isEmpty ? '-' : diag.natHint),
             ok: diag.stunPublicAddr != null,
+            copyable: diag.stunPublicAddr != null,
             indent: subIndent,
           ),
           if (!Platform.isAndroid ||
               diag.occupiedSubnets.contains('10.144.144.0/24')) ...[
-            const Divider(),
+            Divider(indent: subIndent + 27, endIndent: 2),
             _diagRow(
               context,
               Platform.isAndroid
@@ -596,6 +601,9 @@ extension _SettingsNetworkSection on _SettingsPageState {
                               'No conflicts detected',
                             ),
               ok: !(diag.proxyTunDetected && !Platform.isAndroid),
+              warning: (diag.proxyTunDetected && !Platform.isAndroid) ||
+                  diag.routerFakeIpDetected ||
+                  diag.occupiedSubnets.contains('10.144.144.0/24'),
               indent: subIndent,
               trailing: (diag.proxyTunDetected && !Platform.isAndroid)
                   ? TextButton.icon(

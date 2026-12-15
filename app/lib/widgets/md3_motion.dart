@@ -58,12 +58,13 @@ Future<bool> showMd3ConfirmDeleteDialog({
   required String message,
   required String confirmLabel,
   required String cancelLabel,
+  IconData icon = Icons.delete_outline_rounded,
 }) async {
   final cs = Theme.of(context).colorScheme;
   final confirmed = await showMd3Dialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
-      icon: Icon(Icons.delete_outline_rounded, color: cs.error),
+      icon: Icon(icon, color: cs.error),
       title: Text(title),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
@@ -95,8 +96,7 @@ Future<bool> showMd3ConfirmDeleteDialog({
 }
 
 /// Owns dialog-scoped [ChangeNotifier]s (e.g. [TextEditingController]s) and disposes them
-/// inside [State.dispose] — strictly AFTER the dialog's reverse close animation finishes and
-/// the route is completely unmounted. Zero timers, zero `used after being disposed` crashes.
+/// inside [State.dispose] after the dialog route is unmounted.
 class DialogControllerScope extends StatefulWidget {
   const DialogControllerScope({
     super.key,

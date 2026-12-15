@@ -830,22 +830,34 @@ impl AppState {
             slot.info.write().await.broadcast_relay = true;
 
             if failed.is_empty() {
+                let bound_str = bound
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
                 self.append_log(
                     "ok",
                     "broadcast",
-                    format!(
-                        "已为房间「{}」开启局域网广播转发 (绑定端口: {:?})",
-                        slot.label, bound
-                    ),
+                    format!("已为房间「{}」开启局域网广播转发（端口：{bound_str}）", slot.label),
                 )
                 .await;
             } else {
+                let bound_str = bound
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let failed_str = failed
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
                 self.append_log(
                     "warn",
                     "broadcast",
                     format!(
-                        "已为房间「{}」开启局域网广播转发 (正常端口: {:?}，被占用跳过: {:?})",
-                        slot.label, bound, failed
+                        "已为房间「{}」开启局域网广播转发（正常：{bound_str}，占用跳过：{failed_str}）",
+                        slot.label
                     ),
                 )
                 .await;

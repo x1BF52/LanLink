@@ -20,6 +20,9 @@ double responsiveDialogWidth(BuildContext context, double preferred) {
   return available.clamp(240.0, preferred);
 }
 
+/// Semantic tone for floating toasts.
+enum ToastTone { auto, info, ok, warning, error }
+
 /// Tracks the currently displayed desktop floating toast so rapid messages cleanly replace each other.
 OverlayEntry? _activeToastEntry;
 
@@ -28,9 +31,14 @@ OverlayEntry? _activeToastEntry;
 extension LanLinkUiX on BuildContext {
   void showToast(
     String message, {
-    Duration duration = const Duration(milliseconds: 2400),
+    Duration? duration,
+    ToastTone tone = ToastTone.auto,
   }) {
     if (!mounted) return;
+    final effectiveDuration = duration ??
+        Duration(
+          milliseconds: (1800 + message.length * 38).clamp(2200, 4200).toInt(),
+        );
     final overlay = Overlay.maybeOf(this, rootOverlay: true);
     if (overlay == null) {
       ScaffoldMessenger.of(this)
@@ -48,7 +56,8 @@ extension LanLinkUiX on BuildContext {
     entry = OverlayEntry(
       builder: (ctx) => _DesktopToastPill(
         message: message,
-        duration: duration,
+        duration: effectiveDuration,
+        tone: tone,
         onDismissed: () {
           if (_activeToastEntry == entry) {
             _activeToastEntry = null;
@@ -68,11 +77,13 @@ class _DesktopToastPill extends StatefulWidget {
   const _DesktopToastPill({
     required this.message,
     required this.duration,
+    required this.tone,
     required this.onDismissed,
   });
 
   final String message;
   final Duration duration;
+  final ToastTone tone;
   final VoidCallback onDismissed;
 
   @override
@@ -112,6 +123,16 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     _autoDismissTimer = Timer(widget.duration, _dismiss);
   }
 
+  void _pauseDismissTimer() {
+    _autoDismissTimer?.cancel();
+  }
+
+  void _resumeDismissTimer() {
+    if (_dismissing || !mounted) return;
+    _autoDismissTimer?.cancel();
+    _autoDismissTimer = Timer(const Duration(milliseconds: 1200), _dismiss);
+  }
+
   Future<void> _dismiss() async {
     if (_dismissing || !mounted) return;
     _dismissing = true;
@@ -145,13 +166,15 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     r'\b(copied|saved|updated|restored|switched|synced|accepted|sent|done|installed|uninstalled|reconnected)\b',
   );
 
-  (IconData, Color)? _resolveLeadingIcon(
-    String text,
-    ColorScheme cs,
-    bool isDark,
-  ) {
-    if (_startsWithEmoji(text)) return null;
+  ToastTone _inferTone(String text) {
     final lower = text.toLowerCase();
+    const zhInfoHints = ['已取消', '取消', '已暂停', '已停止'];
+    final enInfoPattern =
+        RegExp(r'\b(cancelled|canceled|cancel|paused|stopped)\b');
+    for (final k in zhInfoHints) {
+      if (lower.contains(k)) return ToastTone.info;
+    }
+    if (enInfoPattern.hasMatch(lower)) return ToastTone.info;
     const zhErrorHints = [
       '失败',
       '错误',
@@ -160,7 +183,6 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
       '超时',
       '冲突',
       '拒绝',
-      '取消',
       '未找到',
       '未完成',
       '未成功',
@@ -170,13 +192,9 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
       '缺少',
     ];
     for (final k in zhErrorHints) {
-      if (lower.contains(k)) {
-        return (Icons.error_outline_rounded, cs.error);
-      }
+      if (lower.contains(k)) return ToastTone.error;
     }
-    if (_enErrorPattern.hasMatch(lower)) {
-      return (Icons.error_outline_rounded, cs.error);
-    }
+    if (_enErrorPattern.hasMatch(lower)) return ToastTone.error;
     const zhOkHints = [
       '已复制',
       '已保存',
@@ -195,17 +213,49 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
       '已完成',
       '成功',
     ];
-    final okColor =
-        isDark ? const Color(0xFF3FB978) : const Color(0xFF16A34A);
     for (final k in zhOkHints) {
-      if (lower.contains(k)) {
-        return (Icons.check_circle_outline_rounded, okColor);
-      }
+      if (lower.contains(k)) return ToastTone.ok;
     }
-    if (_enOkPattern.hasMatch(lower)) {
-      return (Icons.check_circle_outline_rounded, okColor);
+    if (_enOkPattern.hasMatch(lower)) return ToastTone.ok;
+    return ToastTone.info;
+  }
+
+  ({IconData icon, Color color, Color badgeBg})? _resolveLeadingIcon(
+    String text,
+    ToastTone tone,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    if (_startsWithEmoji(text)) return null;
+    switch (tone) {
+      case ToastTone.ok:
+        final okColor =
+            isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A);
+        return (
+          icon: Icons.check_circle_outline_rounded,
+          color: okColor,
+          badgeBg: okColor.withValues(alpha: 0.16),
+        );
+      case ToastTone.warning:
+        return (
+          icon: Icons.warning_amber_rounded,
+          color: Colors.amber,
+          badgeBg: cs.tertiaryContainer,
+        );
+      case ToastTone.error:
+        return (
+          icon: Icons.error_outline_rounded,
+          color: cs.error,
+          badgeBg: cs.error.withValues(alpha: 0.16),
+        );
+      case ToastTone.info:
+      case ToastTone.auto:
+        return (
+          icon: Icons.info_outline_rounded,
+          color: cs.inversePrimary,
+          badgeBg: cs.inversePrimary.withValues(alpha: 0.16),
+        );
     }
-    return (Icons.info_outline_rounded, cs.primary);
   }
 
   @override
@@ -214,39 +264,35 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final media = MediaQuery.of(context);
-    // Keep the floating toast clear of the 66px bottom NavigationBar on compact layouts (< 620px).
+    // Keep the floating toast clear of the bottom NavigationBar on compact layouts.
     final bottomOffset =
-        (media.size.width < 620 ? 84.0 : 22.0) + media.viewPadding.bottom;
+        (AppBreakpoints.isMobileWidth(media.size.width) ? 84.0 : 22.0) +
+            media.viewPadding.bottom;
 
-    final bgColor = isDark
-        ? const Color(0xFF282C36)
-        : const Color(0xFF20242D);
-    final fgColor = const Color(0xFFF1F4F9);
+    final bgColor = cs.inverseSurface;
+    final fgColor = cs.inverseOnSurface;
     final borderColor = isDark
         ? Colors.white.withValues(alpha: 0.14)
         : Colors.white.withValues(alpha: 0.10);
     final shadowColor = Colors.black.withValues(alpha: isDark ? 0.52 : 0.24);
-    final rawLeading = _resolveLeadingIcon(widget.message, cs, isDark);
-    final (IconData, Color)? leading = rawLeading == null
-        ? null
-        : (
-            rawLeading.$1,
-            rawLeading.$1 == Icons.error_outline_rounded
-                ? const Color(0xFFF87171)
-                : rawLeading.$1 == Icons.check_circle_outline_rounded
-                    ? const Color(0xFF4ADE80)
-                    : const Color(0xFF60A5FA),
-          );
+    final resolvedTone = widget.tone == ToastTone.auto
+        ? _inferTone(widget.message)
+        : widget.tone;
+    final leading =
+        _resolveLeadingIcon(widget.message, resolvedTone, cs, isDark);
 
     return Positioned(
       left: 20,
       right: 20,
       bottom: bottomOffset,
       child: Center(
-        child: Semantics(
-          liveRegion: true,
-          label: widget.message,
-          child: SlideTransition(
+        child: MouseRegion(
+          onEnter: (_) => _pauseDismissTimer(),
+          onExit: (_) => _resumeDismissTimer(),
+          child: Semantics(
+            liveRegion: true,
+            label: widget.message,
+            child: SlideTransition(
             position: _slide,
             child: FadeTransition(
               opacity: _opacity,
@@ -291,14 +337,14 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
                                     width: 22,
                                     height: 22,
                                     decoration: BoxDecoration(
-                                      color: leading.$2.withValues(alpha: 0.16),
+                                      color: leading.badgeBg,
                                       shape: BoxShape.circle,
                                     ),
                                     alignment: Alignment.center,
                                     child: Icon(
-                                      leading.$1,
+                                      leading.icon,
                                       size: 14,
-                                      color: leading.$2,
+                                      color: leading.color,
                                     ),
                                   ),
                                   const SizedBox(width: 9),
@@ -334,7 +380,8 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
           ),
         ),
       ),
-    );
+    ),
+  );
   }
 }
 

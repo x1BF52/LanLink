@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 
 import '../theme/breakpoints.dart';
+import 'md3_motion.dart';
 
 /// MD3 card with tonal surface, crisp thin outline, and subtle desktop hover feedback.
 class CommonCard extends StatefulWidget {
@@ -49,7 +50,9 @@ class _CommonCardState extends State<CommonCard> {
     final baseBg = widget.color ??
         (widget.selected
             ? cs.secondaryContainer.withValues(alpha: isDark ? 0.30 : 0.42)
-            : cs.surfaceContainerLowest);
+            : (isDark
+                ? cs.surfaceContainerLow
+                : cs.surfaceContainerLowest));
     final bg = (showHover && !widget.selected)
         ? Color.alphaBlend(
             cs.primary.withValues(alpha: isDark ? 0.055 : 0.045),
@@ -77,8 +80,8 @@ class _CommonCardState extends State<CommonCard> {
           ? (_) => setState(() => _hovered = false)
           : null,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 260),
-        curve: Curves.easeOutCubic,
+        duration: kMd3ShortDuration,
+        curve: kMd3EmphasizedDecelerate,
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(widget.radius),
@@ -165,8 +168,7 @@ class TonalBadge extends StatelessWidget {
   }
 }
 
-/// Standard card header with optional integrated subtitle so the title + description sit
-/// cleanly together without a large top "forehead" gap when paired with 38–40px trailing actions.
+/// Standard card header with optional integrated subtitle and trailing actions.
 class CardHeader extends StatelessWidget {
   const CardHeader({
     super.key,
@@ -201,9 +203,9 @@ class CardHeader extends StatelessWidget {
           child: Text(
             title,
             style: tt.titleMedium?.copyWith(
-              fontSize: 16.5,
+              fontSize: 16,
               height: 1.2,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w600,
               color: cs.onSurface,
               leadingDistribution: TextLeadingDistribution.even,
             ),

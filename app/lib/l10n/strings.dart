@@ -22,17 +22,17 @@ class S {
 
   // Connection status
   String get statusDisconnected => t('未连接', 'Disconnected');
-  String get statusStarting => t('正在握手...', 'Connecting...');
-  String get statusConnected => t('联机已就绪', 'Connected');
+  String get statusStarting => t('正在连接…', 'Connecting…');
+  String get statusConnected => t('已联机', 'Connected');
   String get statusError => t('连接异常', 'Error');
 
   // Modes
-  String get modeTun => t('虚拟局域网 (TUN)', 'Virtual LAN (TUN)');
+  String get modeTun => t('虚拟局域网（TUN）', 'Virtual LAN (TUN)');
   String get modeTunShort => t('TUN 虚拟网卡', 'TUN Virtual LAN');
   String get modeNoTun => Platform.isAndroid
       ? t('免 VPN 模式', 'No-VPN Mode')
-      : t('免权限端口隧道', 'Driver-free Tunnel');
+      : t('免权限模式', 'No-TUN Mode');
   String get modeNoTunShort => Platform.isAndroid
       ? t('免 VPN', 'No-VPN')
-      : t('免权限隧道', 'No-TUN Tunnel');
+      : t('免权限', 'No-TUN');
 }

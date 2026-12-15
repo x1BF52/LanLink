@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
 import '../theme/breakpoints.dart';
+import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
@@ -141,7 +142,7 @@ Future<void> showWolWakeDialog(
               vertical: isCompactDialog ? 20 : 24,
             ),
             icon: const Icon(Icons.power_settings_new_rounded),
-            title: Text(s.t('签名远程唤醒 (WoL)', 'Signed Wake-on-LAN')),
+            title: Text(s.t('远程唤醒 WoL', 'Wake-on-LAN')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 500),
               child: SingleChildScrollView(
@@ -204,7 +205,9 @@ Future<void> showWolWakeDialog(
                                       overflow: TextOverflow.ellipsis,
                                       style: tt.bodySmall?.copyWith(
                                         color: cs.onSurfaceVariant,
-                                        fontFamily: 'Cascadia Mono',
+                                        fontFamily: kLanLinkMonoFontFamily,
+                                        fontFamilyFallback:
+                                            kLanLinkMonoFontFallback,
                                         fontSize: 11.5,
                                       ),
                                     ),
@@ -318,30 +321,42 @@ Future<void> showWolWakeDialog(
                         if (neighbors.isEmpty) return const SizedBox.shrink();
                         return Padding(
                           padding: const EdgeInsets.only(top: 6),
-                          child: Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: neighbors.take(6).map((n) {
-                              return ActionChip(
-                                visualDensity: VisualDensity.compact,
-                                avatar: const Icon(
-                                  Icons.lan_outlined,
-                                  size: 14,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                s.t('局域网设备', 'LAN Devices'),
+                                style: tt.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
                                 ),
-                                label: Text(
-                                  '${n.ip} (${n.mac.length >= 5 ? n.mac.substring(n.mac.length - 5) : n.mac})',
-                                  style: const TextStyle(fontSize: 11.5),
-                                ),
-                                onPressed: () {
-                                  setState(() {
-                                    macCtrl.text = n.mac;
-                                    if (nameCtrl.text.trim().isEmpty) {
-                                      nameCtrl.text = n.ip;
-                                    }
-                                  });
-                                },
-                              );
-                            }).toList(),
+                              ),
+                              const SizedBox(height: 4),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: neighbors.take(6).map((n) {
+                                  return ActionChip(
+                                    visualDensity: VisualDensity.compact,
+                                    avatar: const Icon(
+                                      Icons.lan_outlined,
+                                      size: 14,
+                                    ),
+                                    label: Text(
+                                      '${n.ip} · ${n.mac.length >= 5 ? n.mac.substring(n.mac.length - 5) : n.mac}',
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                    onPressed: () {
+                                      setState(() {
+                                        macCtrl.text = n.mac;
+                                        if (nameCtrl.text.trim().isEmpty) {
+                                          nameCtrl.text = n.ip;
+                                        }
+                                      });
+                                    },
+                                  );
+                                }).toList(),
+                              ),
+                            ],
                           ),
                         );
                       },
@@ -353,16 +368,29 @@ Future<void> showWolWakeDialog(
                       decoration: InputDecoration(
                         labelText: s.t(
                           '代发节点虚拟 IP',
-                          'Relay Peer Virtual IP (blank = host)',
+                          'Relay Peer IP',
                         ),
                         hintText: session.hostVirtualIp.isNotEmpty
-                            ? session.hostVirtualIp
-                            : '10.144.144.1',
+                            ? s.t(
+                                '留空使用本机 ${session.hostVirtualIp}',
+                                'Blank = host ${session.hostVirtualIp}',
+                              )
+                            : s.t(
+                                '留空使用本机 10.144.144.1',
+                                'Blank = host 10.144.144.1',
+                              ),
                         prefixIcon: const Icon(Icons.router_outlined, size: 19),
                       ),
                     ),
                     if (livePeers.isNotEmpty) ...[
                       const SizedBox(height: 8),
+                      Text(
+                        s.t('房间在线成员', 'Online Members'),
+                        style: tt.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
@@ -370,8 +398,8 @@ Future<void> showWolWakeDialog(
                           final selected =
                               relayIpCtrl.text.trim() == p.virtualIp;
                           final label = p.isSelf
-                              ? '${s.t('本机', 'Self')} (${p.virtualIp})'
-                              : '${p.hostname.isNotEmpty ? p.hostname : p.virtualIp} (${p.virtualIp})';
+                              ? '${s.t('本机', 'Self')} · ${p.virtualIp}'
+                              : '${p.hostname.isNotEmpty ? p.hostname : p.virtualIp} · ${p.virtualIp}';
                           return ChoiceChip(
                             showCheckmark: false,
                             visualDensity: VisualDensity.compact,
@@ -392,8 +420,8 @@ Future<void> showWolWakeDialog(
                         controller: nameCtrl,
                         decoration: InputDecoration(
                           labelText: s.t(
-                            '设备备注名',
-                            'Device Name (optional for saving)',
+                            '设备备注名（可选）',
+                            'Device Name (optional)',
                           ),
                           hintText: s.t('例如：书房台式机 / 家里 NAS', 'e.g. Home PC'),
                           prefixIcon: const Icon(

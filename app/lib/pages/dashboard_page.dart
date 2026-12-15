@@ -13,12 +13,11 @@ import '../widgets/md3_motion.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 
-/// Clean MD3 Connect Lobby (v0.8.0):
-/// - Pairs cleanly with the persistent FlClash-style bottom-right Start/Stop capsule FAB
-/// - Top slim status strip: node readiness + active game presets + TUN switch
+/// MD3 Connect Lobby:
+/// - Pairs with the persistent bottom-right Start/Stop capsule FAB
+/// - Top slim status strip: node readiness + active game presets + TUN/No-VPN switch
 /// - Balanced 2-column upper cards (Active Room / Live Status on left, Join Friend on right)
-///   so connecting/disconnecting keeps a rock-steady layout with zero empty-page feel
-/// - Bottom: Saved Rooms 2-column grid (selecting any room targets the bottom-right FAB)
+/// - Bottom: Saved Rooms grid (selecting any room targets the bottom-right FAB)
 class DashboardPage extends StatelessWidget {
   const DashboardPage({
     super.key,
@@ -143,7 +142,7 @@ class DashboardPage extends StatelessWidget {
               if (context.mounted) context.showToast(e.toString());
             }
           },
-          child: Text(s.t('保持当前', 'Keep')),
+          child: Text(s.t('暂不修改', 'Not now')),
         ),
         const SizedBox(width: 4),
         FilledButton.tonal(
@@ -172,8 +171,8 @@ class DashboardPage extends StatelessWidget {
                     Expanded(
                       child: Text(
                         s.t(
-                          '当前昵称「${c.settings.nickname}」',
-                          'Nickname: "${c.settings.nickname}"',
+                          '当前昵称「${c.settings.nickname}」，要修改吗？',
+                          'Nickname is "${c.settings.nickname}". Change it?',
                         ),
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSecondaryContainer,
@@ -195,8 +194,8 @@ class DashboardPage extends StatelessWidget {
               Expanded(
                 child: Text(
                   s.t(
-                    '当前昵称「${c.settings.nickname}」，改成好友好认的常用名？',
-                    'Current nickname is "${c.settings.nickname}". Customize it?',
+                    '当前昵称「${c.settings.nickname}」，改成方便好友辨认的名字？',
+                    'Nickname is "${c.settings.nickname}". Change it to something friends recognize?',
                   ),
                   style: tt.bodySmall?.copyWith(
                     color: cs.onSecondaryContainer,
@@ -249,7 +248,7 @@ class DashboardPage extends StatelessWidget {
               await Clipboard.setData(ClipboardData(text: report));
               if (context.mounted) {
                 context.showToast(
-                  s.t('已复制脱敏错误报告', 'Sanitized error report copied'),
+                  s.t('已复制脱敏错误日志', 'Sanitized error log copied'),
                 );
               }
             },
@@ -370,7 +369,7 @@ class DashboardPage extends StatelessWidget {
                       : (tunOn
                           ? s.t('TUN 模式', 'TUN Mode')
                           : (Platform.isAndroid
-                              ? s.t('免 VPN 模式', 'No-TUN')
+                              ? s.t('免 VPN 模式', 'No-VPN Mode')
                               : s.t('免权限模式', 'No-TUN'))),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -484,13 +483,13 @@ class DashboardPage extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          active?.label ?? s.t('临时快速开房', 'Quick Temporary Room'),
+                          active?.label ?? s.t('临时房间', 'Quick Room'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: tt.titleMedium?.copyWith(
                             fontSize: 16,
                             height: 1.2,
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                         const SizedBox(height: 4),
@@ -516,7 +515,7 @@ class DashboardPage extends StatelessWidget {
                   ),
                   if (active != null) ...[
                     IconButton(
-                      tooltip: s.t('复制邀请口令', 'Copy Invite'),
+                      tooltip: s.t('复制邀请口令', 'Copy Invite Code'),
                       visualDensity: VisualDensity.compact,
                       onPressed: c.coreConnected
                           ? () => copyFriendlyInviteMessage(
@@ -550,14 +549,14 @@ class DashboardPage extends StatelessWidget {
                       backgroundColor: cs.primaryContainer,
                       foregroundColor: cs.onPrimaryContainer,
                       label: active.role == 'host'
-                          ? s.t('我是房主', 'Host')
-                          : s.t('加入好友', 'Client'),
+                          ? s.t('房主', 'Host')
+                          : s.t('加入方', 'Guest'),
                     ),
                     TonalBadge(
                       label: active.mode == 'tun'
                           ? 'TUN'
                           : (Platform.isAndroid
-                              ? s.t('免 VPN', 'No-TUN')
+                              ? s.t('免 VPN', 'No-VPN')
                               : s.t('免权限', 'No-TUN')),
                     ),
                     for (final pid in active.gamePresets.take(3))
@@ -677,7 +676,7 @@ class DashboardPage extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: tt.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w700,
                       color: cs.primary,
                     ),
                   ),
@@ -796,7 +795,9 @@ class DashboardPage extends StatelessWidget {
                                   TonalBadge(
                                     label: es.mode == 'tun'
                                         ? 'TUN'
-                                        : s.t('免权限', 'No-TUN'),
+                                        : (Platform.isAndroid
+                                            ? s.t('免 VPN', 'No-VPN')
+                                            : s.t('免权限', 'No-TUN')),
                                   ),
                                 ],
                               ),
@@ -863,7 +864,7 @@ class DashboardPage extends StatelessWidget {
                     ),
                     onPressed: () => copyFriendlyInviteMessage(context, c),
                     icon: const Icon(Icons.copy_rounded, size: 16),
-                    label: Text(s.t('复制邀请口令', 'Copy Invite')),
+                    label: Text(s.t('复制邀请口令', 'Copy Invite Code')),
                   ),
                 ],
               ),
@@ -874,7 +875,7 @@ class DashboardPage extends StatelessWidget {
     }
 
     final roomLabel = snap.runningSavedRoom?.label ??
-        s.t('临时房间 · ${session.roomName}', 'Temp · ${session.roomName}');
+        s.t('临时房间 · ${session.roomName}', 'Quick Room · ${session.roomName}');
     final playerCount = snap.playerPeers.length;
     final hostIp = session.role == 'host'
         ? (session.virtualIp.isNotEmpty ? session.virtualIp : '10.144.144.1')
@@ -911,7 +912,7 @@ class DashboardPage extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: tt.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w700,
                             color: cs.primary,
                           ),
                         ),
@@ -973,7 +974,7 @@ class DashboardPage extends StatelessWidget {
                       ),
                       onPressed: () => copyFriendlyInviteMessage(context, c),
                       icon: const Icon(Icons.copy_rounded, size: 16),
-                      label: Text(s.t('复制邀请口令', 'Copy Invite')),
+                      label: Text(s.t('复制邀请口令', 'Copy Invite Code')),
                     ),
                   ],
                 ),
@@ -985,15 +986,16 @@ class DashboardPage extends StatelessWidget {
     );
   }
 
-  /// Right Card: 1-Click Join Friend via Invite Link.
+  /// Right Card: 1-click join a friend's room via invite code.
   Widget _buildJoinFriendCard(BuildContext context) {
     final c = controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return CommonCard(
-      color: cs.secondaryContainer.withValues(alpha: 0.36),
+      color: isDark ? cs.surfaceContainerLow : cs.surfaceContainerLowest,
       padding: const EdgeInsets.all(18),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1028,15 +1030,7 @@ class DashboardPage extends StatelessWidget {
                           style: tt.titleMedium?.copyWith(
                             fontSize: 16,
                             height: 1.2,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          s.t('通过口令加入', 'Join with invite'),
-                          style: tt.bodySmall?.copyWith(
-                            height: 1.3,
-                            color: cs.onSurfaceVariant,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ],
@@ -1047,8 +1041,8 @@ class DashboardPage extends StatelessWidget {
               const SizedBox(height: 12),
               Text(
                 s.t(
-                  '粘贴好友发来的邀请口令即可加入，可随时收藏为常用房间。',
-                  'Paste a friend\'s invite link to join; bookmark it anytime.',
+                  '粘贴好友发来的邀请口令即可加入，可随时收藏为常用房间',
+                  'Paste a friend\'s invite code to join; bookmark it anytime',
                 ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -1076,7 +1070,7 @@ class DashboardPage extends StatelessWidget {
                     : null,
                 icon: const Icon(Icons.content_paste_go_rounded, size: 18),
                 label: Text(
-                  s.t('粘贴口令加入', 'Paste Invite & Join'),
+                  s.t('粘贴口令加入', 'Paste Invite Code & Join'),
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               ),
@@ -1148,7 +1142,7 @@ class DashboardPage extends StatelessWidget {
                       ),
                       OutlinedButton(
                         onPressed: () => Navigator.pop(ctx, 'replace'),
-                        child: Text(s.t('断开并切换', 'Switch')),
+                        child: Text(s.t('断开并切换', 'Disconnect & Switch')),
                       ),
                       FilledButton(
                         onPressed: () => Navigator.pop(ctx, 'concurrent'),
@@ -1225,179 +1219,217 @@ class DashboardPage extends StatelessWidget {
       ),
     );
 
-    return CommonCard(
-      child: LayoutBuilder(
-        builder: (ctx, sectionBox) {
-          final isNarrow = AppBreakpoints.isCompactToolbar(sectionBox.maxWidth);
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (isNarrow) ...[
-                Row(
-                  children: [
-                    Icon(
-                      Icons.meeting_room_outlined,
-                      size: 21,
-                      color: cs.primary,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        s.t(
-                          '常用房间 (${rooms.length})',
-                          'Saved Rooms (${rooms.length})',
+    return LayoutBuilder(
+      builder: (ctx, sectionBox) {
+        final isNarrow = AppBreakpoints.isCompactToolbar(sectionBox.maxWidth);
+        final header = isNarrow
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.meeting_room_outlined,
+                        size: 21,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                s.t('常用房间', 'Saved Rooms'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: tt.titleMedium?.copyWith(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TonalBadge(label: '${rooms.length}'),
+                          ],
                         ),
+                      ),
+                      if (anyActiveNow)
+                        IconButton.outlined(
+                          tooltip: s.t('粘贴口令加入', 'Paste Invite Code'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: c.coreConnected
+                              ? () => joinFriendOneClick(context, c)
+                              : null,
+                          icon: const Icon(
+                            Icons.content_paste_go_rounded,
+                            size: 17,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(child: newRoomBtn),
+                      const SizedBox(width: 8),
+                      Expanded(child: quickTempBtn),
+                    ],
+                  ),
+                ],
+              )
+            : Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.meeting_room_outlined,
+                        size: 21,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        s.t('常用房间', 'Saved Rooms'),
                         style: tt.titleMedium?.copyWith(
                           fontSize: 17,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
-                    ),
-                    if (anyActiveNow)
-                      IconButton.outlined(
-                        tooltip: s.t('粘贴口令加入', 'Paste Invite'),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: c.coreConnected
-                            ? () => joinFriendOneClick(context, c)
-                            : null,
-                        icon: const Icon(
-                          Icons.content_paste_go_rounded,
-                          size: 17,
+                      const SizedBox(width: 8),
+                      TonalBadge(label: '${rooms.length}'),
+                    ],
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (anyActiveNow)
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(0, 40),
+                            padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                          ),
+                          onPressed: c.coreConnected
+                              ? () => joinFriendOneClick(context, c)
+                              : null,
+                          icon: const Icon(
+                            Icons.content_paste_go_rounded,
+                            size: 18,
+                          ),
+                          label: Text(s.t('粘贴口令', 'Paste Invite Code')),
+                        ),
+                      newRoomBtn,
+                      quickTempBtn,
+                    ],
+                  ),
+                ],
+              );
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: header,
+            ),
+            const SizedBox(height: 12),
+            if (rooms.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 22),
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.meeting_room_outlined,
+                        size: 32,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        s.t('暂无常用房间', 'No saved rooms'),
+                        style: tt.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
                         ),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: newRoomBtn),
-                    const SizedBox(width: 8),
-                    Expanded(child: quickTempBtn),
-                  ],
-                ),
-              ] else
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  alignment: WrapAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.meeting_room_outlined,
-                          size: 21,
-                          color: cs.primary,
+                      const SizedBox(height: 4),
+                      Text(
+                        s.t(
+                          '点击右上角新建，或粘贴好友口令加入',
+                          'Tap New Room at top right, or paste an invite code to join',
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          s.t(
-                            '常用房间 (${rooms.length})',
-                            'Saved Rooms (${rooms.length})',
-                          ),
-                          style: tt.titleMedium?.copyWith(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                          ),
+                        textAlign: TextAlign.center,
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
                         ),
-                      ],
-                    ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              LayoutBuilder(
+                builder: (ctx, box) {
+                  final twoCols = box.maxWidth >= 580;
+                  Widget buildCardFor(RoomProfile r) {
+                    final isSelected = r.id == activeId;
+                    final runningEntry = snap.findRunningSessionForRoom(r);
+                    final isRunning = snap.isRoomRunning(r);
+                    final isStarting = snap.isRoomStarting(r);
+                    return _buildRoomCard(
+                      context,
+                      r,
+                      isSelected: isSelected,
+                      isRunning: isRunning,
+                      isStarting: isStarting,
+                      runningSessionId: runningEntry?.sessionId,
+                    );
+                  }
+
+                  if (!twoCols) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        if (anyActiveNow)
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              minimumSize: const Size(0, 40),
-                              padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
-                            ),
-                            onPressed: c.coreConnected
-                                ? () => joinFriendOneClick(context, c)
-                                : null,
-                            icon: const Icon(
-                              Icons.content_paste_go_rounded,
-                              size: 18,
-                            ),
-                            label: Text(s.t('粘贴口令', 'Paste Invite')),
-                          ),
-                        newRoomBtn,
-                        quickTempBtn,
+                        for (var i = 0; i < rooms.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 12),
+                          buildCardFor(rooms[i]),
+                        ],
                       ],
-                    ),
-                  ],
-                ),
-          const SizedBox(height: 12),
-          if (rooms.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 18),
-              child: Center(
-                child: Text(
-                  s.t('暂无常用房间', 'No saved rooms yet.'),
-                  style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
-                ),
-              ),
-            )
-          else
-            LayoutBuilder(
-              builder: (ctx, box) {
-                final twoCols = box.maxWidth >= 580;
-                Widget buildCardFor(RoomProfile r) {
-                  final isSelected = r.id == activeId;
-                  final runningEntry = snap.findRunningSessionForRoom(r);
-                  final isRunning = snap.isRoomRunning(r);
-                  final isStarting = snap.isRoomStarting(r);
-                  return _buildRoomCard(
-                    context,
-                    r,
-                    isSelected: isSelected,
-                    isRunning: isRunning,
-                    isStarting: isStarting,
-                    runningSessionId: runningEntry?.sessionId,
-                  );
-                }
-                if (!twoCols) {
+                    );
+                  }
+                  final rowCount = (rooms.length + 1) ~/ 2;
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      for (var i = 0; i < rooms.length; i++) ...[
-                        if (i > 0) const SizedBox(height: 12),
-                        buildCardFor(rooms[i]),
+                      for (var row = 0; row < rowCount; row++) ...[
+                        if (row > 0) const SizedBox(height: 12),
+                        IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(child: buildCardFor(rooms[row * 2])),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: (row * 2 + 1 < rooms.length)
+                                    ? buildCardFor(rooms[row * 2 + 1])
+                                    : const SizedBox.shrink(),
+                              ),
+                            ],
+                          ),
+                        ),
                       ],
                     ],
                   );
-                }
-                final rowCount = (rooms.length + 1) ~/ 2;
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var row = 0; row < rowCount; row++) ...[
-                      if (row > 0) const SizedBox(height: 12),
-                      IntrinsicHeight(
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Expanded(child: buildCardFor(rooms[row * 2])),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: (row * 2 + 1 < rooms.length)
-                                  ? buildCardFor(rooms[row * 2 + 1])
-                                  : const SizedBox.shrink(),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                );
-              },
-            ),
-            ],
-          );
-        },
-      ),
+                },
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -1470,7 +1502,7 @@ class DashboardPage extends StatelessWidget {
               if (canMultiConnect)
                 OutlinedButton(
                   onPressed: () => Navigator.pop(ctx, 'replace'),
-                  child: Text(s.t('断开并切换', 'Switch')),
+                  child: Text(s.t('断开并切换', 'Disconnect & Switch')),
                 ),
               FilledButton(
                 onPressed: () => Navigator.pop(
@@ -1480,7 +1512,7 @@ class DashboardPage extends StatelessWidget {
                 child: Text(
                   canMultiConnect
                       ? s.t('同时连接', 'Multi-Connect')
-                      : s.t('断开并切换', 'Switch'),
+                      : s.t('断开并切换', 'Disconnect & Switch'),
                 ),
               ),
             ],
@@ -1573,13 +1605,13 @@ class DashboardPage extends StatelessWidget {
                   TonalBadge(
                     label: r.role == 'host'
                         ? s.t('房主', 'Host')
-                        : s.t('加入者', 'Client'),
+                        : s.t('加入方', 'Guest'),
                   ),
                   TonalBadge(
                     label: r.mode == 'tun'
                         ? 'TUN'
                         : (Platform.isAndroid
-                            ? s.t('免 VPN', 'No-TUN')
+                            ? s.t('免 VPN', 'No-VPN')
                             : s.t('免权限', 'No-TUN')),
                   ),
                   TonalBadge(label: r.roomName),
@@ -1611,10 +1643,10 @@ class DashboardPage extends StatelessWidget {
                 Future<void> onDeleteRoom() async {
                   final confirmed = await showMd3ConfirmDeleteDialog(
                     context: context,
-                    title: s.t('删除房间？', 'Delete Room?'),
+                    title: s.t('删除「${r.label}」？', 'Delete "${r.label}"?'),
                     message: s.t(
-                      '删除「${r.label}」？此操作无法撤销。',
-                      'Delete "${r.label}"? This cannot be undone.',
+                      '此操作无法撤销，房间口令将同时失效。',
+                      'This cannot be undone. The room invite code will also become invalid.',
                     ),
                     confirmLabel: s.t('删除', 'Delete'),
                     cancelLabel: s.t('取消', 'Cancel'),
@@ -1640,7 +1672,7 @@ class DashboardPage extends StatelessWidget {
                 return Row(
                   children: [
                     IconButton(
-                      tooltip: s.t('复制邀请口令', 'Copy Invite'),
+                      tooltip: s.t('复制邀请口令', 'Copy Invite Code'),
                       padding: EdgeInsets.zero,
                       constraints: BoxConstraints.tightFor(
                         width: isCompactCard ? 38 : 34,
@@ -1710,7 +1742,7 @@ class DashboardPage extends StatelessWidget {
                                 const Icon(Icons.key_rounded, size: 18),
                                 const SizedBox(width: 10),
                                 Text(
-                                  s.t('重置密钥', 'Reset Password'),
+                                  s.t('重置房间口令', 'Reset room password'),
                                 ),
                               ],
                             ),
@@ -1763,7 +1795,7 @@ class DashboardPage extends StatelessWidget {
                       const SizedBox(width: 2),
                       IconButton(
                         tooltip: s.t(
-                          '重置房间密钥（令旧邀请码失效）',
+                          '重置房间口令（旧口令将失效）',
                           'Reset room password',
                         ),
                         padding: EdgeInsets.zero,
@@ -1825,7 +1857,7 @@ class DashboardPage extends StatelessWidget {
                         isRunning
                             ? s.t('进入', 'Open')
                             : isStarting
-                                ? s.t('连接中', 'Starting')
+                                ? s.t('连接中', 'Connecting')
                                 : anyConnected
                                     ? (canMultiConnect
                                         ? s.t('连接', 'Join')

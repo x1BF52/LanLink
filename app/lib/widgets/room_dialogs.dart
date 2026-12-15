@@ -44,7 +44,7 @@ String buildFriendlyInviteMessage(
   return '$header\n$code';
 }
 
-/// Resolves the friendly room label for invite messages (respecting temporary rooms!).
+/// Resolves the friendly room label for invite messages (respecting temporary rooms).
 String? resolveInviteRoomLabel(
   AppController controller, {
   String? roomId,
@@ -104,8 +104,8 @@ Future<void> copyFriendlyInviteMessage(
     if (context.mounted) {
       context.showToast(
         s.t(
-          '已复制邀请口令',
-          'Invite link copied',
+          '已复制邀请口令，发给好友即可自动进房',
+          'Invite link copied — send it to friends',
         ),
       );
     }
@@ -131,7 +131,7 @@ Future<void> joinFriendOneClick(
       }
     }
   } catch (_) {
-    // Fall back to standard paste dialog cleanly.
+    // Fall back to standard paste dialog.
   }
   if (context.mounted) {
     await showImportInviteDialog(context, controller);

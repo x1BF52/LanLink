@@ -9,7 +9,7 @@ import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
-/// Two-line FlClash / Clash Verge / Mihomo override rules (no editing downloaded subscription YAML!).
+/// Two-line FlClash / Clash Verge / Mihomo override rules.
 const String kFlClashOverrideRules =
     '- PROCESS-NAME,easytier-core.exe,DIRECT\n'
     '- IP-CIDR,10.144.144.0/24,DIRECT,no-resolve';
@@ -575,8 +575,8 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                         : Text(
                             Platform.isLinux
                                 ? t(
-                                    '点击下方按钮前往下载最新 Linux 安装包（.deb / .tar.gz）',
-                                    'Download the latest Linux package (.deb / .tar.gz).',
+                                    '点击下方前往下载最新 Linux 安装包',
+                                    'Open the release page to download the latest Linux package.',
                                   )
                                 : t(
                                     '自动择优下载并校验签名，完成后重启生效。',
@@ -620,7 +620,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                     ? null
                     : () => widget.controller.openExternalUrl(info.releaseUrl),
                 icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                label: Text(t('手动下载', 'Open Release')),
+                label: Text(t('打开发布页', 'Open Release Page')),
               ),
             FilledButton.icon(
               onPressed: _downloading ? null : _onApply,
@@ -649,7 +649,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   }
 }
 
-/// Plain-language proxy TUN coexistence helper dialog (no hand-editing airport YAML files!).
+/// Plain-language proxy TUN coexistence helper dialog.
 Future<void> showProxyTunGuideDialog(
   BuildContext context,
   AppController controller,

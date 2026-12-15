@@ -21,9 +21,8 @@ part 'live_room/status_banners.dart';
 part 'live_room/members_panel.dart';
 part 'live_room/live_room_widgets.dart';
 
-/// Dedicated full-viewport Live Room page — appears dynamically in the nav bar ONLY while connected.
-/// Keeps a compact top session bar pinned while giving ~80% of the screen to a searchable,
-/// filterable, responsive squad member grid that handles both 2 friends and 50+ players effortlessly.
+/// Dedicated full-viewport Live Room page — appears in the nav bar only while connected.
+/// Keeps a compact session bar pinned above a searchable, filterable member grid.
 class LiveRoomPage extends StatefulWidget {
   const LiveRoomPage({super.key, required this.controller});
 
@@ -56,6 +55,30 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   }
 
   void _updateState(VoidCallback fn) => setState(fn);
+
+  Future<void> _setForceRelay(
+    BuildContext context,
+    ActiveSessionInfo session,
+    bool nextForce,
+  ) async {
+    final c = widget.controller;
+    final s = c.strings;
+    try {
+      await c.setSessionForceRelay(
+        nextForce,
+        sessionId: session.sessionId.isNotEmpty ? session.sessionId : null,
+      );
+      if (context.mounted) {
+        context.showToast(
+          nextForce
+              ? s.t('已切换至稳定中继模式', 'Switched to stable relay mode')
+              : s.t('已恢复 P2P 直连模式', 'Restored P2P direct mode'),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) context.showToast(e.toString());
+    }
+  }
 
   void _triggerAvatarBounce(String ip) {
     _bounceResetTimer?.cancel();
@@ -403,9 +426,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     );
 
     final portTestBtn = IconButton.filledTonal(
-      tooltip: (!tunOn && isClient)
-          ? s.t('测试本机转发端口', 'Test Local Forwarded Port')
-          : s.t('测试端口连通性', 'Test Port Connectivity'),
+      tooltip: s.t('测试端口连通性', 'Test Port Connectivity'),
       style: IconButton.styleFrom(
         fixedSize: const Size(40, 40),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -416,7 +437,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     final forceRelayBtn = IconButton.filledTonal(
       tooltip: session.forceRelay
-          ? s.t('当前强制中继（点击恢复 P2P 直连）', 'Forced relay active (click to restore P2P)')
+          ? s.t('强制中继中 · 点击恢复直连', 'Forced relay · tap to restore direct')
           : s.t('主动切换为稳定中继模式', 'Force stable relay mode'),
       style: IconButton.styleFrom(
         fixedSize: const Size(40, 40),
@@ -426,30 +447,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       ),
       onPressed: (!c.coreConnected || c.busy || !session.isConnected)
           ? null
-          : () async {
-              final nextForce = !session.forceRelay;
-              try {
-                await c.setSessionForceRelay(
-                  nextForce,
-                  sessionId:
-                      session.sessionId.isNotEmpty ? session.sessionId : null,
-                );
-                if (context.mounted) {
-                  context.showToast(
-                    nextForce
-                        ? s.t('已切换至稳定中继模式', 'Switched to stable relay mode')
-                        : s.t('已恢复 P2P 直连模式', 'Restored P2P direct mode'),
-                  );
-                }
-              } catch (e) {
-                if (context.mounted) context.showToast(e.toString());
-              }
-            },
+          : () => _setForceRelay(context, session, !session.forceRelay),
       icon: const Icon(Icons.swap_calls_rounded, size: 18),
     );
 
     final wolBtn = IconButton.filledTonal(
-      tooltip: s.t('签名远程唤醒 (WoL)', 'Signed Wake-on-LAN'),
+      tooltip: s.t('远程唤醒 WoL', 'Wake on LAN · WoL'),
       style: IconButton.styleFrom(
         fixedSize: const Size(40, 40),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -560,10 +563,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     ? cs.onErrorContainer
                     : cs.onSurfaceVariant),
             label: session.connectedRelayRttMs != null
-                ? '${s.t('节点', 'Node')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
+                ? '${s.t('中继', 'Relay')} ${session.connectedRelayRttMs!.toStringAsFixed(0)} ms'
                 : (stalledNoNode
-                    ? s.t('等待节点响应', 'Node Unreachable')
-                    : s.t('连接节点中', 'Connecting…')),
+                    ? s.t('中继无响应', 'Relay Unreachable')
+                    : s.t('连接中继中', 'Connecting to relay…')),
           );
         },
       ),
@@ -627,8 +630,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     Expanded(
                       child: Text(
                         s.t(
-                          '房内共享了 ${session.discoveredRoutes.length} 个局域网设备/网段，在「设置」开启专业组网可查看并放行。',
-                          '${session.discoveredRoutes.length} shared LAN route(s) available. Enable Pro Network in Settings to view.',
+                          '房内有 ${session.discoveredRoutes.length} 个共享网段 · 在设置开启专业组网查看',
+                          '${session.discoveredRoutes.length} shared subnets · Enable Pro Network in Settings to view',
                         ),
                         style: tt.labelSmall?.copyWith(
                           color: cs.onSurfaceVariant,
@@ -673,7 +676,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                             size: 15,
                           ),
                     label: Text(
-                      '${route.displayTarget}${route.peerHostname.isNotEmpty ? " (${route.peerHostname})" : ""}${route.conflictsLocal && !route.accepted ? s.t(" · 冲突", " · Conflict") : ""}',
+                      [
+                        route.displayTarget,
+                        if (route.peerHostname.isNotEmpty) route.peerHostname,
+                        if (route.conflictsLocal && !route.accepted)
+                          s.t('冲突', 'Conflict'),
+                      ].join(' · '),
                       style: const TextStyle(fontSize: 11.5),
                     ),
                     onSelected: (!c.coreConnected || c.busy)
@@ -682,8 +690,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                             if (sel && route.conflictsLocal) {
                               context.showToast(
                                 s.t(
-                                  '${route.cidr} 与本机局域网冲突，请让分享端配置防冲突映射网段',
-                                  '${route.cidr} overlaps your local LAN; ask host to configure mapped_cidr',
+                                  '${route.cidr} 与本机局域网冲突，请让房主改用其他映射网段',
+                                  '${route.cidr} overlaps your local LAN; ask host to use another mapped subnet',
                                 ),
                               );
                               return;
@@ -746,7 +754,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
           final isWideBar = box.maxWidth >= 680;
 
           if (isWideBar) {
-            // Symmetric 2-row desktop header: zero 2-row <-> 3-row bounce, balanced left & right!
+            // Symmetric 2-row desktop header with balanced left/right clusters.
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -827,7 +835,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             );
           }
 
-          // Narrow / vertical companion strip layout (< 580px): gracefully stacked, zero overflow!
+          // Narrow/vertical companion strip layout (< 580px): stacked without overflow.
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -896,32 +904,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                         if (action == 'share') {
                           await showShareInviteDialog(context, c);
                         } else if (action == 'force_relay') {
-                          final nextForce = !session.forceRelay;
-                          try {
-                            await c.setSessionForceRelay(
-                              nextForce,
-                              sessionId: session.sessionId.isNotEmpty
-                                  ? session.sessionId
-                                  : null,
-                            );
-                            if (context.mounted) {
-                              context.showToast(
-                                nextForce
-                                    ? s.t(
-                                        '已切换至稳定中继模式',
-                                        'Switched to stable relay mode',
-                                      )
-                                    : s.t(
-                                        '已恢复 P2P 直连模式',
-                                        'Restored P2P direct mode',
-                                      ),
-                              );
-                            }
-                          } catch (e) {
-                            if (context.mounted) {
-                              context.showToast(e.toString());
-                            }
-                          }
+                          await _setForceRelay(
+                            context,
+                            session,
+                            !session.forceRelay,
+                          );
                         } else if (action == 'wol') {
                           await showWolWakeDialog(context, c);
                         }
@@ -980,7 +967,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                                   size: 18,
                                 ),
                                 const SizedBox(width: 10),
-                                Text(s.t('远程唤醒 (WoL)', 'Wake-on-LAN')),
+                                Text(s.t('远程唤醒 WoL', 'Wake on LAN · WoL')),
                               ],
                             ),
                           ),

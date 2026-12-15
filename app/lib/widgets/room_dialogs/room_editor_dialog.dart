@@ -1,6 +1,6 @@
 part of '../room_dialogs.dart';
 
-/// Clean modal dialog for creating or editing a RoomProfile (no Civ6 clutter!).
+/// Clean modal dialog for creating or editing a RoomProfile.
 Future<void> showRoomEditorDialog(
   BuildContext context,
   AppController controller, {
@@ -59,6 +59,7 @@ Future<void> showRoomEditorDialog(
   var obscure = isEdit;
   var submitting = false;
   String? submitError;
+  String? broadcastPortError;
   final selectedCustomPeers = <String>{
     ...(existing?.peerUris ?? const <String>[]),
   };
@@ -228,9 +229,15 @@ Future<void> showRoomEditorDialog(
                                   spacing: 6,
                                   runSpacing: 6,
                                   children: [
-                                    for (final quick in const [
+                                    for (final quick in [
                                       (4445, 'MC Java · 4445'),
-                                      (19132, 'MC 基岩 · 19132'),
+                                      (
+                                        19132,
+                                        s.t(
+                                          'MC 基岩 · 19132',
+                                          'MC Bedrock · 19132',
+                                        ),
+                                      ),
                                       (27015, 'Source · 27015'),
                                     ])
                                       FilterChip(
@@ -273,8 +280,16 @@ Future<void> showRoomEditorDialog(
                                       child: TextField(
                                         controller: broadcastPortCtrl,
                                         keyboardType: TextInputType.number,
+                                        onChanged: (_) {
+                                          if (broadcastPortError != null) {
+                                            setState(
+                                              () => broadcastPortError = null,
+                                            );
+                                          }
+                                        },
                                         decoration: InputDecoration(
                                           isDense: true,
+                                          errorText: broadcastPortError,
                                           hintText: s.t(
                                             '添加 UDP 端口',
                                             'Add UDP port (1024-65535)',
@@ -304,7 +319,7 @@ Future<void> showRoomEditorDialog(
                                             parsed == 17892 ||
                                             parsed == 17893) {
                                           setState(() {
-                                            submitError = s.t(
+                                            broadcastPortError = s.t(
                                               '请输入 1024~65535 的非保留 UDP 端口号',
                                               'Enter a non-reserved port (1024-65535)',
                                             );
@@ -315,7 +330,7 @@ Future<void> showRoomEditorDialog(
                                           return;
                                         }
                                         setState(() {
-                                          submitError = null;
+                                          broadcastPortError = null;
                                           if (!broadcastPorts
                                               .contains(parsed)) {
                                             broadcastPorts.add(parsed);
@@ -341,8 +356,8 @@ Future<void> showRoomEditorDialog(
                         'Civilization VI LAN Plugin (Optional)',
                       ),
                       subtitle: s.t(
-                        '游玩《文明 6》搜不到房间时开启',
-                        'Enable only for Civilization VI rooms; scoped to this room',
+                        '《文明 6》搜不到房间时开启',
+                        'Enable when Civ VI can\'t find rooms',
                       ),
                     ),
                     const SizedBox(height: 14),
@@ -401,8 +416,8 @@ Future<void> showRoomEditorDialog(
                             padding: const EdgeInsets.only(top: 3),
                             child: Text(
                               s.t(
-                                '房间号、加密口令、联机模式、节点与虚拟网段可按需自定义',
-                                'Room ID, secret, mode, relay nodes & virtual subnet',
+                                '房间号、口令、模式、节点与网段',
+                                'Room ID, secret, mode, nodes & subnet',
                               ),
                               style:
                                   Theme.of(ctx).textTheme.bodySmall?.copyWith(
@@ -454,8 +469,8 @@ Future<void> showRoomEditorDialog(
                                               ? s.t('免 VPN', 'No-VPN')
                                               : s.t('免权限', 'No-TUN'))
                                           : (Platform.isAndroid
-                                              ? s.t('免 VPN 模式', 'No-TUN')
-                                              : s.t('免权限隧道', 'No-TUN')),
+                                              ? s.t('免 VPN 模式', 'No-VPN Mode')
+                                              : s.t('免权限模式', 'No-TUN Mode')),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                     ),
@@ -480,7 +495,11 @@ Future<void> showRoomEditorDialog(
                           TextField(
                             controller: roomNameCtrl,
                             decoration: InputDecoration(
-                              labelText: s.t('房间号 (双方一致)', 'Room Name'),
+                              labelText: s.t('房间号', 'Room Name'),
+                              helperText: s.t(
+                                '双方一致',
+                                'Must match on both sides',
+                              ),
                               prefixIcon:
                                   const Icon(Icons.tag_rounded, size: 20),
                               suffixIcon: IconButton(
@@ -501,7 +520,11 @@ Future<void> showRoomEditorDialog(
                             controller: secretCtrl,
                             obscureText: obscure,
                             decoration: InputDecoration(
-                              labelText: s.t('加密口令 (双方一致)', 'Room Secret'),
+                              labelText: s.t('加密口令', 'Room Secret'),
+                              helperText: s.t(
+                                '双方一致',
+                                'Must match on both sides',
+                              ),
                               prefixIcon: const Icon(
                                 Icons.lock_outline_rounded,
                                 size: 20,
@@ -644,7 +667,7 @@ Future<void> showRoomEditorDialog(
                           Text(
                             s.t(
                               '可填单机 IP（如 192.168.1.50）或整段子网（如 192.168.1.0/24）。',
-                              'Expose a single LAN device (enter 192.168.1.50 -> /32) or subnet (/24) with optional conflict-free mapped CIDR. Auto-enables user-space NAT.',
+                              'Enter a host IP (e.g. 192.168.1.50) or subnet (/24).',
                             ),
                             style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                                   fontSize: 12,
@@ -668,7 +691,9 @@ Future<void> showRoomEditorDialog(
                                           ? '${proxyNetworks[i].cidr} → ${proxyNetworks[i].mappedCidr}'
                                           : proxyNetworks[i].cidr,
                                       style: const TextStyle(
-                                        fontFamily: 'Cascadia Mono',
+                                        fontFamily: kLanLinkMonoFontFamily,
+                                        fontFamilyFallback:
+                                            kLanLinkMonoFontFallback,
                                         fontSize: 12,
                                       ),
                                     ),
@@ -699,8 +724,8 @@ Future<void> showRoomEditorDialog(
                                 decoration: InputDecoration(
                                   isDense: true,
                                   labelText: s.t(
-                                    '防冲突映射地址 (可选)',
-                                    'Mapped IP/CIDR (Opt.)',
+                                    '映射地址（可选）',
+                                    'Mapped address (optional)',
                                   ),
                                   hintText: '10.200.1.50',
                                 ),

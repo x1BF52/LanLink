@@ -708,15 +708,27 @@ impl AppState {
                         .collect();
                     format!("已发现局域网世界：{}", names.join("、"))
                 } else if relay.failed_ports.is_empty() {
-                    format!(
-                        "正在转发局域网广播（端口 {:?}，已转发 {count} 包）",
-                        relay.bound_ports
-                    )
+                    let ports_str = relay
+                        .bound_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    format!("正在转发局域网广播（端口 {ports_str}，已转发 {count} 包）")
                 } else {
-                    format!(
-                        "部分端口转发中（正常 {:?}，占用跳过 {:?}，已转发 {count} 包）",
-                        relay.bound_ports, relay.failed_ports
-                    )
+                    let ok_str = relay
+                        .bound_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let skip_str = relay
+                        .failed_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    format!("部分端口转发中（正常 {ok_str}，跳过 {skip_str}，已转发 {count} 包）")
                 };
                 BroadcastRelayStatus {
                     enabled: true,
@@ -744,10 +756,10 @@ impl AppState {
 
         let adapters = vec![AdapterSummary {
             id: "civ6".to_string(),
-            name_zh: "文明 6 (Civilization VI) 局域网适配".to_string(),
+            name_zh: "文明 6 局域网适配".to_string(),
             name_en: "Civilization VI LAN Adapter".to_string(),
-            description_zh: "托管 UDP 62900/62056 探房与桥接，解决跨网段搜不到房间。".to_string(),
-            description_en: "Bridges UDP 62900/62056 LAN discovery across virtual LAN.".to_string(),
+            description_zh: "自动转发文明 6 房间发现流量，解决跨网段搜不到房间。".to_string(),
+            description_en: "Bridges Civ VI LAN discovery across virtual LAN.".to_string(),
             enabled: civ6.enabled,
             active_mode: civ6.active_mode.clone(),
             status_text: civ6.last_activity.clone(),
@@ -1203,8 +1215,7 @@ impl AppState {
                 "LanLink",
             )
             .await?;
-            // Since no TUN session is currently running, clean up the ephemeral subnet rule
-            // immediately if the user ran a dry check, OR keep it only while active? Keep standard behavior.
+            // No active TUN session: apply standard adapter firewall check only.
             msgs.push(msg);
         } else {
             for (cidr, dev, slot) in active_tun_targets {
@@ -1936,7 +1947,7 @@ impl AppState {
     pub async fn apply_update(&self) -> Result<ApplyUpdateResponse, String> {
         if self.run_mode == "service" {
             return Err(
-                "当前正在以 Windows 系统服务模式运行：请先下载新版 LanLink.exe 覆盖打开后，在「设置 → 开机自启与后台服务」中点击「同步升级服务」"
+                "当前为系统服务模式：请先下载新版覆盖打开，再到「设置 → 后台服务」点击「同步升级服务」"
                     .to_string(),
             );
         }

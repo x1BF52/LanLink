@@ -4,8 +4,8 @@ import 'package:window_manager/window_manager.dart';
 import '../services/desktop_window_service.dart';
 import 'md3_motion.dart';
 
-/// Wraps any header / drag region so users can drag the frameless Windows window
-/// and double-click to maximize/restore. Safe no-op in widget tests or non-Windows platforms.
+/// Wraps any header / drag region so users can drag the frameless desktop window
+/// and double-click to maximize/restore. Safe no-op without custom frameless chrome.
 class DesktopDragArea extends StatelessWidget {
   const DesktopDragArea({
     super.key,
@@ -30,7 +30,7 @@ class DesktopDragArea extends StatelessWidget {
   }
 }
 
-/// Clean MD3-styled Windows caption buttons (Minimize / Maximize-Restore / Close).
+/// Clean MD3-styled desktop caption buttons (Minimize / Maximize-Restore / Close).
 class DesktopWindowControls extends StatelessWidget {
   const DesktopWindowControls({
     super.key,
@@ -122,15 +122,20 @@ class _CaptionButtonState extends State<_CaptionButton> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final activeAlpha = _pressed ? 0.14 : 0.08;
+    final closeBg = isDark ? cs.errorContainer : cs.error;
+    final closeFg = isDark ? cs.onErrorContainer : cs.onError;
     final bg = (_hovered || _pressed)
         ? (widget.isClose
-            ? (_pressed ? cs.error.withValues(alpha: 0.85) : cs.error)
+            ? (_pressed ? closeBg.withValues(alpha: 0.85) : closeBg)
             : cs.onSurface.withValues(alpha: activeAlpha))
         : cs.surface.withValues(alpha: 0);
-    final fg =
-        ((_hovered || _pressed) && widget.isClose) ? cs.onError : cs.onSurfaceVariant;
+    final fg = ((_hovered || _pressed) && widget.isClose)
+        ? closeFg
+        : cs.onSurfaceVariant;
 
     return Tooltip(
       message: widget.tooltip,

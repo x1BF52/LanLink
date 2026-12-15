@@ -12,13 +12,9 @@ import '../widgets/common_card.dart';
 import '../widgets/md3_motion.dart';
 import '../widgets/tun_helper.dart';
 
-/// Unified Apps, Broadcast & Game Adapters page (strictly scoped per room):
-/// - Mode-adaptive layout:
-///   * TUN mode: promotes LAN Broadcast Relay + Civ VI Adapter (desktop) to top; collapses
-///     No-TUN port-forwarding presets/rules cleanly so TUN users are never misled into
-///     configuring unnecessary port tunnels (while keeping invite pre-config accessible).
-///   * No-TUN mode: promotes App/Game Presets + Active Port Forward Rules (with 1-click copy
-///     of `127.0.0.1:port`) to top, followed by Civ VI Adapter and a compact TUN hint for broadcast.
+/// Unified Apps, Broadcast & Game Adapters page, scoped per room.
+/// TUN mode promotes broadcast relay and the Civ VI adapter; No-TUN mode promotes
+/// app presets and port forward rules.
 class GamesPage extends StatefulWidget {
   const GamesPage({super.key, required this.controller});
 
@@ -123,7 +119,6 @@ class _GamesPageState extends State<GamesPage> {
                     controller: nameCtrl,
                     decoration: InputDecoration(
                       labelText: s.t('应用 / 规则名称', 'App / Rule Name'),
-                      hintText: s.t('输入应用或规则名称', 'Enter app or rule name'),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -193,10 +188,15 @@ class _GamesPageState extends State<GamesPage> {
                           'Target IP (Optional, defaults to Host)',
                         ),
                         hintText: '10.144.144.10',
-                        helperText: s.t(
-                          '免 VPN / 免权限模式下可分别映射房间内多台主机或远端内网设备',
-                          'Forward to any room peer or routed LAN device in No-TUN mode',
-                        ),
+                        helperText: Platform.isAndroid
+                            ? s.t(
+                                '免 VPN 模式下可分别映射房间内多台主机或远端内网设备',
+                                'Forward to any room peer or routed LAN device in No-VPN mode',
+                              )
+                            : s.t(
+                                '免权限模式下可分别映射房间内多台主机或远端内网设备',
+                                'Forward to any room peer or routed LAN device in No-TUN mode',
+                              ),
                         prefixIcon: const Icon(Icons.lan_outlined, size: 19),
                       ),
                     ),
@@ -229,8 +229,8 @@ class _GamesPageState extends State<GamesPage> {
                         if (lp <= 0 || lp > 65535 || rp <= 0 || rp > 65535) {
                           setDialogState(
                             () => errorMsg = s.t(
-                              '请输入有效的端口号 (1~65535)',
-                              'Invalid port (1-65535)',
+                              '请输入有效的端口号（1–65535）',
+                              'Invalid port (1–65535)',
                             ),
                           );
                           return;
@@ -261,7 +261,7 @@ class _GamesPageState extends State<GamesPage> {
                         }
                       },
                 child: Text(
-                  submitting ? s.t('添加中...', 'Adding...') : s.t('添加并生效', 'Add'),
+                  submitting ? s.t('添加中…', 'Adding…') : s.t('添加并生效', 'Add'),
                 ),
               ),
             ],
@@ -271,11 +271,7 @@ class _GamesPageState extends State<GamesPage> {
     );
 
     if (ok == true && mounted) {
-      context.showToast(
-        Platform.isAndroid
-            ? s.t('端口映射已添加', 'Port rule added')
-            : s.t('端口映射已添加', 'Port rule added'),
-      );
+      context.showToast(s.t('端口转发已添加', 'Port rule added'));
     }
   }
 
@@ -301,8 +297,7 @@ class _GamesPageState extends State<GamesPage> {
                   _buildModeBannerCard(context, snap),
                   const SizedBox(height: 14),
                   if (tunOn) ...[
-                    // TUN mode: promote what ACTUALLY runs in TUN (Broadcast + Civ6) to the top,
-                    // and keep No-TUN port-forwarding tucked in a clear collapsible card below.
+                    // TUN mode: broadcast relay and Civ VI adapter run in TUN.
                     _buildBroadcastRelayCard(context, snap.broadcastRelay),
                     if (!Platform.isAndroid) ...[
                       const SizedBox(height: 14),
@@ -315,7 +310,7 @@ class _GamesPageState extends State<GamesPage> {
                       snap.portForwards,
                     ),
                   ] else ...[
-                    // No-TUN mode: port presets & active forward rules are primary.
+                    // No-TUN mode: presets and port forward rules are primary.
                     _buildPresetsCard(context, genericPresets),
                     const SizedBox(height: 14),
                     _buildPortForwardsCard(context, snap.portForwards),
@@ -398,9 +393,9 @@ class _GamesPageState extends State<GamesPage> {
                       children: [
                         Text(
                           tunOn
-                              ? s.t('虚拟局域网 (TUN) 已启用', 'Virtual LAN (TUN) Active')
+                              ? s.t('虚拟局域网（TUN）已启用', 'Virtual LAN (TUN) Active')
                               : (Platform.isAndroid
-                                  ? s.t('免 VPN 端口隧道模式', 'No-TUN Port Tunnel')
+                                  ? s.t('免 VPN 端口隧道模式', 'No-VPN Port Tunnel')
                                   : s.t('免权限端口隧道模式', 'No-TUN Port Tunnel')),
                           style: tt.titleSmall
                               ?.copyWith(fontWeight: FontWeight.w700),
@@ -459,8 +454,7 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  /// In TUN mode, tuck No-TUN port presets & forward rules into a clean collapsible card
-  /// so TUN users aren't tricked into toggling port-forward switches that do nothing in TUN.
+  /// Collapsible No-TUN port presets & forward rules card used in TUN mode.
   Widget _buildTunPortForwardsAccordion(
     BuildContext context,
     List<GamePreset> presets,
@@ -499,7 +493,7 @@ class _GamesPageState extends State<GamesPage> {
                           Platform.isAndroid
                               ? s.t(
                                   '免 VPN 模式端口转发与预设',
-                                  'No-TUN Port Presets & Rules',
+                                  'No-VPN Port Presets & Rules',
                                 )
                               : s.t(
                                   '免权限模式端口转发与预设',
@@ -670,7 +664,7 @@ class _GamesPageState extends State<GamesPage> {
           const SizedBox(height: 12),
           if (presets.isEmpty)
             Text(
-              s.t('正在从引擎加载预设...', 'Loading presets...'),
+              s.t('正在从引擎加载预设…', 'Loading presets…'),
               style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
             )
           else
@@ -858,7 +852,7 @@ class _GamesPageState extends State<GamesPage> {
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
             icon: const Icon(Icons.campaign_outlined),
-            title: Text(s.t('添加当前房间广播端口 (UDP)', 'Add Room Broadcast Port')),
+            title: Text(s.t('添加当前房间广播端口（UDP）', 'Add Room Broadcast Port')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 480),
               child: Column(
@@ -910,7 +904,7 @@ class _GamesPageState extends State<GamesPage> {
                     },
                     decoration: InputDecoration(
                       labelText:
-                          s.t('UDP 端口号 (1024-65535)', 'UDP Port (1024-65535)'),
+                          s.t('UDP 端口号（1024–65535）', 'UDP Port (1024–65535)'),
                       hintText: '19132',
                       errorText: errorMsg,
                     ),
@@ -936,8 +930,8 @@ class _GamesPageState extends State<GamesPage> {
                             p == 17893) {
                           setDialogState(
                             () => errorMsg = s.t(
-                              '请输入 1024~65535 非保留 UDP 端口',
-                              'Enter a non-reserved port (1024-65535)',
+                              '请输入 1024–65535 非保留 UDP 端口',
+                              'Enter a non-reserved port (1024–65535)',
                             ),
                           );
                           return;
@@ -968,7 +962,7 @@ class _GamesPageState extends State<GamesPage> {
                       },
                 child: Text(
                   submitting
-                      ? s.t('应用中...', 'Applying...')
+                      ? s.t('应用中…', 'Applying…')
                       : s.t('添加并启用', 'Add & Enable'),
                 ),
               ),
@@ -1006,7 +1000,7 @@ class _GamesPageState extends State<GamesPage> {
             ? relay.ports
             : (roomSavedPorts.isEmpty ? const [4445] : roomSavedPorts);
 
-    // Compact muted card when in No-TUN mode so users clearly see broadcast requires TUN
+    // Compact muted card in No-TUN mode when broadcast relay is unavailable.
     if (!c.isTunEnabled && !effectiveEnabled) {
       return CommonCard(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -1028,15 +1022,10 @@ class _GamesPageState extends State<GamesPage> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    Platform.isAndroid
-                        ? s.t(
-                            '仅 TUN 模式可用，用于局域网自动搜房。',
-                            'Available in Virtual LAN (TUN) mode only.',
-                          )
-                        : s.t(
-                            '仅 TUN 模式可用，用于局域网自动搜房。',
-                            'Available in Virtual LAN (TUN) mode only.',
-                          ),
+                    s.t(
+                      '仅 TUN 模式可用，用于局域网自动搜房。',
+                      'Available in Virtual LAN (TUN) mode only.',
+                    ),
                     style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                   ),
                 ],
@@ -1181,7 +1170,7 @@ class _GamesPageState extends State<GamesPage> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              // Quick 1-click common game broadcast chips
+              // Common game broadcast chips
               for (final quick in quickGameBroadcasts)
                 FilterChip(
                   showCheckmark: false,
@@ -1199,7 +1188,7 @@ class _GamesPageState extends State<GamesPage> {
                       ? (_) => toggleQuickBroadcastPort(quick.$1)
                       : null,
                 ),
-              // Custom user-added broadcast ports not in the 4 quick presets
+              // Custom broadcast ports not covered by the quick presets
               for (final p in displayPorts.where(
                 (port) => !quickGameBroadcasts.any((q) => q.$1 == port),
               ))
@@ -1256,7 +1245,7 @@ class _GamesPageState extends State<GamesPage> {
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   avatar: Icon(Icons.add_rounded, size: 15, color: cs.primary),
                   label: Text(
-                    s.t('自定义端口', 'Custom'),
+                    s.t('自定义广播端口', 'Custom Broadcast Port'),
                     style: tt.labelSmall?.copyWith(
                       color: cs.primary,
                       fontWeight: FontWeight.w600,
@@ -1281,6 +1270,9 @@ class _GamesPageState extends State<GamesPage> {
     final tt = Theme.of(context).textTheme;
     final snap = c.snapshot;
     final liveNoTun = snap.session.isConnected && snap.session.mode == 'no_tun';
+    final noTunModeName = Platform.isAndroid
+        ? s.t('免 VPN 模式', 'No-VPN mode')
+        : s.t('免权限模式', 'No-TUN mode');
 
     return CommonCard(
       child: LayoutBuilder(
@@ -1297,15 +1289,10 @@ class _GamesPageState extends State<GamesPage> {
                         '规则已生效，复制本地地址 127.0.0.1:端口 即可连接。',
                         'Active — copy 127.0.0.1:<port> to connect.',
                       )
-                    : (Platform.isAndroid
-                        ? s.t(
-                            '仅在免 VPN 模式下生效，按房间独立保存。',
-                            'Active in No-VPN mode; saved per room.',
-                          )
-                        : s.t(
-                            '仅在免权限模式下生效，按房间独立保存。',
-                            'Active in No-TUN mode; saved per room.',
-                          )),
+                    : s.t(
+                        '仅在$noTunModeName下生效，按房间独立保存。',
+                        'Active in $noTunModeName; saved per room.',
+                      ),
                 trailing: FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -1319,17 +1306,50 @@ class _GamesPageState extends State<GamesPage> {
                   ),
                   onPressed: c.coreConnected ? _showAddPortDialog : null,
                   icon: const Icon(Icons.add_rounded, size: 17),
-                  label: Text(s.t('自定义端口', 'Add Port')),
+                  label: Text(s.t('添加端口', 'Add Port')),
                 ),
               ),
               const SizedBox(height: 10),
               if (rules.isEmpty)
-                Text(
-                  s.t(
-                    '暂无端口规则',
-                    'No port rules',
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.swap_horiz_rounded,
+                        size: 28,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              s.t(
+                                '暂无端口转发规则',
+                                'No port forward rules yet',
+                              ),
+                              style: tt.bodyMedium?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              s.t(
+                                '点击右上角「添加端口」映射 127.0.0.1:端口 到房内主机。',
+                                'Tap "Add Port" to map 127.0.0.1:<port> to a room host.',
+                              ),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                  style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                 )
               else
                 ListView.separated(
@@ -1427,7 +1447,7 @@ class _GamesPageState extends State<GamesPage> {
                                       'Delete Port Forward?',
                                     ),
                                     message: s.t(
-                                      '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                                      '删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）？',
                                       'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
                                     ),
                                     confirmLabel: s.t('删除', 'Delete'),
@@ -1479,7 +1499,7 @@ class _GamesPageState extends State<GamesPage> {
                               children: [
                                 IconButton(
                                   tooltip: s.t(
-                                    '复制本地地址 ($localEndpoint)',
+                                    '复制 $localEndpoint',
                                     'Copy $localEndpoint',
                                   ),
                                   visualDensity: VisualDensity.compact,
@@ -1513,7 +1533,7 @@ class _GamesPageState extends State<GamesPage> {
                                               'Delete Port Forward?',
                                             ),
                                             message: s.t(
-                                              '确定删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）吗？',
+                                              '删除「${r.name}」（${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort}）？',
                                               'Delete "${r.name}" (${r.protocol.toUpperCase()} ${r.localPort} → ${r.remotePort})?',
                                             ),
                                             confirmLabel: s.t('删除', 'Delete'),
@@ -1547,8 +1567,8 @@ class _GamesPageState extends State<GamesPage> {
     );
   }
 
-  /// First-class, clean, role-aware card for special game protocol adapters (Civilization VI).
-  /// Compact 1-row switch when OFF; reveals Host-vs-Client tailored controls & counters when ON.
+  /// Role-aware card for special game protocol adapters (Civilization VI).
+  /// Compact switch when off; reveals host/client controls and telemetry when running.
   Widget _buildSpecialPluginsCard(
     BuildContext context,
     Civ6AdapterState civ6,
@@ -1742,10 +1762,16 @@ class _GamesPageState extends State<GamesPage> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           if (isCiv6)
-                            TonalBadge(
-                              label: s.t(
-                                '62900 发现: ${civ6.discoveryRequests}/${civ6.discoveryResponses}  ·  62056 会话: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}',
-                                '62900: ${civ6.discoveryRequests}/${civ6.discoveryResponses} · 62056: ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}',
+                            Tooltip(
+                              message: s.t(
+                                '发现端口 62900 · 会话端口 62056',
+                                'Discovery port 62900 · Session port 62056',
+                              ),
+                              child: TonalBadge(
+                                label: s.t(
+                                  '发现 ${civ6.discoveryRequests}/${civ6.discoveryResponses} · 会话 ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}',
+                                  'Discovery ${civ6.discoveryRequests}/${civ6.discoveryResponses} · Session ${civ6.sessionTxPackets}/${civ6.sessionRxPackets}',
+                                ),
                               ),
                             ),
                           // Only Client needs "探测房主" & optional custom host IP override
@@ -1817,7 +1843,7 @@ class _GamesPageState extends State<GamesPage> {
                                   size: 16,
                                 ),
                                 label: Text(
-                                  s.t('指定房主 IP', 'Custom Host IP'),
+                                  s.t('覆盖房主 IP', 'Override Host IP'),
                                 ),
                               ),
                           ],

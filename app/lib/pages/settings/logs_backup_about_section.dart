@@ -80,7 +80,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               } catch (e) {
                 if (context.mounted) {
                   context.showToast(
-                    s.t('导出失败: $e', 'Export failed: $e'),
+                    s.t('导出失败：$e', 'Export failed: $e'),
                   );
                 }
               } finally {
@@ -211,11 +211,24 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               ),
               if (isNarrowLog) ...[
                 const SizedBox(height: 10),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Expanded(child: copyLogsBtn),
-                    const SizedBox(width: 8),
-                    Expanded(child: exportLogsBtn),
+                    copyLogsBtn,
+                    exportLogsBtn,
+                    if ((Platform.isWindows || Platform.isLinux) &&
+                        diag.logFilePath != null)
+                      IconButton(
+                        tooltip: s.t('日志目录', 'Log Folder'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => controller.openLogsDirectory(),
+                        icon: const Icon(
+                          Icons.folder_open_outlined,
+                          size: 19,
+                        ),
+                      ),
                   ],
                 ),
               ],
@@ -285,15 +298,45 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 ),
                 child: filteredLogs.isEmpty
                     ? Center(
-                        child: Text(
-                          _logFilter == _LogFilterMode.errors
-                              ? s.t(
-                                  '当前无错误或警告记录',
-                                  'No errors or warnings recorded',
-                                )
-                              : s.t('暂无日志输出', 'No log entries yet'),
-                          style: tt.bodySmall
-                              ?.copyWith(color: cs.onSurfaceVariant),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _logFilter == _LogFilterMode.errors
+                                  ? Icons.check_circle_outline_rounded
+                                  : Icons.receipt_long_outlined,
+                              size: 28,
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _logFilter == _LogFilterMode.errors
+                                  ? s.t(
+                                      '当前无错误或警告记录',
+                                      'No errors or warnings recorded',
+                                    )
+                                  : s.t('暂无日志输出', 'No log entries yet'),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              _logFilter == _LogFilterMode.errors
+                                  ? s.t(
+                                      '运行中出现的异常会显示在这里',
+                                      'Issues will appear here as they occur',
+                                    )
+                                  : s.t(
+                                      '核心运行后日志会显示在这里',
+                                      'Logs will appear here once the core starts',
+                                    ),
+                              style: tt.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant
+                                    .withValues(alpha: 0.75),
+                              ),
+                            ),
+                          ],
                         ),
                       )
                     : RepaintBoundary(
@@ -310,23 +353,52 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                                 final repeatTag = log.repeatCount > 1
                                     ? '  (×${log.repeatCount})'
                                     : '';
-                                final Color lineColor = switch (log.level) {
+                                final Color levelColor = switch (log.level) {
                                   'error' => cs.error,
                                   'warn' => cs.tertiary,
                                   'ok' => cs.primary,
-                                  _ => cs.onSurface,
+                                  _ => cs.onSurfaceVariant,
                                 };
                                 return Padding(
                                   padding: const EdgeInsets.only(bottom: 4),
-                                  child: Text(
-                                    '$ts [${log.level.toUpperCase()}][${log.source}] ${log.message}$repeatTag',
-                                    style: TextStyle(
-                                      fontFamily: kLanLinkMonoFontFamily,
-                                      fontFamilyFallback:
-                                          kLanLinkMonoFontFallback,
-                                      fontSize: 12,
-                                      height: 1.45,
-                                      color: lineColor,
+                                  child: Text.rich(
+                                    TextSpan(
+                                      style: TextStyle(
+                                        fontFamily: kLanLinkMonoFontFamily,
+                                        fontFamilyFallback:
+                                            kLanLinkMonoFontFallback,
+                                        fontSize: 12,
+                                        height: 1.45,
+                                        color: cs.onSurface,
+                                      ),
+                                      children: [
+                                        TextSpan(
+                                          text: '$ts ',
+                                          style: TextStyle(
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                        ),
+                                        TextSpan(
+                                          text: '[${log.level.toUpperCase()}]',
+                                          style: TextStyle(
+                                            color: levelColor,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        TextSpan(
+                                          text: '[${log.source}]',
+                                          style: TextStyle(
+                                            color: levelColor,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        TextSpan(
+                                          text: ' ${log.message}$repeatTag',
+                                          style: TextStyle(
+                                            color: cs.onSurface,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 );
@@ -353,8 +425,8 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
         icon: Icons.enhanced_encryption_outlined,
         title: s.t('配置备份与跨设备迁移', 'Encrypted Backup & Migration'),
         subtitle: s.t(
-          '用口令加密导出房间、节点与规则，便于跨设备迁移。',
-          'Encrypt rooms, secrets, custom relays, and port rules with a passphrase for cross-device migration.',
+          '用口令加密导出房间、节点与规则',
+          'Encrypt rooms, secrets, custom relays, and port rules with a passphrase',
         ),
         trailing: Wrap(
           spacing: 8,
@@ -370,7 +442,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                   ? null
                   : () => showBackupImportDialog(context, c),
               icon: const Icon(Icons.restore_rounded, size: 17),
-              label: Text(s.t('导入恢复', 'Import')),
+              label: Text(s.t('导入备份', 'Import')),
             ),
             FilledButton.tonalIcon(
               style: FilledButton.styleFrom(
@@ -382,7 +454,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                   ? null
                   : () => showBackupExportDialog(context, c),
               icon: const Icon(Icons.lock_outline_rounded, size: 17),
-              label: Text(s.t('导出加密备份', 'Export Backup')),
+              label: Text(s.t('导出加密备份', 'Export Encrypted Backup')),
             ),
           ],
         ),
@@ -537,7 +609,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                     'Update available: v${info.latestVersion}',
                   )
                 : s.t(
-                    '发现新版本 v${info.latestVersion} · 当前 v${info.currentVersion}',
+                    '发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）',
                     'Update available: v${info.latestVersion} (current v${info.currentVersion})',
                   ))
             : s.t(
@@ -601,7 +673,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                   : const Icon(Icons.refresh_rounded, size: 17),
               label: Text(
                 c.checkingUpdate
-                    ? s.t('检查中...', 'Checking...')
+                    ? s.t('检查中…', 'Checking…')
                     : s.t('检查更新', 'Check Update'),
                 maxLines: 1,
                 softWrap: false,
@@ -637,8 +709,8 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
     );
   }
 
-  /// Balanced setting row: keeps title (+ optional subtitle) + control optically centered
-  /// with uniform 38px minimum height and identical typography to `_buildSettingSwitchRow`.
+  /// Balanced setting row: title (+ optional subtitle) and control are optically centered
+  /// in a row with a 38px minimum height (10px vertical padding), matching `_buildSettingSwitchRow` typography.
   Widget _buildSettingControlRow(
     BuildContext context, {
     required String label,
@@ -716,7 +788,8 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
     );
   }
 
-  /// Symmetrically centered two-line switch setting row aligned flush with `_buildSettingControlRow`.
+  /// Two-line switch setting row with 10px horizontal / 9px vertical padding, matching
+  /// `_buildSettingControlRow`'s horizontal inset and typography.
   Widget _buildSettingSwitchRow(
     BuildContext context, {
     required String title,
@@ -783,12 +856,15 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
     String title,
     String value, {
     required bool ok,
+    bool warning = false,
+    bool copyable = false,
     double indent = 10.0,
     Widget? titleBadge,
     Widget? trailing,
   }) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final s = widget.controller.strings;
     final titleStyle = tt.bodySmall?.copyWith(
       fontSize: 13,
       height: 1.3,
@@ -800,6 +876,36 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
       color: cs.onSurfaceVariant,
       fontFeatures: kTabularFigures,
     );
+    final statusIcon = warning
+        ? Icons.warning_amber_rounded
+        : (ok ? Icons.check_circle_rounded : Icons.info_outline_rounded);
+    final statusColor = warning
+        ? cs.tertiary
+        : (ok ? cs.primary : cs.onSurfaceVariant);
+
+    Widget buildValue() {
+      final text = Text(value, style: valueStyle);
+      if (!copyable || value.isEmpty) return text;
+      return Tooltip(
+        message: s.t('点击复制', 'Click to copy'),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: () async {
+            await Clipboard.setData(ClipboardData(text: value));
+            if (context.mounted) {
+              context.showToast(
+                s.t('已复制到剪贴板', 'Copied to clipboard'),
+              );
+            }
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: text,
+          ),
+        ),
+      );
+    }
+
     return Padding(
       padding: EdgeInsets.fromLTRB(indent, 8, 2, 8),
       child: LayoutBuilder(
@@ -812,19 +918,20 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 Row(
                   children: [
                     Icon(
-                      ok
-                          ? Icons.check_circle_rounded
-                          : Icons.info_outline_rounded,
+                      statusIcon,
                       size: 17,
-                      color: ok ? cs.primary : cs.onSurfaceVariant,
+                      color: statusColor,
                     ),
                     const SizedBox(width: 8),
                     Flexible(
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: titleStyle,
+                      child: Tooltip(
+                        message: title,
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: titleStyle,
+                        ),
                       ),
                     ),
                     if (titleBadge != null) ...[
@@ -840,8 +947,8 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 ),
                 if (value.isNotEmpty)
                   Padding(
-                    padding: const EdgeInsets.only(left: 25, top: 3),
-                    child: Text(value, style: valueStyle),
+                    padding: const EdgeInsets.only(left: 27, top: 3),
+                    child: buildValue(),
                   ),
               ],
             );
@@ -849,9 +956,9 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
           return Row(
             children: [
               Icon(
-                ok ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+                statusIcon,
                 size: 17,
-                color: ok ? cs.primary : cs.onSurfaceVariant,
+                color: statusColor,
               ),
               const SizedBox(width: 10),
               SizedBox(
@@ -859,11 +966,14 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 child: Row(
                   children: [
                     Flexible(
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: titleStyle,
+                      child: Tooltip(
+                        message: title,
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: titleStyle,
+                        ),
                       ),
                     ),
                     if (titleBadge != null) ...[
@@ -874,7 +984,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 ),
               ),
               Expanded(
-                child: Text(value, style: valueStyle),
+                child: buildValue(),
               ),
               if (trailing != null) ...[
                 const SizedBox(width: 8),

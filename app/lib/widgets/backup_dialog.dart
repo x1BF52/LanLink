@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'common_card.dart';
 import 'md3_motion.dart';
@@ -20,6 +21,8 @@ Future<void> showBackupExportDialog(
   var obscure = true;
   var working = false;
   var savingFile = false;
+  String? passError;
+  String? confirmError;
   String? errorMsg;
   BackupExportResult? result;
 
@@ -36,25 +39,29 @@ Future<void> showBackupExportDialog(
             final p1 = passCtrl.text;
             final p2 = confirmCtrl.text;
             if (p1.trim().isEmpty || p1.length < 6) {
-              setDialogState(
-                () => errorMsg = s.t(
+              setDialogState(() {
+                passError = s.t(
                   '请设置至少 6 位非空备份口令',
                   'Passphrase must be at least 6 characters',
-                ),
-              );
+                );
+                confirmError = null;
+              });
               return;
             }
             if (p1 != p2) {
-              setDialogState(
-                () => errorMsg = s.t(
+              setDialogState(() {
+                passError = null;
+                confirmError = s.t(
                   '两次输入的口令不一致',
                   'Passphrases do not match',
-                ),
-              );
+                );
+              });
               return;
             }
             setDialogState(() {
               working = true;
+              passError = null;
+              confirmError = null;
               errorMsg = null;
             });
             try {
@@ -101,14 +108,19 @@ Future<void> showBackupExportDialog(
                         controller: passCtrl,
                         obscureText: obscure,
                         onChanged: (_) {
-                          if (errorMsg != null) {
-                            setDialogState(() => errorMsg = null);
+                          if (passError != null || errorMsg != null) {
+                            setDialogState(() {
+                              passError = null;
+                              confirmError = null;
+                              errorMsg = null;
+                            });
                           }
                         },
                         decoration: InputDecoration(
                           labelText: s.t('备份口令', 'Backup Passphrase'),
                           hintText: s.t('至少 6 位', 'At least 6 characters'),
                           prefixIcon: const Icon(Icons.key_rounded, size: 19),
+                          errorText: passError,
                           suffixIcon: IconButton(
                             tooltip: obscure
                                 ? s.t('显示口令', 'Show')
@@ -129,8 +141,11 @@ Future<void> showBackupExportDialog(
                         controller: confirmCtrl,
                         obscureText: obscure,
                         onChanged: (_) {
-                          if (errorMsg != null) {
-                            setDialogState(() => errorMsg = null);
+                          if (confirmError != null || errorMsg != null) {
+                            setDialogState(() {
+                              confirmError = null;
+                              errorMsg = null;
+                            });
                           }
                         },
                         decoration: InputDecoration(
@@ -139,6 +154,7 @@ Future<void> showBackupExportDialog(
                             Icons.verified_user_outlined,
                             size: 19,
                           ),
+                          errorText: confirmError,
                         ),
                       ),
                     ] else ...[
@@ -196,7 +212,8 @@ Future<void> showBackupExportDialog(
                                     ? '${result!.blob.substring(0, 180)}…'
                                     : result!.blob,
                                 style: const TextStyle(
-                                  fontFamily: 'Cascadia Mono',
+                                  fontFamily: kLanLinkMonoFontFamily,
+                                  fontFamilyFallback: kLanLinkMonoFontFallback,
                                   fontSize: 11.5,
                                   height: 1.4,
                                 ),
@@ -207,7 +224,7 @@ Future<void> showBackupExportDialog(
                               spacing: 8,
                               runSpacing: 8,
                               children: [
-                                FilledButton.icon(
+                                FilledButton.tonalIcon(
                                   onPressed: () async {
                                     await Clipboard.setData(
                                       ClipboardData(text: result!.blob),
@@ -307,15 +324,11 @@ Future<void> showBackupExportDialog(
               ),
             ),
             actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text(
-                  result == null
-                      ? s.t('取消', 'Cancel')
-                      : s.t('完成', 'Done'),
+              if (result == null) ...[
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text(s.t('取消', 'Cancel')),
                 ),
-              ),
-              if (result == null)
                 FilledButton.icon(
                   onPressed: working ? null : runExport,
                   icon: working
@@ -326,6 +339,11 @@ Future<void> showBackupExportDialog(
                         )
                       : const Icon(Icons.lock_outline_rounded, size: 17),
                   label: Text(s.t('加密导出', 'Encrypt & Export')),
+                ),
+              ] else
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text(s.t('完成', 'Done')),
                 ),
             ],
           );
@@ -428,6 +446,7 @@ Future<void> showBackupImportDialog(
             if (mode == 'replace') {
               final confirmed = await showMd3ConfirmDeleteDialog(
                 context: ctx,
+                icon: Icons.sync_problem_rounded,
                 title: s.t('确认覆盖现有配置？', 'Replace Existing Configuration?'),
                 message: s.t(
                   '覆盖模式将替换当前设备的房间、节点、规则及偏好，不影响本地开机自启。确定继续吗？',
@@ -455,8 +474,8 @@ Future<void> showBackupImportDialog(
               if (context.mounted) {
                 context.showToast(
                   s.t(
-                    '已恢复配置：新增房间 ${res.importedRooms} 个${res.skippedRooms > 0 ? "（跳过重复 ${res.skippedRooms}）" : ""}，节点 ${res.importedRelays} 个，规则 ${res.importedForwards} 条',
-                    'Restored: ${res.importedRooms} rooms${res.skippedRooms > 0 ? " (${res.skippedRooms} skipped)" : ""}, ${res.importedRelays} relays, ${res.importedForwards} forwards',
+                    '已恢复：房间 ${res.importedRooms}、节点 ${res.importedRelays}、规则 ${res.importedForwards}${res.skippedRooms > 0 ? "，跳过 ${res.skippedRooms} 个重复" : ""}',
+                    'Restored: ${res.importedRooms} rooms, ${res.importedRelays} relays, ${res.importedForwards} forwards${res.skippedRooms > 0 ? ", ${res.skippedRooms} duplicates skipped" : ""}',
                   ),
                 );
               }
@@ -521,7 +540,7 @@ Future<void> showBackupImportDialog(
                               decoration: InputDecoration(
                                 isDense: true,
                                 labelText: s.t(
-                                  '本地 .llbak 文件路径',
+                                  '本地 .llbak 文件路径（可选）',
                                   'Local .llbak file path (optional)',
                                 ),
                                 hintText: r'C:\Users\...\LanLink-backup.llbak',
@@ -531,7 +550,7 @@ Future<void> showBackupImportDialog(
                           const SizedBox(width: 8),
                           OutlinedButton(
                             onPressed: () => loadFile(filePathCtrl.text),
-                            child: Text(s.t('读取', 'Load')),
+                            child: Text(s.t('载入文件', 'Load File')),
                           ),
                         ],
                       ),
@@ -547,8 +566,8 @@ Future<void> showBackupImportDialog(
                       },
                       decoration: InputDecoration(
                         labelText: s.t(
-                          '加密备份密文 (LLBAK1:...)',
-                          'Encrypted Backup Text (LLBAK1:...)',
+                          '备份密文',
+                          'Encrypted Backup Text',
                         ),
                         hintText: 'LLBAK1:...',
                         suffixIcon: IconButton(

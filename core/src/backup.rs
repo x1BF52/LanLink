@@ -260,14 +260,14 @@ pub fn open_backup(blob: &str, passphrase: &str) -> Result<BackupPayloadV1, Stri
         .filter(|c| !c.is_whitespace())
         .collect();
     if compact.is_empty() {
-        return Err("备份内容为空，请先粘贴 LLBAK1:... 密文或选择 .llbak 备份文件".into());
+        return Err("请先粘贴备份密文或选择 .llbak 备份文件".into());
     }
     if compact.len() > MAX_BACKUP_BLOB_CHARS {
         return Err("备份数据体积超出安全上限，已拒绝导入".into());
     }
     let b64 = compact
         .strip_prefix(BACKUP_PREFIX)
-        .ok_or_else(|| "备份格式不受支持（需以 LLBAK1: 开头）".to_string())?;
+        .ok_or_else(|| "备份格式不受支持，请确认内容完整".to_string())?;
     let combined = URL_SAFE_NO_PAD
         .decode(b64)
         .map_err(|_| "备份内容编码损坏，请确认已完整复制全部字符".to_string())?;
@@ -276,7 +276,7 @@ pub fn open_backup(blob: &str, passphrase: &str) -> Result<BackupPayloadV1, Stri
     }
     let (header, ciphertext) = combined.split_at(HEADER_LEN);
     if &header[0..6] != BACKUP_MAGIC {
-        return Err("备份文件头校验失败，非 LanLink 加密备份".into());
+        return Err("不是有效的 LanLink 加密备份文件".into());
     }
     let version = header[6];
     if version != BACKUP_VERSION {
@@ -302,9 +302,9 @@ pub fn open_backup(blob: &str, passphrase: &str) -> Result<BackupPayloadV1, Stri
         .map_err(|_| "口令错误或备份内容已被篡改，无法解密".to_string())?;
 
     let payload: BackupPayloadV1 = serde_json::from_slice(&plaintext)
-        .map_err(|e| format!("备份内容解析失败（版本不兼容或数据损坏）: {e}"))?;
+        .map_err(|_| "备份内容损坏或版本不兼容，无法导入".to_string())?;
     if payload.version != BACKUP_VERSION {
-        return Err(format!("不支持的备份载荷版本 v{}", payload.version));
+        return Err(format!("备份版本 v{} 不受支持，请先升级 LanLink", payload.version));
     }
     Ok(payload)
 }

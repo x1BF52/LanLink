@@ -12,6 +12,7 @@ import '../utils/ui_helpers.dart';
 import '../widgets/backup_dialog.dart';
 import '../widgets/brand_logo.dart';
 import '../widgets/common_card.dart';
+import '../widgets/md3_motion.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/update_dialog.dart';
 
@@ -366,26 +367,26 @@ class _SettingsPageState extends State<SettingsPage> {
                   ],
                   const SizedBox(height: 14),
 
-                  // 3. Network & Environment Diagnostics
+                  // 4. Network & Environment Diagnostics
                   _buildAdvancedNetworkCard(
                     context,
                     subIndent: subIndent,
                   ),
                   const SizedBox(height: 14),
 
-                  // 4. Software Update (Domestic Mirror Accelerated)
+                  // 5. Software Update
                   _buildUpdateCard(context, snap),
                   const SizedBox(height: 14),
 
-                  // 5. Live Core Logs with Filter, Sanitized Copy & .txt Diagnostic Report Export
+                  // 6. Live Core Logs with Filter, Sanitized Copy & .txt Report Export
                   _buildLogsCard(context),
                   const SizedBox(height: 14),
 
-                  // 5b. Encrypted Backup & Cross-Device Migration
+                  // 7. Encrypted Backup
                   _buildBackupCard(context),
                   const SizedBox(height: 14),
 
-                  // 6. About LanLink
+                  // 8. About LanLink
                   _buildAboutCard(context, snap),
                 ],
               ),

@@ -246,12 +246,12 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     );
   }
 
-  /// Handles clicking the window close button (`×`) or Alt+F4 on Windows.
+  /// Handles clicking the window close button or a system close request.
   Future<void> _handleWindowCloseButton() async {
     if (_exiting) return;
 
-    // When attached to Windows Service or Headless background core, closing the GUI detaches
-    // cleanly and releases 100% of Flutter RAM while background rooms stay connected!
+    // When attached to a background service or headless core, closing the GUI detaches
+    // cleanly while background rooms stay connected.
     if (_controller.isAttachedToExternalCore) {
       await _exitAppCompletely();
       return;
@@ -266,7 +266,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
       return;
     }
 
-    // Connected + closeToTray enabled -> silently minimize to Windows system tray!
+    // Connected + closeToTray enabled -> silently minimize to the system tray.
     if (_controller.settings.closeToTray &&
         DesktopWindowService.instance.isTrayReady) {
       await DesktopWindowService.instance.hideToTray();
@@ -940,7 +940,10 @@ class _LanLinkShellState extends State<LanLinkShell>
         )
       else
         IconButton(
-          tooltip: s.t('修改昵称 (${c.settings.nickname})', 'Nickname'),
+          tooltip: s.t(
+            '修改昵称 · ${c.settings.nickname}',
+            'Nickname: ${c.settings.nickname}',
+          ),
           visualDensity: VisualDensity.compact,
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
@@ -952,10 +955,7 @@ class _LanLinkShellState extends State<LanLinkShell>
         ),
     ];
 
-    /// Single-row seamless desktop header bar (56px):
-    /// Full drag area on the title region + quick actions + native-feel window controls on the right.
-    /// Aligns the left 32px Logo (y=12..44), page title, 32px nickname button & 32px window controls
-    /// along the exact same y=28 horizontal centerline while preserving 15px scroll clearance below.
+    /// Single-row seamless desktop header bar with drag area, quick actions, and window controls.
     Widget buildSeamlessTopBar({required bool showInlineBrand}) {
       return Container(
         height: 56,
@@ -988,9 +988,9 @@ class _LanLinkShellState extends State<LanLinkShell>
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleLarge?.copyWith(
-                            fontSize: isCompactWidth ? 20 : 23,
+                            fontSize: isCompactWidth ? 19 : 21,
                             height: 1.15,
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w600,
                             letterSpacing: -0.2,
                           ),
                         ),
@@ -1007,8 +1007,8 @@ class _LanLinkShellState extends State<LanLinkShell>
       );
     }
 
-    // Persistent FlClash-style bottom-right Start/Stop capsule FAB on Connect & LiveRoom tabs.
-    // Dark mode uses calm tonal containers with a subtle rim (no glaring neon red/pastel bricks).
+    // Persistent bottom-right Start/Stop capsule FAB on Connect & LiveRoom tabs.
+    // Dark mode uses calm tonal containers with a subtle rim.
     final showFab =
         effectiveTab == NavTab.connect || effectiveTab == NavTab.liveRoom;
     final showStopStyle = (isConnected && !isStartingNow) || isStoppingNow;
@@ -1044,7 +1044,7 @@ class _LanLinkShellState extends State<LanLinkShell>
             hoverElevation: isDark ? 4 : 6,
             focusElevation: isDark ? 4 : 6,
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(18),
               side: fabSide,
             ),
             onPressed: (!c.coreConnected || c.busy) ? null : _onToggleFab,
@@ -1084,7 +1084,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               ),
             ),
             label: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 68),
+              constraints: const BoxConstraints(minWidth: 76),
               child: Center(
                 child: Text(
                   fabLabel,
@@ -1145,7 +1145,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                 ),
                 const SizedBox(width: 10),
                 Text(
-                  s.t('正在启动本地核心引擎...', 'Starting local core engine...'),
+                  s.t('正在启动本地核心引擎…', 'Starting local core engine…'),
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: cs.onSurfaceVariant,
                   ),
@@ -1249,8 +1249,7 @@ class _LanLinkShellState extends State<LanLinkShell>
             bottom: false,
             child: Row(
         children: [
-          // Full-height unified left sidebar with pixel-accurate symmetric hitboxes (zero lower
-          // hit-box overhang onto the next icon, unlike Flutter's stock MD3 NavigationRail).
+          // Full-height unified left sidebar with symmetric hitboxes.
           LayoutBuilder(
             builder: (ctx, constraints) {
               return Container(
@@ -1338,9 +1337,7 @@ class _LanLinkShellState extends State<LanLinkShell>
   }
 }
 
-/// Pixel-accurate desktop sidebar item: symmetric clickable box (`62px` wide, `vertical: 4`)
-/// with a real dead gap between siblings and clean pill-only MD3 hover/press feedback (zero outer
-/// rectangular box shadow).
+/// Desktop sidebar item with symmetric hitboxes and pill-only MD3 hover/press feedback.
 class _SidebarNavItem extends StatefulWidget {
   const _SidebarNavItem({
     required this.selected,

@@ -77,15 +77,15 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         ));
     }
     if !tun_ready {
-        notes.push("当前为标准权限：免权限模式可直接使用；如需「虚拟局域网 (TUN)」模式，在联机页打开 TUN 开关并确认授权即可。".to_string());
+        notes.push("当前未授权 TUN 权限：免权限模式可直接使用；如需虚拟局域网模式，打开 TUN 开关并完成授权即可。".to_string());
     }
     if proxy_tun_detected {
-        notes.push("检测到本机存在代理 TUN 网卡（如 FlClash / Clash 198.18.x.x）：LanLink 会自动预解析中继节点真实 IP 绕过劫持；若仍持续中继或延迟偏高，可切回「规则模式」或临时关闭代理 TUN。".to_string());
+        notes.push("检测到本机代理虚拟网卡，LanLink 已自动预解析中继地址绕过分流。若仍延迟偏高，可切换规则模式或临时关闭代理。".to_string());
     } else if router_fake_ip_detected {
-        notes.push("检测到上游路由器开启了 Fake-IP 透明代理（198.18.x.x）：LanLink 将自动通过 DoH 预解析国内中继真实 IP 以命中路由器直连规则；如需恢复最佳 P2P 直连，建议在路由器分流规则中将目标端口 11010/3478 及固定监听端口设为 DIRECT。".to_string());
+        notes.push("检测到路由器透明代理，LanLink 已自动预解析中继地址。如需最佳直连，请在路由器分流规则中放行 11010/3478 端口。".to_string());
     }
     if has_public_ipv6 {
-        notes.push("检测到公网 IPv6，EasyTier 将优先尝试超低延迟 IPv6 直连。".to_string());
+        notes.push("检测到公网 IPv6，将优先尝试低延迟 IPv6 直连。".to_string());
     }
 
     DiagnosticReport {

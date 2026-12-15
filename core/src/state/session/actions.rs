@@ -314,7 +314,7 @@ impl AppState {
             return Err("当前房间尚未连接就绪".into());
         }
         if mode != NetworkMode::Tun {
-            return Err("该房间当前为免权限端口隧道模式，无法使用虚拟局域网通知".into());
+            return Err("当前房间为免权限模式，无法使用虚拟局域网通知".into());
         }
         let local_vip: Ipv4Addr = local_vip_str
             .parse()
@@ -475,9 +475,7 @@ impl AppState {
         };
         if req.accept {
             if session_mode == NetworkMode::NoTun {
-                return Err(
-                    "免权限/免 VPN 模式没有虚拟网卡，无法放行远端网段，请先切换到 TUN 模式".into(),
-                );
+                return Err("免权限模式没有虚拟网卡，请先切换到 TUN 模式后再放行远端网段".into());
             }
             let advertised = {
                 let peers = slot.peers.read().await;
@@ -498,7 +496,7 @@ impl AppState {
             }
             if crate::network::cidr_overlaps_local_physical_lan(&norm_cidr) {
                 return Err(format!(
-                    "远端网段 `{norm_cidr}` 与你本机物理局域网冲突，为防止本地断网已拒绝放行（请让分享端配置防冲突映射网段）"
+                    "远端网段 {norm_cidr} 与本机局域网冲突，已拒绝放行；请让分享端改用其他映射网段。"
                 ));
             }
         }

@@ -190,7 +190,7 @@ Widget _buildInvitePreviewCard(
   final hasFriendlyLabel =
       payload.label != null && payload.label!.trim().isNotEmpty;
   final titleText = hasFriendlyLabel
-      ? '${payload.label!.trim()}  (${payload.roomName})'
+      ? '${payload.label!.trim()} · ${payload.roomName}'
       : s.t('房间号：${payload.roomName}', 'Room: ${payload.roomName}');
 
   return Container(
@@ -222,10 +222,10 @@ Widget _buildInvitePreviewCard(
               backgroundColor: cs.primaryContainer,
               foregroundColor: cs.onPrimaryContainer,
               label: payload.recommendedMode == 'tun'
-                  ? 'TUN 虚拟局域网'
+                  ? s.t('TUN 虚拟局域网', 'Virtual LAN (TUN)')
                   : (Platform.isAndroid
-                      ? s.t('免 VPN 模式', 'No-TUN')
-                      : s.t('免权限隧道', 'No-TUN')),
+                      ? s.t('免 VPN 模式', 'No-VPN Mode')
+                      : s.t('免权限模式', 'No-TUN Mode')),
             ),
             TonalBadge(
               icon: Icons.dns_outlined,
@@ -370,7 +370,7 @@ Future<void> _executeImportAction(
       return;
     }
 
-    // Ephemeral temporary join — zero clutter in Saved Rooms!
+    // Ephemeral temporary join — zero clutter in Saved Rooms.
     if (!context.mounted) return;
     final resolvedMode = await resolveElevatedModeForTemporarySession(
       context,
@@ -394,7 +394,7 @@ Future<void> _executeImportAction(
   }
 }
 
-/// Auto-prompt dialog shown when LanLink detects a fresh `lanlink://v1/...` link in the clipboard!
+/// Auto-prompt dialog shown when LanLink detects a fresh `lanlink://v1/...` link in the clipboard.
 Future<void> showClipboardInvitePromptDialog(
   BuildContext context,
   AppController controller,
@@ -473,7 +473,7 @@ Future<void> showClipboardInvitePromptDialog(
                 popped = true;
                 Navigator.pop(ctx);
               },
-              child: Text(s.t('忽略', 'Ignore')),
+              child: Text(s.t('不加入', 'Dismiss')),
             ),
             OutlinedButton(
               onPressed: () {
@@ -481,7 +481,7 @@ Future<void> showClipboardInvitePromptDialog(
                 popped = true;
                 Navigator.pop(ctx, ('save', secretCtrl.text.trim()));
               },
-              child: Text(s.t('仅保存', 'Save')),
+              child: Text(s.t('仅保存', 'Save Only')),
             ),
             FilledButton.icon(
               onPressed: () {
@@ -511,7 +511,7 @@ Future<void> showClipboardInvitePromptDialog(
   }
 }
 
-/// Paste-Invite dialog (auto-reads clipboard if it already holds an invite link!).
+/// Paste-Invite dialog (auto-reads clipboard if it already holds an invite link).
 Future<void> showImportInviteDialog(
   BuildContext context,
   AppController controller,
@@ -674,7 +674,7 @@ Future<void> showImportInviteDialog(
                     popped = true;
                     Navigator.pop(ctx, ('save', secretCtrl.text.trim()));
                   },
-                  child: Text(s.t('仅保存', 'Save')),
+                  child: Text(s.t('仅保存', 'Save Only')),
                 ),
                 FilledButton.icon(
                   onPressed: () {
@@ -718,6 +718,7 @@ Future<RotateRoomSecretResult?> confirmAndRotateRoomSecret(
   final s = controller.strings;
   final confirmed = await showMd3ConfirmDeleteDialog(
     context: context,
+    icon: Icons.key_off_rounded,
     title: s.t('重置房间密钥？', 'Reset Room Password?'),
     message: isLive
         ? s.t(
@@ -872,8 +873,8 @@ Future<void> showShareInviteDialog(
                       label: isTun
                           ? 'TUN 模式'
                           : (Platform.isAndroid
-                              ? s.t('免 VPN 模式', 'No-TUN')
-                              : s.t('免权限模式', 'No-TUN')),
+                              ? s.t('免 VPN 模式', 'No-VPN Mode')
+                              : s.t('免权限模式', 'No-TUN Mode')),
                     ),
                     if (broadcastOn)
                       TonalBadge(
@@ -979,7 +980,7 @@ Future<void> showShareInviteDialog(
                         }
                       },
                 icon: const Icon(Icons.key_rounded, size: 18),
-                label: Text(s.t('重置密钥', 'Reset Key')),
+                label: Text(s.t('重置密钥', 'Reset Password')),
               ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),

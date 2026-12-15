@@ -34,10 +34,10 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
     vec![
         GamePreset {
             id: "minecraft_java".into(),
-            name_zh: "Minecraft (Java 版 · 自动识别随机端口)".into(),
-            name_en: "Minecraft (Java · Auto LAN Port)".into(),
-            description_zh: "TUN 模式下自动识别「对局域网开放」随机端口并本地代理刷房（免填 IP/端口）；免权限模式映射 25565 兼容独立服。".into(),
-            description_en: "Auto-sniffs random Open-to-LAN ports & proxies directly into Multiplayer LAN list in TUN mode; maps 25565 for dedicated servers."
+            name_zh: "Minecraft（Java 版）".into(),
+            name_en: "Minecraft (Java Edition)".into(),
+            description_zh: "TUN 模式自动识别局域网随机端口并本地刷房；免权限模式转发 25565 端口。".into(),
+            description_en: "Auto-detects random Open-to-LAN ports in TUN mode; forwards 25565 in No-TUN mode."
                 .into(),
             category: "sandbox".into(),
             ports: vec![PresetPort {
@@ -147,10 +147,10 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
         },
         GamePreset {
             id: "windows_rdp".into(),
-            name_zh: "Windows 远程桌面 (RDP)".into(),
+            name_zh: "Windows 远程桌面（RDP）".into(),
             name_en: "Windows Remote Desktop (RDP)".into(),
-            description_zh: "远程控制家里/公司 Windows 电脑（TCP/UDP 3389）；TUN 模式下可直接在成员卡片一键打开 mstsc。".into(),
-            description_en: "Remote control Windows PCs over TCP/UDP 3389; 1-click mstsc launch on Windows in TUN mode.".into(),
+            description_zh: "远程控制 Windows 电脑（3389 端口）；TUN 模式下可在成员卡片一键启动远程桌面。".into(),
+            description_en: "Remote control Windows PCs over port 3389; 1-click remote desktop launch in TUN mode.".into(),
             category: "remote".into(),
             ports: vec![PresetPort {
                 protocol: PortProtocol::Both,
@@ -165,7 +165,7 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             id: "sunshine_moonlight".into(),
             name_zh: "Sunshine / Moonlight 串流".into(),
             name_en: "Sunshine / Moonlight Streaming".into(),
-            description_zh: "低延迟远程游戏串流与桌面投屏（47984/47989/48010 TCP + 47998~48000 UDP）。".into(),
+            description_zh: "低延迟游戏串流与桌面投屏，自动配置所需 TCP/UDP 端口。".into(),
             description_en: "Low-latency game & desktop streaming ports for Sunshine / Moonlight.".into(),
             category: "remote".into(),
             ports: vec![
@@ -238,11 +238,11 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
         },
         GamePreset {
             id: "civ6_addon".into(),
-            name_zh: "文明 6 (可选协议插件)".into(),
-            name_en: "Civilization VI (Optional Plugin)".into(),
-            description_zh: "文明 6 局域网检测机制特殊，需启用协议插件处理 62900 发现与 62056 会话"
+            name_zh: "文明 6（协议适配）".into(),
+            name_en: "Civilization VI (Adapter)".into(),
+            description_zh: "自动适配文明 6 房间发现与会话流量，解决跨网段搜不到房间。"
                 .into(),
-            description_en: "Special adapter for Civ VI 62900 discovery & 62056 session handling"
+            description_en: "Adapts Civ VI discovery & session traffic across virtual LAN."
                 .into(),
             category: "strategy".into(),
             ports: vec![

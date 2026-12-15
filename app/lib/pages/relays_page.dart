@@ -110,12 +110,12 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                         }
                       },
                       decoration: InputDecoration(
-                        labelText: s.t('节点地址 (默认端口 11010)', 'Node URI'),
+                        labelText: s.t('节点地址', 'Node Address'),
                         hintText: 'tcp://example.com:11010',
                         errorText: uriError,
                         helperText: s.t(
-                          '支持 tcp://、udp://、wss://、wg://、quic:// 或直接填 IP/域名',
-                          'Supports tcp://, udp://, wss://, wg://, quic:// or bare host',
+                          '默认端口 11010；支持 tcp://、udp://、ws://、wss://、wg://、quic://、faketcp:// 或直接填 IP/域名',
+                          'Default port 11010; supports tcp://, udp://, ws://, wss://, wg://, quic://, faketcp:// or bare host',
                         ),
                       ),
                     ),
@@ -162,8 +162,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           if (!allowed.contains(scheme)) {
                             setDialogState(
                               () => uriError = s.t(
-                                '不支持 $scheme://，仅支持 tcp/udp/ws/wss/wg/quic',
-                                'Unsupported scheme $scheme://',
+                                '不支持 $scheme://，仅支持 tcp/udp/ws/wss/wg/quic/faketcp',
+                                'Unsupported scheme $scheme:// (use tcp/udp/ws/wss/wg/quic/faketcp)',
                               ),
                             );
                             return;
@@ -209,7 +209,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                         }
                       },
                 child: Text(
-                  submitting ? s.t('保存中...', 'Saving...') : s.t('保存节点', 'Save'),
+                  submitting ? s.t('保存中…', 'Saving…') : s.t('保存节点', 'Save'),
                 ),
               ),
             ],
@@ -222,7 +222,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       context.showToast(
         isEdit
             ? s.t('已更新节点', 'Node updated')
-            : s.t('已添加节点', 'Node saved'),
+            : s.t('已添加节点', 'Node added'),
       );
     }
   }
@@ -350,8 +350,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                 children: [
                   if (Platform.isAndroid && _externalVpnActive) ...[
                     CommonCard(
-                      color: cs.tertiaryContainer.withValues(alpha: 0.42),
-                      borderColor: cs.tertiary.withValues(alpha: 0.35),
+                      color: cs.tertiaryContainer,
+                      borderColor: cs.tertiary.withValues(alpha: 0.4),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 10,
@@ -361,7 +361,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           Icon(
                             Icons.vpn_lock_outlined,
                             size: 18,
-                            color: cs.tertiary,
+                            color: cs.onTertiaryContainer,
                           ),
                           const SizedBox(width: 8),
                           Expanded(
@@ -380,7 +380,6 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 10),
                   ],
-                  // Unified compact status & action bar (parallel node status + Ping All / Sync Public)
                   CommonCard(
                     color: cs.surfaceContainerLow,
                     padding: const EdgeInsets.symmetric(
@@ -451,7 +450,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                   ),
               const SizedBox(height: 14),
 
-              // Section 1: Community Public Nodes
+              // Community public nodes
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -474,9 +473,42 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     ),
                     SizedBox(height: publicRelays.isEmpty ? 8 : 12),
                     if (publicRelays.isEmpty)
-                      Text(
-                        s.t('点击上方「同步社区节点」获取最新列表', 'Click Sync Public above'),
-                        style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.public_rounded,
+                              size: 28,
+                              color: cs.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    s.t('暂无社区节点', 'No community nodes yet'),
+                                    style: tt.bodyMedium?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    s.t(
+                                      '点击上方「同步社区节点」即可加载。',
+                                      'Tap "Sync Public" above to load nodes.',
+                                    ),
+                                    style: tt.bodySmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       )
                     else
                       ..._buildRelayList(context, publicRelays),
@@ -485,7 +517,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 14),
 
-              // Section 2: Custom Nodes
+              // Custom nodes
               CommonCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -493,7 +525,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     CardHeader(
                       icon: Icons.dns_outlined,
                       title: s.t(
-                        '自定义节点 (${customRelays.length})',
+                        '自定义节点（${customRelays.length}）',
                         'Custom Nodes (${customRelays.length})',
                       ),
                       trailing: FilledButton.tonalIcon(
@@ -518,12 +550,42 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 8),
                     if (customRelays.isEmpty)
-                      Text(
-                        s.t(
-                          '暂无自定义节点',
-                          'No custom nodes',
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.dns_outlined,
+                              size: 28,
+                              color: cs.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    s.t('暂无自定义节点', 'No custom nodes yet'),
+                                    style: tt.bodyMedium?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    s.t(
+                                      '点击右上角「添加节点」接入私有中继节点。',
+                                      'Tap "Add Node" to add a private relay node.',
+                                    ),
+                                    style: tt.bodySmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ),
-                        style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       )
                     else
                       ..._buildRelayList(context, customRelays),
@@ -533,7 +595,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
               if (!Platform.isAndroid) ...[
               const SizedBox(height: 14),
 
-              // Section 3: Collapsible Self-host Docker Guide (unobtrusive, desktop only)
+              // Docker guide (desktop)
               CommonCard(
                 padding: EdgeInsets.zero,
                 color: cs.surfaceContainerLow,
@@ -556,13 +618,19 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                     leading: Icon(Icons.terminal_rounded, color: cs.primary),
                     title: Text(
-                      s.t('自建私有节点 (Docker)', 'Self-Host a Node (Docker)'),
+                      s.t(
+                        '自建私有中继节点（Docker）',
+                        'Self-Host a Private Relay (Docker)',
+                      ),
                       style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                     ),
                     subtitle: Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
-                        s.t('使用 Docker 部署自有中继节点', 'Deploy a private relay with Docker'),
+                        s.t(
+                          '使用 Docker 部署私有中继节点',
+                          'Deploy a private relay with Docker',
+                        ),
                         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
                     ),
@@ -637,8 +705,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                       const SizedBox(height: 8),
                       Text(
                         s.t(
-                          '提示：如需仅限单一固定房间使用，可将 --relay-network-whitelist 替换为 --private-mode true --network-name 房名 --network-secret 密码；也建议修改 11010 为随机高位端口。',
-                          'Tip: For a single locked room, replace --relay-network-whitelist with --private-mode true --network-name <name> --network-secret <pass>.',
+                          '提示：如需仅限单一固定房间使用，可将 --relay-network-whitelist 替换为 --private-mode true --network-name <房间名> --network-secret <密码>；也建议修改 11010 为随机高位端口。',
+                          'Tip: For a single locked room, replace --relay-network-whitelist with --private-mode true --network-name <room> --network-secret <password>; also change 11010 to a random high port.',
                         ),
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,
@@ -672,25 +740,41 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       final ok = node.reachable == true;
       final failed = node.reachable == false;
 
-      final Widget? latencyBadge = node.lastRttMs != null
-          ? TonalBadge(
-              backgroundColor: cs.primaryContainer,
-              foregroundColor: cs.onPrimaryContainer,
-              label: '${node.lastRttMs!.toStringAsFixed(0)} ms',
-            )
-          : (ok && node.isUdpLike)
-              ? TonalBadge(
-                  backgroundColor: cs.secondaryContainer,
-                  foregroundColor: cs.onSecondaryContainer,
-                  label: s.t('UDP 就绪', 'UDP Ready'),
-                )
-              : failed
-                  ? TonalBadge(
-                      backgroundColor: cs.errorContainer,
-                      foregroundColor: cs.onErrorContainer,
-                      label: s.t('不可达', 'Offline'),
-                    )
-                  : null;
+      final Widget? latencyBadge;
+      if (failed) {
+        latencyBadge = TonalBadge(
+          backgroundColor: cs.errorContainer,
+          foregroundColor: cs.onErrorContainer,
+          label: s.t('不可达', 'Offline'),
+        );
+      } else if (node.lastRttMs != null) {
+        final rtt = node.lastRttMs!;
+        final Color bg;
+        final Color fg;
+        if (rtt < 80) {
+          bg = cs.primaryContainer;
+          fg = cs.onPrimaryContainer;
+        } else if (rtt < 150) {
+          bg = cs.secondaryContainer;
+          fg = cs.onSecondaryContainer;
+        } else {
+          bg = cs.tertiaryContainer;
+          fg = cs.onTertiaryContainer;
+        }
+        latencyBadge = TonalBadge(
+          backgroundColor: bg,
+          foregroundColor: fg,
+          label: '${rtt.toStringAsFixed(0)} ms',
+        );
+      } else if (ok && node.isUdpLike) {
+        latencyBadge = TonalBadge(
+          backgroundColor: cs.secondaryContainer,
+          foregroundColor: cs.onSecondaryContainer,
+          label: s.t('UDP 就绪', 'UDP Ready'),
+        );
+      } else {
+        latencyBadge = null;
+      }
 
       Future<void> onPing() async {
         setState(() => _pingingIds.add(node.id));
@@ -718,8 +802,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
           context: context,
           title: s.t('删除节点？', 'Delete Node?'),
           message: s.t(
-            '确定删除节点「${node.name}」（${node.uri}）吗？',
-            'Remove relay node "${node.name}" (${node.uri})?',
+            '将删除「${node.name}」\n${node.uri}',
+            'Remove "${node.name}"\n${node.uri}',
           ),
           confirmLabel: s.t('删除', 'Delete'),
           cancelLabel: s.t('取消', 'Cancel'),
@@ -771,8 +855,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       items.add(
         LayoutBuilder(
           builder: (ctx, tileBox) {
-            // Clean 2-row mobile layout (< 460px): omits redundant globe icon so full node
-            // name and full URI + port breathe edge-to-edge without truncation.
+            // Mobile 2-row layout (< 460px) keeps name and URI edge-to-edge.
             if (AppBreakpoints.isCompactToolbar(tileBox.maxWidth)) {
               return Padding(
                 padding: const EdgeInsets.symmetric(vertical: 2),
@@ -904,8 +987,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
               );
             }
 
-            // Desktop 1-line ListTile (>= 460px): clean 10px subordinate indent with
-            // subtle status dot instead of redundant repeating globe avatars.
+            // Desktop 1-line layout (>= 460px) with status dot.
             final dotColor = !node.enabled
                 ? cs.outlineVariant
                 : ok
