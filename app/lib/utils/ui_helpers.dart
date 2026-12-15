@@ -227,26 +227,32 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     bool isDark,
   ) {
     if (_startsWithEmoji(text)) return null;
+    // Note: `inverseSurface` has opposite polarity to `theme.brightness`
+    // (light surface in dark mode, dark surface in light mode).
     switch (tone) {
       case ToastTone.ok:
         final okColor =
-            isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A);
+            isDark ? const Color(0xFF15803D) : const Color(0xFF4ADE80);
         return (
           icon: Icons.check_circle_outline_rounded,
           color: okColor,
           badgeBg: okColor.withValues(alpha: 0.16),
         );
       case ToastTone.warning:
+        final warnColor =
+            isDark ? const Color(0xFFB45309) : const Color(0xFFFBBF24);
         return (
           icon: Icons.warning_amber_rounded,
-          color: Colors.amber,
-          badgeBg: cs.tertiaryContainer,
+          color: warnColor,
+          badgeBg: warnColor.withValues(alpha: 0.16),
         );
       case ToastTone.error:
+        final errColor =
+            isDark ? const Color(0xFFB91C1C) : const Color(0xFFFCA5A5);
         return (
           icon: Icons.error_outline_rounded,
-          color: cs.error,
-          badgeBg: cs.error.withValues(alpha: 0.16),
+          color: errColor,
+          badgeBg: errColor.withValues(alpha: 0.16),
         );
       case ToastTone.info:
       case ToastTone.auto:
@@ -270,10 +276,8 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
             media.viewPadding.bottom;
 
     final bgColor = cs.inverseSurface;
-    final fgColor = cs.inverseOnSurface;
-    final borderColor = isDark
-        ? Colors.white.withValues(alpha: 0.14)
-        : Colors.white.withValues(alpha: 0.10);
+    final fgColor = cs.onInverseSurface;
+    final borderColor = cs.onInverseSurface.withValues(alpha: 0.12);
     final shadowColor = Colors.black.withValues(alpha: isDark ? 0.52 : 0.24);
     final resolvedTone = widget.tone == ToastTone.auto
         ? _inferTone(widget.message)
