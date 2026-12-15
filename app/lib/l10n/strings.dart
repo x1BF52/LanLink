@@ -5,7 +5,7 @@ class S {
   const S(this.lang);
 
   final String lang;
-  bool get isZh => lang != 'en';
+  bool get isZh => !lang.trim().toLowerCase().startsWith('en');
 
   String t(String zh, String en) => isZh ? zh : en;
 

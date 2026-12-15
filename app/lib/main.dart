@@ -91,41 +91,48 @@ class LanLinkApp extends StatefulWidget {
   const LanLinkApp({
     super.key,
     this.launchedByAutostart = false,
+    this.controller,
   });
 
   final bool launchedByAutostart;
+  final AppController? controller;
 
   @override
   State<LanLinkApp> createState() => _LanLinkAppState();
 }
 
-/// Immutable theme/scale slice so `MaterialApp` ONLY rebuilds when visual theme preferences
-/// actually change — never on 2s peer traffic ticks or relay/preset switch toggles.
+/// Immutable theme/scale/language slice so `MaterialApp` ONLY rebuilds when visual theme or
+/// locale preferences actually change — never on 2s peer traffic ticks or relay/preset toggles.
 class _AppThemeSlice {
   const _AppThemeSlice({
     required this.seedHex,
     required this.themeMode,
     required this.uiScale,
+    required this.language,
   });
 
   final String seedHex;
   final String themeMode;
   final double uiScale;
+  final String language;
 
   @override
   bool operator ==(Object other) =>
       other is _AppThemeSlice &&
       other.seedHex == seedHex &&
       other.themeMode == themeMode &&
+      other.language == language &&
       (other.uiScale - uiScale).abs() < 0.0005;
 
   @override
-  int get hashCode => Object.hash(seedHex, themeMode, uiScale.toStringAsFixed(3));
+  int get hashCode =>
+      Object.hash(seedHex, themeMode, language, uiScale.toStringAsFixed(3));
 }
 
 class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
   late final AppController _controller;
+  late final bool _ownsController;
   late final ValueNotifier<_AppThemeSlice> _themeSlice;
   late final AppLifecycleListener _lifecycleListener;
   bool _exitDialogOpen = false;
@@ -141,16 +148,20 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _controller = AppController();
+    _ownsController = widget.controller == null;
+    _controller = widget.controller ?? AppController();
     _themeSlice = ValueNotifier<_AppThemeSlice>(
       _AppThemeSlice(
         seedHex: _controller.settings.seedColorHex,
         themeMode: _controller.settings.themeMode,
         uiScale: _controller.settings.uiScale.clamp(0.85, 1.25),
+        language: _controller.settings.language,
       ),
     );
     _controller.addListener(_onControllerChanged);
-    _controller.init(runAutoStart: widget.launchedByAutostart);
+    if (_ownsController) {
+      _controller.init(runAutoStart: widget.launchedByAutostart);
+    }
 
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: _handleExitRequested,
@@ -199,6 +210,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
       seedHex: _controller.settings.seedColorHex,
       themeMode: _controller.settings.themeMode,
       uiScale: _controller.settings.uiScale.clamp(0.85, 1.25),
+      language: _controller.settings.language,
     );
     if (_themeSlice.value != nextSlice) {
       _themeSlice.value = nextSlice;
@@ -363,7 +375,9 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     _controller.removeListener(_onControllerChanged);
     _themeSlice.dispose();
     _lifecycleListener.dispose();
-    _controller.dispose();
+    if (_ownsController) {
+      _controller.dispose();
+    }
     super.dispose();
   }
 
@@ -414,9 +428,11 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
         }
         _syncNativeWindowTheme(mode);
         final uiScale = slice.uiScale;
+        final isEn = slice.language.trim().toLowerCase().startsWith('en');
         return MaterialApp(
           navigatorKey: _navKey,
           title: 'LanLink',
+          locale: isEn ? const Locale('en') : null,
           debugShowCheckedModeBanner: false,
           scrollBehavior: const _LanLinkScrollBehavior(),
           themeMode: mode,

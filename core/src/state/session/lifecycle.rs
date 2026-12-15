@@ -870,6 +870,12 @@ impl AppState {
         let mut runner_opt: Option<EasyTierRunner> = None;
         let mut initial_peers: Option<Vec<PeerInfo>> = None;
         let mut rpc_ever_ready = false;
+        let mut rpc_ready_elapsed_ms: Option<u128> = None;
+        let mut rpc_wait_elapsed_ms: u128 = 0;
+
+        const INITIAL_RPC_WAIT: Duration = Duration::from_millis(3500);
+        const EXTENDED_RPC_WAIT: Duration = Duration::from_secs(10);
+        const MAX_INITIAL_PEER_QUERIES: u8 = 2;
 
         for spawn_attempt in 0..2u8 {
             let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
@@ -880,6 +886,7 @@ impl AppState {
                 }
             });
 
+            let spawn_started_at = std::time::Instant::now();
             let mut candidate = match EasyTierRunner::spawn(
                 &bins,
                 self.store.data_dir(),
@@ -900,37 +907,70 @@ impl AppState {
                 }
             };
 
-            // Startup verification: wait up to 3.5s checking that easytier-core stays alive
-            // and its RPC portal responds before flipping UI to Connected.
-            let mut exited_early: Option<(usize, String)> = None;
-            for step in 0..14usize {
+            // Startup verification: poll up to 3.5s normally, and if easytier-core is still alive
+            // (e.g. slow CPU / software-rendered VM / heavy load), grant a bounded extended wait
+            // up to 10s total before declaring RPC startup timeout.
+            let mut exited_early: Option<(Duration, String)> = None;
+            let mut logged_extended_wait = false;
+            let mut peer_query_attempts = 0u8;
+            loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                let elapsed = spawn_started_at.elapsed();
+                rpc_wait_elapsed_ms = elapsed.as_millis();
                 if self.is_shutting_down() {
                     candidate.stop().await;
                     self.remove_slot_from_list(&slot.session_id).await;
                     return Err("核心引擎正在退出，已中止启动".to_string());
                 }
                 if let Some(exit_err) = candidate.try_check_exited() {
-                    exited_early = Some((step, exit_err));
+                    exited_early = Some((elapsed, exit_err));
                     break;
                 }
-                let rpc_ready = candidate.probe_ready().await;
-                if !rpc_ready {
-                    continue;
+                if !rpc_ever_ready {
+                    let rpc_ready = candidate.probe_ready().await;
+                    if !rpc_ready {
+                        let post_probe_elapsed = spawn_started_at.elapsed();
+                        rpc_wait_elapsed_ms = post_probe_elapsed.as_millis();
+                        if post_probe_elapsed >= EXTENDED_RPC_WAIT {
+                            break;
+                        }
+                        if post_probe_elapsed >= INITIAL_RPC_WAIT && !logged_extended_wait {
+                            logged_extended_wait = true;
+                            self.append_log(
+                                "info",
+                                "session",
+                                format!(
+                                    "EasyTier 引擎进程仍在运行，本地 RPC (127.0.0.1:{}) 已等待 {}ms 尚未就绪，继续等待至多 {} 秒...",
+                                    candidate.rpc_port,
+                                    post_probe_elapsed.as_millis(),
+                                    EXTENDED_RPC_WAIT.as_secs()
+                                ),
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    rpc_ever_ready = true;
+                    rpc_ready_elapsed_ms = Some(spawn_started_at.elapsed().as_millis());
                 }
-                rpc_ever_ready = true;
                 if let Some(p) = candidate.query_peers_json().await {
                     initial_peers = Some(p);
                     break;
                 }
+                peer_query_attempts += 1;
+                if peer_query_attempts >= MAX_INITIAL_PEER_QUERIES
+                    || spawn_started_at.elapsed() >= EXTENDED_RPC_WAIT
+                {
+                    break;
+                }
             }
 
-            if let Some((step, exit_err)) = exited_early {
+            if let Some((exit_elapsed, exit_err)) = exited_early {
                 candidate.stop().await;
                 let is_elevated = self.diagnostics.read().await.is_elevated_admin;
                 let can_retry_rpc_race = spawn_attempt == 0
                     && !cfg!(target_os = "android")
-                    && step < 4
+                    && exit_elapsed < Duration::from_secs(1)
                     && !exit_err.contains("0xc0000135")
                     && (normalized_req.mode != NetworkMode::Tun || is_elevated);
                 if can_retry_rpc_race {
@@ -971,12 +1011,17 @@ impl AppState {
         };
 
         if !rpc_ever_ready {
+            let rpc_port = runner.rpc_port;
+            let waited_secs = (rpc_wait_elapsed_ms as f64) / 1000.0;
             runner.stop().await;
             let err_msg = if cfg!(target_os = "android") {
-                "EasyTier 引擎在 3.5 秒内未就绪，请检查网络或重试。".to_string()
+                format!(
+                    "EasyTier 引擎在 {waited_secs:.1} 秒内未就绪，请检查网络或重试。"
+                )
             } else {
-                "EasyTier 内核 RPC 接口在 3.5 秒内未就绪（可能被安全软件拦截或端口异常），请重试。"
-                    .to_string()
+                format!(
+                    "EasyTier 子进程仍在运行，但本地 RPC (127.0.0.1:{rpc_port}) 在 {waited_secs:.1} 秒内未就绪（可能是系统负载较高启动偏慢，或本地端口受限），请重试。"
+                )
             };
             self.fail_and_remove_starting_slot(&slot, err_msg.clone())
                 .await;
@@ -994,18 +1039,20 @@ impl AppState {
         if let Some(peers) = initial_peers {
             self.apply_peers_update_for(&slot, peers, false).await;
         }
+        let startup_ms = rpc_ready_elapsed_ms.unwrap_or(rpc_wait_elapsed_ms);
         self.append_log(
             "ok",
             "session",
             format!(
-                "房间「{}」({}) 已就绪（虚拟 IP: {}，网卡: {}，模式: {:?}，节点数: {}，RPC: 127.0.0.1:{}）",
+                "房间「{}」({}) 已就绪（虚拟 IP: {}，网卡: {}，模式: {:?}，节点数: {}，RPC: 127.0.0.1:{}，启动耗时: {}ms）",
                 display_label,
                 normalized_req.room_name,
                 virtual_ip,
                 dev_name,
                 normalized_req.mode,
                 normalized_req.peer_uris.len(),
-                rpc_port
+                rpc_port,
+                startup_ms
             ),
         )
         .await;

@@ -760,6 +760,49 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('LanLinkApp updates root MaterialApp locale and UI when language switches to English',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(920, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final controller = AppController(
+      initialSnapshot: const AppSnapshot(
+        settings: UserSettings(
+          nickname: 'Tester',
+          nicknameCustomized: true,
+          language: 'zh',
+        ),
+      ),
+      initialCoreConnected: false,
+    );
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(LanLinkApp(controller: controller));
+    await tester.pump();
+    expect(tester.widget<MaterialApp>(find.byType(MaterialApp)).locale, isNull);
+    expect(find.text('联机'), findsWidgets);
+
+    await controller.updateSettings(
+      controller.settings.copyWith(language: 'en'),
+    );
+    await tester.pump();
+
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).locale,
+      const Locale('en'),
+    );
+    expect(find.text('Connect'), findsWidgets);
+    expect(find.text('Apps'), findsWidgets);
+    expect(find.text('Nodes'), findsWidgets);
+    expect(find.text('Settings'), findsWidgets);
+    expect(find.text('Join a Friend'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('FAB shows Connecting while starting and Dashboard shows all multi-connect rooms',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(980, 680);

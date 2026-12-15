@@ -36,6 +36,8 @@ class CoreHealthInfo {
   final String runMode;
 }
 
+enum _AuthProbeResult { ok, unauthorized, transientError }
+
 /// Manages the bundled `lanlink-core` daemon process and communicates over localhost REST + WebSocket.
 class CoreClient {
   CoreClient({this.host = '127.0.0.1', this.port = 17890})
@@ -47,7 +49,8 @@ class CoreClient {
   String _attachedCoreMode = 'managed';
 
   final HttpClient _http = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 5);
+    ..connectionTimeout = const Duration(seconds: 5)
+    ..findProxy = (_) => 'DIRECT';
 
   Process? _daemonProcess;
   WebSocket? _ws;
@@ -144,19 +147,31 @@ class CoreClient {
     }
   }
 
-  /// Verify that the running daemon accepts our per-session auth token (strict short timeout).
-  Future<bool> _verifyAuthenticatedAccess() async {
+  /// Verify that the running daemon accepts our per-session auth token using a lightweight
+  /// authenticated endpoint (never touching heavy locks/crypto during cold startup).
+  Future<_AuthProbeResult> _probeAuthenticatedAccess({
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
     try {
-      await _request(
-        'GET',
-        '/api/v1/snapshot',
-        timeout: const Duration(milliseconds: 1200),
-      );
-      return true;
+      final uri = Uri.parse('$baseUrl/api/v1/games/presets');
+      final req = await _http.openUrl('GET', uri).timeout(timeout);
+      req.headers.set('X-LanLink-Token', _authToken);
+      final resp = await req.close().timeout(timeout);
+      await resp.drain<void>().timeout(timeout);
+      if (resp.statusCode == 200) {
+        return _AuthProbeResult.ok;
+      }
+      if (resp.statusCode == 401 || resp.statusCode == 403) {
+        return _AuthProbeResult.unauthorized;
+      }
+      return _AuthProbeResult.transientError;
     } catch (_) {
-      return false;
+      return _AuthProbeResult.transientError;
     }
   }
+
+  Future<bool> _verifyAuthenticatedAccess() async =>
+      await _probeAuthenticatedAccess() == _AuthProbeResult.ok;
 
   /// Check if `lanlink-core` is already listening on localhost.
   Future<bool> checkHealth() async => (await fetchHealthInfo()) != null;
@@ -317,11 +332,21 @@ class CoreClient {
         }
       }
 
-      if (running.version == expectedCoreVersion &&
-          running.authRequired &&
-          await _verifyAuthenticatedAccess()) {
-        _attachedCoreMode = running.runMode;
-        return true;
+      if (running.version == expectedCoreVersion && running.authRequired) {
+        final probe = await _probeAuthenticatedAccess();
+        if (probe == _AuthProbeResult.ok) {
+          _attachedCoreMode = running.runMode;
+          return true;
+        }
+        // If this is already OUR own child daemon and the probe only timed out transiently
+        // (e.g. heavy CPU load or software-rendered VM), wait for it instead of killing & respawning!
+        if (probe == _AuthProbeResult.transientError &&
+            running.parentPid == pid) {
+          if (await _waitUntilHealthy(verifyAuth: true)) {
+            _attachedCoreMode = running.runMode;
+            return true;
+          }
+        }
       }
       // Never kill another live GUI instance's same-version authenticated core!
       final ownedByAnotherLiveGui = running.version == expectedCoreVersion &&
@@ -475,13 +500,13 @@ class CoreClient {
   }
 
   Future<bool> _waitUntilHealthy({
-    int maxAttempts = 25,
+    int maxAttempts = 40,
     bool requireElevated = false,
     bool verifyAuth = false,
     bool requireNonEmptyBootNonce = false,
     String disallowedBootNonce = '',
   }) async {
-    final deadline = DateTime.now().add(Duration(milliseconds: maxAttempts * 450));
+    final deadline = DateTime.now().add(Duration(milliseconds: maxAttempts * 500));
     for (var i = 0; i < maxAttempts; i++) {
       if (DateTime.now().isAfter(deadline)) break;
       await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -822,10 +847,15 @@ class CoreClient {
   }
 
   Future<void> startActiveRoom({String? roomId, bool concurrent = false}) async {
-    await _request('POST', '/api/v1/rooms/start-active', body: {
-      if (roomId != null) 'room_id': roomId,
-      if (concurrent) 'concurrent': true,
-    });
+    await _request(
+      'POST',
+      '/api/v1/rooms/start-active',
+      body: {
+        if (roomId != null) 'room_id': roomId,
+        if (concurrent) 'concurrent': true,
+      },
+      timeout: const Duration(seconds: 25),
+    );
   }
 
   // ==================== Session ====================
@@ -849,38 +879,48 @@ class CoreClient {
     bool? usePublicRelays,
     List<InvitePortForward> customPortForwards = const [],
   }) async {
-    await _request('POST', '/api/v1/session/start', body: {
-      'role': role,
-      'nickname': nickname,
-      'room_name': roomName,
-      'room_secret': roomSecret,
-      'mode': mode,
-      'peer_uris': peerUris,
-      'enable_kcp': enableKcp,
-      'broadcast_relay': broadcastRelay,
-      if (broadcastPorts.isNotEmpty) 'broadcast_ports': broadcastPorts,
-      if (civ6Addon) 'civ6_addon': true,
-      if (concurrent) 'concurrent': true,
-      if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
-      if (label != null && label.isNotEmpty) 'label': label,
-      if (gamePresets.isNotEmpty) 'game_presets': gamePresets,
-      if (usePublicRelays != null) 'use_public_relays': usePublicRelays,
-      if (customPortForwards.isNotEmpty)
-        'custom_port_forwards':
-            customPortForwards.map((e) => e.toJson()).toList(),
-      if (hostVirtualIpOverride != null && hostVirtualIpOverride.isNotEmpty)
-        'host_virtual_ip_override': hostVirtualIpOverride,
-    });
+    await _request(
+      'POST',
+      '/api/v1/session/start',
+      body: {
+        'role': role,
+        'nickname': nickname,
+        'room_name': roomName,
+        'room_secret': roomSecret,
+        'mode': mode,
+        'peer_uris': peerUris,
+        'enable_kcp': enableKcp,
+        'broadcast_relay': broadcastRelay,
+        if (broadcastPorts.isNotEmpty) 'broadcast_ports': broadcastPorts,
+        if (civ6Addon) 'civ6_addon': true,
+        if (concurrent) 'concurrent': true,
+        if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
+        if (label != null && label.isNotEmpty) 'label': label,
+        if (gamePresets.isNotEmpty) 'game_presets': gamePresets,
+        if (usePublicRelays != null) 'use_public_relays': usePublicRelays,
+        if (customPortForwards.isNotEmpty)
+          'custom_port_forwards':
+              customPortForwards.map((e) => e.toJson()).toList(),
+        if (hostVirtualIpOverride != null && hostVirtualIpOverride.isNotEmpty)
+          'host_virtual_ip_override': hostVirtualIpOverride,
+      },
+      timeout: const Duration(seconds: 25),
+    );
   }
 
   Future<void> startQuickTemporaryHost({
     String? mode,
     bool concurrent = false,
   }) async {
-    await _request('POST', '/api/v1/session/quick-host', body: {
-      if (mode != null && mode.isNotEmpty) 'mode': mode,
-      if (concurrent) 'concurrent': true,
-    });
+    await _request(
+      'POST',
+      '/api/v1/session/quick-host',
+      body: {
+        if (mode != null && mode.isNotEmpty) 'mode': mode,
+        if (concurrent) 'concurrent': true,
+      },
+      timeout: const Duration(seconds: 25),
+    );
   }
 
   Future<RoomProfile> saveCurrentSessionAsRoom({

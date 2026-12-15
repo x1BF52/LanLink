@@ -1278,6 +1278,11 @@ impl AppState {
             new_settings.ui_scale = 1.0;
         }
         new_settings.ui_scale = new_settings.ui_scale.clamp(0.85, 1.25);
+        new_settings.language = if new_settings.language.trim().eq_ignore_ascii_case("en") {
+            "en".to_string()
+        } else {
+            "zh".to_string()
+        };
         // Keep KCP and QUIC mutually exclusive in persisted config (QUIC takes precedence).
         if new_settings.enable_quic_proxy {
             new_settings.enable_kcp = false;

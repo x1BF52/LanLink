@@ -744,7 +744,7 @@ impl EasyTierRunner {
 
     pub async fn probe_ready(&self) -> bool {
         tokio::time::timeout(
-            Duration::from_millis(150),
+            Duration::from_millis(250),
             tokio::net::TcpStream::connect(("127.0.0.1", self.rpc_port)),
         )
         .await
