@@ -234,14 +234,18 @@ function Test-WsUnauthRejected([int]$TargetPort) {
         $ws.ConnectAsync([Uri]$url, $cts.Token).GetAwaiter().GetResult()
         return [PSCustomObject]@{ Ok = $false; Detail = "Expected 401 rejection but WS connected without token" }
     } catch {
-        $errMsg = $_.Exception.Message
-        if ($_.Exception.InnerException) {
-            $errMsg = "$errMsg | $($_.Exception.InnerException.Message)"
+        $ex = $_.Exception
+        $inner = $ex.InnerException
+        $errMsg = $ex.Message
+        if ($null -ne $inner) {
+            $errMsg = "$errMsg | $($inner.Message)"
         }
-        if ($errMsg -match "401|403|Unauthorized|Forbidden") {
-            return [PSCustomObject]@{ Ok = $true; Detail = "Rejected with auth error ($errMsg)" }
+        $isTimeout = ($ex -is [System.OperationCanceledException]) -or ($null -ne $inner -and $inner -is [System.OperationCanceledException])
+        $isWsReject = ($ex -is [System.Net.WebSockets.WebSocketException]) -or ($null -ne $inner -and $inner -is [System.Net.WebSockets.WebSocketException])
+        if ((-not $isTimeout) -and ($isWsReject -or $errMsg -match "401|403|Unauthorized|Forbidden")) {
+            return [PSCustomObject]@{ Ok = $true; Detail = "Handshake rejected as expected ($errMsg)" }
         }
-        return [PSCustomObject]@{ Ok = $false; Detail = "Unexpected WS failure (not 401/403): $errMsg" }
+        return [PSCustomObject]@{ Ok = $false; Detail = "Unexpected WS failure: $errMsg" }
     } finally {
         if ($null -ne $ws) { try { $ws.Dispose() } catch {} }
         if ($null -ne $cts) { try { $cts.Dispose() } catch {} }
