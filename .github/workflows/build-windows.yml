@@ -1,4 +1,4 @@
-name: Build Release (Windows, Android & Linux CLI)
+name: Build Release (Windows, Android & Linux)
 
 on:
   push:
@@ -593,9 +593,119 @@ jobs:
             dist/lanlink-sign
           if-no-files-found: error
 
+  build-linux-gui:
+    name: Build LanLink GUI (Linux x64)
+    if: "!contains(github.ref, '-android')"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install Linux Desktop GTK3 & Packaging Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev libayatana-appindicator3-dev liblzma-dev \
+            dpkg-dev curl unzip
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies (Linux GUI Core)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: core
+          key: linux-gui-core
+
+      - name: Build Rust Core (Release, Linux x86_64)
+        working-directory: core
+        run: cargo build --release --bin lanlink-core
+
+      - name: Download EasyTier Linux (x86_64) binaries with SHA-256 verification
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil, tempfile, urllib.request, zipfile
+          headers = {"User-Agent": "LanLink-Builder"}
+          tok = os.environ.get("GITHUB_TOKEN", "")
+          if tok:
+              headers["Authorization"] = f"Bearer {tok}"
+          req = urllib.request.Request(
+              "https://api.github.com/repos/EasyTier/EasyTier/releases/tags/v2.6.4",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode())
+          pat = re.compile(r"easytier-linux-x86_64-v.*\.zip")
+          asset = next((a for a in rel.get("assets", []) if pat.fullmatch(a["name"])), None)
+          if not asset:
+              raise SystemExit("EasyTier Linux x86_64 asset not found")
+          digest = asset.get("digest") or ""
+          if not digest.startswith("sha256:"):
+              raise SystemExit(f"Missing required sha256 digest on EasyTier asset {asset['name']}")
+          os.makedirs("linux-bin", exist_ok=True)
+          with tempfile.TemporaryDirectory() as td:
+              zpath = os.path.join(td, asset["name"])
+              dreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
+              with urllib.request.urlopen(dreq, timeout=120) as r, open(zpath, "wb") as f:
+                  shutil.copyfileobj(r, f)
+              expected = digest.split(":", 1)[1].lower()
+              actual = hashlib.sha256(open(zpath, "rb").read()).hexdigest().lower()
+              if actual != expected:
+                  raise SystemExit(f"SHA-256 mismatch: expected={expected} actual={actual}")
+              print(f"Verified EasyTier Linux x86_64 SHA-256: {actual}")
+              with zipfile.ZipFile(zpath) as zf:
+                  for info in zf.infolist():
+                      base = os.path.basename(info.filename)
+                      if base in ("easytier-core", "easytier-cli"):
+                          out = os.path.join("linux-bin", base)
+                          with zf.open(info) as src, open(out, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+                          os.chmod(out, 0o755)
+          PY
+
+      - name: Setup Flutter (Stable)
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Linux Runner & Build Flutter Linux GUI (x64 Release)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          if [ ! -d "linux" ]; then
+            flutter create --platforms=linux --org com.lanlink --project-name lanlink_app .
+          fi
+          if [ -f "linux/runner/my_application.cc" ]; then
+            sed -i 's/"lanlink_app"/"LanLink"/g' linux/runner/my_application.cc
+          fi
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build linux --release
+
+      - name: Package Linux GUI (.tar.gz + .deb)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/package-linux-gui.sh
+          ./scripts/package-linux-gui.sh
+          ls -lh dist/LanLink-linux-x64.tar.gz dist/LanLink-linux-x64.deb
+
+      - name: Upload Linux GUI Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: LanLink-linux-x64-gui
+          path: |
+            dist/LanLink-linux-x64.tar.gz
+            dist/LanLink-linux-x64.deb
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [ build-windows, build-android, build-linux-cli ]
+    needs: [ build-windows, build-android, build-linux-cli, build-linux-gui ]
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-android')
     runs-on: ubuntu-latest
     permissions:
@@ -616,6 +726,8 @@ jobs:
             dist/LanLink.exe \
             dist/LanLink-windows-x64.zip \
             dist/LanLink-android-arm64.apk \
+            dist/LanLink-linux-x64.tar.gz \
+            dist/LanLink-linux-x64.deb \
             dist/LanLink-cli-linux-x86_64.tar.gz \
             dist/LanLink-cli-linux-arm64.tar.gz \
             dist/install-linux.sh \
@@ -630,6 +742,8 @@ jobs:
             LanLink.exe \
             LanLink-windows-x64.zip \
             LanLink-android-arm64.apk \
+            LanLink-linux-x64.tar.gz \
+            LanLink-linux-x64.deb \
             LanLink-cli-linux-x86_64.tar.gz \
             LanLink-cli-linux-arm64.tar.gz \
             install-linux.sh > SHA256SUMS)
@@ -648,6 +762,8 @@ jobs:
             dist/LanLink.exe
             dist/LanLink-windows-x64.zip
             dist/LanLink-android-arm64.apk
+            dist/LanLink-linux-x64.tar.gz
+            dist/LanLink-linux-x64.deb
             dist/LanLink-cli-linux-x86_64.tar.gz
             dist/LanLink-cli-linux-arm64.tar.gz
             dist/install-linux.sh

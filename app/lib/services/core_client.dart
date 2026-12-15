@@ -168,6 +168,17 @@ class CoreClient {
         return '$localAppData\\LanLink';
       }
     }
+    if (Platform.isLinux) {
+      final sep = Platform.pathSeparator;
+      final xdgData = Platform.environment['XDG_DATA_HOME'];
+      if (xdgData != null && xdgData.isNotEmpty) {
+        return '$xdgData${sep}lanlink';
+      }
+      final home = Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty) {
+        return '$home${sep}.local${sep}share${sep}lanlink';
+      }
+    }
     return null;
   }
 
@@ -209,6 +220,21 @@ class CoreClient {
         ['/F', '/FI', 'IMAGENAME eq lanlink-core.exe', '/PID', '$targetPid'],
         runInShell: false,
       ).timeout(const Duration(seconds: 3));
+    } catch (_) {}
+  }
+
+  /// Last-resort cleanup on Linux/macOS when a stale/hung `lanlink-core` cannot be stopped
+  /// via `/api/v1/shutdown`. Targets ONLY the exact verified PID (never other live GUIs).
+  Future<void> _forceStopStaleUnixCore(
+    CoreHealthInfo? staleInfo, {
+    bool allowOwnChild = false,
+  }) async {
+    if (!(Platform.isLinux || Platform.isMacOS) || staleInfo == null) return;
+    if (!allowOwnChild && staleInfo.parentPid == pid) return;
+    final targetPid = staleInfo.pid ?? (allowOwnChild ? _daemonProcess?.pid : null);
+    if (targetPid == null || targetPid <= 0 || targetPid == pid) return;
+    try {
+      Process.killPid(targetPid, ProcessSignal.sigterm);
     } catch (_) {}
   }
 
@@ -315,6 +341,7 @@ class CoreClient {
         final wentDown = await _waitUntilDown();
         if (!wentDown) {
           await _forceStopStaleWindowsCore(running, allowOwnChild: true);
+          await _forceStopStaleUnixCore(running, allowOwnChild: true);
           await _waitUntilDown(maxAttempts: 10);
         }
       }
@@ -339,7 +366,8 @@ class CoreClient {
     }
     final exePath = _findCoreExecutable();
     if (exePath == null) {
-      _logClient('error', '未找到本地核心程序 lanlink-core.exe（请检查解压目录或杀软隔离区）');
+      final coreName = Platform.isWindows ? 'lanlink-core.exe' : 'lanlink-core';
+      _logClient('error', '未找到本地核心程序 $coreName（请检查解压目录或杀软隔离区）');
       return await checkHealth();
     }
     try {
@@ -489,6 +517,7 @@ class CoreClient {
       '${Directory.current.path}${sep}core${sep}target${sep}debug$sep$name',
       '${Directory.current.path}$sep..${sep}core${sep}target${sep}release$sep$name',
       '${Directory.current.path}$sep..${sep}core${sep}target${sep}debug$sep$name',
+      if (Platform.isLinux) ...['/usr/lib/lanlink/lanlink-core', '/usr/local/lib/lanlink/lanlink-core'],
     ];
     for (final path in candidates) {
       if (File(path).existsSync()) {
@@ -496,6 +525,60 @@ class CoreClient {
       }
     }
     return null;
+  }
+
+  /// Locates the bundled `easytier-core` binary on Linux.
+  String? findBundledEasyTierCore({String? hintPath}) {
+    if (!Platform.isLinux) return null;
+    final trimmedHint = hintPath?.trim() ?? '';
+    if (trimmedHint.isNotEmpty && File(trimmedHint).existsSync()) {
+      return trimmedHint;
+    }
+    final sep = Platform.pathSeparator;
+    final appDir = File(Platform.resolvedExecutable).parent.path;
+    final candidates = <String>[
+      '$appDir${sep}bin${sep}easytier-core',
+      '/usr/lib/lanlink/bin/easytier-core',
+      '/usr/local/lib/lanlink/bin/easytier-core',
+    ];
+    for (final path in candidates) {
+      if (File(path).existsSync()) return path;
+    }
+    return null;
+  }
+
+  /// Grants `easytier-core` the Linux capabilities needed for TUN mode via `pkexec setcap`.
+  /// Returns `true` only when the user approves and `setcap` exits 0.
+  Future<bool> grantLinuxTunCapability({String? easytierHintPath}) async {
+    if (!Platform.isLinux) return false;
+    final targetPath = findBundledEasyTierCore(hintPath: easytierHintPath);
+    if (targetPath == null) {
+      throw CoreApiException('未找到 easytier-core 可执行文件');
+    }
+    String? setcapBin;
+    for (final candidate in const [
+      '/usr/sbin/setcap',
+      '/sbin/setcap',
+      '/usr/bin/setcap',
+    ]) {
+      if (File(candidate).existsSync()) {
+        setcapBin = candidate;
+        break;
+      }
+    }
+    if (setcapBin == null) {
+      throw CoreApiException('未找到 setcap 命令，请先安装 libcap2-bin');
+    }
+    try {
+      final res = await Process.run(
+        'pkexec',
+        [setcapBin, 'cap_net_admin,cap_net_bind_service+eip', targetPath],
+        runInShell: false,
+      );
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<WebSocket> connectWebSocket() async {

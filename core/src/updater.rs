@@ -438,6 +438,12 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
 
         let target_asset = if cfg!(target_os = "android") {
             "LanLink-android-arm64.apk"
+        } else if cfg!(target_os = "linux") {
+            if cfg!(target_arch = "aarch64") {
+                "LanLink-cli-linux-arm64.tar.gz"
+            } else {
+                "LanLink-linux-x64.tar.gz"
+            }
         } else {
             "LanLink.exe"
         };
@@ -478,7 +484,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
                     "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS"
                 ))
             });
-        let sig_url = if cfg!(target_os = "android") {
+        let sig_url = if cfg!(any(target_os = "android", target_os = "linux")) {
             None
         } else {
             rel.assets

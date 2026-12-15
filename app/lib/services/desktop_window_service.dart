@@ -36,12 +36,26 @@ class DesktopWindowService with TrayListener, WindowListener {
   Future<void> Function()? _onExitAppRequested;
   VoidCallback? onFrameThemeResyncRequested;
 
-  bool get isDesktopWindowActive => _initialized && Platform.isWindows;
+  bool get isDesktopWindowActive =>
+      _initialized && (Platform.isWindows || Platform.isLinux);
+  bool get isCustomFramelessActive => _initialized && Platform.isWindows;
   bool get isTrayReady => _trayReady;
   bool get isMaximized => _isMaximized;
 
   File? _windowStateFile() {
     try {
+      if (Platform.isLinux) {
+        final sep = Platform.pathSeparator;
+        final xdgConfig = Platform.environment['XDG_CONFIG_HOME'];
+        if (xdgConfig != null && xdgConfig.isNotEmpty) {
+          return File('$xdgConfig${sep}lanlink${sep}window_state.json');
+        }
+        final home = Platform.environment['HOME'];
+        if (home == null || home.isEmpty) return null;
+        return File(
+          '$home${sep}.config${sep}lanlink${sep}window_state.json',
+        );
+      }
       final appData = Platform.environment['APPDATA'];
       if (appData == null || appData.isEmpty) return null;
       return File('$appData${Platform.pathSeparator}LanLink${Platform.pathSeparator}window_state.json');
@@ -134,10 +148,40 @@ class DesktopWindowService with TrayListener, WindowListener {
     });
   }
 
-  /// Must be called from `main()` before `runApp()` on Windows.
+  /// Must be called from `main()` before `runApp()` on Windows/Linux.
   Future<void> initWindow({bool startHidden = false}) async {
-    if (!Platform.isWindows || _initialized) return;
+    if (!(Platform.isWindows || Platform.isLinux) || _initialized) return;
     _startHidden = startHidden;
+    if (Platform.isLinux) {
+      try {
+        await windowManager.ensureInitialized();
+        final initialSize = _resolveInitialWindowSize();
+        final options = WindowOptions(
+          size: initialSize,
+          minimumSize: const Size(420, 500),
+          center: true,
+          title: 'LanLink',
+        );
+        await windowManager.waitUntilReadyToShow(options, () async {
+          await windowManager.setPreventClose(true);
+          if (startHidden) {
+            await windowManager.hide();
+          } else {
+            await windowManager.show();
+            await windowManager.focus();
+          }
+        });
+        _isMaximized = await windowManager.isMaximized();
+        maximizedNotifier.value = _isMaximized;
+        windowManager.addListener(this);
+        _initialized = true;
+        _windowRevealed = true;
+        _windowRevealCompleted = true;
+      } catch (_) {
+        _initialized = false;
+      }
+      return;
+    }
     try {
       await windowManager.ensureInitialized();
       final initialSize = _resolveInitialWindowSize();
@@ -223,7 +267,9 @@ class DesktopWindowService with TrayListener, WindowListener {
 
     if (!isDesktopWindowActive || _trayReady) return;
     try {
-      await trayManager.setIcon('assets/app_icon.ico');
+      await trayManager.setIcon(
+        Platform.isWindows ? 'assets/app_icon.ico' : 'assets/app_icon.png',
+      );
       await trayManager.setToolTip('LanLink');
       trayManager.addListener(this);
       _trayReady = true;
@@ -262,7 +308,11 @@ class DesktopWindowService with TrayListener, WindowListener {
     try {
       if (_lastTrayIconConnected != isConnected) {
         await trayManager.setIcon(
-          isConnected ? 'assets/app_icon_active.ico' : 'assets/app_icon.ico',
+          Platform.isWindows
+              ? (isConnected
+                  ? 'assets/app_icon_active.ico'
+                  : 'assets/app_icon.ico')
+              : 'assets/app_icon.png',
         );
         if (myGen != _trayUpdateGen || !_trayReady) return;
         _lastTrayIconConnected = isConnected;

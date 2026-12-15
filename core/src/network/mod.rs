@@ -15,7 +15,8 @@ pub use cidr::{
     cidr_contains_ipv4, cidr_overlaps_local_physical_lan, cidrs_overlap, detect_arp_neighbors,
     detect_occupied_ipv4_networks, detect_physical_broadcast_addrs,
     detect_physical_private_lan_cidrs, detect_proxy_tun_from_ips, enumerate_local_ipv4_addrs,
-    enumerate_local_ipv4_networks, is_elevated_admin, pick_non_conflicting_host_vip_cidr,
+    enumerate_local_ipv4_networks, has_linux_tun_capability, is_elevated_admin,
+    pick_non_conflicting_host_vip_cidr,
     sanitize_private_virtual_subnet_cidr, suggest_room_host_vip,
     validate_and_normalize_private_cidr, validate_private_cidr_or_host_ip, Ipv4Network,
 };
@@ -58,12 +59,24 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
     let (stun_public_addr, nat_hint) = probe_stun_nat().await;
     let bins = discover_easytier_binaries(custom_easytier_dir);
     let admin = is_elevated_admin();
+    let tun_ready = admin
+        || bins
+            .core_path
+            .as_deref()
+            .is_some_and(has_linux_tun_capability);
 
     let mut notes = Vec::new();
     if bins.core_path.is_none() {
-        notes.push("未检测到 easytier-core 二进制文件，请将 easytier-core.exe 放入 bin/ 目录或运行 scripts/download-easytier.ps1。".to_string());
+        let bin_hint = if cfg!(windows) {
+            "easytier-core.exe"
+        } else {
+            "easytier-core"
+        };
+        notes.push(format!(
+            "未检测到 easytier-core 二进制文件，请将 {bin_hint} 放入 bin/ 目录。"
+        ));
     }
-    if !admin {
+    if !tun_ready {
         notes.push("当前为标准权限：免权限模式可直接使用；如需「虚拟局域网 (TUN)」模式，在联机页打开 TUN 开关并确认授权即可。".to_string());
     }
     if proxy_tun_detected {
@@ -85,7 +98,7 @@ pub async fn run_diagnostics(custom_easytier_dir: Option<&std::path::Path>) -> D
         easytier_found: bins.core_path.is_some(),
         easytier_path: bins.core_path.map(|p| p.display().to_string()),
         easytier_cli_found: bins.cli_path.is_some(),
-        is_elevated_admin: admin,
+        is_elevated_admin: tun_ready,
         proxy_tun_detected,
         router_fake_ip_detected,
         occupied_subnets,

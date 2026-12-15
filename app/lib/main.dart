@@ -76,6 +76,11 @@ Future<void> main(List<String> args) async {
       startHidden: launchedSilent,
     );
   }
+  if (Platform.isLinux) {
+    await DesktopWindowService.instance.initWindow(
+      startHidden: launchedSilent,
+    );
+  }
   runApp(LanLinkApp(launchedByAutostart: launchedByAutostart));
 }
 
@@ -315,7 +320,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
       await _controller.shutdownCleanly();
       releaseSingleInstanceWindows();
       await DesktopWindowService.instance.destroyAndExit();
-      if (Platform.isWindows) {
+      if (Platform.isWindows || Platform.isLinux) {
         exit(0);
       }
     }();
@@ -447,7 +452,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
               ),
               child: content,
             );
-            if (!DesktopWindowService.instance.isDesktopWindowActive) {
+            if (!DesktopWindowService.instance.isCustomFramelessActive) {
               return content;
             }
             return ValueListenableBuilder<bool>(
@@ -569,6 +574,14 @@ class _LanLinkShellState extends State<LanLinkShell>
           title: title,
           body: body,
         ));
+      } else if (Platform.isLinux) {
+        unawaited(
+          Process.run(
+            'notify-send',
+            ['-a', 'LanLink', '--', title, body],
+            runInShell: false,
+          ).then<void>((_) {}, onError: (_) {}),
+        );
       }
     }
     if (mounted) {
@@ -1139,7 +1152,7 @@ class _LanLinkShellState extends State<LanLinkShell>
         value: systemOverlayStyle,
         child: scaffold,
       );
-      if (!DesktopWindowService.instance.isDesktopWindowActive) {
+      if (!DesktopWindowService.instance.isCustomFramelessActive) {
         return wrapped;
       }
       return ValueListenableBuilder<bool>(

@@ -294,7 +294,7 @@ class AppController extends ChangeNotifier {
         _clearOptimisticSwitchState();
         _connectionBannerError = Platform.isAndroid
             ? '未连接到本地核心引擎 (127.0.0.1:17890)，请点击重试。'
-            : '未连接到本地引擎 (127.0.0.1:17890)。请确认 lanlink-core.exe 在程序目录中，或点击重试。';
+            : '未连接到本地引擎 (127.0.0.1:17890)。请确认 ${Platform.isWindows ? 'lanlink-core.exe' : 'lanlink-core'} 在程序目录中，或点击重试。';
         _scheduleReconnect();
       }
     } finally {
@@ -455,6 +455,25 @@ class AppController extends ChangeNotifier {
     if (AndroidBridge.instance.isAndroid) {
       await _androidVpnOp.catchError((_) {});
       await AndroidBridge.instance.stopVpn();
+    }
+  }
+
+  /// One-time `pkexec setcap` grant for `easytier-core` TUN capabilities on Linux.
+  Future<bool> grantLinuxTunCapability() async {
+    if (!Platform.isLinux) return false;
+    _enterBusy(BusyAction.switching);
+    notifyListeners();
+    try {
+      final ok = await _client.grantLinuxTunCapability(
+        easytierHintPath: _snapshot.diagnostics.easytierPath,
+      );
+      if (ok) {
+        await runDiagnostics();
+      }
+      return ok;
+    } finally {
+      _leaveBusy();
+      notifyListeners();
     }
   }
 

@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Package LanLink Linux x64 Desktop GUI into both:
+#   1) dist/LanLink-linux-x64.tar.gz  (portable bundle for Debian/Ubuntu/Arch/Fedora/SteamOS)
+#   2) dist/LanLink-linux-x64.deb     (native Debian 12/13 & Ubuntu 22.04/24.04 package with auto setcap)
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BUNDLE_DIR="${ROOT_DIR}/app/build/linux/x64/release/bundle"
+CORE_BIN="${ROOT_DIR}/core/target/release/lanlink-core"
+EASYTIER_DIR="${ROOT_DIR}/linux-bin"
+ICON_PNG="${ROOT_DIR}/assets/app_icon.png"
+DIST_DIR="${ROOT_DIR}/dist"
+
+VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "${ROOT_DIR}/core/Cargo.toml")"
+if [ -z "$VERSION" ]; then
+  echo "Error: could not parse version from core/Cargo.toml" >&2
+  exit 1
+fi
+
+for req in "$BUNDLE_DIR/lanlink_app" "$CORE_BIN" "$EASYTIER_DIR/easytier-core" "$EASYTIER_DIR/easytier-cli" "$ICON_PNG"; do
+  if [ ! -f "$req" ]; then
+    echo "Error: missing required build artifact: $req" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$DIST_DIR"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+# ==================== 1. Portable Tarball (LanLink-linux-x64.tar.gz) ====================
+PORTABLE_DIR="${WORK_DIR}/LanLink-linux-x64"
+mkdir -p "${PORTABLE_DIR}/bin"
+
+cp -a "${BUNDLE_DIR}/." "${PORTABLE_DIR}/"
+cp -f "$CORE_BIN" "${PORTABLE_DIR}/lanlink-core"
+cp -f "${EASYTIER_DIR}/easytier-core" "${PORTABLE_DIR}/bin/easytier-core"
+cp -f "${EASYTIER_DIR}/easytier-cli" "${PORTABLE_DIR}/bin/easytier-cli"
+cp -f "$ICON_PNG" "${PORTABLE_DIR}/lanlink.png"
+chmod 755 "${PORTABLE_DIR}/lanlink_app" "${PORTABLE_DIR}/lanlink-core" \
+  "${PORTABLE_DIR}/bin/easytier-core" "${PORTABLE_DIR}/bin/easytier-cli"
+
+cat > "${PORTABLE_DIR}/lanlink" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+SCRIPT="$0"
+if command -v readlink >/dev/null 2>&1; then
+  SCRIPT="$(readlink -f -- "$SCRIPT" 2>/dev/null || printf '%s' "$SCRIPT")"
+fi
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT")" && pwd)"
+export LD_LIBRARY_PATH="${SELF_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "${SELF_DIR}/lanlink_app" "$@"
+EOF
+chmod 755 "${PORTABLE_DIR}/lanlink"
+
+cat > "${PORTABLE_DIR}/install-desktop.sh" <<'EOF'
+#!/usr/bin/env sh
+# Optional helper for portable tarball users:
+#   1) Creates a user desktop menu entry (~/.local/share/applications/lanlink.desktop)
+#   2) Optionally grants CAP_NET_ADMIN to bin/easytier-core so TUN mode works without root
+set -eu
+SCRIPT="$0"
+if command -v readlink >/dev/null 2>&1; then
+  SCRIPT="$(readlink -f -- "$SCRIPT" 2>/dev/null || printf '%s' "$SCRIPT")"
+fi
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT")" && pwd)"
+BASE_DATA_DIR="${XDG_DATA_HOME:-}"
+if [ -z "$BASE_DATA_DIR" ]; then
+  if [ -z "${HOME:-}" ]; then
+    echo "Error: HOME is not set" >&2
+    exit 1
+  fi
+  BASE_DATA_DIR="${HOME}/.local/share"
+fi
+APPS_DIR="${BASE_DATA_DIR}/applications"
+mkdir -p "$APPS_DIR"
+cat > "${APPS_DIR}/lanlink.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=LanLink
+Comment=Lightweight Universal LAN Multiplayer & Virtual Networking
+Exec=${SELF_DIR}/lanlink
+Icon=${SELF_DIR}/lanlink.png
+Terminal=false
+Categories=Network;Game;
+StartupWMClass=lanlink_app
+DESKTOP
+echo "已创建桌面快捷方式: ${APPS_DIR}/lanlink.desktop"
+
+if [ "${1:-}" = "--grant-tun" ]; then
+  SETCAP_BIN="$(command -v setcap 2>/dev/null || true)"
+  if [ -z "$SETCAP_BIN" ]; then
+    for cand in /usr/sbin/setcap /sbin/setcap /usr/bin/setcap; do
+      if [ -x "$cand" ]; then SETCAP_BIN="$cand"; break; fi
+    done
+  fi
+  if [ -z "$SETCAP_BIN" ]; then
+    echo "未找到 setcap（Debian/Ubuntu 请先安装: sudo apt install libcap2-bin）" >&2
+    exit 1
+  fi
+  sudo "$SETCAP_BIN" cap_net_admin,cap_net_bind_service+eip "${SELF_DIR}/bin/easytier-core"
+  echo "已为 ${SELF_DIR}/bin/easytier-core 授予 TUN 权限，今后可直接开启 TUN 无需 root。"
+fi
+EOF
+chmod 755 "${PORTABLE_DIR}/install-desktop.sh"
+
+tar -czf "${DIST_DIR}/LanLink-linux-x64.tar.gz" -C "$WORK_DIR" "LanLink-linux-x64"
+echo "Packaged ${DIST_DIR}/LanLink-linux-x64.tar.gz"
+
+# ==================== 2. Native Debian/Ubuntu Package (LanLink-linux-x64.deb) ====================
+DEB_ROOT="${WORK_DIR}/deb-pkg"
+INSTALL_LIB="${DEB_ROOT}/usr/lib/lanlink"
+mkdir -p \
+  "${DEB_ROOT}/DEBIAN" \
+  "${INSTALL_LIB}/bin" \
+  "${DEB_ROOT}/usr/bin" \
+  "${DEB_ROOT}/usr/share/applications" \
+  "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
+
+cp -a "${PORTABLE_DIR}/." "${INSTALL_LIB}/"
+rm -f "${INSTALL_LIB}/install-desktop.sh"
+ln -s "/usr/lib/lanlink/lanlink" "${DEB_ROOT}/usr/bin/lanlink-gui"
+cp -f "$ICON_PNG" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/lanlink.png"
+
+cat > "${DEB_ROOT}/usr/share/applications/lanlink.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=LanLink
+GenericName=Virtual LAN Networking
+Comment=Lightweight Universal LAN Multiplayer & Virtual Networking
+Exec=/usr/bin/lanlink-gui
+Icon=lanlink
+Terminal=false
+Categories=Network;Game;
+StartupWMClass=lanlink_app
+EOF
+
+INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | awk '{print $1}')"
+
+cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+Package: lanlink-gui
+Version: ${VERSION}
+Section: net
+Priority: optional
+Architecture: amd64
+Installed-Size: ${INSTALLED_KB}
+Depends: libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1 | libappindicator3-1, libepoxy0, libstdc++6
+Recommends: libcap2-bin, pkexec | policykit-1
+Maintainer: LanLink <x1BF52@users.noreply.github.com>
+Homepage: https://github.com/x1BF52/LanLink
+Description: LanLink Desktop GUI — Lightweight Universal LAN Networking Tool
+ Universal decentralized virtual LAN & multiplayer helper powered by EasyTier
+ with Material Design 3 UI, TUN & No-TUN modes, and per-room isolation.
+EOF
+
+cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+SETCAP_BIN=""
+for cand in /usr/sbin/setcap /sbin/setcap /usr/bin/setcap; do
+  if [ -x "$cand" ]; then
+    SETCAP_BIN="$cand"
+    break
+  fi
+done
+if [ -n "$SETCAP_BIN" ] && [ -f /usr/lib/lanlink/bin/easytier-core ]; then
+  "$SETCAP_BIN" cap_net_admin,cap_net_bind_service+eip /usr/lib/lanlink/bin/easytier-core || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+chmod 755 "${DEB_ROOT}/DEBIAN/postinst"
+
+dpkg-deb --root-owner-group --build "$DEB_ROOT" "${DIST_DIR}/LanLink-linux-x64.deb"
+echo "Packaged ${DIST_DIR}/LanLink-linux-x64.deb"
+dpkg-deb --info "${DIST_DIR}/LanLink-linux-x64.deb"

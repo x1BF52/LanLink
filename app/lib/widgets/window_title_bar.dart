@@ -19,7 +19,7 @@ class DesktopDragArea extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final svc = DesktopWindowService.instance;
-    if (!svc.isDesktopWindowActive) {
+    if (!svc.isCustomFramelessActive) {
       return child;
     }
     return GestureDetector(
@@ -46,7 +46,7 @@ class DesktopWindowControls extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final svc = DesktopWindowService.instance;
-    if (!svc.isDesktopWindowActive) {
+    if (!svc.isCustomFramelessActive) {
       return const SizedBox.shrink();
     }
     final cs = Theme.of(context).colorScheme;

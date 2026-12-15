@@ -43,6 +43,65 @@ pub fn is_elevated_admin() -> bool {
     }
 }
 
+/// Parse Linux `security.capability` xattr (`vfs_cap_data` / `vfs_ns_cap_data` v2/v3) and
+/// return true iff `CAP_NET_ADMIN` (bit 12) is permitted and the effective flag is set.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_vfs_cap_has_net_admin(raw: &[u8]) -> bool {
+    const VFS_CAP_REVISION_MASK: u32 = 0xFF00_0000;
+    const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+    const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+    const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
+    const CAP_NET_ADMIN_BIT: u32 = 1u32 << 12;
+
+    if raw.len() < 20 {
+        return false;
+    }
+    let magic_etc = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let rev = magic_etc & VFS_CAP_REVISION_MASK;
+    if rev != VFS_CAP_REVISION_2 && rev != VFS_CAP_REVISION_3 {
+        return false;
+    }
+    if (magic_etc & VFS_CAP_FLAGS_EFFECTIVE) == 0 {
+        return false;
+    }
+    let permitted_lo = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    (permitted_lo & CAP_NET_ADMIN_BIT) != 0
+}
+
+/// On Linux, check whether `easytier-core` has file capability `cap_net_admin+ep` (via `setcap`),
+/// allowing non-root desktop GUI users to open TUN adapters cleanly without running the GUI as root.
+pub fn has_linux_tun_capability(binary_path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(binary_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let Ok(c_attr) = CString::new("security.capability") else {
+            return false;
+        };
+        let mut buf = [0u8; 64];
+        let n = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_attr.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 20 {
+            return false;
+        }
+        parse_vfs_cap_has_net_admin(&buf[..n as usize])
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = binary_path;
+        false
+    }
+}
+
 /// Returns true if `ip` belongs to one of LanLink's reserved `/24` virtual LAN subnets:
 /// `10.144.{10..=249}.*` (covering both default `10.144.144.0/24` and `suggest_room_host_vip`),
 /// `10.{145..=220}.144.*`, `172.{24..=31}.{144..=148}.*`, or `192.168.{144..=220}.*`.
@@ -618,5 +677,32 @@ mod tests {
     fn test_is_lanlink_virtual_ipv4() {
         assert!(is_lanlink_virtual_ipv4(Ipv4Addr::new(10, 144, 42, 1)));
         assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 1, 50)));
+    }
+
+    #[test]
+    fn test_parse_vfs_cap_has_net_admin() {
+        let mut valid_v2 = [0u8; 20];
+        valid_v2[0..4].copy_from_slice(&(0x0200_0001u32).to_le_bytes());
+        valid_v2[4..8].copy_from_slice(&(1u32 << 12).to_le_bytes());
+        assert!(parse_vfs_cap_has_net_admin(&valid_v2));
+
+        // v3 (24 bytes) with CAP_NET_ADMIN + CAP_NET_BIND_SERVICE
+        let mut valid_v3 = [0u8; 24];
+        valid_v3[0..4].copy_from_slice(&(0x0300_0001u32).to_le_bytes());
+        valid_v3[4..8].copy_from_slice(&((1u32 << 12) | (1u32 << 10)).to_le_bytes());
+        assert!(parse_vfs_cap_has_net_admin(&valid_v3));
+
+        // Missing effective flag -> false
+        let mut no_eff = valid_v2;
+        no_eff[0..4].copy_from_slice(&(0x0200_0000u32).to_le_bytes());
+        assert!(!parse_vfs_cap_has_net_admin(&no_eff));
+
+        // Only CAP_NET_BIND_SERVICE (bit 10), missing CAP_NET_ADMIN (bit 12) -> false
+        let mut wrong_cap = valid_v2;
+        wrong_cap[4..8].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        assert!(!parse_vfs_cap_has_net_admin(&wrong_cap));
+
+        // Truncated buffer -> false
+        assert!(!parse_vfs_cap_has_net_admin(&valid_v2[..12]));
     }
 }

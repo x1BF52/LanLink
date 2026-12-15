@@ -89,7 +89,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   String t(String zh, String en) => widget.isZh ? zh : en;
 
   Future<void> _onApply() async {
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isLinux) {
       final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
       final url = info.downloadUrl.isNotEmpty
           ? info.downloadUrl
@@ -612,9 +612,11 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
               label: Text(
                 Platform.isAndroid
                     ? t('下载新版 APK', 'Download APK')
-                    : (_downloading
-                        ? t('升级中...', 'Updating...')
-                        : t('立即升级', 'Update Now')),
+                    : Platform.isLinux
+                        ? t('下载 Linux 新版', 'Download Update')
+                        : (_downloading
+                            ? t('升级中...', 'Updating...')
+                            : t('立即升级', 'Update Now')),
               ),
             ),
           ],
