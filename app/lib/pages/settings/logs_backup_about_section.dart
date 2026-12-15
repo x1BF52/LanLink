@@ -399,7 +399,8 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
     return CommonCard(
       child: LayoutBuilder(
         builder: (ctx, aboutBox) {
-          final isNarrow = aboutBox.maxWidth < 460;
+          final isNarrow =
+              AppBreakpoints.isCompactToolbar(aboutBox.maxWidth);
           final compactStyle = OutlinedButton.styleFrom(
             visualDensity: VisualDensity.compact,
             padding: isNarrow

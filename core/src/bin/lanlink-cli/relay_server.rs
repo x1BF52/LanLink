@@ -316,8 +316,10 @@ fn stop_relay_server(data_dir: &Path, pal: Palette) -> Result<(), String> {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/F"])
+                .creation_flags(lanlink_core::win_util::CREATE_NO_WINDOW)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();

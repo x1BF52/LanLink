@@ -67,6 +67,8 @@ class AppController extends ChangeNotifier {
   int _settingsWritesInFlight = 0;
   Future<void> _settingsWriteChain = Future<void>.value();
 
+  static const Duration _optimisticConfirmWindow = Duration(milliseconds: 650);
+
   // Optimistic switch state overlays (0ms UI feedback + anti-bounce against stale WS snapshots)
   final Map<String, bool> _pendingRelayToggles = <String, bool>{};
   final Map<String, int> _relayToggleRev = <String, int>{};
@@ -82,6 +84,12 @@ class AppController extends ChangeNotifier {
   int _selectRoomRev = 0;
   String? _pendingFocusSessionId;
   int _focusSessionRev = 0;
+  final Map<String, DateTime> _confirmedRelayUntil = <String, DateTime>{};
+  final Map<String, DateTime> _confirmedPresetUntil = <String, DateTime>{};
+  DateTime? _confirmedBroadcastUntil;
+  final Map<String, DateTime> _confirmedAdapterUntil = <String, DateTime>{};
+  DateTime? _confirmedSelectRoomUntil;
+  DateTime? _confirmedFocusSessionUntil;
 
   bool _coreConnected;
   bool _busy = false;
@@ -272,6 +280,7 @@ class AppController extends ChangeNotifier {
         unawaited(_connectWsLoop());
       } else {
         _coreConnected = false;
+        _clearOptimisticSwitchState();
         _connectionBannerError = Platform.isAndroid
             ? '未连接到本地核心引擎 (127.0.0.1:17890)，请点击重试。'
             : '未连接到本地引擎 (127.0.0.1:17890)。请确认 lanlink-core.exe 在程序目录中，或点击重试。';
@@ -495,6 +504,7 @@ class AppController extends ChangeNotifier {
       }
     } catch (e) {
       _coreConnected = false;
+      _clearOptimisticSwitchState();
       _connectionBannerError = '连接核心引擎失败: $e';
       addLocalClientLog('error', '连接核心引擎失败: $e');
       notifyListeners();
@@ -564,6 +574,222 @@ class AppController extends ChangeNotifier {
       );
     } catch (_) {
       _onWsClosed(gen);
+    }
+  }
+
+  void _clearOptimisticSwitchState() {
+    _pendingRelayToggles.clear();
+    _confirmedRelayUntil.clear();
+    _pendingPresetToggles.clear();
+    _confirmedPresetUntil.clear();
+    _pendingBroadcastToggle = null;
+    _pendingBroadcastSessionId = null;
+    _confirmedBroadcastUntil = null;
+    _pendingAdapterToggles.clear();
+    _pendingAdapterSessionIds.clear();
+    _confirmedAdapterUntil.clear();
+    _pendingSelectRoomId = null;
+    _confirmedSelectRoomUntil = null;
+    _pendingFocusSessionId = null;
+    _confirmedFocusSessionUntil = null;
+  }
+
+  bool _presetSnapshotMatches(AppSnapshot snap, String presetId, bool want) {
+    final rules =
+        snap.portForwards.where((r) => r.presetId == presetId);
+    if (!want) {
+      return !rules.any((r) => r.enabled);
+    }
+    GamePreset? preset;
+    for (final p in _presets) {
+      if (p.id == presetId) {
+        preset = p;
+        break;
+      }
+    }
+    if (preset != null && preset.ports.isNotEmpty) {
+      final portsMatch = preset.ports.every(
+        (pp) => snap.portForwards.any(
+          (r) =>
+              r.enabled &&
+              r.presetId == presetId &&
+              r.remotePort == pp.port &&
+              r.protocol == pp.protocol,
+        ),
+      );
+      if (!portsMatch) return false;
+      if (preset.broadcastPort != null && !snap.broadcastRelay.enabled) {
+        return false;
+      }
+      return true;
+    }
+    return rules.any((r) => r.enabled);
+  }
+
+  void _pruneConfirmedOptimistic(AppSnapshot snap) {
+    final now = DateTime.now();
+    bool expired(DateTime until) => now.isAfter(until);
+
+    if (_confirmedRelayUntil.isNotEmpty) {
+      for (final id in _confirmedRelayUntil.keys.toList()) {
+        final until = _confirmedRelayUntil[id]!;
+        final want = _pendingRelayToggles[id];
+        if (want == null) {
+          _confirmedRelayUntil.remove(id);
+          continue;
+        }
+        RelayNode? relay;
+        for (final r in snap.relays) {
+          if (r.id == id) {
+            relay = r;
+            break;
+          }
+        }
+        final matched = relay != null && relay.enabled == want;
+        if (matched || expired(until)) {
+          _pendingRelayToggles.remove(id);
+          _confirmedRelayUntil.remove(id);
+        }
+      }
+    }
+
+    if (_confirmedPresetUntil.isNotEmpty) {
+      for (final pid in _confirmedPresetUntil.keys.toList()) {
+        final until = _confirmedPresetUntil[pid]!;
+        final want = _pendingPresetToggles[pid];
+        if (want == null) {
+          _confirmedPresetUntil.remove(pid);
+          continue;
+        }
+        final matched = _presetSnapshotMatches(snap, pid, want);
+        if (matched || expired(until)) {
+          _pendingPresetToggles.remove(pid);
+          _confirmedPresetUntil.remove(pid);
+        }
+      }
+    }
+
+    if (_confirmedBroadcastUntil != null) {
+      final until = _confirmedBroadcastUntil!;
+      final want = _pendingBroadcastToggle;
+      if (want == null) {
+        _confirmedBroadcastUntil = null;
+      } else {
+        final bool matched;
+        if (snap.session.isActive) {
+          final targetSid = _pendingBroadcastSessionId;
+          final effectiveTargetSid =
+              (targetSid != null && targetSid.isNotEmpty)
+                  ? targetSid
+                  : (snap.session.sessionId.isNotEmpty
+                      ? snap.session.sessionId
+                      : null);
+          if (want) {
+            matched = snap.broadcastRelay.enabled &&
+                (effectiveTargetSid == null ||
+                    snap.broadcastRelay.ownerSessionId == null ||
+                    snap.broadcastRelay.ownerSessionId == effectiveTargetSid);
+          } else {
+            matched = !snap.broadcastRelay.enabled ||
+                (effectiveTargetSid != null &&
+                    snap.broadcastRelay.ownerSessionId != null &&
+                    snap.broadcastRelay.ownerSessionId != effectiveTargetSid);
+          }
+        } else {
+          final activeRoom = snap.activeRoom;
+          matched = activeRoom != null
+              ? activeRoom.broadcastRelay == want
+              : snap.broadcastRelay.enabled == want;
+        }
+        if (matched || expired(until)) {
+          _pendingBroadcastToggle = null;
+          _pendingBroadcastSessionId = null;
+          _confirmedBroadcastUntil = null;
+        }
+      }
+    }
+
+    if (_confirmedAdapterUntil.isNotEmpty) {
+      for (final id in _confirmedAdapterUntil.keys.toList()) {
+        final until = _confirmedAdapterUntil[id]!;
+        final want = _pendingAdapterToggles[id];
+        if (want == null) {
+          _confirmedAdapterUntil.remove(id);
+          _pendingAdapterSessionIds.remove(id);
+          continue;
+        }
+        final bool matched;
+        if (snap.session.isActive) {
+          AdapterSummary? adapter;
+          for (final a in snap.adapters) {
+            if (a.id == id) {
+              adapter = a;
+              break;
+            }
+          }
+          final targetSid = _pendingAdapterSessionIds[id] ??
+              (snap.session.sessionId.isNotEmpty
+                  ? snap.session.sessionId
+                  : null);
+          if (adapter != null) {
+            matched = want
+                ? (adapter.enabled &&
+                    (targetSid == null ||
+                        adapter.ownerSessionId == null ||
+                        adapter.ownerSessionId == targetSid))
+                : (!adapter.enabled ||
+                    (targetSid != null &&
+                        adapter.ownerSessionId != null &&
+                        adapter.ownerSessionId != targetSid));
+          } else if (id == 'civ6') {
+            matched = want
+                ? (snap.civ6.enabled &&
+                    (targetSid == null ||
+                        snap.civ6.ownerSessionId == null ||
+                        snap.civ6.ownerSessionId == targetSid))
+                : (!snap.civ6.enabled ||
+                    (targetSid != null &&
+                        snap.civ6.ownerSessionId != null &&
+                        snap.civ6.ownerSessionId != targetSid));
+          } else {
+            matched = false;
+          }
+        } else if (id == 'civ6') {
+          final activeRoom = snap.activeRoom;
+          matched = activeRoom != null
+              ? activeRoom.civ6Addon == want
+              : snap.civ6.enabled == want;
+        } else {
+          matched = false;
+        }
+        if (matched || expired(until)) {
+          _pendingAdapterToggles.remove(id);
+          _pendingAdapterSessionIds.remove(id);
+          _confirmedAdapterUntil.remove(id);
+        }
+      }
+    }
+
+    if (_confirmedSelectRoomUntil != null) {
+      final until = _confirmedSelectRoomUntil!;
+      final want = _pendingSelectRoomId;
+      if (want == null) {
+        _confirmedSelectRoomUntil = null;
+      } else if (snap.activeRoomId == want || expired(until)) {
+        _pendingSelectRoomId = null;
+        _confirmedSelectRoomUntil = null;
+      }
+    }
+
+    if (_confirmedFocusSessionUntil != null) {
+      final until = _confirmedFocusSessionUntil!;
+      final want = _pendingFocusSessionId;
+      if (want == null) {
+        _confirmedFocusSessionUntil = null;
+      } else if (snap.focusedSessionId == want || expired(until)) {
+        _pendingFocusSessionId = null;
+        _confirmedFocusSessionUntil = null;
+      }
     }
   }
 
@@ -733,6 +959,7 @@ class AppController extends ChangeNotifier {
   }
 
   void _reapplyOptimisticFromServer() {
+    _pruneConfirmedOptimistic(_lastServerSnapshot);
     final preservedSettings =
         (_pendingOfflineSettings != null || _settingsWritesInFlight > 0)
             ? _snapshot.settings
@@ -753,6 +980,7 @@ class AppController extends ChangeNotifier {
   }) {
     final wasConnected = _snapshot.session.isConnected;
     _lastServerSnapshot = snap;
+    _pruneConfirmedOptimistic(snap);
     _reapplyOptimisticFromServer();
     // Avoid letting an already-in-flight snapshot repopulate logs immediately after clearLogs()
     final recentlyCleared = _logsClearedAtUtc != null &&
@@ -841,6 +1069,7 @@ class AppController extends ChangeNotifier {
   void _onWsClosed(int gen) {
     if (_disposed || gen != _wsGeneration) return;
     _coreConnected = false;
+    _clearOptimisticSwitchState();
     notifyListeners();
     _scheduleReconnect();
   }
@@ -906,21 +1135,24 @@ class AppController extends ChangeNotifier {
   Future<void> focusSession(String sessionId) async {
     final myRev = ++_focusSessionRev;
     _pendingFocusSessionId = sessionId;
+    _confirmedFocusSessionUntil = null;
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
       await _client.focusSession(sessionId);
+      if (_focusSessionRev == myRev) {
+        _confirmedFocusSessionUntil =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _pruneConfirmedOptimistic(_lastServerSnapshot);
+      }
     } catch (_) {
       if (_focusSessionRev == myRev) {
         _pendingFocusSessionId = null;
+        _confirmedFocusSessionUntil = null;
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
       rethrow;
-    } finally {
-      if (_focusSessionRev == myRev) {
-        _pendingFocusSessionId = null;
-      }
     }
   }
 
@@ -988,6 +1220,7 @@ class AppController extends ChangeNotifier {
         (_snapshot.session.sessionId.isNotEmpty
             ? _snapshot.session.sessionId
             : null);
+    _confirmedAdapterUntil.remove(adapterId);
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
@@ -997,19 +1230,20 @@ class AppController extends ChangeNotifier {
         targetHostIp: targetHostIp,
         sessionId: sessionId,
       );
+      if (_adapterToggleRev[adapterId] == myRev) {
+        _confirmedAdapterUntil[adapterId] =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _pruneConfirmedOptimistic(_lastServerSnapshot);
+      }
     } catch (_) {
       if (_adapterToggleRev[adapterId] == myRev) {
         _pendingAdapterToggles.remove(adapterId);
         _pendingAdapterSessionIds.remove(adapterId);
+        _confirmedAdapterUntil.remove(adapterId);
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
       rethrow;
-    } finally {
-      if (_adapterToggleRev[adapterId] == myRev) {
-        _pendingAdapterToggles.remove(adapterId);
-        _pendingAdapterSessionIds.remove(adapterId);
-      }
     }
   }
 
@@ -1160,21 +1394,24 @@ class AppController extends ChangeNotifier {
   Future<void> selectRoom(String id) async {
     final myRev = ++_selectRoomRev;
     _pendingSelectRoomId = id;
+    _confirmedSelectRoomUntil = null;
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
       await _client.selectRoom(id);
+      if (_selectRoomRev == myRev) {
+        _confirmedSelectRoomUntil =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _pruneConfirmedOptimistic(_lastServerSnapshot);
+      }
     } catch (_) {
       if (_selectRoomRev == myRev) {
         _pendingSelectRoomId = null;
+        _confirmedSelectRoomUntil = null;
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
       rethrow;
-    } finally {
-      if (_selectRoomRev == myRev) {
-        _pendingSelectRoomId = null;
-      }
     }
   }
 
@@ -1496,21 +1733,25 @@ class AppController extends ChangeNotifier {
     final myRev = (_relayToggleRev[id] ?? 0) + 1;
     _relayToggleRev[id] = myRev;
     _pendingRelayToggles[id] = enabled;
+    _confirmedRelayUntil.remove(id);
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
-      return await _client.toggleRelay(id, enabled);
+      final result = await _client.toggleRelay(id, enabled);
+      if (_relayToggleRev[id] == myRev) {
+        _confirmedRelayUntil[id] =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _pruneConfirmedOptimistic(_lastServerSnapshot);
+      }
+      return result;
     } catch (_) {
       if (_relayToggleRev[id] == myRev) {
         _pendingRelayToggles.remove(id);
+        _confirmedRelayUntil.remove(id);
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
       rethrow;
-    } finally {
-      if (_relayToggleRev[id] == myRev) {
-        _pendingRelayToggles.remove(id);
-      }
     }
   }
 
@@ -1532,6 +1773,7 @@ class AppController extends ChangeNotifier {
     final myRev = (_presetToggleRev[preset.id] ?? 0) + 1;
     _presetToggleRev[preset.id] = myRev;
     _pendingPresetToggles[preset.id] = enable;
+    _confirmedPresetUntil.remove(preset.id);
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
@@ -1540,17 +1782,19 @@ class AppController extends ChangeNotifier {
         enable: enable,
         roomId: targetRoomId,
       );
+      if (_presetToggleRev[preset.id] == myRev) {
+        _confirmedPresetUntil[preset.id] =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _pruneConfirmedOptimistic(_lastServerSnapshot);
+      }
     } catch (_) {
       if (_presetToggleRev[preset.id] == myRev) {
         _pendingPresetToggles.remove(preset.id);
+        _confirmedPresetUntil.remove(preset.id);
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
       rethrow;
-    } finally {
-      if (_presetToggleRev[preset.id] == myRev) {
-        _pendingPresetToggles.remove(preset.id);
-      }
     }
   }
 
@@ -1584,6 +1828,7 @@ class AppController extends ChangeNotifier {
         (_snapshot.session.sessionId.isNotEmpty
             ? _snapshot.session.sessionId
             : null);
+    _confirmedBroadcastUntil = null;
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
@@ -1592,19 +1837,20 @@ class AppController extends ChangeNotifier {
         ports: ports,
         sessionId: sessionId,
       );
+      if (_broadcastToggleRev == myRev) {
+        _confirmedBroadcastUntil =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _pruneConfirmedOptimistic(_lastServerSnapshot);
+      }
     } catch (_) {
       if (_broadcastToggleRev == myRev) {
         _pendingBroadcastToggle = null;
         _pendingBroadcastSessionId = null;
+        _confirmedBroadcastUntil = null;
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
       rethrow;
-    } finally {
-      if (_broadcastToggleRev == myRev) {
-        _pendingBroadcastToggle = null;
-        _pendingBroadcastSessionId = null;
-      }
     }
   }
 

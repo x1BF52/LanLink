@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'common_card.dart';

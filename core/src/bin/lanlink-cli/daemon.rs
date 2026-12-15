@@ -350,6 +350,13 @@ impl DaemonClient {
                 });
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Detach from the parent console without creating a new console window so the daemon
+            // survives terminal/GUI closure on Windows.
+            cmd.creation_flags(lanlink_core::win_util::DETACHED_PROCESS);
+        }
 
         cmd.spawn()
             .map_err(|e| format!("启动后台守护进程失败: {e}"))?;

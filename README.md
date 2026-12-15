@@ -269,28 +269,31 @@ flowchart LR
 │       ├── android_jni.rs        # Android JNI 桥接与 VpnService TUN fd 交接
 │       ├── api.rs                # Axum REST + WebSocket、本机 Host/Origin 校验与 Token 鉴权
 │       ├── config.rs             # ChaCha20-Poly1305 加密存储、原子写盘与损坏备份
+│       ├── crypto.rs             # 统一 HMAC-SHA256 与常量时间比对工具
 │       ├── backup.rs             # PBKDF2 + ChaCha20-Poly1305 跨设备加密备份 (.llbak)
-│       ├── easytier.rs           # EasyTier 配置生成、进程/FFI 管理与 Peer 采集
-│       ├── network.rs            # 真实 CIDR 避让、异步 STUN、私网端口测试与防火墙放行
-│       ├── lan_broadcast.rs      # 按房间可选 UDP 广播中继 + MC Java 随机端口代理
+│       ├── easytier.rs           # EasyTier 强类型 TOML 配置生成、进程/FFI 管理与 Peer 采集
+│       ├── network/              # CIDR 避让 / STUN·DoH / 端口测试 / Windows 防火墙子模块
+│       ├── lan_broadcast.rs      # 按房间可选 UDP 广播中继、限频与 MC Java 随机端口代理
 │       ├── wol.rs                # HMAC-SHA256 签名跨网远程唤醒 (Wake-on-LAN)
 │       ├── win_service.rs        # Windows SCM 系统服务（开机未登录即自动组网）
 │       ├── autostart.rs          # Windows 开机自启管理（任务计划 / 注册表）
-│       ├── updater.rs            # 并发竞速镜像热更新 + SHA-256 & Ed25519 签名校验
+│       ├── win_util.rs           # Windows 公共 Win32 工具 (System32 定位 / 无黑窗 / UTF-16)
+│       ├── updater.rs            # 并发竞速镜像热更新 + SHA256SUMS & Ed25519 验签
 │       ├── process_guard.rs      # Windows Job Object & 父进程看门狗
-│       ├── state/                # 模块化状态管理 (mod / rooms / session / relays / games)
+│       ├── state/                # 模块化状态管理 (mod / rooms / session/ / relays / games)
 │       ├── adapters/             # 内建游戏/远程预设 + 外部 JSON 插件 + 文明 6 可选插件
 │       └── bin/
-│           ├── lanlink-cli.rs    # Linux / OpenWrt 交互菜单、无头 CLI 与私有中继管理
+│           ├── lanlink-cli/      # Linux / OpenWrt 交互菜单、无头 CLI 与私有中继模块化源码
 │           └── lanlink-sign.rs   # Release 产物 Ed25519 签名与验签工具
 ├── app/                          # Flutter Material Design 3 跨端前端 (Windows + Android)
 │   ├── android_overlay/          # Android Manifest / VpnService / MainActivity / 签名配置
 │   └── lib/
 │       ├── main.dart             # MD3 桌面/移动自适应壳层与托盘生命周期
+│       ├── theme/                # MD3 主题色板与共享响应式断点 (breakpoints.dart)
 │       ├── services/             # CoreClient / DesktopWindowService / AndroidBridge
-│       ├── state/                # AppController 状态机与乐观更新
-│       ├── widgets/              # 标题栏 / 房间弹窗 / 端口测试 / 远程唤醒 / 备份 / 更新
-│       └── pages/                # 联机大厅 / 实时房间 / 应用与端口 / 节点 / 设置
+│       ├── state/                # AppController 状态机与防回弹乐观更新
+│       ├── widgets/              # 标题栏 / 房间弹窗 (room_dialogs/) / 端口测试 / WoL / 备份 / 更新
+│       └── pages/                # 联机大厅 / 实时房间 (live_room/) / 应用 / 节点 / 设置 (settings/)
 ├── launcher/                     # Rust 单文件 SFX 启动器（缓存自愈 + 单实例互斥 -> LanLink.exe）
 ├── relays.json                   # 社区公共 EasyTier 节点清单（客户端自动同步）
 ├── docker-compose.yml            # NAS 组网网关 & VPS 私有中继 Docker 编排模板

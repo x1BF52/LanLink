@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../theme/breakpoints.dart';
+
 /// Official Material Design 3 motion curves & durations.
 const Curve kMd3StandardCurve = Cubic(0.2, 0.0, 0.0, 1.0);
 const Curve kMd3EmphasizedDecelerate = Cubic(0.05, 0.7, 0.1, 1.0);
@@ -20,16 +22,13 @@ Future<T?> showMd3Dialog<T>({
     barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
     transitionDuration: const Duration(milliseconds: 220),
     pageBuilder: (ctx, animation, secondaryAnimation) {
-      final isCompact = MediaQuery.sizeOf(ctx).width < 600;
+      final isCompact = AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
       if (!isCompact) return builder(ctx);
       final baseTheme = Theme.of(ctx);
       return Theme(
         data: baseTheme.copyWith(
           dialogTheme: baseTheme.dialogTheme.copyWith(
-            insetPadding: const EdgeInsets.symmetric(
-              horizontal: 14,
-              vertical: 20,
-            ),
+            insetPadding: AppBreakpoints.mobileDialogInsetPadding,
           ),
         ),
         child: builder(ctx),

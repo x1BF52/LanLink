@@ -37,18 +37,9 @@ pub fn is_elevated_admin() -> bool {
     }
     #[cfg(all(unix, not(target_os = "android")))]
     {
-        // Inspect kernel-reported effective UID from /proc/self/status (never trust spoofable USER env var).
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("Uid:") {
-                    let mut cols = rest.split_whitespace();
-                    let _ruid = cols.next();
-                    let euid = cols.next();
-                    return euid == Some("0");
-                }
-            }
-        }
-        false
+        // Query the kernel-reported effective UID directly (works on Linux, macOS, BSD, OpenWrt
+        // without depending on /proc and never trusting the spoofable USER env var).
+        unsafe { libc::geteuid() == 0 }
     }
 }
 

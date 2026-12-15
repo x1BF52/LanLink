@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
@@ -112,13 +113,10 @@ Future<void> showPortTestDialog(
             (s.t('星露谷', 'Stardew'), '24642', 'udp'),
           ];
 
-          final isCompactDialog = MediaQuery.sizeOf(ctx).width < 460;
-          final isCompactSheet = MediaQuery.sizeOf(ctx).width < 600;
+          final isCompactDialog =
+              AppBreakpoints.isCompactToolbar(MediaQuery.sizeOf(ctx).width);
           return AlertDialog(
-            insetPadding: EdgeInsets.symmetric(
-              horizontal: isCompactSheet ? 14 : 40,
-              vertical: isCompactSheet ? 20 : 24,
-            ),
+            insetPadding: AppBreakpoints.dialogInsetPadding(ctx),
             icon: const Icon(Icons.troubleshoot_rounded),
             title: Text(s.t('端口与延迟诊断', 'Port & Latency Diagnostics')),
             content: SizedBox(

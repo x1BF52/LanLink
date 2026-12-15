@@ -15,6 +15,7 @@ import 'pages/settings_page.dart';
 import 'services/android_bridge.dart';
 import 'services/desktop_window_service.dart';
 import 'state/app_controller.dart';
+import 'theme/breakpoints.dart';
 import 'theme/md3_theme.dart';
 import 'utils/ui_helpers.dart';
 import 'utils/win_titlebar.dart';
@@ -835,7 +836,7 @@ class _LanLinkShellState extends State<LanLinkShell>
                       '新版 v${updateInfo.latestVersion}',
                       'v${updateInfo.latestVersion}',
                     )
-                  : (screenWidth < 460
+                  : (AppBreakpoints.isCompactToolbar(screenWidth)
                       ? s.t('更新', 'Update')
                       : 'v${updateInfo.latestVersion}'),
               maxLines: 1,

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../models/app_models.dart';
 import '../services/android_bridge.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
@@ -337,7 +338,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
 
     return LayoutBuilder(
       builder: (ctx, outerBox) {
-        final isCompact = outerBox.maxWidth < 600;
+        final isCompact = AppBreakpoints.isMobileWidth(outerBox.maxWidth);
         final hPad = isCompact ? 14.0 : 24.0;
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 32),
@@ -591,7 +592,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                             icon: const Icon(Icons.copy_rounded, size: 16),
                             label: Text(s.t('复制命令', 'Copy')),
                           );
-                          if (dockBox.maxWidth < 460) {
+                          if (AppBreakpoints.isCompactToolbar(dockBox.maxWidth)) {
                             return Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
@@ -772,7 +773,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
           builder: (ctx, tileBox) {
             // Clean 2-row mobile layout (< 460px): omits redundant globe icon so full node
             // name and full URI + port breathe edge-to-edge without truncation.
-            if (tileBox.maxWidth < 460) {
+            if (AppBreakpoints.isCompactToolbar(tileBox.maxWidth)) {
               return Padding(
                 padding: const EdgeInsets.symmetric(vertical: 2),
                 child: Column(

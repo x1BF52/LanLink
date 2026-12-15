@@ -2,6 +2,8 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
+import '../theme/breakpoints.dart';
+
 /// MD3 card with tonal surface, crisp thin outline, and subtle desktop hover feedback.
 class CommonCard extends StatefulWidget {
   const CommonCard({
@@ -40,7 +42,7 @@ class _CommonCardState extends State<CommonCard> {
     final interactive = widget.onTap != null;
     final showHover = widget.enableHover && interactive && _hovered;
     final effectivePadding = widget.padding ??
-        (MediaQuery.sizeOf(context).width < 600
+        (AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(context).width)
             ? const EdgeInsets.symmetric(horizontal: 14, vertical: 14)
             : const EdgeInsets.symmetric(horizontal: 18, vertical: 16));
 
@@ -234,7 +236,7 @@ class CardHeader extends StatelessWidget {
     if (subtitle != null && subtitle!.isNotEmpty) {
       return LayoutBuilder(
         builder: (ctx, box) {
-          if (box.maxWidth < 460) {
+          if (AppBreakpoints.isCompactToolbar(box.maxWidth)) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [

@@ -568,7 +568,7 @@ async fn find_physical_ipv4_ifindex_if_proxy_tun() -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn bind_raw_socket_ipv4_if(raw_sock: usize, if_index: u32) -> bool {
+fn bind_raw_socket_ipv4_if(raw_sock: std::os::windows::io::RawSocket, if_index: u32) -> bool {
     use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET};
     // Windows IP_UNICAST_IF expects the interface index in network byte order (big-endian).
     let if_be = if_index.to_be();
@@ -587,7 +587,7 @@ fn bind_udp_ipv4_if(_sock: &UdpSocket, _if_index: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
-        let _ = bind_raw_socket_ipv4_if(_sock.as_raw_socket() as usize, _if_index);
+        let _ = bind_raw_socket_ipv4_if(_sock.as_raw_socket(), _if_index);
     }
 }
 
@@ -596,7 +596,7 @@ async fn connect_tcp_for_ping(addr: SocketAddr, phys_if: Option<u32>) -> std::io
     if let (SocketAddr::V4(_), Some(if_idx)) = (addr, phys_if) {
         use std::os::windows::io::AsRawSocket;
         if let Ok(sock) = tokio::net::TcpSocket::new_v4() {
-            if bind_raw_socket_ipv4_if(sock.as_raw_socket() as usize, if_idx) {
+            if bind_raw_socket_ipv4_if(sock.as_raw_socket(), if_idx) {
                 return sock.connect(addr).await;
             }
         }

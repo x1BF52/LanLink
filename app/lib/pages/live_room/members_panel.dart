@@ -25,7 +25,8 @@ extension _LiveRoomMembers on _LiveRoomPageState {
         children: [
           LayoutBuilder(
             builder: (ctx, headerBox) {
-              final isNarrowHeader = headerBox.maxWidth < 480;
+              final isNarrowHeader =
+                  headerBox.maxWidth < AppBreakpoints.narrowFilter;
               final titleCluster = Wrap(
                 spacing: 8,
                 runSpacing: 6,

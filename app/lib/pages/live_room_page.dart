@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
@@ -175,7 +176,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
 
     return LayoutBuilder(
       builder: (outerCtx, outerBox) {
-        final isCompact = outerBox.maxWidth < 600;
+        final isCompact = AppBreakpoints.isMobileWidth(outerBox.maxWidth);
         final hPad = isCompact ? 14.0 : 24.0;
         return Padding(
           padding: EdgeInsets.fromLTRB(hPad, 8, hPad, isCompact ? 8 : 12),
@@ -847,7 +848,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               const SizedBox(height: 10),
               // Row 3: Full-width Invite CTA + uncluttered mobile overflow menu (< 460px)
               // or inline quick action buttons (460..679px).
-              if (box.maxWidth < 460)
+              if (AppBreakpoints.isCompactToolbar(box.maxWidth))
                 Row(
                   children: [
                     Expanded(child: copyInviteBtn),
@@ -982,7 +983,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
               const SizedBox(height: 10),
               // Row 4: Compact horizontal strip when > 4 badges on phone so Pro metrics don't
               // push the player grid off-screen; clean wrapping otherwise.
-              (box.maxWidth < 460 && metricBadges.length > 4)
+              (AppBreakpoints.isCompactToolbar(box.maxWidth) &&
+                      metricBadges.length > 4)
                   ? metricsStrip
                   : metricsWrap,
               if (discoveredStrip != null) discoveredStrip,

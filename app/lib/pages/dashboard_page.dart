@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
@@ -49,7 +50,7 @@ class DashboardPage extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (ctx, box) {
-        final isCompact = box.maxWidth < 600;
+        final isCompact = AppBreakpoints.isMobileWidth(box.maxWidth);
         final hPad = isCompact ? 14.0 : 24.0;
         // Centered maxWidth is 960px; only add FAB clearance when BOTH:
         // 1) right gutter could intersect the bottom-right capsule (~168px wide), AND
@@ -1200,7 +1201,7 @@ class DashboardPage extends StatelessWidget {
     return CommonCard(
       child: LayoutBuilder(
         builder: (ctx, sectionBox) {
-          final isNarrow = sectionBox.maxWidth < 460;
+          final isNarrow = AppBreakpoints.isCompactToolbar(sectionBox.maxWidth);
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1578,7 +1579,8 @@ class DashboardPage extends StatelessWidget {
             padding: const EdgeInsets.only(top: 10),
             child: Builder(
               builder: (ctx) {
-                final isCompactCard = MediaQuery.sizeOf(ctx).width < 460;
+                final isCompactCard =
+                    AppBreakpoints.isCompactToolbar(MediaQuery.sizeOf(ctx).width);
                 Future<void> onDeleteRoom() async {
                   final confirmed = await showMd3ConfirmDeleteDialog(
                     context: context,

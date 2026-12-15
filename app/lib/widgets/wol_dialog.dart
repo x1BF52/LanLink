@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
@@ -132,7 +133,8 @@ Future<void> showWolWakeDialog(
               }
             }
 
-          final isCompactDialog = MediaQuery.sizeOf(ctx).width < 600;
+          final isCompactDialog =
+              AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
           return AlertDialog(
             insetPadding: EdgeInsets.symmetric(
               horizontal: isCompactDialog ? 14 : 20,

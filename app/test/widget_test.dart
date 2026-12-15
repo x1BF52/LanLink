@@ -6,6 +6,7 @@ import 'package:lanlink_app/pages/games_page.dart';
 import 'package:lanlink_app/pages/live_room_page.dart';
 import 'package:lanlink_app/pages/settings_page.dart';
 import 'package:lanlink_app/state/app_controller.dart';
+import 'package:lanlink_app/theme/breakpoints.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 import 'package:lanlink_app/utils/ui_helpers.dart';
 import 'package:lanlink_app/widgets/room_dialogs.dart';
@@ -985,5 +986,129 @@ void main() {
     final hostTop = tester.getTopLeft(find.text('房主大哥')).dy;
     final selfTop = tester.getTopLeft(find.text('我的客户端')).dy;
     expect(hostTop, lessThanOrEqualTo(selfTop));
+  });
+
+  testWidgets(
+      'Breakpoints and 360x780 phone render Live Room and Pro Settings cleanly',
+      (WidgetTester tester) async {
+    // Boundary behavior for responsive breakpoints.
+    expect(AppBreakpoints.isMobileWidth(599), isTrue);
+    expect(AppBreakpoints.isMobileWidth(600), isFalse);
+    expect(AppBreakpoints.isCompactToolbar(459), isTrue);
+    expect(AppBreakpoints.isCompactToolbar(460), isFalse);
+
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const room = RoomProfile(
+      id: 'r1',
+      label: '周末开黑房',
+      role: 'host',
+      mode: 'tun',
+      roomName: 'lan-360',
+      roomSecret: 'secret360',
+    );
+    const selfPeer = PeerInfo(
+      id: 'p-self',
+      hostname: '测试玩家',
+      virtualIp: '10.144.144.1',
+      routeType: 'local',
+      tunnelProto: '-',
+      isSelf: true,
+    );
+    const remotePeer = PeerInfo(
+      id: 'p-remote',
+      hostname: '远端队友阿明',
+      virtualIp: '10.144.144.2',
+      routeType: 'p2p',
+      tunnelProto: 'udp',
+      latencyMs: 23.0,
+    );
+
+    final controller = AppController(
+      initialSnapshot: const AppSnapshot(
+        coreVersion: '0.9.1',
+        rooms: [room],
+        activeRoomId: 'r1',
+        session: ActiveSessionInfo(
+          sessionId: 's1',
+          roomId: 'r1',
+          label: '周末开黑房',
+          status: 'connected',
+          role: 'host',
+          mode: 'tun',
+          nickname: '测试玩家',
+          roomName: 'lan-360',
+          virtualIp: '10.144.144.1',
+          hostVirtualIp: '10.144.144.1',
+          connectedRelayRttMs: 31,
+          startedAt: '2026-01-01T00:00:00Z',
+        ),
+        peers: [selfPeer, remotePeer],
+        settings: UserSettings(
+          nickname: '测试玩家',
+          nicknameCustomized: true,
+          proMode: true,
+          language: 'zh',
+        ),
+        recentLogs: [
+          LogEntry(
+            id: 1,
+            timestamp: '2026-01-01 00:00:01',
+            level: 'info',
+            source: 'core',
+            message: 'Tunnel established with peer 10.144.144.2',
+          ),
+        ],
+      ),
+      initialCoreConnected: true,
+    );
+    addTearDown(controller.dispose);
+
+    final theme = buildLanLinkTheme(
+      seedColor: parseSeedColor('#1A73E8'),
+      brightness: Brightness.light,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: LanLinkShell(controller: controller),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    // Switch to Live Room tab (live_room/*.dart partitioned page).
+    await tester.tap(find.text('房间').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(
+      tester.takeException(),
+      isNull,
+      reason: 'Live Room tab overflowed at 360x780',
+    );
+    expect(find.byType(LiveRoomPage), findsOneWidget);
+    expect(find.text('远端队友阿明'), findsOneWidget);
+    expect(find.text('复制邀请口令'), findsWidgets);
+
+    // Switch to Settings tab (settings/*.dart partitioned page).
+    await tester.tap(find.text('设置').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 280));
+    expect(
+      tester.takeException(),
+      isNull,
+      reason: 'Settings tab overflowed at 360x780',
+    );
+    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(find.text('专业组网'), findsOneWidget);
+    expect(find.textContaining('子网路由'), findsWidgets);
+
+    // Unmount the shell so keep-alive tab timers/tickers are disposed cleanly.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(tester.takeException(), isNull);
   });
 }

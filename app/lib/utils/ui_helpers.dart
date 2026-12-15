@@ -4,13 +4,14 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 
 import '../models/app_models.dart';
+import '../theme/breakpoints.dart';
 import '../widgets/md3_motion.dart';
 
 /// Compute a finite AlertDialog content width that matches `preferred` on desktop
 /// while filling the comfortable mobile dialog width cleanly (zero horizontal squeezing).
 double responsiveDialogWidth(BuildContext context, double preferred) {
   final screenW = MediaQuery.sizeOf(context).width;
-  if (screenW < 600) {
+  if (AppBreakpoints.isMobileWidth(screenW)) {
     // Matches showMd3Dialog's 14dp horizontal insetPadding + 24dp AlertDialog contentPadding.
     final available = screenW - 76.0;
     return available.clamp(200.0, preferred);

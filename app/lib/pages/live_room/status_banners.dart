@@ -16,7 +16,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: LayoutBuilder(
         builder: (ctx, box) {
-          final isCompact = box.maxWidth < 380;
+          final isCompact = box.maxWidth < AppBreakpoints.narrowBanner;
           final switchBtn = isHost
               ? FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(
@@ -99,7 +99,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       child: LayoutBuilder(
         builder: (ctx, box) {
-          final isCompact = box.maxWidth < 380;
+          final isCompact = box.maxWidth < AppBreakpoints.narrowBanner;
           final reconnectBtn = FilledButton.tonalIcon(
             style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
             onPressed: c.busy
@@ -246,7 +246,9 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                                   ConstrainedBox(
                                     constraints: BoxConstraints(
                                       maxWidth:
-                                          MediaQuery.sizeOf(ctx).width < 460
+                                          AppBreakpoints.isCompactToolbar(
+                                            MediaQuery.sizeOf(ctx).width,
+                                          )
                                               ? 112
                                               : 168,
                                     ),
@@ -401,7 +403,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
               ),
             ],
           );
-          if (box.maxWidth < 380) {
+          if (box.maxWidth < AppBreakpoints.narrowBanner) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -510,7 +512,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
               ),
             ],
           );
-          if (box.maxWidth < 380) {
+          if (box.maxWidth < AppBreakpoints.narrowBanner) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

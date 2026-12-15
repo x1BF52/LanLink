@@ -82,7 +82,8 @@ Future<void> showRoomEditorDialog(
         builder: (ctx, setState) {
           final customRelays =
               controller.snapshot.relays.where((r) => !r.isPublic).toList();
-          final isCompactSheet = MediaQuery.sizeOf(ctx).width < 600;
+          final isCompactSheet =
+              AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
           return AlertDialog(
             insetPadding: EdgeInsets.symmetric(
               horizontal: isCompactSheet ? 14 : 20,
@@ -373,11 +374,17 @@ Future<void> showRoomEditorDialog(
                           ),
                           tilePadding: EdgeInsets.symmetric(
                             horizontal:
-                                MediaQuery.sizeOf(ctx).width < 460 ? 10 : 14,
+                                AppBreakpoints.isCompactToolbar(
+                                  MediaQuery.sizeOf(ctx).width,
+                                )
+                                    ? 10
+                                    : 14,
                             vertical: 6,
                           ),
                           childrenPadding:
-                              MediaQuery.sizeOf(ctx).width < 460
+                              AppBreakpoints.isCompactToolbar(
+                                MediaQuery.sizeOf(ctx).width,
+                              )
                                   ? const EdgeInsets.fromLTRB(10, 6, 10, 12)
                                   : const EdgeInsets.fromLTRB(14, 6, 14, 14),
                           initiallyExpanded: false,

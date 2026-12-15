@@ -54,6 +54,10 @@ pub struct Cli {
     #[arg(long)]
     pub auth_token: Option<String>,
 
+    /// Allow unauthenticated local API access when manually running lanlink-core without --auth-token
+    #[arg(long, default_value_t = false, hide = true)]
+    pub allow_unauthenticated: bool,
+
     /// Optional path to the single-file LanLink.exe launcher (survives UAC elevation for self-update)
     #[arg(long)]
     pub launcher_exe: Option<PathBuf>,
@@ -321,8 +325,16 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
             std::process::exit(1);
         }
         (Some(tok), Some(tok_path))
+    } else if let Some(tok) = cli.auth_token.filter(|t| !t.trim().is_empty()) {
+        (Some(tok), None)
+    } else if cli.allow_unauthenticated {
+        (None, None)
     } else {
-        (cli.auth_token, None)
+        let tok = win_service::generate_runtime_token();
+        tracing::info!(
+            "未提供 --auth-token，已自动生成随机运行时鉴权令牌以保护本机 API（如需关闭鉴权请显式传入 --allow-unauthenticated）"
+        );
+        (Some(tok), None)
     };
 
     let (ready_tx, ready_rx) =

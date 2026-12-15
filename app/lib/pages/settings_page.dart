@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/app_models.dart';
 import '../services/desktop_window_service.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/backup_dialog.dart';
@@ -336,7 +337,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
     return LayoutBuilder(
       builder: (ctx, outerBox) {
-        final isCompact = outerBox.maxWidth < 600;
+        final isCompact = AppBreakpoints.isMobileWidth(outerBox.maxWidth);
         final hPad = isCompact ? 14.0 : 24.0;
         final subIndent = outerBox.maxWidth < 500 ? 0.0 : 10.0;
         return SingleChildScrollView(

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import '../widgets/common_card.dart';
@@ -109,10 +110,7 @@ class _GamesPageState extends State<GamesPage> {
         notifiers: [nameCtrl, localPortCtrl, remotePortCtrl, remoteIpCtrl],
         child: StatefulBuilder(
           builder: (ctx, setDialogState) => AlertDialog(
-            insetPadding: EdgeInsets.symmetric(
-              horizontal: MediaQuery.sizeOf(ctx).width < 600 ? 14 : 40,
-              vertical: MediaQuery.sizeOf(ctx).width < 600 ? 20 : 24,
-            ),
+            insetPadding: AppBreakpoints.dialogInsetPadding(ctx),
             icon: const Icon(Icons.add_road_rounded),
             title: Text(s.t('添加自定义端口转发', 'Add Custom Port Forward')),
             content: SizedBox(
@@ -374,7 +372,7 @@ class _GamesPageState extends State<GamesPage> {
           : cs.outlineVariant.withValues(alpha: isDark ? 0.80 : 0.55),
       child: LayoutBuilder(
         builder: (ctx, box) {
-          final isNarrow = box.maxWidth < 460;
+          final isNarrow = AppBreakpoints.isCompactToolbar(box.maxWidth);
           final headerRow = Row(
             children: [
               CircleAvatar(
@@ -1287,7 +1285,7 @@ class _GamesPageState extends State<GamesPage> {
     return CommonCard(
       child: LayoutBuilder(
         builder: (ctx, box) {
-          final isNarrow = box.maxWidth < 460;
+          final isNarrow = AppBreakpoints.isCompactToolbar(box.maxWidth);
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
