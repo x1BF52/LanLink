@@ -110,7 +110,8 @@ function Find-ApkPath([string]$Hint) {
 function Invoke-Adb {
     param(
         [string[]]$AdbArgs,
-        [switch]$NoSerial
+        [switch]$NoSerial,
+        [int]$TimeoutMs = 15000
     )
     $allArgs = New-Object System.Collections.Generic.List[string]
     if (-not $NoSerial -and $script:ResolvedSerial) {
@@ -143,9 +144,9 @@ function Invoke-Adb {
         $null = $proc.Start()
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(60000)) {
+        if (-not $proc.WaitForExit($TimeoutMs)) {
             try { $proc.Kill() } catch {}
-            return [PSCustomObject]@{ ExitCode = -1; StdOut = ""; StdErr = "adb command timed out after 60s" }
+            return [PSCustomObject]@{ ExitCode = -1; StdOut = ""; StdErr = "adb command timed out after $($TimeoutMs / 1000)s" }
         }
         $outText = $stdoutTask.GetAwaiter().GetResult()
         $errText = $stderrTask.GetAwaiter().GetResult()
@@ -253,7 +254,7 @@ function Test-WsUnauthRejected([int]$TargetPort) {
 }
 
 function Check-LogcatHealth([string]$StageName) {
-    $rLog = Invoke-Adb -AdbArgs @("logcat", "-d", "-v", "brief")
+    $rLog = Invoke-Adb -AdbArgs @("logcat", "-d", "-t", "500", "-v", "brief")
     if ($rLog.ExitCode -ne 0) {
         Add-Warn "Logcat 采集 ($StageName)" "读取失败: $($rLog.StdErr)"
         return
@@ -333,7 +334,7 @@ try {
     $wasInstalled = ($pkgCheck.ExitCode -eq 0 -and $pkgCheck.StdOut -match "package:")
     if ($resolvedApk) {
         Write-Host "  APK 文件: $resolvedApk" -ForegroundColor White
-        $rInst = Invoke-Adb -AdbArgs @("install", "-r", $resolvedApk)
+        $rInst = Invoke-Adb -AdbArgs @("install", "-r", $resolvedApk) -TimeoutMs 90000
         $instText = ($rInst.StdOut + " " + $rInst.StdErr).Trim()
         if ($rInst.ExitCode -eq 0 -and $instText -match "Success") {
             $modeLabel = if ($wasInstalled) { "覆盖升级安装成功（证书指纹兼容无冲突）" } else { "全新安装成功" }
@@ -424,9 +425,15 @@ try {
 
     # ==================== 5. Background / Foreground Lifecycle ====================
     Write-Section "5. 退后台 -> 回前台存活复检"
-    $null = Invoke-Adb -AdbArgs @("shell", "input", "keyevent", "3")
+    Write-Host "  -> 切回桌面（使用 HOME Intent，免安全输入权限）..." -ForegroundColor DarkGray
+    $rHome = Invoke-Adb -AdbArgs @("shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
+    if ($rHome.ExitCode -ne 0) {
+        Add-Warn "切回桌面" "HOME Intent 返回 $($rHome.ExitCode): $($rHome.StdErr.Trim())"
+    }
     Start-Sleep -Seconds 2
+    Write-Host "  -> 探测后台内嵌核心 /health..." -ForegroundColor DarkGray
     $rhBg = Invoke-HttpRaw -Method "GET" -Path "/api/v1/health" -TimeoutSec 3
+    Write-Host "  -> 拉回 LanLink 前台..." -ForegroundColor DarkGray
     $null = Invoke-Adb -AdbArgs @("shell", "am", "start", "-n", $script:MainActivity)
     Start-Sleep -Seconds 2
     $pidAfter = Get-AppPid
