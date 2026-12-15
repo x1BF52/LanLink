@@ -148,8 +148,8 @@ function Invoke-Adb {
             try { $proc.Kill() } catch {}
             return [PSCustomObject]@{ ExitCode = -1; StdOut = ""; StdErr = "adb command timed out after $($TimeoutMs / 1000)s" }
         }
-        $outText = $stdoutTask.GetAwaiter().GetResult()
-        $errText = $stderrTask.GetAwaiter().GetResult()
+        $outText = if ($stdoutTask.Wait(3000)) { $stdoutTask.Result } else { "" }
+        $errText = if ($stderrTask.Wait(3000)) { $stderrTask.Result } else { "" }
         return [PSCustomObject]@{ ExitCode = $proc.ExitCode; StdOut = $outText; StdErr = $errText }
     } finally {
         $proc.Dispose()
@@ -212,14 +212,19 @@ function Invoke-HttpRaw {
 }
 
 function Get-AppPid {
-    $r = Invoke-Adb -AdbArgs @("shell", "pidof", $script:PackageName)
+    $r = Invoke-Adb -AdbArgs @("shell", "pidof", $script:PackageName) -TimeoutMs 5000
     $m = [regex]::Match($r.StdOut, '\d+')
     if ($m.Success) { return $m.Value }
 
-    $r2 = Invoke-Adb -AdbArgs @("shell", "dumpsys", "activity", "processes")
-    $pat = "(?m)\b(\d+):$([regex]::Escape($script:PackageName))(?:/|\s|$)"
-    $m2 = [regex]::Match($r2.StdOut, $pat)
-    if ($m2.Success) { return $m2.Groups[1].Value }
+    $r2 = Invoke-Adb -AdbArgs @("shell", "ps", "-A") -TimeoutMs 5000
+    foreach ($ln in ($r2.StdOut -split "`r?`n")) {
+        if ($ln -match ("\s" + [regex]::Escape($script:PackageName) + "\s*$")) {
+            $cols = ($ln.Trim() -split "\s+")
+            if ($cols.Length -ge 2 -and $cols[1] -match '^\d+$') {
+                return $cols[1]
+            }
+        }
+    }
     return ""
 }
 
@@ -434,8 +439,13 @@ try {
     Write-Host "  -> 探测后台内嵌核心 /health..." -ForegroundColor DarkGray
     $rhBg = Invoke-HttpRaw -Method "GET" -Path "/api/v1/health" -TimeoutSec 3
     Write-Host "  -> 拉回 LanLink 前台..." -ForegroundColor DarkGray
-    $null = Invoke-Adb -AdbArgs @("shell", "am", "start", "-n", $script:MainActivity)
+    $rBack = Invoke-Adb -AdbArgs @("shell", "am", "start", "-f", "0x10200000", "-n", $script:MainActivity) -TimeoutMs 8000
+    if ($rBack.ExitCode -ne 0) {
+        Write-Host "  -> am start 返回 $($rBack.ExitCode) ($($rBack.StdErr.Trim()))，尝试 monkey 唤起..." -ForegroundColor DarkGray
+        $null = Invoke-Adb -AdbArgs @("shell", "monkey", "-p", $script:PackageName, "-c", "android.intent.category.LAUNCHER", "1") -TimeoutMs 8000
+    }
     Start-Sleep -Seconds 2
+    Write-Host "  -> 检查前台进程 PID..." -ForegroundColor DarkGray
     $pidAfter = Get-AppPid
     if ($rhBg.Status -eq 200 -and $pidAfter) {
         Add-Pass "前后台切换存活" "后台健康探测=200，回前台 PID=$pidAfter"
