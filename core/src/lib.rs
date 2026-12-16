@@ -192,17 +192,6 @@ pub async fn run_core_server_with_mode(
         }
     };
 
-    // Run initial non-blocking environment check, auto-sync GitHub relays.json + ping, & silent update check in background
-    let init_state = state.clone();
-    tokio::spawn(async move {
-        init_state.refresh_diagnostics().await;
-        if let Err(e) = init_state.sync_public_relays().await {
-            tracing::warn!("initial relay sync skipped: {e}");
-            init_state.ping_all_relays().await;
-        }
-        let _ = init_state.check_update().await;
-    });
-
     let router = build_router(state.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!(
@@ -222,11 +211,46 @@ pub async fn run_core_server_with_mode(
         }
     };
 
+    // Publish headless runtime token ONLY AFTER TcpListener::bind succeeds so a duplicate
+    // headless launch whose bind fails can never overwrite or delete the running core's token.
+    let published_headless_token: Option<(PathBuf, String)> = if state.run_mode == "headless" {
+        if let Some(tok) = state.current_auth_token() {
+            let tok_path = win_service::headless_token_path(&data_dir);
+            let owner_sid = win_service::current_user_sid();
+            if let Err(e) =
+                win_service::write_runtime_token_file(&tok_path, &tok, owner_sid.as_deref())
+            {
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(e.clone()));
+                }
+                return Err(e);
+            }
+            Some((tok_path, tok))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Run initial non-blocking environment check, auto-sync GitHub relays.json + ping, & silent update check
+    // ONLY AFTER TcpListener::bind & token publication succeed so failed launches never spawn orphan tasks.
+    let init_state = state.clone();
+    tokio::spawn(async move {
+        init_state.refresh_diagnostics().await;
+        if let Err(e) = init_state.sync_public_relays().await {
+            tracing::warn!("initial relay sync skipped: {e}");
+            init_state.ping_all_relays().await;
+        }
+        let _ = init_state.check_update().await;
+    });
+
     if let Some(tx) = ready_tx {
         let _ = tx.send(Ok(state.clone()));
     }
 
     let shutdown_state = state.clone();
+    let shutdown_headless_token = published_headless_token.clone();
     let res = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             if enable_ctrl_c {
@@ -239,6 +263,14 @@ pub async fn run_core_server_with_mode(
             }
             tracing::info!("Shutting down LanLink Core and cleaning up EasyTier...");
             shutdown_state.mark_shutting_down();
+            // Clean up headless_token.txt BEFORE releasing listener / starting the 15s watchdog
+            // so (a) forced watchdog exit never leaks a stale token file, and (b) no new headless
+            // daemon can bind the port yet (eliminating the compare-then-remove TOCTOU window).
+            if let Some((tok_path, my_tok)) = shutdown_headless_token {
+                if win_service::read_trimmed_token(&tok_path).as_deref() == Some(my_tok.as_str()) {
+                    let _ = std::fs::remove_file(&tok_path);
+                }
+            }
             #[cfg(not(target_os = "android"))]
             let watchdog = tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -249,6 +281,13 @@ pub async fn run_core_server_with_mode(
             watchdog.abort();
         })
         .await;
+
+    // Fallback cleanup in case axum::serve exited abnormally without triggering graceful_shutdown.
+    if let Some((tok_path, my_tok)) = published_headless_token {
+        if win_service::read_trimmed_token(&tok_path).as_deref() == Some(my_tok.as_str()) {
+            let _ = std::fs::remove_file(&tok_path);
+        }
+    }
 
     res.map_err(|e| format!("Axum server exited with error: {e}"))
 }
@@ -318,10 +357,9 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
     };
 
     let auth_token_from_file = cli.auth_token_file.as_ref().and_then(|path| {
-        let raw = std::fs::read_to_string(path);
-        let _ = std::fs::remove_file(path);
-        match raw {
+        match std::fs::read_to_string(path) {
             Ok(s) => {
+                let _ = std::fs::remove_file(path);
                 let trimmed = s.trim().to_string();
                 if trimmed.is_empty() {
                     tracing::warn!("--auth-token-file 内容为空，已忽略并删除临时令牌文件");
@@ -331,7 +369,10 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
                 }
             }
             Err(e) => {
-                tracing::warn!("读取 --auth-token-file 失败: {e}");
+                tracing::error!(
+                    "读取 --auth-token-file ({}) 失败: {e}（保留文件供排查）",
+                    path.display()
+                );
                 None
             }
         }
@@ -348,26 +389,19 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
                 .filter(|s| !s.is_empty())
         });
 
-    let (auth_token, headless_tok_path) = if cli.headless {
-        let tok_path = win_service::headless_token_path(&data_dir);
+    let auth_token = if cli.headless {
         let tok = cli_auth_token.unwrap_or_else(win_service::generate_runtime_token);
-        let owner_sid = win_service::current_user_sid();
-        if let Err(e) = win_service::write_runtime_token_file(&tok_path, &tok, owner_sid.as_deref())
-        {
-            eprintln!("Fatal: {e}");
-            std::process::exit(1);
-        }
-        (Some(tok), Some(tok_path))
+        Some(tok)
     } else if let Some(tok) = cli_auth_token {
-        (Some(tok), None)
+        Some(tok)
     } else if cli.allow_unauthenticated {
-        (None, None)
+        None
     } else {
         let tok = win_service::generate_runtime_token();
         tracing::info!(
             "未提供 --auth-token，已自动生成随机运行时鉴权令牌以保护本机 API（如需关闭鉴权请显式传入 --allow-unauthenticated）"
         );
-        (Some(tok), None)
+        Some(tok)
     };
 
     let (ready_tx, ready_rx) =
@@ -397,10 +431,6 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
         true,
     )
     .await;
-
-    if let Some(tok_path) = headless_tok_path {
-        let _ = std::fs::remove_file(tok_path);
-    }
 
     if let Err(e) = res {
         eprintln!("Fatal: {e}");

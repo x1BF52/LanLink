@@ -187,8 +187,11 @@ impl AppState {
                     .iter_mut()
                     .find(|r| r.id == id)
                     .ok_or_else(|| "未找到对应的节点".to_string())?;
-                node.reachable = Some(reachable);
-                node.last_rtt_ms = rtt_ms;
+                // Guard against concurrent update_relay changing the URI while ping was in-flight.
+                if node.uri == uri {
+                    node.reachable = Some(reachable);
+                    node.last_rtt_ms = rtt_ms;
+                }
                 Ok(node.clone())
             })
             .await
@@ -229,7 +232,7 @@ impl AppState {
             handles.push(tokio::spawn(async move {
                 let _permit = sem_ref.acquire_owned().await;
                 let (reachable, rtt) = ping_relay_uri(&uri).await;
-                (id, reachable, rtt)
+                (id, uri, reachable, rtt)
             }));
         }
 
@@ -242,8 +245,12 @@ impl AppState {
 
         let updated_list = match self
             .mutate_persisted(|cfg| {
-                for (id, reachable, rtt) in results {
-                    if let Some(node) = cfg.relays.iter_mut().find(|r| r.id == id) {
+                for (id, captured_uri, reachable, rtt) in results {
+                    if let Some(node) = cfg
+                        .relays
+                        .iter_mut()
+                        .find(|r| r.id == id && r.uri == captured_uri)
+                    {
                         node.reachable = Some(reachable);
                         node.last_rtt_ms = rtt;
                     }

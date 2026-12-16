@@ -43,6 +43,7 @@ cp -f "$CORE_BIN" "${PORTABLE_DIR}/lanlink-core"
 cp -f "${EASYTIER_DIR}/easytier-core" "${PORTABLE_DIR}/bin/easytier-core"
 cp -f "${EASYTIER_DIR}/easytier-cli" "${PORTABLE_DIR}/bin/easytier-cli"
 cp -f "$ICON_PNG" "${PORTABLE_DIR}/lanlink.png"
+cp -f "${ROOT_DIR}/LICENSE" "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${PORTABLE_DIR}/"
 chmod 755 "${PORTABLE_DIR}/lanlink_app" "${PORTABLE_DIR}/lanlink-core" \
   "${PORTABLE_DIR}/bin/easytier-core" "${PORTABLE_DIR}/bin/easytier-cli"
 
@@ -175,12 +176,18 @@ mkdir -p \
   "${INSTALL_LIB}/bin" \
   "${DEB_ROOT}/usr/bin" \
   "${DEB_ROOT}/usr/share/applications" \
+  "${DEB_ROOT}/usr/share/doc/lanlink-gui" \
   "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
 
 cp -a "${PORTABLE_DIR}/." "${INSTALL_LIB}/"
 rm -f "${INSTALL_LIB}/install-desktop.sh"
 ln -s "/usr/lib/lanlink/lanlink" "${DEB_ROOT}/usr/bin/lanlink-gui"
 cp -f "$ICON_PNG" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/lanlink.png"
+{
+  cat "${ROOT_DIR}/LICENSE"
+  printf '\n\n---\n\n'
+  cat "${ROOT_DIR}/THIRD_PARTY_NOTICES.md"
+} > "${DEB_ROOT}/usr/share/doc/lanlink-gui/copyright"
 
 cat > "${DEB_ROOT}/usr/share/applications/lanlink.desktop" <<'EOF'
 [Desktop Entry]
@@ -204,8 +211,8 @@ Section: net
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6 (>= ${DEB_MIN_GLIBC}), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1, libepoxy0, libegl1, libgles2, libgl1, libstdc++6
-Recommends: libcap2-bin, pkexec | policykit-1
+Depends: libc6 (>= ${DEB_MIN_GLIBC}), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libayatana-appindicator3-1, libepoxy0, libegl1, libgles2, libgl1, libstdc++6, libcap2-bin
+Recommends: pkexec | policykit-1
 Suggests: fonts-noto-cjk | fonts-wqy-zenhei
 Maintainer: LanLink <x1BF52@users.noreply.github.com>
 Homepage: https://github.com/x1BF52/LanLink

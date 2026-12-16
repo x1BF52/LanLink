@@ -159,6 +159,24 @@ if [ -n "${LANLINK_INVITE:-}" ]; then
   if [ -n "${LANLINK_ROOM_LABEL:-}" ]; then
     set -- "$@" --name "$LANLINK_ROOM_LABEL"
   fi
+  if [ -n "${LANLINK_LOCAL_VIRTUAL_IP:-}" ]; then
+    set -- "$@" --virtual-ip "$LANLINK_LOCAL_VIRTUAL_IP"
+  fi
+  if is_true "${LANLINK_NO_PUBLIC_RELAYS:-false}"; then
+    set -- "$@" --no-public-relays
+  fi
+  if [ -n "${LANLINK_PEERS:-}" ]; then
+    OLD_IFS="$IFS"
+    IFS=','
+    for peer_uri in $LANLINK_PEERS; do
+      IFS="$OLD_IFS"
+      trimmed="$(printf '%s' "$peer_uri" | tr -d '[:space:]')"
+      if [ -n "$trimmed" ]; then
+        set -- "$@" --peer "$trimmed"
+      fi
+    done
+    IFS="$OLD_IFS"
+  fi
   lanlink "$@"
 elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   if [ -z "${LANLINK_ROOM_SECRET:-}" ]; then
@@ -168,7 +186,8 @@ elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   set -- --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" host \
     --mode "$MODE_ARG" \
     --room-name "$LANLINK_ROOM_NAME" \
-    --room-secret "$LANLINK_ROOM_SECRET"
+    --room-secret "$LANLINK_ROOM_SECRET" \
+    --no-invite
   if [ -n "${LANLINK_ROOM_LABEL:-}" ]; then
     set -- "$@" --name "$LANLINK_ROOM_LABEL"
   fi
@@ -193,9 +212,9 @@ elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   lanlink "$@"
 fi
 
-# Optional subnet / single-device (/32) gateway rules
-# Format: LANLINK_SHARE_SUBNETS="192.168.1.50/32=10.200.1.50/32,192.168.1.0/24=10.200.1.0/24"
-if [ -n "${LANLINK_SHARE_SUBNETS:-}" ] || [ -n "${LANLINK_ACCEPT_ROUTES:-}" ]; then
+# Reconcile subnet / single-device (/32) gateway rules declaratively when container manages a room:
+# clearing both env vars on restart revokes previously persisted subnet/route authorizations.
+if [ -n "${LANLINK_INVITE:-}" ] || [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" subnet --clear >/dev/null || true
   if [ -n "${LANLINK_SHARE_SUBNETS:-}" ]; then
     OLD_IFS="$IFS"
@@ -228,11 +247,13 @@ if [ -n "${LANLINK_SHARE_SUBNETS:-}" ] || [ -n "${LANLINK_ACCEPT_ROUTES:-}" ]; t
     done
     IFS="$OLD_IFS"
   fi
-fi
 
-# Optional signed WoL relay listener
-if is_true "${LANLINK_ALLOW_WOL_RELAY:-false}"; then
-  lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" wol --relay on
+  # Reconcile signed WoL relay listener declaratively (false revokes any previously enabled relay)
+  if is_true "${LANLINK_ALLOW_WOL_RELAY:-false}"; then
+    lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" wol --relay on
+  else
+    lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" wol --relay off >/dev/null || true
+  fi
 fi
 
 lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" status || true

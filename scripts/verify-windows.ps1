@@ -251,7 +251,11 @@ function Test-WsSnapshot([int]$TargetPort, [string]$Token, [bool]$ExpectSuccess)
             if ($errMsg -match "401|403|Unauthorized|Forbidden") {
                 return [PSCustomObject]@{ Ok = $true; Detail = "Rejected with auth error ($errMsg)" }
             }
-            return [PSCustomObject]@{ Ok = $true; Detail = "Handshake rejected ($errMsg)" }
+            $isWsEx = ($_.Exception -is [System.Net.WebSockets.WebSocketException]) -or ($_.Exception.InnerException -is [System.Net.WebSockets.WebSocketException])
+            if ($isWsEx -and $errMsg -match "status code|handshake|Unable to connect to the remote server") {
+                return [PSCustomObject]@{ Ok = $true; Detail = "WebSocket handshake rejected ($errMsg)" }
+            }
+            return [PSCustomObject]@{ Ok = $false; Detail = "Unexpected non-auth error ($errMsg)" }
         }
         return [PSCustomObject]@{ Ok = $false; Detail = $errMsg }
     } finally {

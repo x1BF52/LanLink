@@ -106,6 +106,10 @@ pub(crate) fn build_relay_server_toml(
     let clean_wl = sanitize_relay_whitelist(&cfg.whitelist)?;
     if has_forbidden_control_or_format_chars(&cfg.network_name)
         || has_forbidden_control_or_format_chars(&cfg.network_secret)
+        || cfg.network_name.contains('"')
+        || cfg.network_name.contains('\\')
+        || cfg.network_secret.contains('"')
+        || cfg.network_secret.contains('\\')
     {
         return Err("内部中继凭据包含非法字符".into());
     }
@@ -247,6 +251,8 @@ fn is_relay_procd_active() -> bool {
     Path::new("/etc/init.d/lanlink-relay").is_file()
         && Command::new("/etc/init.d/lanlink-relay")
             .arg("running")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -366,7 +372,19 @@ pub(crate) fn do_relay_server_command(
                 pal.warn("暂无私有中继服务器日志。");
                 return Ok(());
             }
-            let content = fs::read_to_string(&log_p).unwrap_or_default();
+            const MAX_TAIL_BYTES: u64 = 256 * 1024;
+            let content = (|| -> std::io::Result<String> {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = fs::File::open(&log_p)?;
+                let len = f.metadata()?.len();
+                if len > MAX_TAIL_BYTES {
+                    f.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)))?;
+                }
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf)?;
+                Ok(String::from_utf8_lossy(&buf).into_owned())
+            })()
+            .unwrap_or_default();
             let all_lines: Vec<&str> = content.lines().collect();
             let skip = all_lines.len().saturating_sub(50);
             for l in &all_lines[skip..] {

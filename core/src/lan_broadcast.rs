@@ -307,8 +307,6 @@ impl LanBroadcastRelay {
             .into_iter()
             .filter(|ip| !is_proxy_tun_ip(*ip))
             .collect();
-        let directed_virtual_broadcast =
-            Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 255);
 
         for &port in &clean_ports {
             let sock = match bind_reusable_udp(port) {
@@ -586,13 +584,12 @@ impl LanBroadcastRelay {
                                     }
                                 }
 
-                                // Generic non-MC virtual peer packet -> re-inject on virtual-subnet directed broadcast
+                                // Generic non-MC virtual peer packet -> deliver locally to self `local_vip`
+                                // (NEVER re-broadcast to `10.x.y.255`, which would traverse TUN back to all
+                                // peers with our own VIP as source and trigger O(N^2) broadcast amplification).
                                 injected_echoes.insert(key, now);
                                 let _ = send_sock
-                                    .send_to(
-                                        payload,
-                                        SocketAddrV4::new(directed_virtual_broadcast, port),
-                                    )
+                                    .send_to(payload, SocketAddrV4::new(local_vip, port))
                                     .await;
                                 counter.fetch_add(1, Ordering::Relaxed);
                             } else {

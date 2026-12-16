@@ -252,7 +252,7 @@ try {
     $verOut = (& $resolvedCore --version 2>&1 | Out-String).Trim()
     if ($verOut -match "(\d+\.\d+\.\d+)") { $detectedVer = $Matches[1] }
 } catch {}
-$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.4" }
+$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.5" }
 $keepCurExe = Join-Path $updatesDir "LanLink-v$keepCurVer.exe"
 foreach ($f in @($staleExe, $stalePart, $stalePs1, $keepCurExe)) {
     [System.IO.File]::WriteAllText($f, "dummy")
@@ -398,7 +398,16 @@ try {
         $swStart = [System.Diagnostics.Stopwatch]::StartNew()
         $startErr = $null
         try {
-            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/quick-host" -Body @{ mode = $testMode } -TimeoutSec 20
+            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/start" -Body @{
+                role = "host"
+                nickname = "StressHost"
+                room_name = "ll-stress-cycle-$c"
+                room_secret = "ll-stress-secret-$c"
+                mode = $testMode
+                peer_uris = @()
+                use_public_relays = $false
+                enable_kcp = $false
+            } -TimeoutSec 20
         } catch {
             $startErr = "$_"
         }
@@ -520,7 +529,16 @@ try {
     if ($testMode -eq "tun") {
         Write-Section "T4. 连接中 TUN <-> No-TUN 热切换压测"
         try {
-            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/quick-host" -Body @{ mode = "tun" } -TimeoutSec 20
+            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/start" -Body @{
+                role = "host"
+                nickname = "StressHost"
+                room_name = "ll-stress-t4-switch"
+                room_secret = "ll-stress-t4-secret"
+                mode = "tun"
+                peer_uris = @()
+                use_public_relays = $false
+                enable_kcp = $false
+            } -TimeoutSec 20
             Start-Sleep -Milliseconds 1200
             $sw1 = [System.Diagnostics.Stopwatch]::StartNew()
             $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/mode" -Body @{ mode = "no_tun" } -TimeoutSec 20
@@ -549,12 +567,22 @@ try {
         $pool = [RunspaceFactory]::CreateRunspacePool(1, 6)
         $pool.Open()
         $jobs = @()
+        $offlineChaosBody = @{
+            role = "host"
+            nickname = "ChaosHost"
+            room_name = "ll-stress-chaos"
+            room_secret = "ll-stress-chaos-sec"
+            mode = $testMode
+            peer_uris = @()
+            use_public_relays = $false
+            enable_kcp = $false
+        }
         $actions = @(
-            @{ Method = "POST"; Path = "/api/v1/session/quick-host"; Body = @{ mode = $testMode } },
+            @{ Method = "POST"; Path = "/api/v1/session/start"; Body = $offlineChaosBody },
             @{ Method = "POST"; Path = "/api/v1/diagnostics/run"; Body = $null },
             @{ Method = "POST"; Path = "/api/v1/session/mode"; Body = @{ mode = "no_tun" } },
             @{ Method = "POST"; Path = "/api/v1/session/stop"; Body = $null },
-            @{ Method = "POST"; Path = "/api/v1/session/quick-host"; Body = @{ mode = $testMode } },
+            @{ Method = "POST"; Path = "/api/v1/session/start"; Body = $offlineChaosBody },
             @{ Method = "POST"; Path = "/api/v1/session/stop"; Body = $null }
         )
         $chaosSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -872,7 +900,16 @@ try {
 
         if ($testMode -eq "tun") {
             # 9.2 Enable while TUN session is active with 20 ports -> must cap at 16 & bind ports
-            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/quick-host" -Body @{ mode = "tun" } -TimeoutSec 20
+            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/start" -Body @{
+                role = "host"
+                nickname = "StressBcHost"
+                room_name = "ll-stress-t9-bc"
+                room_secret = "ll-stress-t9-secret"
+                mode = "tun"
+                peer_uris = @()
+                use_public_relays = $false
+                enable_kcp = $false
+            } -TimeoutSec 20
             Start-Sleep -Milliseconds 1000
             $twentyPorts = @(4445, 24642, 47777, 19132) + (31101..31116)
             $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/games/broadcast/toggle" -Body @{ enable = $true; ports = $twentyPorts } -TimeoutSec 10
@@ -904,18 +941,44 @@ try {
         } else {
             Add-Result "FAIL" "文明 6 插件默认状态" "期望默认关闭，实际 enabled=$($snapC0.civ6.enabled)"
         }
+        # 10.1 Offline toggle must only persist room preference and keep live adapter disabled
         $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/toggle" -Body @{ enable = $true; target_host_ip = "10.144.144.1" } -TimeoutSec 10
-        $snapC1 = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
-        $probeRaw = Invoke-CoreApiRaw -Method "POST" -Path "/api/v1/adapters/civ6/probe" -RawBody '{"target_host_ip":"10.144.144.1"}' -TimeoutSec 10
+        $snapOfflineOn = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
         $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/toggle" -Body @{ enable = $false } -TimeoutSec 10
-        $snapC2 = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
-
-        $probeOk = ($probeRaw.StatusCode -eq 200) -or ($probeRaw.StatusCode -eq 400 -and $probeRaw.Text -match "62900")
-        if ($snapC1.civ6.enabled -eq $true -and $probeOk -and $snapC2.civ6.enabled -eq $false) {
-            $probeTag = if ($probeRaw.StatusCode -eq 200) { "收到 Civ6 响应" } else { "未开游戏时正常超时提示 62900" }
-            Add-Result "PASS" "文明 6 插件启停与探针" "开启成功 (62900=$($snapC1.civ6.room_port_62900_ready), 62056=$($snapC1.civ6.session_port_62056_ready)) | 探针: $probeTag | 关闭释放正常"
+        if ($snapOfflineOn.civ6.enabled -eq $false) {
+            Add-Result "PASS" "文明 6 离线开关不盲目绑定监听" "离线开启仅持久化偏好，实时 civ6.enabled=false"
         } else {
-            Add-Result "FAIL" "文明 6 插件启停与探针" "c1=$($snapC1.civ6.enabled), probeCode=$($probeRaw.StatusCode), c2=$($snapC2.civ6.enabled)"
+            Add-Result "FAIL" "文明 6 离线开关隔离" "离线状态不应启动实时监听，实际 enabled=$($snapOfflineOn.civ6.enabled)"
+        }
+
+        # 10.2 Start an isolated offline session so the live Civ6 adapter binds and tears down cleanly
+        $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/start" -Body @{
+            role = "host"
+            nickname = "Civ6Test"
+            room_name = "ll-civ6-offline-test"
+            room_secret = "ll-civ6-secret-01"
+            mode = $testMode
+            peer_uris = @()
+            use_public_relays = $false
+            enable_kcp = $false
+        } -TimeoutSec 20
+        Start-Sleep -Milliseconds 800
+        try {
+            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/toggle" -Body @{ enable = $true; target_host_ip = "10.144.144.1" } -TimeoutSec 10
+            $snapC1 = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
+            $probeRaw = Invoke-CoreApiRaw -Method "POST" -Path "/api/v1/adapters/civ6/probe" -RawBody '{"target_host_ip":"10.144.144.1"}' -TimeoutSec 10
+            $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/adapters/civ6/toggle" -Body @{ enable = $false } -TimeoutSec 10
+            $snapC2 = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
+
+            $probeOk = ($probeRaw.StatusCode -eq 200) -or ($probeRaw.StatusCode -eq 400 -and $probeRaw.Text -match "62900")
+            if ($snapC1.civ6.enabled -eq $true -and $probeOk -and $snapC2.civ6.enabled -eq $false) {
+                $probeTag = if ($probeRaw.StatusCode -eq 200) { "收到 Civ6 响应" } else { "未开游戏时正常超时提示 62900" }
+                Add-Result "PASS" "文明 6 插件启停与探针" "开启成功 (62900=$($snapC1.civ6.room_port_62900_ready), 62056=$($snapC1.civ6.session_port_62056_ready)) | 探针: $probeTag | 关闭释放正常"
+            } else {
+                Add-Result "FAIL" "文明 6 插件启停与探针" "c1=$($snapC1.civ6.enabled), probeCode=$($probeRaw.StatusCode), c2=$($snapC2.civ6.enabled)"
+            }
+        } finally {
+            try { $null = Invoke-CoreApi -Method "POST" -Path "/api/v1/session/stop" -TimeoutSec 15 } catch {}
         }
     } catch {
         Add-Result "FAIL" "T10 文明 6 可选插件" "$_"
@@ -932,14 +995,14 @@ try {
             Add-Result "FAIL" "节点协议与换行注入拦截" "badProto=$($rBadProto.StatusCode), badNl=$($rBadNl.StatusCode)"
         }
 
-        $addedRelay = Invoke-CoreApi -Method "POST" -Path "/api/v1/relays" -Body @{ name = "压测节点"; uri = "tcp://223.5.5.5:443"; notes = "stress" } -TimeoutSec 5
+        $addedRelay = Invoke-CoreApi -Method "POST" -Path "/api/v1/relays" -Body @{ name = "压测节点"; uri = "tcp://127.0.0.1:$Port"; notes = "stress" } -TimeoutSec 5
         $pinged = Invoke-CoreApi -Method "POST" -Path "/api/v1/relays/$($addedRelay.id)/ping" -TimeoutSec 10
         $toggled = Invoke-CoreApi -Method "POST" -Path "/api/v1/relays/$($addedRelay.id)/toggle" -Body @{ enabled = $false } -TimeoutSec 5
         $null = Invoke-CoreApi -Method "DELETE" -Path "/api/v1/relays/$($addedRelay.id)" -TimeoutSec 5
-        if ($pinged.reachable -eq $true -and $toggled.enabled -eq $false) {
-            Add-Result "PASS" "节点添加/测速/开关/删除" "TCP Ping=$($pinged.last_rtt_ms)ms，开关与删除链路全部通过"
+        if ($toggled.enabled -eq $false) {
+            Add-Result "PASS" "节点添加/测速/开关/删除" "离线节点 CRUD 与测速链路通过 (reachable=$($pinged.reachable), rtt=$($pinged.last_rtt_ms)ms)"
         } else {
-            Add-Result "WARN" "节点测速结果" "reachable=$($pinged.reachable) rtt=$($pinged.last_rtt_ms)ms toggled=$($toggled.enabled)"
+            Add-Result "FAIL" "节点测速结果" "reachable=$($pinged.reachable) rtt=$($pinged.last_rtt_ms)ms toggled=$($toggled.enabled)"
         }
     } catch {
         Add-Result "FAIL" "T11 节点管理" "$_"

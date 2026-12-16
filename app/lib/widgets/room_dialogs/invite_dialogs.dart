@@ -285,9 +285,18 @@ Future<void> _executeImportAction(
     final anyActive = controller.snapshot.activeSessionCount > 0 ||
         controller.snapshot.session.isActive;
     final canMulti = controller.snapshot.supportsMultiSession;
+    final effectiveSecret = (payload.roomSecret?.isNotEmpty ?? false)
+        ? payload.roomSecret!
+        : secretOverride;
+    final runningSaved = controller.snapshot.runningSavedRoom;
+    final sameSingleRunningRoom = controller.snapshot.activeSessionCount <= 1 &&
+        runningSaved != null &&
+        runningSaved.roomName == payload.roomName &&
+        effectiveSecret.isNotEmpty &&
+        runningSaved.roomSecret == effectiveSecret;
     if (action == 'connect' &&
         anyActive &&
-        controller.snapshot.session.roomName != payload.roomName &&
+        !sameSingleRunningRoom &&
         context.mounted) {
       final choice = await showMd3Dialog<String>(
         context: context,
@@ -559,6 +568,12 @@ Future<void> showImportInviteDialog(
               });
               return;
             }
+            // Invalidate any previous parsed payload immediately so users can never submit
+            // a stale invite while the updated input is still parsing asynchronously.
+            setState(() {
+              parsed = null;
+              errorMsg = null;
+            });
             try {
               final res = await controller.parseInvite(raw);
               if (!ctx.mounted || seq != parseSeq) return;
@@ -736,20 +751,32 @@ Future<RotateRoomSecretResult?> confirmAndRotateRoomSecret(
   try {
     final result = await controller.rotateRoomSecret(roomId);
     if (copyToClipboard && result.inviteCode.isNotEmpty) {
-      controller.markInviteCopied(result.inviteCode);
       final msg = buildFriendlyInviteMessage(
         result.inviteCode,
         isZh: s.isZh,
         roomLabel: result.room.label,
       );
-      await Clipboard.setData(ClipboardData(text: msg));
-      if (context.mounted) {
-        context.showToast(
-          s.t(
-            '密钥已重置，新邀请口令已复制到剪贴板',
-            'Password reset & new invite copied',
-          ),
-        );
+      try {
+        await Clipboard.setData(ClipboardData(text: msg));
+        controller.markInviteCopied(result.inviteCode);
+        if (context.mounted) {
+          context.showToast(
+            s.t(
+              '密钥已重置，新邀请口令已复制到剪贴板',
+              'Password reset & new invite copied',
+            ),
+          );
+        }
+      } catch (_) {
+        if (context.mounted) {
+          context.showToast(
+            s.t(
+              '密钥已重置，但复制到剪贴板失败，请点击分享重新复制',
+              'Password reset, but clipboard copy failed — copy again from Share',
+            ),
+            tone: ToastTone.warning,
+          );
+        }
       }
     }
     return result;
@@ -973,7 +1000,7 @@ Future<void> showShareInviteDialog(
                               ) ??
                               '',
                           isLive: isLive,
-                          copyToClipboard: true,
+                          copyToClipboard: false,
                         );
                         if (res != null && ctx.mounted) {
                           await regen();

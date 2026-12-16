@@ -5,6 +5,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
     BuildContext context,
     String warning, {
     required bool isHost,
+    required String sessionId,
   }) {
     final c = widget.controller;
     final s = c.strings;
@@ -26,7 +27,10 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                       ? null
                       : () async {
                           try {
-                            await c.switchActiveRoleToClient();
+                            await c.switchActiveRoleToClient(
+                              sessionId:
+                                  sessionId.isNotEmpty ? sessionId : null,
+                            );
                             if (context.mounted) {
                               context.showToast(
                                 s.t(
@@ -652,7 +656,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                 ),
             ],
           ),
-          if (relay.detectedGames.isNotEmpty) ...[
+          if (relayForThisRoom && relay.detectedGames.isNotEmpty) ...[
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,

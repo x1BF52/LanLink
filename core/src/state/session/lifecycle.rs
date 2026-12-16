@@ -39,6 +39,9 @@ impl AppState {
         room_id: Option<&str>,
         concurrent: bool,
     ) -> Result<(), String> {
+        // Acquire `session_op_lock` BEFORE reading & decrypting the saved room so concurrent
+        // secret rotation or room deletion can never race a queued start into using stale creds.
+        let _op_guard = self.session_op_lock.lock().await;
         let (profile, nickname, enable_kcp, selected_relays) = {
             let cfg = self.persisted.read().await;
             let target_id = room_id
@@ -106,7 +109,6 @@ impl AppState {
             None
         };
 
-        let _op_guard = self.session_op_lock.lock().await;
         self.start_session_locked(
             StartSessionRequest {
                 role: profile.role,
@@ -366,24 +368,14 @@ impl AppState {
             *self.last_error_session.write().await = None;
         }
 
-        // Preserve Civ6, broadcast ports, and ephemeral port forwards when replacing an existing slot (inspected BEFORE teardown!).
-        // Respect explicit request intent (`req.civ6_addon` / `req.broadcast_relay`) so `restart_session`
-        // can cleanly disable addons or apply updated broadcast ports without old owner state resurrecting them.
+        // Preserve Civ6 and ephemeral port forwards when replacing an existing slot (inspected BEFORE teardown!).
+        // Respect explicit request intent (`req.civ6_addon` / `req.broadcast_relay` / `req.broadcast_ports`)
+        // so `restart_session` can cleanly disable addons or reset broadcast ports to default 4445.
         let was_civ6_enabled = force_civ6_addon || req.civ6_addon;
-        #[allow(unused_variables)]
-        let mut was_broadcast_ports: Option<Vec<u16>> = None;
         let mut was_ephemeral_port_forwards: Option<Vec<PortForwardRule>> = None;
         let mut preserve_session_id: Option<String> = None;
 
         if let Some(ref repl_id) = replace_slot_id {
-            if self.broadcast_owner_session_id.read().await.as_deref() == Some(repl_id.as_str()) {
-                was_broadcast_ports = self
-                    .broadcast_relay
-                    .lock()
-                    .await
-                    .as_ref()
-                    .map(|r| r.ports.clone());
-            }
             if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
                 if old_slot.room_id.is_none() {
                     was_ephemeral_port_forwards =
@@ -455,7 +447,8 @@ impl AppState {
             "LanLink".to_string()
         };
 
-        let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_gen = Self::next_session_gen();
+        self.session_gen.store(my_gen, Ordering::SeqCst);
         let session_id = preserve_session_id
             .unwrap_or_else(|| format!("sess-{}-{}", my_gen, &uuid::Uuid::new_v4().to_string()[..8]));
         let display_label = req
@@ -563,6 +556,22 @@ impl AppState {
                     return Err(format!(
                         "该房间虚拟网段 {a}.{b}.{c}.0/24 与已连接的房间「{other_label}」冲突，请先断开后者或切换为免权限模式连接"
                     ));
+                }
+                // Guard against colliding with a local physical LAN or third-party VPN subnet
+                // (prevents routing hijack and overly broad Windows firewall localip/remoteip allow rules).
+                #[cfg(not(test))]
+                {
+                    let occupied = detect_occupied_ipv4_networks_excluding(&replaced_self_ips);
+                    if let Some(phys) = occupied.iter().find(|net| {
+                        !crate::network::is_lanlink_virtual_ipv4(net.network_addr())
+                            && net.overlaps(&cand_net)
+                    }) {
+                        return Err(format!(
+                            "该房间虚拟网段 {a}.{b}.{c}.0/24 与本机局域网网段 {}/{} 冲突，已拒绝开启 TUN 以保护本机网络。请改用免权限模式加入，或请房主更换房间虚拟网段",
+                            phys.network_addr(),
+                            phys.prefix_len()
+                        ));
+                    }
                 }
             }
             (h, false)
@@ -922,6 +931,8 @@ impl AppState {
         const MAX_INITIAL_PEER_QUERIES: u8 = 2;
 
         for spawn_attempt in 0..2u8 {
+            rpc_ever_ready = false;
+            rpc_ready_elapsed_ms = None;
             let (log_tx, mut log_rx) = mpsc::unbounded_channel::<(String, String)>();
             let state_for_logs = Arc::clone(self);
             tokio::spawn(async move {
@@ -1160,7 +1171,35 @@ impl AppState {
                 }
 
                 // Opt-in per-room authenticated WoL relay listener (strictly bound to virtual IP).
-                if normalized_req.allow_wol_relay {
+                // Re-read the latest persisted WoL authorization for saved rooms so any revocation
+                // saved while the slot was `Starting` takes effect immediately.
+                let (effective_wol_relay, effective_wol_macs) = if let Some(ref rid) = slot.room_id {
+                    let cfg = self.persisted.read().await;
+                    if !cfg.settings.pro_mode {
+                        (false, None)
+                    } else if let Some(room) = cfg.rooms.iter().find(|r| &r.id == rid) {
+                        let macs = if room.allow_wol_relay && room.wol_whitelist_only {
+                            Some(room.wol_devices.iter().map(|d| d.mac.clone()).collect())
+                        } else {
+                            None
+                        };
+                        (room.allow_wol_relay, macs)
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (
+                        normalized_req.allow_wol_relay,
+                        normalized_req.wol_allowed_macs.clone(),
+                    )
+                };
+                {
+                    let mut lr = slot.last_req.write().await;
+                    lr.allow_wol_relay = effective_wol_relay;
+                    lr.wol_allowed_macs = effective_wol_macs.clone();
+                }
+                slot.info.write().await.allow_wol_relay = effective_wol_relay;
+                if effective_wol_relay {
                     let (wol_log_tx, mut wol_log_rx) = mpsc::unbounded_channel::<(String, String)>();
                     let state_wol = Arc::clone(self);
                     tokio::spawn(async move {
@@ -1168,7 +1207,7 @@ impl AppState {
                             state_wol.append_log(&lvl, "wol", msg).await;
                         }
                     });
-                    let allowed_set = normalized_req.wol_allowed_macs.as_ref().map(|list| {
+                    let allowed_set = effective_wol_macs.as_ref().map(|list| {
                         list.iter()
                             .filter_map(|m| parse_and_normalize_mac(m).ok().map(|(_, n)| n))
                             .collect::<std::collections::HashSet<String>>()
@@ -1190,7 +1229,7 @@ impl AppState {
         // Per-room LAN Broadcast Relay (OFF by default; only starts if THIS room opted in or bound a broadcast preset)
         if normalized_req.mode == NetworkMode::Tun {
             // Strictly per-room opt-in: ONLY enable broadcast relay when THIS room enabled it,
-            // and prefer THIS room's explicitly configured ports (falling back to previous active ports, then 4445).
+            // and use THIS room's explicitly configured ports (falling back to 4445 when empty).
             let desired_ports = if normalized_req.broadcast_relay {
                 let custom = crate::config::sanitize_broadcast_ports(
                     &normalized_req.broadcast_ports,
@@ -1198,13 +1237,6 @@ impl AppState {
                 );
                 if !custom.is_empty() {
                     Some(custom)
-                } else if let Some(prev) = was_broadcast_ports {
-                    let clean = crate::config::sanitize_broadcast_ports(&prev, self.listen_port);
-                    if !clean.is_empty() {
-                        Some(clean)
-                    } else {
-                        Some(crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
-                    }
                 } else {
                     Some(crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
                 }
@@ -1590,6 +1622,7 @@ impl AppState {
         for id in ids {
             self.stop_single_slot_locked(&id, false, false, true).await;
         }
+        self.failover_cooldowns.lock().await.clear();
         // Clean up legacy unscoped rule as well when 0 sessions remain
         if let Ok(_fw_guard) =
             tokio::time::timeout(Duration::from_secs(2), self.firewall_op_lock.lock()).await
@@ -1632,29 +1665,27 @@ impl AppState {
             let mut cds = self.poke_cooldowns.lock().await;
             cds.retain(|(sid, _), _| sid != session_id);
         }
+        if allow_handoff {
+            self.failover_cooldowns.lock().await.remove(session_id);
+        }
         let runner_opt = slot.runner.lock().await.take();
         if let Some(mut r) = runner_opt {
             r.stop().await;
         }
 
-        // Remove this slot's scoped firewall rule if no other active TUN slot shares the same subnet
+        // Remove this slot's scoped firewall rule if no other active TUN slot shares the same subnet.
+        // Always hold `firewall_op_lock` and re-check subnet usage so we can NEVER delete a rule
+        // belonging to a newly reconnected session.
         let fw_cidr_opt = slot.fw_subnet_cidr.write().await.take();
         if let Some(cidr) = fw_cidr_opt {
             let still_used = self.any_active_tun_uses_subnet(&cidr, None).await;
             if !still_used {
                 if let Ok(_fw_guard) =
-                    tokio::time::timeout(Duration::from_secs(2), self.firewall_op_lock.lock()).await
+                    tokio::time::timeout(Duration::from_secs(6), self.firewall_op_lock.lock()).await
                 {
                     if !self.any_active_tun_uses_subnet(&cidr, None).await {
                         cleanup_windows_virtual_lan_firewall_rule_for(Some(&cidr)).await;
                     }
-                } else {
-                    // Fallback: another firewall op is currently running; schedule deferred cleanup so no rule leaks
-                    let cidr_bg = cidr.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                        cleanup_windows_virtual_lan_firewall_rule_for(Some(&cidr_bg)).await;
-                    });
                 }
             }
         }
@@ -1855,12 +1886,27 @@ impl AppState {
         session_id: Option<&'a str>,
         reason: Option<String>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        self.set_session_force_relay_for_gen(force_relay, session_id, None, reason)
+    }
+
+    pub(crate) fn set_session_force_relay_for_gen<'a>(
+        self: &'a Arc<Self>,
+        force_relay: bool,
+        session_id: Option<&'a str>,
+        expected_gen: Option<u64>,
+        reason: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let _op_guard = self.session_op_lock.lock().await;
             let target_slot = self
                 .find_slot(session_id)
                 .await
                 .ok_or_else(|| "当前没有正在运行的联机房间".to_string())?;
+            if let Some(exp) = expected_gen {
+                if target_slot.gen != exp {
+                    return Ok(());
+                }
+            }
             let (is_connected, already_same, slot_label, sid) = {
                 let info = target_slot.info.read().await;
                 (
@@ -1948,11 +1994,26 @@ impl AppState {
         reason: &'a str,
         only_if_notun: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        self.hot_reload_session_slot_for_gen(session_id, None, reason, only_if_notun)
+    }
+
+    pub(crate) fn hot_reload_session_slot_for_gen<'a>(
+        self: &'a Arc<Self>,
+        session_id: &'a str,
+        expected_gen: Option<u64>,
+        reason: &'a str,
+        only_if_notun: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let _op_guard = self.session_op_lock.lock().await;
             let Some(slot) = self.find_slot(Some(session_id)).await else {
                 return;
             };
+            if let Some(exp) = expected_gen {
+                if slot.gen != exp {
+                    return;
+                }
+            }
             let pro_mode = self.persisted.read().await.settings.pro_mode;
             let should_reload = {
                 let s = slot.info.read().await;

@@ -39,7 +39,10 @@ fn is_safe_root_script(path: &Path) -> bool {
 #[cfg(unix)]
 fn find_cached_install_script() -> Option<PathBuf> {
     let elevated = is_elevated_admin();
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("/usr/local/lib/lanlink/install-linux.sh")];
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/local/lib/lanlink/install-linux.sh"),
+        PathBuf::from("/usr/lib/lanlink-cli/install-linux.sh"),
+    ];
     // Never load scripts from `$HOME` when running elevated (e.g. `sudo -E`) to prevent local privilege escalation.
     if !elevated {
         if let Ok(h) = std::env::var("HOME") {
@@ -55,7 +58,9 @@ fn find_cached_install_script() -> Option<PathBuf> {
         if elevated {
             is_safe_root_script(p)
         } else {
-            p.is_file()
+            fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
         }
     })
 }
@@ -99,7 +104,9 @@ fn resolve_signed_release_tag(agent: &ureq::Agent, requested: Option<&str>) -> R
                     vec![&val]
                 };
                 for rel in items {
-                    if rel.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+                    if rel.get("draft").and_then(|v| v.as_bool()) == Some(true)
+                        || rel.get("prerelease").and_then(|v| v.as_bool()) == Some(true)
+                    {
                         continue;
                     }
                     let has_sig = rel
@@ -107,10 +114,7 @@ fn resolve_signed_release_tag(agent: &ureq::Agent, requested: Option<&str>) -> R
                         .and_then(|v| v.as_array())
                         .is_some_and(|assets| {
                             assets.iter().any(|a| {
-                                matches!(
-                                    a.get("name").and_then(|n| n.as_str()),
-                                    Some("SHA256SUMS.sig") | Some("install-linux.sh.sig")
-                                )
+                                a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.sig")
                             })
                         });
                     if !has_sig {
@@ -223,10 +227,14 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<VerifiedInstall
                 .set("User-Agent", "LanLink-CLI")
                 .call(),
         ) {
-            if let (Some(sums_bytes), Ok(sig_text)) = (
+            if let (Some(sums_bytes), Some(sig_bytes)) = (
                 read_http_bytes_bounded(m_resp, 256 * 1024),
-                s_resp.into_string(),
+                read_http_bytes_bounded(s_resp, 4 * 1024),
             ) {
+                let Ok(sig_text) = String::from_utf8(sig_bytes) else {
+                    last_err = "SHA256SUMS.sig 包含无效 UTF-8 内容".to_string();
+                    continue;
+                };
                 match lanlink_core::updater::verify_sha256sums_manifest_for_tag(
                     &sums_bytes,
                     &sig_text,
@@ -234,26 +242,25 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<VerifiedInstall
                     Some(&tag),
                 ) {
                     Ok(expected_sha) if expected_sha == sha_hex => {
-                        if let Some(tar_name) = current_linux_cli_tarball_name() {
-                            match lanlink_core::updater::verify_sha256sums_manifest_for_tag(
-                                &sums_bytes,
-                                &sig_text,
-                                tar_name,
-                                Some(&tag),
-                            ) {
-                                Ok(tar_sha) => {
-                                    expected_tarball_sha256 = Some(tar_sha);
-                                    verified = true;
-                                }
-                                Err(e) => {
-                                    last_err = format!(
-                                        "官方签名清单中缺少当前架构安装包 {tar_name} 的校验条目: {e}"
-                                    );
-                                    continue;
-                                }
+                        let Some(tar_name) = current_linux_cli_tarball_name() else {
+                            return Err("当前 CPU 架构无官方签名 Linux CLI 安装包，已拒绝自动升级".to_string());
+                        };
+                        match lanlink_core::updater::verify_sha256sums_manifest_for_tag(
+                            &sums_bytes,
+                            &sig_text,
+                            tar_name,
+                            Some(&tag),
+                        ) {
+                            Ok(tar_sha) => {
+                                expected_tarball_sha256 = Some(tar_sha);
+                                verified = true;
                             }
-                        } else {
-                            verified = true;
+                            Err(e) => {
+                                last_err = format!(
+                                    "官方签名清单中缺少当前架构安装包 {tar_name} 的校验条目: {e}"
+                                );
+                                continue;
+                            }
                         }
                     }
                     Ok(_) => {

@@ -1,5 +1,8 @@
 .git
 .github
+.env
+lanlink-data
+lanlink-relay-data
 app
 assets
 launcher
@@ -9,3 +12,5 @@ core/target
 *.apk
 *.zip
 *.tar.gz
+*.p12
+*.jks

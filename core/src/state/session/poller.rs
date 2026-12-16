@@ -35,7 +35,6 @@ impl AppState {
         };
         let mut net_change_grace_until: Option<std::time::Instant> = None;
         let mut zero_connectivity_since: Option<std::time::Instant> = None;
-        let mut last_failover_at: Option<std::time::Instant> = None;
         let mut last_outbound_probe_at = std::time::Instant::now();
         loop {
             let is_live = state_poll
@@ -188,14 +187,11 @@ impl AppState {
                 break;
             }
 
-            let mut changed = false;
-            if let Some(target) = rpc_target {
-                if let Some(peers) = query_peers_json_from(&target).await {
-                    changed = state_poll
-                        .apply_peers_update_for(&slot_poll, peers, true)
-                        .await;
-                }
-            }
+            let queried_peers = if let Some(target) = rpc_target {
+                query_peers_json_from(&target).await
+            } else {
+                None
+            };
 
             let is_still_live = state_poll
                 .sessions
@@ -206,6 +202,15 @@ impl AppState {
             if !is_still_live {
                 break;
             }
+
+            let query_succeeded = queried_peers.is_some();
+            let changed = if let Some(peers) = queried_peers {
+                state_poll
+                    .apply_peers_update_for(&slot_poll, peers, true)
+                    .await
+            } else {
+                false
+            };
 
             // Periodically push snapshot if broadcast/civ6 counters changed or peers changed
             let addons_active = ticks.is_multiple_of(3)
@@ -278,7 +283,11 @@ impl AppState {
                         ps.iter().any(|p| !p.is_self && !p.is_public_server),
                     )
                 };
-                if has_relay || has_remote_peer {
+                if !query_succeeded {
+                    // Observation unavailable (e.g. missing easytier-cli or transient RPC timeout):
+                    // never mistake a query failure for a dead tunnel and disrupt working traffic.
+                    zero_connectivity_since = None;
+                } else if has_relay || has_remote_peer {
                     zero_connectivity_since = None;
                     net_change_grace_until = None;
                 } else {
@@ -291,8 +300,16 @@ impl AppState {
                         }
                         _ => false,
                     };
-                    let use_pub = slot_poll.last_req.read().await.use_public_relays != Some(false);
-                    let failover_ready = last_failover_at
+                    let use_pub = {
+                        let lr = slot_poll.last_req.read().await;
+                        lr.use_public_relays == Some(true)
+                            || (lr.use_public_relays.is_none() && lr.peer_uris.is_empty())
+                    };
+                    let failover_ready = state_poll
+                        .failover_cooldowns
+                        .lock()
+                        .await
+                        .get(&slot_poll.session_id)
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(90));
                     let should_relay_failover = !should_net_recover
                         && use_pub
@@ -302,7 +319,11 @@ impl AppState {
                     if should_net_recover || should_relay_failover {
                         zero_connectivity_since = None;
                         if should_relay_failover {
-                            last_failover_at = Some(std::time::Instant::now());
+                            state_poll
+                                .failover_cooldowns
+                                .lock()
+                                .await
+                                .insert(slot_poll.session_id.clone(), std::time::Instant::now());
                             state_poll
                                 .append_log(
                                     "warn",
@@ -439,7 +460,7 @@ impl AppState {
             }
         }
 
-        let mut synced_host_vip: Option<String> = None;
+        let mut synced_host_vip: Option<(String, String)> = None;
         let mut session_changed = false;
         {
             let mut s = slot.info.write().await;
@@ -483,20 +504,24 @@ impl AppState {
                 if dot1_remotes.len() == 1 {
                     let next_vip = dot1_remotes[0].virtual_ip.clone();
                     if next_vip != s.host_virtual_ip {
+                        let prev_vip = s.host_virtual_ip.clone();
                         s.host_virtual_ip = next_vip.clone();
-                        synced_host_vip = Some(next_vip);
+                        synced_host_vip = Some((prev_vip, next_vip));
                         session_changed = true;
                     }
                 }
             }
         }
 
-        if let Some(ref next_vip) = synced_host_vip {
-            {
+        if let Some((ref prev_vip, ref next_vip)) = synced_host_vip {
+            let (prev_override, prev_auto_vip) = {
                 let mut lr = slot.last_req.write().await;
+                let po = lr.host_virtual_ip_override.clone();
+                let pa = lr.auto_virtual_ip.clone();
                 lr.host_virtual_ip_override = Some(next_vip.clone());
                 lr.auto_virtual_ip = None;
-            }
+                (po, pa)
+            };
             let is_civ6_owner =
                 self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
             if is_civ6_owner {
@@ -511,16 +536,50 @@ impl AppState {
             if !is_tun_mode || need_tun_subnet_align {
                 let state_reload = Arc::clone(self);
                 let sid = slot.session_id.clone();
+                let expected_gen = slot.gen;
+                let prev_vip_owned = prev_vip.clone();
                 let next_vip_owned = next_vip.clone();
                 let only_notun = !need_tun_subnet_align;
                 tokio::spawn(async move {
                     state_reload
-                        .hot_reload_session_slot(
+                        .hot_reload_session_slot_for_gen(
                             &sid,
+                            Some(expected_gen),
                             &format!("自动同步房主避让网段 ({next_vip_owned})"),
                             only_notun,
                         )
                         .await;
+                    // If reload failed (e.g., new host subnet conflicted with local physical LAN),
+                    // the old slot with `gen == expected_gen` is still live: roll back optimistic VIP edits.
+                    if let Some(live_slot) = state_reload.find_slot(Some(&sid)).await {
+                        if live_slot.gen == expected_gen {
+                            {
+                                let mut s = live_slot.info.write().await;
+                                if s.host_virtual_ip == next_vip_owned {
+                                    s.host_virtual_ip = prev_vip_owned.clone();
+                                }
+                            }
+                            {
+                                let mut lr = live_slot.last_req.write().await;
+                                if lr.host_virtual_ip_override.as_deref()
+                                    == Some(next_vip_owned.as_str())
+                                {
+                                    lr.host_virtual_ip_override = prev_override;
+                                    lr.auto_virtual_ip = prev_auto_vip;
+                                }
+                            }
+                            if state_reload.civ6_owner_session_id.read().await.as_deref()
+                                == Some(sid.as_str())
+                                && !prev_vip_owned.is_empty()
+                            {
+                                let mut civ6 = state_reload.civ6.lock().await;
+                                if civ6.is_enabled() {
+                                    civ6.set_target_host_ip(prev_vip_owned);
+                                }
+                            }
+                            state_reload.broadcast_snapshot().await;
+                        }
+                    }
                 });
             }
         }
@@ -556,10 +615,12 @@ impl AppState {
                     slot.last_req.write().await.auto_virtual_ip = Some(new_vip.clone());
                     let state_reload = Arc::clone(self);
                     let sid = slot.session_id.clone();
+                    let expected_gen = slot.gen;
                     tokio::spawn(async move {
                         state_reload
-                            .hot_reload_session_slot(
+                            .hot_reload_session_slot_for_gen(
                                 &sid,
+                                Some(expected_gen),
                                 &format!("客户端虚拟 IP 冲突，自动避让至 {new_vip}"),
                                 false,
                             )
@@ -614,9 +675,15 @@ impl AppState {
                         );
                         let state_fb = Arc::clone(self);
                         let sid = slot.session_id.clone();
+                        let expected_gen = slot.gen;
                         tokio::spawn(async move {
                             if let Err(err) = state_fb
-                                .set_session_force_relay(true, Some(&sid), Some(reason))
+                                .set_session_force_relay_for_gen(
+                                    true,
+                                    Some(&sid),
+                                    Some(expected_gen),
+                                    Some(reason),
+                                )
                                 .await
                             {
                                 state_fb

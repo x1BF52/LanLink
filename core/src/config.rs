@@ -208,20 +208,33 @@ impl ConfigStore {
         }
 
         if self.key_path.exists() {
-            let raw = fs::read(&self.key_path)?;
+            // Retry briefly in case a peer process just created `.secret.key` and is still flushing 32 bytes.
+            let mut raw = fs::read(&self.key_path)?;
+            if raw.len() != 32 {
+                for _ in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    if let Ok(retry_raw) = fs::read(&self.key_path) {
+                        raw = retry_raw;
+                        if raw.len() == 32 {
+                            break;
+                        }
+                    }
+                }
+            }
             if raw.len() == 32 {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(&raw);
                 *cache = Some(key);
                 return Ok(key);
             }
-            // Preserve corrupted key file via copy before replacing so nothing is silently lost
+            // Move verified corrupt key file aside so subsequent `create_new` remains race-safe
+            // and two concurrent processes can never overwrite each other's newly generated key.
             let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
             let backup = self.data_dir.join(format!(
                 ".secret.key.corrupt.{}-{suffix}",
                 Utc::now().timestamp()
             ));
-            match fs::copy(&self.key_path, &backup) {
+            match fs::rename(&self.key_path, &backup) {
                 Ok(_) => {
                     #[cfg(unix)]
                     {
@@ -229,55 +242,47 @@ impl ConfigStore {
                         let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
                     }
                     tracing::error!(
-                        "密钥文件 `.secret.key` 长度异常 ({} 字节)，已备份到 {} 并重新生成",
+                        "密钥文件 `.secret.key` 长度异常 ({} 字节)，已移至 {} 并重新生成",
                         raw.len(),
                         backup.display()
                     );
                 }
-                Err(be) => tracing::error!(
-                    "密钥文件 `.secret.key` 长度异常 ({} 字节)，尝试备份失败 ({be})，将重新生成",
-                    raw.len()
-                ),
+                Err(re) => {
+                    let _ = fs::copy(&self.key_path, &backup);
+                    let _ = fs::remove_file(&self.key_path);
+                    tracing::error!(
+                        "密钥文件 `.secret.key` 长度异常 ({} 字节)，移动备份回退处理 ({re})，将重新生成",
+                        raw.len()
+                    );
+                }
             }
         }
 
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        // Atomic create_new directly on key_path when missing so two simultaneous processes
-        // never race and overwrite each other's newly generated key.
-        if !self.key_path.exists() {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(&self.key_path) {
-                Ok(mut f) => {
-                    f.write_all(&key)?;
-                    let _ = f.sync_all();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
-                    }
-                    *cache = Some(key);
-                    return Ok(key);
+        // Always use atomic `create_new` on `key_path` (even after moving aside a corrupt file)
+        // so two simultaneous processes can NEVER overwrite each other's newly generated key.
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&self.key_path) {
+            Ok(mut f) => {
+                f.write_all(&key)?;
+                let _ = f.sync_all();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    for _ in 0..5 {
-                        if let Ok(raw) = fs::read(&self.key_path) {
-                            if raw.len() == 32 {
-                                let mut existing = [0u8; 32];
-                                existing.copy_from_slice(&raw);
-                                *cache = Some(existing);
-                                return Ok(existing);
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    // Never clobber an existing valid key created by a peer process.
+                *cache = Some(key);
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                for _ in 0..12 {
                     if let Ok(raw) = fs::read(&self.key_path) {
                         if raw.len() == 32 {
                             let mut existing = [0u8; 32];
@@ -286,40 +291,15 @@ impl ConfigStore {
                             return Ok(existing);
                         }
                     }
-                    return Err(ConfigError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "密钥文件 `.secret.key` 已存在但无法读取有效的 32 字节密钥",
-                    )));
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                 }
-                Err(e) => return Err(e.into()),
+                Err(ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "密钥文件 `.secret.key` 已存在但无法读取有效的 32 字节密钥",
+                )))
             }
+            Err(e) => Err(e.into()),
         }
-        let tmp_path = self
-            .data_dir
-            .join(format!(".secret.key.{}.tmp", uuid::Uuid::new_v4()));
-        {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp_path)?;
-            f.write_all(&key)?;
-            let _ = f.sync_all();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        if let Err(e) = fs::rename(&tmp_path, &self.key_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        *cache = Some(key);
-        Ok(key)
     }
 
     pub fn encrypt_secret(&self, plaintext: &str) -> Result<String, ConfigError> {
@@ -441,7 +421,12 @@ impl ConfigStore {
             dirty = true;
         }
 
-        if cfg.active_room_id.is_none() && !cfg.rooms.is_empty() {
+        if !cfg.rooms.is_empty()
+            && cfg
+                .rooms
+                .iter()
+                .all(|r| Some(&r.id) != cfg.active_room_id.as_ref())
+        {
             cfg.active_room_id = Some(cfg.rooms[0].id.clone());
             dirty = true;
         }
@@ -1196,6 +1181,13 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
             && !v4.is_broadcast();
     }
     if let Ok(v6) = lower.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast();
+        }
         let seg0 = v6.segments()[0];
         let is_link_local = (seg0 & 0xffc0) == 0xfe80;
         return !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_link_local;

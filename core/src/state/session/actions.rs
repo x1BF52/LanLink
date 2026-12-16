@@ -88,7 +88,7 @@ impl AppState {
 
     /// Manually bookmark the currently running (temporary) session into Saved Rooms.
     pub async fn save_current_session_as_room(
-        &self,
+        self: &Arc<Self>,
         custom_label: Option<String>,
         session_id: Option<&str>,
     ) -> Result<RoomProfile, String> {
@@ -112,19 +112,22 @@ impl AppState {
         else {
             return Err("无法获取当前房间密码".into());
         };
-        let existing = {
-            let cfg = self.persisted.read().await;
-            cfg.rooms
-                .iter()
-                .find(|r| r.room_name == session.room_name)
-                .map(|r| r.id.clone())
-        };
-        let existing_room = if let Some(existing_id) = existing {
+        let existing_room = {
             let cfg = self.persisted.read().await;
             let decrypted = self.store.decrypt_rooms(&cfg.rooms);
-            decrypted.into_iter().find(|r| r.id == existing_id)
-        } else {
-            None
+            if let Some(ref bound_rid) = slot.room_id {
+                decrypted.into_iter().find(|r| &r.id == bound_rid)
+            } else {
+                // Security: NEVER match saved rooms by `room_name` alone — require identical
+                // room_name, role, and non-empty room_secret so an untrusted ephemeral room
+                // can never overwrite or inject rules into an unrelated saved room.
+                decrypted.into_iter().find(|r| {
+                    r.room_name == session.room_name
+                        && r.role == session.role
+                        && !r.room_secret.is_empty()
+                        && r.room_secret == secret
+                })
+            }
         };
         let label = custom_label
             .map(|s| s.trim().to_string())
@@ -534,7 +537,7 @@ impl AppState {
         if let Some(ref rid) = room_id {
             let rid_owned = rid.clone();
             let routes_save = updated_routes.clone();
-            let _ = self
+            if let Err(e) = self
                 .mutate_persisted_opt(|cfg| {
                     if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
                         room.accept_routes = routes_save;
@@ -544,7 +547,11 @@ impl AppState {
                         Ok(((), false))
                     }
                 })
-                .await;
+                .await
+            {
+                slot.last_req.write().await.accept_routes = previous_routes;
+                return Err(format!("保存远端网段授权变更失败: {e}"));
+            }
         }
 
         if is_connected {

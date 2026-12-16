@@ -98,7 +98,13 @@ fn start_core_impl(
     let Some(data_dir_str) = jstring_to_string(env, data_dir) else {
         return -1;
     };
-    let auth_token_opt = jstring_to_string(env, auth_token).filter(|t| !t.trim().is_empty());
+    let Some(auth_token_val) = jstring_to_string(env, auth_token)
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
+        return -4;
+    };
+    let auth_token_opt = Some(auth_token_val);
 
     let old_handle = {
         let mut guard = match core_handle_mutex().lock() {
@@ -240,7 +246,7 @@ fn start_core_impl(
             tracing::error!("Timed out waiting for embedded LanLink Core startup");
             shutdown_notify.notify_one();
             let _ = wait_for_exit(&exit_done, Duration::from_secs(2));
-            -4
+            -5
         }
     }
 }
@@ -259,7 +265,10 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_setTunFd(
         }
         let res =
             crate::easytier::android_ffi::set_tun_fd(crate::easytier::EASYTIER_INSTANCE_NAME, fd);
-        if let Ok(guard) = core_handle_mutex().lock() {
+        {
+            let guard = core_handle_mutex()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(handle) = guard.as_ref() {
                 let st = handle.state.clone();
                 let msg = match &res {
@@ -287,10 +296,12 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSession(
     _class: JClass,
 ) -> jint {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let maybe = core_handle_mutex()
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone())));
+        let maybe = {
+            let g = core_handle_mutex()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone()))
+        };
         if let Some((st, rt)) = maybe {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             rt.spawn(async move {
@@ -319,18 +330,19 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSessionIfGen(
     expected_gen: jlong,
 ) -> jint {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let maybe = core_handle_mutex()
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone())));
+        if expected_gen <= 0 {
+            return 0;
+        }
+        let maybe = {
+            let g = core_handle_mutex()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone()))
+        };
         if let Some((st, rt)) = maybe {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             rt.spawn(async move {
-                if expected_gen > 0 {
-                    st.stop_sessions_up_to_generation(expected_gen as u64).await;
-                } else {
-                    st.stop_all_sessions().await;
-                }
+                st.stop_sessions_up_to_generation(expected_gen as u64).await;
                 let _ = done_tx.send(());
             });
             match done_rx.recv_timeout(Duration::from_millis(2500)) {
@@ -351,7 +363,10 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
     _class: JClass,
 ) -> jint {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let taken = core_handle_mutex().lock().ok().and_then(|mut g| g.take());
+        let taken = core_handle_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(handle) = taken {
             handle.shutdown.notify_one();
             if wait_for_exit(&handle.exit_done, Duration::from_secs(2)) {

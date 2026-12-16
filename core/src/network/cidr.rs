@@ -112,7 +112,7 @@ pub fn has_linux_tun_capability(binary_path: &std::path::Path) -> bool {
 /// `10.144.{10..=249}.*` (covering both default `10.144.144.0/24` and `suggest_room_host_vip`),
 /// `10.{145..=220}.144.*`, or `172.{24..=31}.{144..=148}.*`.
 /// Intentionally does NOT match `192.168.*` so real home/office LANs are never falsely ignored.
-pub(crate) fn is_lanlink_virtual_ipv4(ip: Ipv4Addr) -> bool {
+pub fn is_lanlink_virtual_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     (a == 10 && b == 144 && (10..=249).contains(&c))
         || (a == 10 && (145..=220).contains(&b) && c == 144)

@@ -106,6 +106,8 @@ class DesktopWindowService with TrayListener, WindowListener {
   /// Resets the Windows window back to the default size (clamped to current display), centered,
   /// and deletes saved window geometry so the actual applied size is returned accurately.
   Future<Size> resetWindowSize() async {
+    _resizeSaveTimer?.cancel();
+    _resizeSaveTimer = null;
     try {
       final file = _windowStateFile();
       if (file != null && file.existsSync()) {
@@ -439,7 +441,7 @@ class DesktopWindowService with TrayListener, WindowListener {
   @override
   void onWindowClose() {
     if (_onCloseRequested != null) {
-      _onCloseRequested!();
+      unawaited(_onCloseRequested!().catchError((_) {}));
     } else if (isDesktopWindowActive) {
       unawaited(destroyAndExit());
     }

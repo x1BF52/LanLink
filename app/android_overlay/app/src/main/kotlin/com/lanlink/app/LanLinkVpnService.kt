@@ -169,6 +169,9 @@ class LanLinkVpnService : VpnService() {
         if (reqEngineGen > 0L) {
             activeEngineGen.set(reqEngineGen)
             recordLatestEngineGen(reqEngineGen)
+        } else {
+            // Reset generation so an unversioned intent can never emit stale generation tags.
+            activeEngineGen.set(0L)
         }
         val acceptRoutes = if (intent.hasExtra(EXTRA_ACCEPT_ROUTES)) {
             val list = intent.getStringArrayListExtra(EXTRA_ACCEPT_ROUTES) ?: arrayListOf()
@@ -185,7 +188,7 @@ class LanLinkVpnService : VpnService() {
         } catch (t: Throwable) {
             Log.e(TAG, "startForeground failed: ${t.message}", t)
             foregroundActive = false
-            MainActivity.emitAndroidEvent("vpn_failed")
+            emitGenEvent("vpn_failed", activeEngineGen.get())
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -205,7 +208,7 @@ class LanLinkVpnService : VpnService() {
                         myGen,
                     )
                     if (!ok && sessionGen.get() == myGen) {
-                        MainActivity.emitAndroidEvent("vpn_failed")
+                        emitGenEvent("vpn_failed", myEngineGen)
                         teardownLocked(
                             notifyCore = true,
                             eventName = null,
@@ -222,7 +225,7 @@ class LanLinkVpnService : VpnService() {
         } catch (e: RejectedExecutionException) {
             Log.w(TAG, "vpnExecutor rejected start task: ${e.message}")
             foregroundActive = false
-            MainActivity.emitAndroidEvent("vpn_failed")
+            emitGenEvent("vpn_failed", myEngineGen)
             stopSelfResult(startId)
         }
 
@@ -288,7 +291,7 @@ class LanLinkVpnService : VpnService() {
         val expectedGen = sessionGen.get()
         val expectedEngineGen = activeEngineGen.get()
         if (wasActive) {
-            MainActivity.emitAndroidEvent("vpn_stopped")
+            emitGenEvent("vpn_stopped", expectedEngineGen)
         }
         // Detach TUN fd and perform generational JNI stop + fd close entirely off the main thread
         // (serialized via teardownMutex) so an in-flight worker JNI stop can never ANR onDestroy().
@@ -543,12 +546,8 @@ class LanLinkVpnService : VpnService() {
                 return
             }
             try {
-                if (LanLinkCoreJni.ensureLoaded()) {
-                    val rc = if (expectedEngineGen > 0L) {
-                        LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
-                    } else {
-                        LanLinkCoreJni.stopSession()
-                    }
+                if (expectedEngineGen > 0L && LanLinkCoreJni.ensureLoaded()) {
+                    val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
                     if (rc == -3) {
                         Log.w(TAG, "stopSession JNI timed out in $origin; deferring TUN fd close")
                         timedOut = true
@@ -604,9 +603,12 @@ class LanLinkVpnService : VpnService() {
                 }
                 var done = false
                 synchronized(teardownMutex) {
+                    val latest = latestEngineGen.get()
                     val supersededByNewerInstance =
-                        expectedEngineGen > 0L && latestEngineGen.get() > expectedEngineGen
+                        (expectedEngineGen > 0L && latest > expectedEngineGen) ||
+                            (expectedEngineGen <= 0L && latest > 0L)
                     if (destroyed && !allowRetryAfterDestroy) {
+                        drainDeferredPfdsLocked()
                         done = true
                     } else if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
                         // A newer session has started: NEVER call stopSession() (would kill the
@@ -615,14 +617,14 @@ class LanLinkVpnService : VpnService() {
                         done = true
                     } else if (deferredClosePfds.isEmpty()) {
                         done = true
+                    } else if (expectedEngineGen <= 0L) {
+                        // Without a valid generation token, close stale fds without blindly stopping newer sessions.
+                        drainDeferredPfdsLocked()
+                        done = true
                     } else {
                         try {
                             if (LanLinkCoreJni.ensureLoaded()) {
-                                val rc = if (expectedEngineGen > 0L) {
-                                    LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
-                                } else {
-                                    LanLinkCoreJni.stopSession()
-                                }
+                                val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
                                 if (rc != -3) {
                                     drainDeferredPfdsLocked()
                                     done = true
@@ -637,14 +639,19 @@ class LanLinkVpnService : VpnService() {
         }, "lanlink-vpn-fd-reaper").start()
     }
 
+    private fun emitGenEvent(baseEvent: String, engineGen: Long) {
+        val payload = if (engineGen > 0L) "$baseEvent:$engineGen" else baseEvent
+        MainActivity.emitAndroidEvent(payload)
+    }
+
     private fun teardownLocked(
         notifyCore: Boolean,
         eventName: String?,
         expectedGen: Int = sessionGen.get(),
         expectedEngineGen: Long = activeEngineGen.get(),
     ) {
-        foregroundActive = false
         val detachedPfd = synchronized(teardownMutex) {
+            if (sessionGen.get() != expectedGen) return
             val cur = vpnInterface
             vpnInterface = null
             cur
@@ -660,10 +667,16 @@ class LanLinkVpnService : VpnService() {
                 drainDeferredPfdsLocked()
             }
         }
+        // Re-check generation AFTER the up-to-2.5s JNI stop wait: if a newer ACTION_START
+        // has already promoted this Service to foreground, NEVER undo its foreground/locks/events!
+        if (sessionGen.get() != expectedGen) {
+            return
+        }
+        foregroundActive = false
         releaseMulticastLock()
         unregisterUnderlyingNetworkCallback()
         if (eventName != null) {
-            MainActivity.emitAndroidEvent(eventName)
+            emitGenEvent(eventName, expectedEngineGen)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {

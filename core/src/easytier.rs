@@ -250,6 +250,7 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
     #[cfg(all(unix, not(target_os = "android")))]
     {
         search_dirs.push(PathBuf::from("/usr/local/lib/lanlink/bin"));
+        search_dirs.push(PathBuf::from("/usr/lib/lanlink-cli/bin"));
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
@@ -524,6 +525,7 @@ pub fn build_easytier_toml(
     // When the user explicitly approves private RFC1918 remote LAN CIDRs or `/32` host routes,
     // only those strictly validated private CIDRs are whitelisted (never `0.0.0.0/0` or public IPs).
     let virtual_v4 = virtual_ip.parse::<std::net::Ipv4Addr>().ok();
+    let virtual_net = virtual_v4.map(|vip| crate::network::Ipv4Network::from_prefix(vip, 24));
     let mut safe_routes: Vec<String> = Vec::new();
     for raw in &req.accept_routes {
         if safe_routes.len() >= 16 {
@@ -532,7 +534,9 @@ pub fn build_easytier_toml(
         if let Ok((net, prefix, norm)) =
             crate::network::validate_private_cidr_or_host_ip(raw, 12, 32)
         {
-            if virtual_v4.is_some_and(|vip| crate::network::cidr_contains_ipv4(net, prefix, vip)) {
+            if virtual_net.is_some_and(|vnet| {
+                crate::network::cidrs_overlap(net, prefix, vnet.network_addr(), 24)
+            }) {
                 continue;
             }
             // Defense in depth: never accept routes overlapping this host's physical LAN.
@@ -559,28 +563,38 @@ pub fn build_easytier_toml(
         .collect();
 
     // Opt-in per-room LAN subnet / single-device (`/32`) routing (`[[proxy_network]]` + optional `mapped_cidr`).
-    // Strictly filtered to RFC1918 private IPv4 subnets/hosts (`/16..=/32`).
+    // Strictly filtered to RFC1918 private IPv4 subnets/hosts (`/16..=/32`) and never overlapping our virtual `/24`.
     let mut seen_proxy_cidrs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut proxy_networks: Vec<TomlProxyNetwork> = Vec::new();
     for rule in &req.proxy_networks {
         if seen_proxy_cidrs.len() >= 8 {
             break;
         }
-        let Ok((_, cidr_prefix, norm_cidr)) =
+        let Ok((cidr_net, cidr_prefix, norm_cidr)) =
             crate::network::validate_private_cidr_or_host_ip(&rule.cidr, 16, 32)
         else {
             continue;
         };
+        if virtual_net.is_some_and(|vnet| {
+            crate::network::cidrs_overlap(cidr_net, cidr_prefix, vnet.network_addr(), 24)
+        }) {
+            continue;
+        }
         if !seen_proxy_cidrs.insert(norm_cidr.clone()) {
             continue;
         }
         let mapped_cidr = rule.mapped_cidr.as_ref().and_then(|raw_mapped| {
-            let Ok((_, map_prefix, norm_map)) =
+            let Ok((map_net, map_prefix, norm_map)) =
                 crate::network::validate_private_cidr_or_host_ip(raw_mapped, 16, 32)
             else {
                 return None;
             };
-            if map_prefix == cidr_prefix && norm_map != norm_cidr {
+            if map_prefix == cidr_prefix
+                && norm_map != norm_cidr
+                && !virtual_net.is_some_and(|vnet| {
+                    crate::network::cidrs_overlap(map_net, map_prefix, vnet.network_addr(), 24)
+                })
+            {
                 Some(sanitize(&norm_map))
             } else {
                 None
@@ -1068,7 +1082,15 @@ impl EasyTierRunner {
     pub async fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
-            let _ = tokio::task::spawn_blocking(android_ffi::stop_all).await;
+            match tokio::task::spawn_blocking(android_ffi::stop_all).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!("Android EasyTier FFI stop_all returned error: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!("Android EasyTier FFI stop_all task join error: {e}");
+                }
+            }
         }
     }
 

@@ -159,7 +159,9 @@ pub fn start_tun_l3_discovery_helper(local_vip: Ipv4Addr, host_vip: Ipv4Addr) ->
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {
-                    let insp = inspect_local_civ6();
+                    let insp = tokio::task::spawn_blocking(inspect_local_civ6)
+                        .await
+                        .unwrap_or_default();
                     if !insp.running {
                         known_ports.clear();
                         baseline_done = false;
@@ -495,7 +497,9 @@ pub async fn start_notun_client_bridge(
             tokio::select! {
                 res = rx1.changed() => { if res.is_err() || *rx1.borrow() { break; } }
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {
-                    let insp = inspect_local_civ6();
+                    let insp = tokio::task::spawn_blocking(inspect_local_civ6)
+                        .await
+                        .unwrap_or_default();
                     if !insp.running {
                         known.clear();
                         ephem_ports1.write().await.clear();

@@ -140,7 +140,7 @@ fn run_single_icmp_ping(ip: &str) -> Option<f64> {
     #[cfg(windows)]
     let output = {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("ping")
+        std::process::Command::new(crate::win_util::system32_tool("ping.exe"))
             .args(["-n", "1", "-w", "1200", ip])
             .creation_flags(0x0800_0000)
             .output()

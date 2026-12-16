@@ -39,9 +39,17 @@ Future<void> handleTunToggle(
     }
 
     // Remember whether a session was running before elevation restarts the core daemon.
-    final wasActive = controller.snapshot.session.isActive;
-    final wasTempRoom = controller.snapshot.isRunningTemporaryRoom;
-    final prevRole = controller.snapshot.session.role;
+    final preSnap = controller.snapshot;
+    final wasActive = preSnap.session.isActive;
+    final wasTempRoom = preSnap.isRunningTemporaryRoom;
+    final prevRole = preSnap.session.role;
+    final wasCiv6ForThisRoom = preSnap.civ6.enabled &&
+        (preSnap.civ6.ownerSessionId == null ||
+            preSnap.civ6.ownerSessionId == preSnap.session.sessionId);
+    final prevRunningSavedRoomIds = <String>[
+      for (final entry in preSnap.sessions)
+        if (entry.roomId != null && entry.roomId!.isNotEmpty) entry.roomId!,
+    ];
     InvitePayload? tempRecoveryPayload;
     var elevatedNow = false;
 
@@ -101,7 +109,18 @@ Future<void> handleTunToggle(
             includeRelays: true,
           );
           tempRecoveryPayload = await controller.parseInvite(code);
-        } catch (_) {}
+        } catch (e) {
+          if (context.mounted) {
+            context.showToast(
+              s.t(
+                '无法备份当前临时房间信息，已取消提权以避免断线：$e',
+                'Could not snapshot temporary room before elevation: $e',
+              ),
+              tone: ToastTone.error,
+            );
+          }
+          return;
+        }
       }
 
       final elevated = await controller.elevateCoreInPlaceWindows();
@@ -134,10 +153,26 @@ Future<void> handleTunToggle(
           mode: 'tun',
           peerUris: tempRecoveryPayload.peerUris,
           hostVirtualIp: tempRecoveryPayload.hostVirtualIp,
+          broadcastRelay: tempRecoveryPayload.broadcastRelay,
+          broadcastPorts: tempRecoveryPayload.broadcastPorts,
+          civ6Addon: wasCiv6ForThisRoom,
+          gamePresets: tempRecoveryPayload.gamePresets,
+          label: tempRecoveryPayload.label,
+          usePublicRelays: tempRecoveryPayload.usePublicRelays,
+          customPortForwards: tempRecoveryPayload.customPortForwards,
         );
         restarted = true;
       } else if (!wasTempRoom) {
-        await controller.startActiveRoom();
+        if (prevRunningSavedRoomIds.isNotEmpty) {
+          for (var i = 0; i < prevRunningSavedRoomIds.length; i++) {
+            await controller.startActiveRoom(
+              roomId: prevRunningSavedRoomIds[i],
+              concurrent: i > 0,
+            );
+          }
+        } else {
+          await controller.startActiveRoom();
+        }
         restarted = true;
       }
     }
@@ -208,7 +243,12 @@ Future<String?> _resolveLinuxTunMode(
           controller.settings.copyWith(preferredMode: 'no_tun'),
         );
       }
-    } catch (_) {}
+    } catch (e) {
+      if (context.mounted) {
+        context.showToast(e.toString());
+      }
+      return null;
+    }
     if (context.mounted) {
       context.showToast(
         s.t('已切换为免权限模式并继续连接', 'Switched to No-TUN mode'),
@@ -222,11 +262,8 @@ Future<String?> _resolveLinuxTunMode(
     try {
       granted = await controller.grantLinuxTunCapability();
     } catch (e) {
-      if (e is CoreApiException) {
-        if (context.mounted) {
-          context.showToast(e.message);
-        }
-        return null;
+      if (e is CoreApiException && context.mounted) {
+        context.showToast(e.message, tone: ToastTone.warning);
       }
       granted = false;
     }
@@ -259,7 +296,12 @@ Future<String?> _resolveLinuxTunMode(
               controller.settings.copyWith(preferredMode: 'no_tun'),
             );
           }
-        } catch (_) {}
+        } catch (e) {
+          if (context.mounted) {
+            context.showToast(e.toString());
+          }
+          return null;
+        }
         if (context.mounted) {
           context.showToast(
             s.t('已切换为免权限模式并继续连接', 'Switched to No-TUN mode'),

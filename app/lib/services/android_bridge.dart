@@ -33,7 +33,12 @@ class AndroidBridge {
           _eventController.add(event);
         }
       },
-      onError: (_) {},
+      onError: (_) {
+        _eventSub = null;
+      },
+      onDone: () {
+        _eventSub = null;
+      },
     );
   }
 

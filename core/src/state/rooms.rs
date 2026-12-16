@@ -18,7 +18,7 @@ use super::AppState;
 
 impl AppState {
     pub async fn create_random_room(
-        &self,
+        self: &Arc<Self>,
         label: Option<String>,
         mode: Option<NetworkMode>,
     ) -> Result<RoomProfile, String> {
@@ -57,7 +57,7 @@ impl AppState {
     }
 
     pub async fn upsert_room(
-        &self,
+        self: &Arc<Self>,
         existing_id: Option<String>,
         input: RoomProfileInput,
     ) -> Result<RoomProfile, String> {
@@ -186,6 +186,9 @@ impl AppState {
             .encrypt_secret(&room_secret)
             .map_err(|e| e.to_string())?;
         let now = Utc::now();
+        let is_existing_room = existing_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let id = existing_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -393,37 +396,74 @@ impl AppState {
         })
         .await?;
 
-        // Immediately propagate WoL relay toggle / MAC whitelist revocations to any live session
-        // backed by this room so deleted MACs or disabled WoL relay stop taking requests at once.
-        let live_slots = self.sessions.read().await.clone();
-        for slot in live_slots {
-            if slot.room_id.as_deref() != Some(id.as_str()) {
-                continue;
-            }
-            let next_mac_vec = if input.allow_wol_relay && input.wol_whitelist_only {
-                Some(
-                    clean_wol_devices
-                        .iter()
-                        .map(|d| d.mac.clone())
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
-            };
-            {
-                let mut lr = slot.last_req.write().await;
-                lr.allow_wol_relay = input.allow_wol_relay;
-                lr.wol_allowed_macs = next_mac_vec.clone();
-            }
-            if !input.allow_wol_relay {
-                if let Some(wol) = slot.wol_listener.lock().await.take() {
-                    wol.stop();
+        // Immediately propagate WoL relay toggle / MAC whitelist changes (both start and revoke)
+        // to any live session backed by this room (serialized with `session_op_lock`).
+        if is_existing_room {
+            let _op_guard = self.session_op_lock.lock().await;
+            let pro_mode = self.persisted.read().await.settings.pro_mode;
+            let live_slots = self.sessions.read().await.clone();
+            for slot in live_slots {
+                if slot.room_id.as_deref() != Some(id.as_str()) {
+                    continue;
                 }
-                slot.info.write().await.allow_wol_relay = false;
-            } else if let Some(ref wol) = *slot.wol_listener.lock().await {
-                let set_opt = next_mac_vec
-                    .map(|v| v.into_iter().collect::<std::collections::HashSet<String>>());
-                wol.set_allowed_macs(set_opt);
+                let next_mac_vec = if input.allow_wol_relay && input.wol_whitelist_only {
+                    Some(
+                        clean_wol_devices
+                            .iter()
+                            .map(|d| d.mac.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
+                let (live_room_name, live_room_secret) = {
+                    let mut lr = slot.last_req.write().await;
+                    lr.allow_wol_relay = input.allow_wol_relay;
+                    lr.wol_allowed_macs = next_mac_vec.clone();
+                    (lr.room_name.clone(), lr.room_secret.clone())
+                };
+                if !input.allow_wol_relay {
+                    if let Some(wol) = slot.wol_listener.lock().await.take() {
+                        wol.stop();
+                    }
+                    slot.info.write().await.allow_wol_relay = false;
+                } else {
+                    let allowed_set = next_mac_vec
+                        .map(|v| v.into_iter().collect::<std::collections::HashSet<String>>());
+                    let mut wol_guard = slot.wol_listener.lock().await;
+                    if let Some(ref wol) = *wol_guard {
+                        wol.set_allowed_macs(allowed_set);
+                    } else if pro_mode {
+                        let (is_ready_tun, local_v4) = {
+                            let s = slot.info.read().await;
+                            (
+                                s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
+                                s.virtual_ip.parse::<std::net::Ipv4Addr>().ok(),
+                            )
+                        };
+                        if is_ready_tun {
+                            if let Some(vip) = local_v4 {
+                                let (wol_log_tx, mut wol_log_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+                                let state_wol = Arc::clone(self);
+                                tokio::spawn(async move {
+                                    while let Some((lvl, msg)) = wol_log_rx.recv().await {
+                                        state_wol.append_log(&lvl, "wol", msg).await;
+                                    }
+                                });
+                                let listener = crate::wol::WolRelayListener::start(
+                                    vip,
+                                    live_room_name,
+                                    live_room_secret,
+                                    allowed_set,
+                                    wol_log_tx,
+                                );
+                                *wol_guard = Some(listener);
+                                slot.info.write().await.allow_wol_relay = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -883,17 +923,13 @@ impl AppState {
         } else {
             let cfg = self.persisted.read().await;
             let explicit_id = req.room_id.as_deref().filter(|s| !s.trim().is_empty());
+            let focused_bound_room_id = focused_slot.as_ref().and_then(|s| s.room_id.as_deref());
+            // Security: resolve strictly by explicit room_id -> focused slot's bound room_id -> active_room_id.
+            // NEVER fall back to matching by `room_name` alone (would risk sharing another same-named room's secret).
             let stored = if let Some(id) = explicit_id {
                 cfg.rooms.iter().find(|r| r.id == id)
-            } else if !session.room_name.is_empty() {
-                cfg.rooms
-                    .iter()
-                    .find(|r| r.room_name == session.room_name)
-                    .or_else(|| {
-                        cfg.active_room_id
-                            .as_deref()
-                            .and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
-                    })
+            } else if let Some(bound_id) = focused_bound_room_id {
+                cfg.rooms.iter().find(|r| r.id == bound_id)
             } else {
                 cfg.active_room_id
                     .as_deref()
@@ -919,7 +955,7 @@ impl AppState {
             let active_host_vip = matching_slot_host_vip
                 .or_else(|| {
                     if explicit_id.is_none()
-                        && session.room_name == stored.room_name
+                        && focused_bound_room_id == Some(stored.id.as_str())
                         && !session.host_virtual_ip.is_empty()
                     {
                         Some(session.host_virtual_ip.clone())
@@ -933,7 +969,25 @@ impl AppState {
                         .clone()
                         .unwrap_or_else(|| HOST_DEFAULT_VIP.to_string())
                 });
-            let sec = self.store.decrypt_secret(&stored.encrypted_secret).ok();
+            let sec = match self.store.decrypt_secret(&stored.encrypted_secret) {
+                Ok(s) if !s.trim().is_empty() => Some(s),
+                Ok(_) => {
+                    if req.include_secret {
+                        return Err("房间密码为空，无法生成含密码的邀请口令，请先重置房间密钥".into());
+                    }
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("generate_invite failed to decrypt room `{}` secret: {e}", stored.room_name);
+                    if req.include_secret {
+                        return Err(
+                            "房间密码无法解密（本地密钥文件可能已变更），请先重置房间密钥后再分享含密码口令"
+                                .into(),
+                        );
+                    }
+                    None
+                }
+            };
             let mut raw_uris = stored.peer_uris.clone();
             for r in cfg.relays.iter().filter(|r| !r.is_public && r.enabled) {
                 if !raw_uris.contains(&r.uri) {

@@ -734,10 +734,18 @@ async fn get_plugins_dir(State(state): State<Arc<AppState>>) -> impl IntoRespons
     Json(serde_json::json!({ "path": dir.display().to_string() }))
 }
 
-async fn switch_to_client(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let res = tokio::spawn(async move { state.switch_active_role_to_client(None).await })
-        .await
-        .unwrap_or_else(|e| Err(format!("切换角色任务异常: {e}")));
+async fn switch_to_client(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<StopSessionRequest>>,
+) -> impl IntoResponse {
+    let session_id = body.and_then(|Json(r)| r.session_id);
+    let res = tokio::spawn(async move {
+        state
+            .switch_active_role_to_client(session_id.as_deref())
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换角色任务异常: {e}")));
     match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
@@ -2059,6 +2067,131 @@ mod tests {
             .find(|r| r.room_name == "many-ports-room")
             .expect("restored room present");
         assert_eq!(restored.broadcast_ports.len(), many_ports.len());
+
+        // 3. Offline preset broadcast toggle on Room B must NEVER mutate Room A's broadcast settings.
+        let room_a = state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Room A".into(),
+                    role: crate::models::RoomRole::Host,
+                    mode: NetworkMode::Tun,
+                    room_name: "iso-room-a".into(),
+                    room_secret: "secret-a".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: false,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.151.1".into()),
+                    local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_whitelist_only: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let room_b = state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Room B".into(),
+                    role: crate::models::RoomRole::Host,
+                    mode: NetworkMode::Tun,
+                    room_name: "iso-room-b".into(),
+                    room_secret: "secret-b".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: false,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.152.1".into()),
+                    local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_whitelist_only: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        state.select_room(&room_a.id).await.unwrap();
+        // Enable Minecraft Java preset (broadcast port 4445) explicitly on Room B while Room A is active
+        let _ = state
+            .toggle_game_preset_for_room("minecraft_java", true, Some(&room_b.id))
+            .await
+            .unwrap();
+        let snap_iso = state.snapshot().await;
+        let a_after = snap_iso.rooms.iter().find(|r| r.id == room_a.id).unwrap();
+        let b_after = snap_iso.rooms.iter().find(|r| r.id == room_b.id).unwrap();
+        assert!(!a_after.broadcast_relay, "Room A broadcast must stay untouched");
+        assert!(b_after.broadcast_relay && b_after.broadcast_ports.contains(&4445));
+
+        // 4. EasyTier TOML generation must filter out any /24-overlapping accept_routes & proxy_networks
+        let toml_out = crate::easytier::build_easytier_toml(
+            &StartSessionRequest {
+                role: crate::models::RoomRole::Host,
+                nickname: "Host".into(),
+                room_name: "toml-guard".into(),
+                room_secret: "secret-toml".into(),
+                mode: NetworkMode::Tun,
+                peer_uris: Vec::new(),
+                enable_kcp: false,
+                virtual_ip_override: None,
+                host_virtual_ip_override: None,
+                broadcast_relay: false,
+                broadcast_ports: Vec::new(),
+                civ6_addon: false,
+                concurrent: false,
+                room_id: None,
+                label: None,
+                game_presets: Vec::new(),
+                use_public_relays: Some(false),
+                custom_port_forwards: Vec::new(),
+                proxy_networks: vec![
+                    crate::models::ProxyNetworkRule {
+                        cidr: "10.144.144.128/25".into(),
+                        mapped_cidr: None,
+                    },
+                    crate::models::ProxyNetworkRule {
+                        cidr: "192.168.50.0/24".into(),
+                        mapped_cidr: Some("10.144.144.0/24".into()),
+                    },
+                ],
+                accept_routes: vec!["10.144.144.128/25".into(), "10.200.5.0/24".into()],
+                allow_wol_relay: false,
+                wol_allowed_macs: None,
+                enable_quic_proxy: false,
+                latency_first: false,
+                use_smoltcp: false,
+                listen_port: None,
+                mtu: None,
+                force_relay: false,
+                disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
+            },
+            "10.144.144.1",
+            "10.144.144.1",
+            15888,
+            &[],
+            None,
+            "LanLink",
+        );
+        assert!(
+            !toml_out.contains("10.144.144.128/25"),
+            "TOML must strip /25 overlapping virtual /24"
+        );
+        assert!(
+            !toml_out.contains("10.144.144.0/24"),
+            "TOML must strip mapped_cidr overlapping virtual /24"
+        );
+        assert!(toml_out.contains("10.200.5.0/24"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

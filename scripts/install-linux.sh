@@ -127,7 +127,7 @@ if [ "$IS_ROOT" -eq 1 ]; then
     LIB_DIR="/usr/local/lib/lanlink"
   else
     BIN_DIR="/usr/bin"
-    LIB_DIR="/usr/lib/lanlink"
+    LIB_DIR="/usr/lib/lanlink-cli"
   fi
   DATA_DIR="/etc/lanlink"
   UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
@@ -265,15 +265,12 @@ PY
       )"
     else
       # Lightweight grep/sed fallback when python3 is absent (OpenWrt / Alpine / minimal NAS):
-      # query /releases/latest so draft/prerelease tags are never picked accidentally.
+      # strictly use /releases/latest so draft/prerelease tags are never picked accidentally.
       tmp_latest="$(mktemp)"
       if fetch_api_json "https://api.github.com/repos/${REPO}/releases/latest" "$tmp_latest"; then
         tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$tmp_latest" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/')"
       fi
       rm -f "$tmp_latest"
-      if [ -z "$tag" ]; then
-        tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$tmp_json" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/')"
-      fi
     fi
   fi
   rm -f "$tmp_json"
@@ -283,6 +280,156 @@ PY
     exit 1
   fi
   echo "$tag"
+}
+
+# Official LanLink release Ed25519 verifying key (matches core/src/updater.rs)
+LANLINK_RELEASE_PUBKEY_B64="WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+LANLINK_RELEASE_PUBKEY_SPKI_B64="MCowBQYDK2VwAyEAWqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+
+sha256_of_file() {
+  _path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$_path" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$_path" | awk '{print tolower($1)}'
+  else
+    return 1
+  fi
+}
+
+# Verify SHA256SUMS against SHA256SUMS.sig using the embedded Ed25519 public key.
+# Return codes:
+#   0 = Ed25519 signature verified
+#   1 = signature invalid / malformed (HARD FAIL)
+#   2 = neither Ed25519-capable openssl nor python3 available on this host
+verify_ed25519_manifest() {
+  _manifest_path="$1"
+  _sig_path="$2"
+  _work_dir="$3"
+
+  _manifest_sha="$(sha256_of_file "$_manifest_path" 2>/dev/null || true)"
+  if [ "${#_manifest_sha}" -ne 64 ]; then
+    err "无法计算 SHA256SUMS 摘要以验证 Ed25519 签名"
+    return 1
+  fi
+
+  _sig_raw="$(tr -d ' \t\r\n' < "$_sig_path" 2>/dev/null || true)"
+  case "$_sig_raw" in
+    v1:*) _sig_b64="${_sig_raw#v1:}" ;;
+    *) _sig_b64="$_sig_raw" ;;
+  esac
+  if [ -z "$_sig_b64" ]; then
+    err "SHA256SUMS.sig 为空或格式无效"
+    return 1
+  fi
+
+  # Method 1: OpenSSL 1.1.1+ / 3.x (supports Ed25519 pkeyutl -verify -rawin)
+  if command -v openssl >/dev/null 2>&1; then
+    _pub_pem="${_work_dir}/lanlink_release_pub.pem"
+    printf '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' \
+      "$LANLINK_RELEASE_PUBKEY_SPKI_B64" > "$_pub_pem"
+    if openssl pkey -pubin -in "$_pub_pem" -noout >/dev/null 2>&1 && \
+       openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+      _msg_file="${_work_dir}/lanlink_sig_msg.bin"
+      _sig_bin="${_work_dir}/lanlink_sig_raw.bin"
+      printf 'LanLink-Release-v1\n%s' "$_manifest_sha" > "$_msg_file"
+      if printf '%s' "$_sig_b64" | openssl base64 -d -A > "$_sig_bin" 2>/dev/null; then
+        _sig_size="$(wc -c < "$_sig_bin" | tr -d '[:space:]')"
+        if [ "$_sig_size" = "64" ] && \
+           openssl pkeyutl -verify -pubin -inkey "$_pub_pem" -rawin \
+             -in "$_msg_file" -sigfile "$_sig_bin" >/dev/null 2>&1; then
+          ok "官方 Ed25519 数字签名校验通过 (OpenSSL)"
+          return 0
+        fi
+      fi
+      err "官方 Ed25519 数字签名校验失败（SHA256SUMS.sig 无效或被篡改），已拒绝安装！"
+      return 1
+    fi
+  fi
+
+  # Method 2: Pure Python 3 stdlib RFC 8032 Ed25519 verifier (zero external packages)
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 - "$LANLINK_RELEASE_PUBKEY_B64" "$_manifest_sha" "$_sig_b64" <<'PY'
+import base64, hashlib, sys
+pub = base64.b64decode(sys.argv[1])
+msg = b"LanLink-Release-v1\n" + sys.argv[2].encode("ascii")
+try:
+    sig = base64.b64decode(sys.argv[3], validate=True)
+except Exception:
+    sys.exit(1)
+if len(pub) != 32 or len(sig) != 64:
+    sys.exit(1)
+p = (1 << 255) - 19
+L = (1 << 252) + 27742317777372353535851937790883648493
+d = (-121665 * pow(121666, p - 2, p)) % p
+I = pow(2, (p - 1) // 4, p)
+def xrecover(y):
+    xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+    x = pow(xx, (p + 3) // 8, p)
+    if (x * x - xx) % p != 0:
+        x = (x * I) % p
+    if (x * x - xx) % p != 0:
+        return None
+    if x & 1:
+        x = p - x
+    return x
+def decode_point(b):
+    n = int.from_bytes(b, "little")
+    y = n & ((1 << 255) - 1)
+    if y >= p:
+        return None
+    sign = n >> 255
+    x = xrecover(y)
+    if x is None or (x == 0 and sign):
+        return None
+    if (x & 1) != sign:
+        x = p - x
+    return (x, y, 1, (x * y) % p)
+def add(P, Q):
+    x1, y1, z1, t1 = P
+    x2, y2, z2, t2 = Q
+    A = (y1 - x1) * (y2 - x2) % p
+    B = (y1 + x1) * (y2 + x2) % p
+    C = 2 * d * t1 * t2 % p
+    D = 2 * z1 * z2 % p
+    E = (B - A) % p
+    F = (D - C) % p
+    G = (D + C) % p
+    H = (B + A) % p
+    return (E * F % p, G * H % p, F * G % p, E * H % p)
+def scalarmult(P, e):
+    Q = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1:
+            Q = add(Q, P)
+        P = add(P, P)
+        e >>= 1
+    return Q
+def eq(P, Q):
+    return (P[0] * Q[2] - Q[0] * P[2]) % p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % p == 0
+By = 4 * pow(5, p - 2, p) % p
+Bx = xrecover(By)
+if Bx & 1:
+    Bx = p - Bx
+B = (Bx, By, 1, Bx * By % p)
+A = decode_point(pub)
+R = decode_point(sig[:32])
+S = int.from_bytes(sig[32:], "little")
+if A is None or R is None or S >= L:
+    sys.exit(1)
+h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % L
+sys.exit(0 if eq(scalarmult(B, S), add(R, scalarmult(A, h))) else 1)
+PY
+    then
+      ok "官方 Ed25519 数字签名校验通过 (Python3)"
+      return 0
+    else
+      err "官方 Ed25519 数字签名校验失败（SHA256SUMS.sig 无效或被篡改），已拒绝安装！"
+      return 1
+    fi
+  fi
+
+  return 2
 }
 
 verify_sha256_value() {
@@ -457,13 +604,33 @@ do_install() {
   if [ -n "$EXPECTED_SHA256" ]; then
     verify_sha256_value "${tmp_dir}/${tar_name}" "$EXPECTED_SHA256"
   else
-    sha_file=""
-    if download_with_mirrors "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS"; then
-      sha_file="${tmp_dir}/SHA256SUMS"
-    elif download_with_mirrors "${base_url}/${tar_name}.sha256" "${tmp_dir}/${tar_name}.sha256"; then
-      sha_file="${tmp_dir}/${tar_name}.sha256"
+    sha_file="${tmp_dir}/SHA256SUMS"
+    sig_file="${tmp_dir}/SHA256SUMS.sig"
+    if ! download_with_mirrors "${base_url}/SHA256SUMS" "$sha_file"; then
+      err "下载统一校验清单 SHA256SUMS 失败，已拒绝安装（避免无版本标签回退）"
+      exit 1
+    fi
+    if download_with_mirrors "${base_url}/SHA256SUMS.sig" "$sig_file"; then
+      verify_rc=0
+      verify_ed25519_manifest "$sha_file" "$sig_file" "$tmp_dir" || verify_rc=$?
+      if [ "$verify_rc" -eq 1 ]; then
+        exit 1
+      elif [ "$verify_rc" -eq 2 ]; then
+        # Host lacks both Ed25519-capable OpenSSL and Python3 (e.g. minimal BusyBox OpenWrt):
+        # refuse untrusted third-party mirrors and require direct HTTPS fetch of SHA256SUMS from github.com.
+        warn "本机未安装支持 Ed25519 的 openssl 或 python3，无法离线验签 SHA256SUMS.sig。"
+        if [ -n "${LANLINK_MIRROR:-}" ]; then
+          err "无 Ed25519 验签工具时禁止信任自定义镜像 LANLINK_MIRROR，请先安装 openssl-util 或 python3 后重试"
+          exit 1
+        fi
+        info "正在强制直连 GitHub 官方 HTTPS 获取 SHA256SUMS 以保证完整性..."
+        if ! fetch_url "${base_url}/SHA256SUMS" "$sha_file" 0; then
+          err "无法直连 GitHub 官方校验清单且缺少 Ed25519 验签工具，已拒绝信任第三方镜像并中止安装"
+          exit 1
+        fi
+      fi
     else
-      err "下载校验文件 SHA256SUMS 失败"
+      err "下载官方签名文件 SHA256SUMS.sig 失败，已拒绝安装以防镜像篡改"
       exit 1
     fi
 
@@ -485,7 +652,7 @@ do_install() {
   fi
   pkg_dir_name="lanlink-cli-linux-${arch}"
   if ! awk -v pkgdir="$pkg_dir_name" '
-    /^h/ { exit 2 }
+    /^[hcb]/ { exit 2 }
     /^l/ {
       # Normalize spacing around "->" to handle both GNU tar ("a -> b") and BusyBox tar ("a->b")
       line = $0
@@ -495,7 +662,7 @@ do_install() {
       }
     }
   ' "${tmp_dir}/tar.verbose"; then
-    err "压缩包包含非法链接条目（仅允许 lanlink-cli -> lanlink 软链），已拒绝解压"
+    err "压缩包包含非法链接或设备节点条目（仅允许 lanlink-cli -> lanlink 软链），已拒绝解压"
     exit 1
   fi
   tar -xzf "${tmp_dir}/${tar_name}" -C "$tmp_dir"
@@ -592,11 +759,9 @@ do_install() {
     exit 1
   fi
 
-  rm -f "${BIN_DIR}/lanlink.bak" "${BIN_DIR}/lanlink.absent" "${LIB_DIR}/bin/easytier-core.bak" "${LIB_DIR}/bin/easytier-core.absent" "${LIB_DIR}/bin/easytier-cli.bak" "${LIB_DIR}/bin/easytier-cli.absent"
-
   # Cache a local copy of this installer for instant offline uninstall
   if [ -f "${extracted}/install-linux.sh" ]; then
-    install_exec "${extracted}/install-linux.sh" "${LIB_DIR}/install-linux.sh"
+    install_exec "${extracted}/install-linux.sh" "${LIB_DIR}/install-linux.sh" || true
   elif [ -f "$0" ]; then
     case "$0" in
       /dev/fd/*|/proc/self/fd/*) ;;
@@ -609,7 +774,12 @@ do_install() {
 
   if has_systemd; then
     info "正在配置并启动 systemd 后台常驻服务 (${SERVICE_NAME}.service)..."
-    cat > "$UNIT_FILE" <<EOF
+    unit_existed=0
+    if [ -f "$UNIT_FILE" ]; then
+      unit_existed=1
+      cp -f "$UNIT_FILE" "${UNIT_FILE}.bak" 2>/dev/null || true
+    fi
+    if ! cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=LanLink Virtual LAN Daemon
 After=network-online.target
@@ -627,12 +797,37 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable --now "${SERVICE_NAME}"
+    then
+      if [ "$unit_existed" -eq 1 ] && [ -f "${UNIT_FILE}.bak" ]; then
+        mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
+      else
+        rm -f "$UNIT_FILE" "${UNIT_FILE}.bak" 2>/dev/null || true
+      fi
+      rollback_binaries
+      exit 1
+    fi
+    if ! systemctl daemon-reload || ! systemctl enable --now "${SERVICE_NAME}"; then
+      warn "新版 systemd 服务启动失败，正在自动回滚旧版..."
+      if [ "$unit_existed" -eq 1 ] && [ -f "${UNIT_FILE}.bak" ]; then
+        mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
+      else
+        systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        rm -f "$UNIT_FILE" "${UNIT_FILE}.bak" 2>/dev/null || true
+      fi
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      rollback_binaries
+      exit 1
+    fi
+    rm -f "${UNIT_FILE}.bak"
     ok "systemd 后台服务已启动并设为开机自启"
   elif has_procd; then
     info "检测到 OpenWrt 环境，正在配置并启动 procd 常驻服务 (${PROCD_INIT})..."
-    cat > "$PROCD_INIT" <<EOF
+    procd_existed=0
+    if [ -f "$PROCD_INIT" ]; then
+      procd_existed=1
+      cp -f "$PROCD_INIT" "${PROCD_INIT}.bak" 2>/dev/null || true
+    fi
+    if ! cat > "$PROCD_INIT" <<EOF
 #!/bin/sh /etc/rc.common
 
 START=99
@@ -660,9 +855,28 @@ service_triggers() {
   procd_add_reload_trigger "network"
 }
 EOF
+    then
+      if [ "$procd_existed" -eq 1 ] && [ -f "${PROCD_INIT}.bak" ]; then
+        mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
+      else
+        rm -f "$PROCD_INIT" "${PROCD_INIT}.bak" 2>/dev/null || true
+      fi
+      rollback_binaries
+      exit 1
+    fi
     chmod 755 "$PROCD_INIT"
-    "$PROCD_INIT" enable
-    "$PROCD_INIT" start
+    if ! "$PROCD_INIT" enable || ! "$PROCD_INIT" start; then
+      warn "新版 OpenWrt procd 服务启动失败，正在自动回滚旧版..."
+      if [ "$procd_existed" -eq 1 ] && [ -f "${PROCD_INIT}.bak" ]; then
+        mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
+      else
+        "$PROCD_INIT" disable >/dev/null 2>&1 || true
+        rm -f "$PROCD_INIT" "${PROCD_INIT}.bak" 2>/dev/null || true
+      fi
+      rollback_binaries
+      exit 1
+    fi
+    rm -f "${PROCD_INIT}.bak"
     ok "OpenWrt procd 后台服务已启动并设为开机自启"
     if [ ! -e /dev/net/tun ]; then
       warn "未检测到 /dev/net/tun 虚拟网卡设备；如需启用 TUN 子网网关请先安装：opkg update && opkg install kmod-tun"
@@ -680,6 +894,9 @@ EOF
       info "未检测到 systemd / procd，后续执行 lanlink 时将自动在后台拉起常驻守护进程。"
     fi
   fi
+
+  # Remove rollback backups ONLY after binaries and service manager startup have succeeded.
+  rm -f "${BIN_DIR}/lanlink.bak" "${BIN_DIR}/lanlink.absent" "${LIB_DIR}/bin/easytier-core.bak" "${LIB_DIR}/bin/easytier-core.absent" "${LIB_DIR}/bin/easytier-cli.bak" "${LIB_DIR}/bin/easytier-cli.absent"
 
   printf '\n%s============================================================%s\n' "$C_GREEN" "$C_RESET"
   printf '%s  🎉 LanLink %s 安装完成！%s\n' "$C_BOLD" "$tag" "$C_RESET"

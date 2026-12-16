@@ -273,10 +273,9 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final media = MediaQuery.of(context);
-    // Keep the floating toast clear of the bottom NavigationBar on compact layouts.
+    // Keep the floating toast clear of the bottom NavigationBar (active at width < 620 in main.dart).
     final bottomOffset =
-        (AppBreakpoints.isMobileWidth(media.size.width) ? 84.0 : 22.0) +
-            media.viewPadding.bottom;
+        (media.size.width < 620 ? 84.0 : 22.0) + media.viewPadding.bottom;
 
     final bgColor = cs.inverseSurface;
     final fgColor = cs.onInverseSurface;

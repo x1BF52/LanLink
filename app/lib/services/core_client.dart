@@ -63,7 +63,7 @@ class CoreClient {
   // (never embedded in the URL query string so error logs/diagnostics can never leak it).
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.9.4';
+  static const String expectedCoreVersion = '0.9.5';
 
   static final RegExp _externalTokenFormatRe =
       RegExp(r'^[0-9a-fA-F]{32,128}$');
@@ -353,10 +353,12 @@ class CoreClient {
           }
           _authToken = prevToken;
         }
-        if (running.runMode == 'service') {
+        if (running.runMode == 'service' || running.runMode == 'headless') {
           _logClient(
             'warn',
-            '检测到 LanLink 系统服务正在运行，但当前账号无权读取服务令牌（请以安装服务的账号或管理员运行）',
+            running.runMode == 'service'
+                ? '检测到 LanLink 系统服务正在运行，但当前账号无权读取服务令牌（请以安装服务的账号或管理员运行）'
+                : '检测到后台无头引擎正在运行，但无法读取或校验其鉴权令牌，已避免强制终止后台联机',
           );
           return false;
         }
@@ -1134,8 +1136,14 @@ class CoreClient {
     );
   }
 
-  Future<void> switchActiveRoleToClient() async {
-    await _request('POST', '/api/v1/session/switch-to-client');
+  Future<void> switchActiveRoleToClient({String? sessionId}) async {
+    await _request(
+      'POST',
+      '/api/v1/session/switch-to-client',
+      body: sessionId != null && sessionId.isNotEmpty
+          ? {'session_id': sessionId}
+          : null,
+    );
   }
 
   Future<void> setSessionForceRelay(

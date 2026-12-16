@@ -81,7 +81,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                 nicknameCustomized: true,
                               ),
                             );
-                            if (!ok) return;
+                            if (!ok || !mounted) return;
                             _syncedNickname = name;
                             _nicknameCtrl.text = name;
                             if (context.mounted) {

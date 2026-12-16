@@ -25,6 +25,8 @@ Future<void> showWolWakeDialog(
         : '',
   );
 
+  final pinnedRoomId = initialSnap.runningSavedRoom?.id;
+  final pinnedSessionId = initialSnap.session.sessionId;
   var devices = List<WolDevice>.from(
     initialSnap.runningSavedRoom?.wolDevices ?? const [],
   );
@@ -64,11 +66,33 @@ Future<void> showWolWakeDialog(
                 statusIsError = false;
               });
               try {
-                final curSessionId = controller.snapshot.session.sessionId;
+                final curSnap = controller.snapshot;
+                final curSessionId = curSnap.session.sessionId;
+                final curRoomId = curSnap.runningSavedRoom?.id;
+                final roomChanged = pinnedRoomId != null &&
+                    curRoomId != pinnedRoomId;
+                final sessionChanged = pinnedSessionId.isNotEmpty
+                    ? curSessionId != pinnedSessionId
+                    : !curSnap.session.isActive;
+                if (roomChanged || sessionChanged) {
+                  if (ctx.mounted) {
+                    setState(() {
+                      wakingKey = null;
+                      statusMsg = s.t(
+                        '当前焦点房间已切换或断开，请重新打开远程唤醒弹窗',
+                        'Focused room changed or disconnected — please reopen this dialog',
+                      );
+                      statusIsError = true;
+                    });
+                  }
+                  return;
+                }
                 final msg = await controller.wakeWolDevice(
                   mac: mac,
                   relayIp: relayIp,
-                  sessionId: curSessionId.isNotEmpty ? curSessionId : null,
+                  sessionId: pinnedSessionId.isNotEmpty
+                      ? pinnedSessionId
+                      : (curSessionId.isNotEmpty ? curSessionId : null),
                 );
                 if (ctx.mounted) {
                   setState(() {
@@ -90,7 +114,23 @@ Future<void> showWolWakeDialog(
 
             Future<bool> persistDevices(List<WolDevice> next) async {
               final curRoom = controller.snapshot.runningSavedRoom;
-              if (curRoom == null) return false;
+              final curSessionId = controller.snapshot.session.sessionId;
+              if (curRoom == null ||
+                  pinnedRoomId == null ||
+                  curRoom.id != pinnedRoomId ||
+                  (pinnedSessionId.isNotEmpty &&
+                      curSessionId != pinnedSessionId)) {
+                if (ctx.mounted) {
+                  setState(() {
+                    statusMsg = s.t(
+                      '当前房间已切换或断开，已阻止跨房间写入白名单，请重新打开弹窗',
+                      'Active room changed or disconnected — blocked cross-room save',
+                    );
+                    statusIsError = true;
+                  });
+                }
+                return false;
+              }
               setState(() => savingDevice = true);
               try {
                 final updated = await controller.saveRoom(
@@ -372,11 +412,11 @@ Future<void> showWolWakeDialog(
                         ),
                         hintText: session.hostVirtualIp.isNotEmpty
                             ? s.t(
-                                '留空使用本机 ${session.hostVirtualIp}',
+                                '留空使用房主 IP ${session.hostVirtualIp}',
                                 'Blank = host ${session.hostVirtualIp}',
                               )
                             : s.t(
-                                '留空使用本机 10.144.144.1',
+                                '留空使用房主 IP 10.144.144.1',
                                 'Blank = host 10.144.144.1',
                               ),
                         prefixIcon: const Icon(Icons.router_outlined, size: 19),

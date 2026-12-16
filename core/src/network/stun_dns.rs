@@ -1515,7 +1515,14 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
         };
         (true, Some(clean))
     } else {
-        // Raw UDP and WireGuard relays intentionally drop unauthenticated probes.
+        // Raw UDP and WireGuard relays intentionally drop unauthenticated probes,
+        // but reject if DNS only returned proxy Fake-IPs (`198.18.0.0/15`).
+        let has_real_addr = addrs
+            .iter()
+            .any(|a| !matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+        if !has_real_addr {
+            return (false, None);
+        }
         // Mark as DNS-resolved/ready with `None` RTT so UI shows "UDP 就绪" instead of a fake 0ms reading.
         (true, None)
     }

@@ -24,8 +24,13 @@ Cargo.lock
 *.apk
 
 # Local runtime config / secrets
+.env
 .lanlink-data/
+lanlink-data/
+lanlink-relay-data/
 *.secret.key
+*.p12
+*.jks
 vps_nodes.json
 
 # IDE / OS / Python

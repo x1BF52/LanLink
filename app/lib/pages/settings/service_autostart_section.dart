@@ -474,7 +474,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                             _updatingAutoStart)
                                         ? null
                                         : _installOrUpgradeService,
-                                    icon: _updatingAutoStart
+                                    icon: isInstallBusy
                                         ? const SizedBox(
                                             width: 14,
                                             height: 14,
@@ -487,7 +487,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                             size: 17,
                                           ),
                                     label: Text(
-                                      _updatingAutoStart &&
+                                      isInstallBusy &&
                                               _serviceActionStep != null
                                           ? _serviceActionStep!
                                           : s.t(

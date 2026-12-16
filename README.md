@@ -81,11 +81,11 @@
 脚本严格兼容 POSIX `sh`（支持 OpenWrt 默认环境），自动识别 `x86_64` / `arm64` 并注册 `systemd` 或 OpenWrt `procd` 后台服务：
 
 ```bash
-# 官方源一键安装
+# 官方源一键安装（内置官方 Ed25519 公钥自动校验 SHA256SUMS.sig，防镜像篡改）
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
 
-# 国内服务器 / 软路由加速安装
-sh -c "$(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
+# 如直连 GitHub 超时，可指定国内加速镜像（安装脚本仍会强制用内置 Ed25519 公钥验签）：
+# LANLINK_MIRROR=https://gh-proxy.com/ sh -c "$(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
 ```
 
 安装完成后，任意目录输入 **`lanlink`**（系统服务用 `sudo lanlink`）即可打开交互管理面板，**退出面板或关闭 SSH 均不断线**。
@@ -163,7 +163,7 @@ sudo lanlink update                                  # 验签后平滑升级（�
 仓库内置开箱即用的 [docker-compose.yml](docker-compose.yml)，适配群晖、威联通、飞牛 fnOS、Unraid、TrueNAS 及普通 Linux：
 
 ```bash
-# 1. 启动 NAS 异地组网网关（支持固定虚拟 IP、单机 /32 分享与 WoL 代发）
+# 1. 启动 NAS 异地组网网关（先在同目录 .env 配置 LANLINK_INVITE，或配置 LANLINK_ROOM_NAME + LANLINK_ROOM_SECRET；留空则会待机启动并支持 exec lanlink host）
 docker compose up -d lanlink-nas
 
 # 2. 启动 VPS 私有中继节点（纯 No-TUN、支持房间白名单 / 仅打洞模式 / 带宽限速）

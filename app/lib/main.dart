@@ -374,6 +374,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
       return AppExitResponse.exit;
     }
     _exiting = true;
+    cleanupWindowsSystemNotification();
     try {
       await _controller.shutdownCleanly();
       releaseSingleInstanceWindows();

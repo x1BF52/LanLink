@@ -543,8 +543,10 @@ pub fn apply_autostart_os(
     #[cfg(windows)]
     {
         if !enable {
-            win_impl::delete_registry_run()?;
+            // Delete elevated Task Scheduler entry FIRST so a missing-elevation error does not
+            // leave a half-disabled state after removing HKCU Run.
             win_impl::delete_scheduled_task()?;
+            win_impl::delete_registry_run()?;
             return Ok(query_autostart_status(launcher_exe, any_selected_room_is_tun));
         }
 

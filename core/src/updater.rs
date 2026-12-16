@@ -581,33 +581,6 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
     Err(format!("检查更新失败（{last_err}）"))
 }
 
-/// Fetch official SHA-256 ONLY from direct GitHub under the exact expected release tag.
-fn fetch_official_sha256(
-    sha256_url: &str,
-    expected_tag: &str,
-    asset_name: &str,
-    ua: &str,
-) -> Option<String> {
-    if !is_pinned_release_url_for_tag(sha256_url, expected_tag) {
-        return None;
-    }
-    let direct_agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(3500))
-        .timeout(Duration::from_secs(5))
-        .build();
-    let resp = direct_agent.get(sha256_url).set("User-Agent", ua).call().ok()?;
-    let text = resp.into_string().ok()?;
-    if sha256_url.ends_with("/SHA256SUMS") {
-        let signed_tag = parse_sha256sums_release_tag(&text)?;
-        if signed_tag != expected_tag {
-            return None;
-        }
-        parse_sha256sums_entry(&text, asset_name)
-    } else {
-        parse_sha256sums_entry(&text, asset_name).or_else(|| parse_sha256_hex(&text))
-    }
-}
-
 #[derive(Debug, Clone)]
 enum VerifiedReleaseTrust {
     /// Unified `SHA256SUMS` + `SHA256SUMS.sig` verified with embedded Ed25519 public key and bound to release tag.
@@ -640,6 +613,13 @@ fn build_mirror_prefixes(custom_mirror: Option<&str>) -> Vec<String> {
     prefixes
 }
 
+#[derive(Debug, Clone)]
+enum ReleaseTrustFetch {
+    Verified(VerifiedReleaseTrust),
+    VerificationFailed(String),
+    Unavailable,
+}
+
 /// Fetch and cryptographically verify `SHA256SUMS` + `SHA256SUMS.sig` (tag-bound)
 /// from official GitHub or any mirror against the hardcoded Ed25519 public key.
 fn fetch_release_trust(
@@ -648,15 +628,22 @@ fn fetch_release_trust(
     asset_name: &str,
     custom_mirror: Option<&str>,
     ua: &str,
-) -> Option<VerifiedReleaseTrust> {
+) -> ReleaseTrustFetch {
     if !is_pinned_release_url_for_tag(sig_url, expected_tag) {
-        return None;
+        return ReleaseTrustFetch::VerificationFailed(
+            "签名地址未通过目标版本路径校验".to_string(),
+        );
     }
-    let manifest_canonical = sig_url.strip_suffix(".sig")?;
+    let Some(manifest_canonical) = sig_url.strip_suffix(".sig") else {
+        return ReleaseTrustFetch::VerificationFailed("签名地址格式无效".to_string());
+    };
     if !manifest_canonical.ends_with("/SHA256SUMS") {
-        return None;
+        return ReleaseTrustFetch::VerificationFailed(
+            "仅接受统一签名清单 SHA256SUMS.sig".to_string(),
+        );
     }
     let prefixes = build_mirror_prefixes(custom_mirror);
+    let mut last_verify_err: Option<String> = None;
     for prefix in &prefixes {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(4))
@@ -673,19 +660,32 @@ fn fetch_release_trust(
         let Ok(s_resp) = agent.get(&sig_fetch_url).set("User-Agent", ua).call() else {
             continue;
         };
-        let Ok(sig_text) = s_resp.into_string() else {
+        let Some(sig_bytes) = read_bounded_response_bytes(s_resp, 4 * 1024) else {
             continue;
         };
-        if let Ok(expected_sha256) = verify_sha256sums_manifest_for_tag(
+        let Ok(sig_text) = String::from_utf8(sig_bytes) else {
+            continue;
+        };
+        match verify_sha256sums_manifest_for_tag(
             &manifest_bytes,
             &sig_text,
             asset_name,
             Some(expected_tag),
         ) {
-            return Some(VerifiedReleaseTrust::SignedManifest { expected_sha256 });
+            Ok(expected_sha256) => {
+                return ReleaseTrustFetch::Verified(VerifiedReleaseTrust::SignedManifest {
+                    expected_sha256,
+                });
+            }
+            Err(e) => {
+                last_verify_err = Some(e);
+            }
         }
     }
-    None
+    match last_verify_err {
+        Some(e) => ReleaseTrustFetch::VerificationFailed(e),
+        None => ReleaseTrustFetch::Unavailable,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1362,90 +1362,101 @@ fn download_and_apply_blocking(
         info.asset_name.trim().to_string()
     };
     let custom_mirror_owned = custom_mirror.map(str::to_string);
-    let (release_trust, ranked) = std::thread::scope(|s| {
+    let (release_trust_res, ranked) = std::thread::scope(|s| {
         let ua_ref = &ua;
         let cm_ref = custom_mirror_owned.as_deref();
         let asset_ref = asset_name_for_verify.as_str();
         let tag_ref = expected_tag.as_str();
-        let sig_handle = s.spawn(move || {
-            sig_url_opt
-                .as_deref()
-                .and_then(|u| fetch_release_trust(u, tag_ref, asset_ref, cm_ref, ua_ref))
+        let sig_handle = s.spawn(move || match sig_url_opt.as_deref() {
+            Some(u) => fetch_release_trust(u, tag_ref, asset_ref, cm_ref, ua_ref),
+            None => ReleaseTrustFetch::Unavailable,
         });
         let race_handle = s.spawn(move || race_download_mirrors(&dl_url_trimmed, cm_ref, ua_ref));
-        let trust = sig_handle.join().ok().flatten();
+        let trust = sig_handle.join().unwrap_or(ReleaseTrustFetch::Unavailable);
         let mirrors = race_handle.join().unwrap_or_default();
         (trust, mirrors)
     });
 
-    // Secondary authoritative official SHA-256: use metadata digest when already checked via official
-    // GitHub API, and ONLY perform a network fetch to direct GitHub if Ed25519 signature is absent
-    // (avoiding a 4s blocked-GitHub stall for domestic users when Ed25519 sig already succeeded!).
+    // Hard fail-closed policy: require a valid Ed25519-signed, tag-bound SHA256SUMS manifest
+    // on ALL channels (including direct GitHub) — never downgrade to an unsigned SHA-256 fallback.
+    let release_trust = match release_trust_res {
+        ReleaseTrustFetch::Verified(trust) => trust,
+        ReleaseTrustFetch::VerificationFailed(e) => {
+            return Err(format!(
+                "官方 Ed25519 签名清单校验失败，已拒绝自动安装（{e}）"
+            ));
+        }
+        ReleaseTrustFetch::Unavailable => {
+            return Err(
+                "未能获取官方 Ed25519 签名清单 SHA256SUMS.sig，已拒绝自动安装以防篡改（可稍后重试或前往 GitHub Release 手动下载）"
+                    .to_string(),
+            );
+        }
+    };
+
+    // Secondary cross-check when GitHub API already provided a release asset digest.
     let official_sha256: Option<String> = if info.checked_via == "GitHub 官方" {
         info.sha256.as_deref().and_then(parse_sha256_hex)
     } else {
         None
-    }
-    .or_else(|| {
-        if release_trust.is_some() {
-            None
-        } else {
-            info.sha256_url
-                .as_deref()
-                .and_then(|u| fetch_official_sha256(u, &expected_tag, &asset_name_for_verify, &ua))
-        }
-    });
+    };
 
     let verify_and_commit = |actual_sha: &str,
-                             is_official_direct: bool,
+                             _is_official_direct: bool,
                              label: &str|
      -> Result<&'static str, String> {
-        // Hard rule: NEVER install an unsigned binary from a third-party mirror!
-        if let Some(ref trust) = release_trust {
-            match trust {
-                VerifiedReleaseTrust::SignedManifest { expected_sha256 } => {
-                    if actual_sha != expected_sha256 {
-                        return Err(format!(
-                            "{label}: 安装包 SHA-256 与官方 Ed25519 签名清单不一致，已拒绝"
-                        ));
-                    }
+        match &release_trust {
+            VerifiedReleaseTrust::SignedManifest { expected_sha256 } => {
+                if actual_sha != expected_sha256 {
+                    return Err(format!(
+                        "{label}: 安装包 SHA-256 与官方 Ed25519 签名清单不一致，已拒绝"
+                    ));
                 }
             }
-            if let Some(ref exp_sha) = official_sha256 {
-                if actual_sha != *exp_sha {
-                    return Err(format!("{label}: 官方 SHA-256 与签名摘要不一致，已拒绝"));
-                }
-            }
-            Ok("（Ed25519 官方数字签名校验通过）")
-        } else if is_official_direct {
-            if let Some(ref exp_sha) = official_sha256 {
-                if actual_sha != *exp_sha {
-                    return Err(format!("{label}: 官方 SHA-256 完整性校验不匹配，已拒绝"));
-                }
-                Ok("（GitHub 官方 SHA-256 校验通过）")
-            } else {
-                Err(format!(
-                    "{label}: 缺少官方 Ed25519 签名与官方 SHA-256 校验文件，已拒绝安装未校验安装包（可改用浏览器手动下载）"
-                ))
-            }
-        } else {
-            Err(format!(
-                "{label}: 未能获取官方 Ed25519 签名文件，已拒绝未签名第三方镜像以防篡改"
-            ))
         }
+        if let Some(ref exp_sha) = official_sha256 {
+            if actual_sha != *exp_sha {
+                return Err(format!("{label}: 官方 SHA-256 与签名摘要不一致，已拒绝"));
+            }
+        }
+        Ok("（Ed25519 官方数字签名校验通过）")
     };
 
-    let commit_part_to_final = |part: &Path, dst: &Path, label: &str| -> Result<(), String> {
-        if fs::rename(part, dst).is_err() {
-            if let Err(e) = fs::copy(part, dst) {
-                let _ = fs::remove_file(dst);
+    let commit_part_to_final =
+        |part: &Path, dst: &Path, expected_sha: &str, label: &str| -> Result<(), String> {
+            if fs::rename(part, dst).is_err() {
+                if let Err(e) = fs::copy(part, dst) {
+                    let _ = fs::remove_file(dst);
+                    let _ = fs::remove_file(part);
+                    return Err(format!("{label}: 落盘失败 ({e})"));
+                }
                 let _ = fs::remove_file(part);
-                return Err(format!("{label}: 落盘失败 ({e})"));
+                // Re-hash destination after copy fallback to guard against disk corruption or TOCTOU.
+                let mut f = fs::File::open(dst)
+                    .map_err(|e| format!("{label}: 落盘后复核打开失败 ({e})"))?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = f
+                        .read(&mut buf)
+                        .map_err(|e| format!("{label}: 落盘后复核读取失败 ({e})"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let copied_sha = hex::encode(hasher.finalize());
+                if copied_sha != expected_sha {
+                    let _ = fs::remove_file(dst);
+                    return Err(format!(
+                        "{label}: 落盘后 SHA-256 复核不一致（预期 {}，实际 {}），已拒绝",
+                        &expected_sha[..12.min(expected_sha.len())],
+                        &copied_sha[..12.min(copied_sha.len())]
+                    ));
+                }
             }
-            let _ = fs::remove_file(part);
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     let mut used_mirror = String::new();
     let mut verify_tag = "";
@@ -1460,7 +1471,6 @@ fn download_and_apply_blocking(
             m.supports_range
                 && m.probe_bps > 0
                 && m.total_bytes.is_some_and(|n| n >= MIN_PARALLEL_SIZE)
-                && (release_trust.is_some() || m.is_official_direct)
         })
         .cloned()
         .collect();
@@ -1477,7 +1487,12 @@ fn download_and_apply_blocking(
             ) {
                 Ok((_, actual_sha, label, all_official)) => {
                     match verify_and_commit(&actual_sha, all_official, &label) {
-                        Ok(tag) => match commit_part_to_final(&part_path, &final_path, &label) {
+                        Ok(tag) => match commit_part_to_final(
+                            &part_path,
+                            &final_path,
+                            &actual_sha,
+                            &label,
+                        ) {
                             Ok(()) => {
                                 used_mirror = label;
                                 verify_tag = tag;
@@ -1508,13 +1523,6 @@ fn download_and_apply_blocking(
 
         let candidate_count = ranked.len();
         for (idx, cand) in ranked.into_iter().enumerate() {
-            if !cand.is_official_direct && release_trust.is_none() {
-                last_err = format!(
-                    "{}: 未获取到官方 Ed25519 签名，已跳过第三方镜像以防篡改",
-                    cand.label
-                );
-                continue;
-            }
             let _ = fs::remove_file(&part_path);
             emit(0, cand.total_bytes, &cand.label, "connecting", None);
             let resp = match agent.get(&cand.url).set("User-Agent", &ua).call() {
@@ -1612,8 +1620,12 @@ fn download_and_apply_blocking(
                 }
                 Ok((_, actual_sha)) => {
                     match verify_and_commit(&actual_sha, cand.is_official_direct, &cand.label) {
-                        Ok(tag) => match commit_part_to_final(&part_path, &final_path, &cand.label)
-                        {
+                        Ok(tag) => match commit_part_to_final(
+                            &part_path,
+                            &final_path,
+                            &actual_sha,
+                            &cand.label,
+                        ) {
                             Ok(()) => {
                                 used_mirror = cand.label;
                                 verify_tag = tag;

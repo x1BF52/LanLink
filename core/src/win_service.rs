@@ -142,13 +142,28 @@ pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
 }
 
 /// Build the `sc.exe create` binPath command string for `LanLinkService`.
-pub fn format_service_bin_path(exe_path: &Path, data_dir: &Path, easytier_dir: &Path) -> String {
-    format!(
-        "\"{}\" --service --data-dir \"{}\" --easytier-dir \"{}\"",
-        exe_path.to_string_lossy(),
-        data_dir.to_string_lossy(),
-        easytier_dir.to_string_lossy()
-    )
+pub fn format_service_bin_path(
+    exe_path: &Path,
+    data_dir: &Path,
+    easytier_dir: &Path,
+    port: u16,
+) -> String {
+    if port != 17890 {
+        format!(
+            "\"{}\" --service --port {} --data-dir \"{}\" --easytier-dir \"{}\"",
+            exe_path.to_string_lossy(),
+            port,
+            data_dir.to_string_lossy(),
+            easytier_dir.to_string_lossy()
+        )
+    } else {
+        format!(
+            "\"{}\" --service --data-dir \"{}\" --easytier-dir \"{}\"",
+            exe_path.to_string_lossy(),
+            data_dir.to_string_lossy(),
+            easytier_dir.to_string_lossy()
+        )
+    }
 }
 
 /// Return the current OS user SID on Windows (None on Unix), used so non-elevated users can
@@ -183,17 +198,12 @@ pub fn write_runtime_token_file(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
+        let _empty = opts
             .open(&tmp)
             .map_err(|e| format!("创建令牌临时文件失败: {e}"))?;
-        if let Err(e) = f.write_all(token.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("写入令牌文件失败: {e}"));
-        }
-        let _ = f.sync_all();
     }
-    // Lock ACLs on the temporary file BEFORE renaming into place so the token is never
-    // exposed with inherited directory permissions (e.g. Users:RX) even transiently.
+    // Lock ACLs on the empty temporary file BEFORE writing any secret bytes so the token is
+    // never exposed with inherited directory permissions (e.g. Users:RX) even for a single millisecond.
     #[cfg(windows)]
     {
         if let Err(e) = win_impl::restrict_token_file_acl(&tmp, grant_read_sid) {
@@ -204,6 +214,23 @@ pub fn write_runtime_token_file(
     #[cfg(not(windows))]
     {
         let _ = grant_read_sid;
+    }
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("打开已锁权限的令牌临时文件失败: {e}"))?;
+        if let Err(e) = f.write_all(token.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入令牌文件失败: {e}"));
+        }
+        let _ = f.sync_all();
     }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -569,8 +596,47 @@ mod win_impl {
         Ok(())
     }
 
+    /// Reject symlinks / NTFS junctions (reparse points) before operating on privileged service paths.
+    fn reject_reparse_point(path: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(format!(
+                        "拒绝操作符号链接或目录联接点以防提权劫持: {}",
+                        path.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("检查服务目录属性失败 ({}): {e}", path.display())),
+        }
+    }
+
+    /// Take Administrators ownership of `dir` before stripping inherited ACLs so a standard user who
+    /// pre-created a directory under `C:\ProgramData` cannot retain implicit `WRITE_DAC` ownership rights.
+    fn set_dir_owner_administrators(dir: &Path) -> Result<(), String> {
+        let dir_str = dir.to_string_lossy().into_owned();
+        let out = run_hidden("icacls.exe", &[&dir_str, "/setowner", "*S-1-5-32-544"])
+            .map_err(|e| format!("重置服务目录所有者失败 (icacls /setowner): {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "重置服务目录所有者失败 (icacls exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
     /// Lock service binary directory so non-admins cannot plant/overwrite `lanlink-core.exe` or `easytier-core.exe`.
     fn restrict_service_bin_dir_acl(dir: &Path) -> Result<(), String> {
+        reject_reparse_point(dir)?;
+        set_dir_owner_administrators(dir)?;
         let dir_str = dir.to_string_lossy().into_owned();
         let out = run_hidden(
             "icacls.exe",
@@ -598,6 +664,8 @@ mod win_impl {
 
     /// Lock service data directory so SYSTEM, Administrators, and installing user can access configs.
     fn restrict_service_data_dir_acl(dir: &Path, installer_sid: Option<&str>) -> Result<(), String> {
+        reject_reparse_point(dir)?;
+        set_dir_owner_administrators(dir)?;
         let dir_str = dir.to_string_lossy().into_owned();
         let mut args: Vec<String> = vec![
             dir_str,
@@ -730,13 +798,20 @@ mod win_impl {
             }
         }
 
+        let svc_root = service_root_dir();
+        reject_reparse_point(&svc_root)?;
+        reject_reparse_point(&svc_dir)?;
+        reject_reparse_point(&svc_et_dir)?;
+        reject_reparse_point(&svc_data)?;
+
         fs::create_dir_all(&svc_et_dir)
             .map_err(|e| format!("创建服务目录 {} 失败: {e}", svc_et_dir.display()))?;
         fs::create_dir_all(&svc_data)
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
-        // Lock both binary AND data directory ACLs BEFORE copying executables or `.secret.key`
-        // so secrets/binaries are never exposed under inherited Users permissions (fail-closed).
+        // Lock root, binary AND data directory owners/ACLs BEFORE copying executables or `.secret.key`
+        // so secrets/binaries are never exposed under inherited Users permissions or pre-created owner hijacks.
+        restrict_service_bin_dir_acl(&svc_root)?;
         restrict_service_bin_dir_acl(&svc_dir)?;
         restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref())?;
 
@@ -818,9 +893,25 @@ mod win_impl {
         };
         let meta_bytes =
             serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化服务元数据失败: {e}"))?;
-        let _ = fs::write(service_meta_path(), meta_bytes);
+        let meta_path = service_meta_path();
+        let meta_tmp = svc_root.join(format!("service_meta.{}.tmp", uuid::Uuid::new_v4()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&meta_tmp)
+                .map_err(|e| format!("创建服务元数据临时文件失败: {e}"))?;
+            f.write_all(&meta_bytes)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("写入服务元数据失败: {e}"))?;
+        }
+        if let Err(e) = fs::rename(&meta_tmp, &meta_path) {
+            let _ = fs::remove_file(&meta_tmp);
+            return Err(format!("提交服务元数据失败: {e}"));
+        }
 
-        let bin_path_arg = format_service_bin_path(&target_core, &svc_data, &svc_et_dir);
+        let bin_path_arg =
+            format_service_bin_path(&target_core, &svc_data, &svc_et_dir, service_port);
 
         let sc_out = if already_installed {
             run_hidden(
@@ -914,14 +1005,28 @@ mod win_impl {
         }
 
         if active_run_mode == "service" {
-            // Copy current exe to %TEMP% so the detached helper can stop & delete the service cleanly
-            // without holding a file lock inside C:\ProgramData\LanLink\service\.
+            // Stage detached uninstall helper inside a fresh ACL-locked directory so SYSTEM never
+            // executes an unhardened binary directly from shared `%TEMP%`, while still allowing
+            // `C:\ProgramData\LanLink\service\` to be deleted cleanly.
             let cur_exe = std::env::current_exe()
                 .map_err(|e| format!("无法获取服务程序路径: {e}"))?;
-            let helper_exe = std::env::temp_dir()
-                .join(format!("lanlink-svc-uninstall-{}.exe", uuid::Uuid::new_v4()));
-            fs::copy(&cur_exe, &helper_exe)
-                .map_err(|e| format!("创建卸载辅助程序失败: {e}"))?;
+            let helper_dir = std::env::temp_dir()
+                .join(format!("lanlink-svc-uninstall-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&helper_dir)
+                .map_err(|e| format!("创建卸载辅助目录失败: {e}"))?;
+            if let Err(e) = restrict_service_bin_dir_acl(&helper_dir) {
+                let _ = fs::remove_dir_all(&helper_dir);
+                return Err(e);
+            }
+            let helper_exe = helper_dir.join("lanlink-core-uninstall.exe");
+            if let Err(e) = copy_file_atomically(&cur_exe, &helper_exe) {
+                let _ = fs::remove_dir_all(&helper_dir);
+                return Err(format!("创建卸载辅助程序失败: {e}"));
+            }
+            if !files_identical_sha256(&cur_exe, &helper_exe) {
+                let _ = fs::remove_dir_all(&helper_dir);
+                return Err("卸载辅助程序完整性校验失败".to_string());
+            }
             let my_pid = std::process::id();
             spawn_detached_helper(&helper_exe, "--helper-uninstall-service", my_pid)?;
             return Ok((
@@ -938,7 +1043,17 @@ mod win_impl {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let _ = run_hidden("sc.exe", &["delete", SERVICE_NAME]);
+        let del_out = run_hidden("sc.exe", &["delete", SERVICE_NAME])
+            .map_err(|e| format!("执行 sc delete 失败: {e}"))?;
+        let (still_installed, _) = query_sc_status();
+        if !del_out.status.success() && still_installed {
+            return Err(format!(
+                "卸载服务失败 (sc delete exit {:?}): {} {}",
+                del_out.status.code(),
+                String::from_utf8_lossy(&del_out.stdout).trim(),
+                String::from_utf8_lossy(&del_out.stderr).trim()
+            ));
+        }
         let _ = fs::remove_dir_all(service_bin_dir());
         Ok((false, "已卸载 LanLink Windows 系统服务".to_string()))
     }
@@ -1075,7 +1190,7 @@ mod win_impl {
         *SERVICE_STATUS_HANDLE_CELL
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = handle as usize;
-        report_status(handle, SERVICE_START_PENDING, 10_000);
+        report_status(handle, SERVICE_START_PENDING, 30_000);
 
         let shutdown = Arc::new(Notify::new());
         let _ = SERVICE_SHUTDOWN.set(shutdown.clone());
@@ -1086,15 +1201,35 @@ mod win_impl {
         };
 
         let meta = read_service_meta();
-        let token = read_trimmed_token(&service_token_path()).unwrap_or_else(|| {
-            let fresh = generate_runtime_token();
-            let _ = write_runtime_token_file(
-                &service_token_path(),
-                &fresh,
-                meta.as_ref().and_then(|m| m.installer_sid.as_deref()),
-            );
-            fresh
-        });
+        let token_path = service_token_path();
+        let mut maybe_token = read_trimmed_token(&token_path);
+        if maybe_token.is_none() && token_path.exists() {
+            // Retry briefly if an AV scanner transiently holds a lock on `service_token.txt`
+            // so we never rotate the token out from under an already-authenticated GUI.
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(80));
+                maybe_token = read_trimmed_token(&token_path);
+                if maybe_token.is_some() {
+                    break;
+                }
+            }
+        }
+        let token = match maybe_token {
+            Some(existing) => existing,
+            None => {
+                let fresh = generate_runtime_token();
+                if let Err(e) = write_runtime_token_file(
+                    &token_path,
+                    &fresh,
+                    meta.as_ref().and_then(|m| m.installer_sid.as_deref()),
+                ) {
+                    tracing::error!("LanLinkService failed to write runtime token: {e}");
+                    report_status(handle, SERVICE_STOPPED, 0);
+                    return;
+                }
+                fresh
+            }
+        };
 
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1214,10 +1349,21 @@ SERVICE_NAME: LanLinkService
             Path::new(r"C:\ProgramData\LanLink\service\lanlink-core.exe"),
             Path::new(r"C:\ProgramData\LanLink\data"),
             Path::new(r"C:\ProgramData\LanLink\service\bin"),
+            17890,
         );
         assert_eq!(
             s,
             r#""C:\ProgramData\LanLink\service\lanlink-core.exe" --service --data-dir "C:\ProgramData\LanLink\data" --easytier-dir "C:\ProgramData\LanLink\service\bin""#
+        );
+        let custom = format_service_bin_path(
+            Path::new(r"C:\ProgramData\LanLink\service\lanlink-core.exe"),
+            Path::new(r"C:\ProgramData\LanLink\data"),
+            Path::new(r"C:\ProgramData\LanLink\service\bin"),
+            17990,
+        );
+        assert_eq!(
+            custom,
+            r#""C:\ProgramData\LanLink\service\lanlink-core.exe" --service --port 17990 --data-dir "C:\ProgramData\LanLink\data" --easytier-dir "C:\ProgramData\LanLink\service\bin""#
         );
     }
 

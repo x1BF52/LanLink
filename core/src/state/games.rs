@@ -229,53 +229,70 @@ impl AppState {
         if enable {
             if let Some(bport) = preset.broadcast_port {
                 // Only auto-enable THIS preset's broadcast port on the target room (never inject unrelated 4445!).
-                let is_target_tun = if let Some(ref slot) = target_slot_for_broadcast {
-                    let s = slot.info.read().await;
-                    if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
-                        s.mode == NetworkMode::Tun
-                    } else {
-                        self.is_effective_tun_mode().await
-                    }
-                } else {
-                    self.is_effective_tun_mode().await
-                };
-                if is_target_tun {
-                    let existing_room_ports: Vec<u16> =
-                        if let Some(ref slot) = target_slot_for_broadcast {
+                if let Some(ref slot) = target_slot_for_broadcast {
+                    let is_target_tun = {
+                        let s = slot.info.read().await;
+                        if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
+                            s.mode == NetworkMode::Tun
+                        } else {
+                            self.is_effective_tun_mode().await
+                        }
+                    };
+                    if is_target_tun {
+                        let mut ports = {
                             let lr = slot.last_req.read().await;
                             if lr.broadcast_relay {
                                 lr.broadcast_ports.clone()
                             } else {
                                 Vec::new()
                             }
-                        } else {
-                            let cfg = self.persisted.read().await;
-                            let rid = target_room_id_for_broadcast
-                                .as_deref()
-                                .or(cfg.active_room_id.as_deref());
-                            rid.and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
-                                .filter(|r| r.broadcast_relay)
-                                .map(|r| r.broadcast_ports.clone())
-                                .unwrap_or_default()
                         };
-                    let mut ports = existing_room_ports;
-                    if !ports.contains(&bport) {
-                        ports.push(bport);
+                        if !ports.contains(&bport) {
+                            ports.push(bport);
+                        }
+                        if let Err(e) = self
+                            .toggle_broadcast_relay(true, Some(ports), Some(slot.session_id.as_str()))
+                            .await
+                        {
+                            self.append_log(
+                                "warn",
+                                "broadcast",
+                                format!("联动开启广播转发跳过: {e}"),
+                            )
+                            .await;
+                        }
                     }
-                    let target_sid = target_slot_for_broadcast
-                        .as_ref()
-                        .map(|s| s.session_id.as_str());
-                    if let Err(e) = self
-                        .toggle_broadcast_relay(true, Some(ports), target_sid)
-                        .await
-                    {
-                        self.append_log(
-                            "warn",
-                            "broadcast",
-                            format!("联动开启广播转发跳过: {e}"),
-                        )
+                } else if let Some(ref rid) = target_room_id_for_broadcast {
+                    // Target room is NOT currently live: mutate ONLY that saved room's broadcast config,
+                    // never falling back to `toggle_broadcast_relay(..., None)` which would hijack another focused room!
+                    let rid_owned = rid.clone();
+                    let listen_port = self.listen_port;
+                    let _ = self
+                        .mutate_persisted_opt(|cfg| {
+                            let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) else {
+                                return Ok(((), false));
+                            };
+                            if room.mode != NetworkMode::Tun {
+                                return Ok(((), false));
+                            }
+                            let mut ports = if room.broadcast_relay {
+                                room.broadcast_ports.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            if !ports.contains(&bport) {
+                                ports.push(bport);
+                            }
+                            let clean = crate::config::sanitize_broadcast_ports(&ports, listen_port);
+                            if clean.is_empty() {
+                                return Ok(((), false));
+                            }
+                            room.broadcast_relay = true;
+                            room.broadcast_ports = clean;
+                            room.updated_at = chrono::Utc::now();
+                            Ok(((), true))
+                        })
                         .await;
-                    }
                 }
             }
             self.append_log(
@@ -289,8 +306,8 @@ impl AppState {
                 // Clean up the broadcast port auto-added by this preset if no other enabled preset
                 // in the same room still requires it.
                 let all_presets = self.all_game_presets();
-                let (other_needs_port, current_enabled, current_ports) =
-                    if let Some(ref slot) = target_slot_for_broadcast {
+                if let Some(ref slot) = target_slot_for_broadcast {
+                    let (other_needs_port, current_enabled, current_ports) = {
                         let lr = slot.last_req.read().await;
                         let needed = lr.game_presets.iter().any(|pid| {
                             pid != preset_id
@@ -301,41 +318,55 @@ impl AppState {
                                     == Some(bport)
                         });
                         (needed, lr.broadcast_relay, lr.broadcast_ports.clone())
-                    } else {
-                        let cfg = self.persisted.read().await;
-                        let rid = target_room_id_for_broadcast
-                            .as_deref()
-                            .or(cfg.active_room_id.as_deref());
-                        if let Some(room) = rid.and_then(|id| cfg.rooms.iter().find(|r| r.id == id))
-                        {
+                    };
+                    if !other_needs_port && current_enabled && current_ports.contains(&bport) {
+                        let remaining: Vec<u16> = current_ports
+                            .into_iter()
+                            .filter(|&p| p != bport)
+                            .collect();
+                        if remaining.is_empty() {
+                            let _ = self
+                                .toggle_broadcast_relay(false, None, Some(slot.session_id.as_str()))
+                                .await;
+                        } else {
+                            let _ = self
+                                .toggle_broadcast_relay(
+                                    true,
+                                    Some(remaining),
+                                    Some(slot.session_id.as_str()),
+                                )
+                                .await;
+                        }
+                    }
+                } else if let Some(ref rid) = target_room_id_for_broadcast {
+                    // Target room is disconnected: update ONLY that room's persisted broadcast config.
+                    let rid_owned = rid.clone();
+                    let preset_id_owned = preset_id.to_string();
+                    let _ = self
+                        .mutate_persisted_opt(|cfg| {
+                            let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) else {
+                                return Ok(((), false));
+                            };
                             let needed = room.game_presets.iter().any(|pid| {
-                                pid != preset_id
+                                pid != &preset_id_owned
                                     && all_presets
                                         .iter()
                                         .find(|p| p.id == *pid)
                                         .and_then(|p| p.broadcast_port)
                                         == Some(bport)
                             });
-                            (needed, room.broadcast_relay, room.broadcast_ports.clone())
-                        } else {
-                            (false, false, Vec::new())
-                        }
-                    };
-                if !other_needs_port && current_enabled && current_ports.contains(&bport) {
-                    let remaining: Vec<u16> = current_ports
-                        .into_iter()
-                        .filter(|&p| p != bport)
-                        .collect();
-                    let target_sid = target_slot_for_broadcast
-                        .as_ref()
-                        .map(|s| s.session_id.as_str());
-                    if remaining.is_empty() {
-                        let _ = self.toggle_broadcast_relay(false, None, target_sid).await;
-                    } else {
-                        let _ = self
-                            .toggle_broadcast_relay(true, Some(remaining), target_sid)
-                            .await;
-                    }
+                            if needed || !room.broadcast_relay || !room.broadcast_ports.contains(&bport)
+                            {
+                                return Ok(((), false));
+                            }
+                            room.broadcast_ports.retain(|&p| p != bport);
+                            if room.broadcast_ports.is_empty() {
+                                room.broadcast_relay = false;
+                            }
+                            room.updated_at = chrono::Utc::now();
+                            Ok(((), true))
+                        })
+                        .await;
                 }
             }
             self.append_log(
@@ -635,6 +666,9 @@ impl AppState {
     ) -> Result<(), String> {
         let _op_guard = self.session_op_lock.lock().await;
         let target_slot = self.find_slot(session_id).await;
+        if session_id.is_some() && target_slot.is_none() {
+            return Err("目标会话已结束，请刷新后重试".into());
+        }
         let is_target_tun = if let Some(ref slot) = target_slot {
             slot.info.read().await.mode == NetworkMode::Tun
         } else {
@@ -891,6 +925,9 @@ impl AppState {
     ) -> Result<(), String> {
         let op_guard = self.session_op_lock.lock().await;
         let target_slot = self.find_slot(session_id).await;
+        if session_id.is_some() && target_slot.is_none() {
+            return Err("目标会话已结束，请刷新后重试".into());
+        }
 
         // Persist per-room Civ6 flag on the target room profile (never as a global app switch!)
         let target_room_id = if let Some(ref slot) = target_slot {
@@ -1183,7 +1220,21 @@ impl AppState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            Some(ip) => Some(ip),
+            Some(ip) => {
+                let parsed = ip
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| "探测目标 IP 格式无效，需为内网 IPv4 地址".to_string())?;
+                if !parsed.is_private()
+                    || parsed.is_loopback()
+                    || parsed.is_unspecified()
+                    || parsed.is_multicast()
+                    || parsed.is_broadcast()
+                    || parsed.is_link_local()
+                {
+                    return Err("探测目标 IP 必须为 RFC1918 内网单播地址（如 10.144.144.1）".into());
+                }
+                Some(ip)
+            }
             None => {
                 // Always prefer focused session's real host IP (supports dynamic subnet avoidance)
                 if let Some(slot) = self.focused_slot().await {

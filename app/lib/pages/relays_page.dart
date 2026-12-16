@@ -54,10 +54,12 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshExternalVpnStatus() async {
-    final active = await AndroidBridge.instance.hasExternalVpn();
-    if (mounted && active != _externalVpnActive) {
-      setState(() => _externalVpnActive = active);
-    }
+    try {
+      final active = await AndroidBridge.instance.hasExternalVpn();
+      if (mounted && active != _externalVpnActive) {
+        setState(() => _externalVpnActive = active);
+      }
+    } catch (_) {}
   }
 
   static const String _dockerWhitelistCmd =

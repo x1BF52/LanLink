@@ -23,6 +23,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -32,7 +33,10 @@ jobs:
         with:
           workspaces: core
 
-      - name: Build lanlink-sign & sign relays.json
+      - name: Build lanlink-sign (without signing secret)
+        run: cargo build --manifest-path core/Cargo.toml --bin lanlink-sign
+
+      - name: Sign relays.json with Ed25519
         env:
           LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |
@@ -41,7 +45,6 @@ jobs:
             echo "::error::Missing LANLINK_SIGNING_KEY secret"
             exit 1
           fi
-          cargo build --manifest-path core/Cargo.toml --bin lanlink-sign
           SIGN_BIN="./core/target/debug/lanlink-sign"
           if [ -f relays.json.sig ] && "$SIGN_BIN" verify-relays relays.json relays.json.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="; then
             echo "relays.json.sig is already valid and up to date."
@@ -51,6 +54,8 @@ jobs:
           "$SIGN_BIN" verify-relays relays.json relays.json.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
 
       - name: Commit updated relays.json.sig
+        env:
+          GH_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "$(git status --porcelain -- relays.json.sig)" ]; then
@@ -61,4 +66,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add relays.json.sig
           git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin "HEAD:${GITHUB_REF_NAME}"

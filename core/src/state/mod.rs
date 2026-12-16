@@ -227,6 +227,8 @@ impl SessionTrafficTracker {
     }
 }
 
+static GLOBAL_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
 pub struct AppState {
     pub store: Arc<ConfigStore>,
     pub easytier_dir: Option<PathBuf>,
@@ -267,6 +269,7 @@ pub struct AppState {
     pub broadcast_relay: Mutex<Option<LanBroadcastRelay>>,
     pub civ6: Mutex<Civ6AddonManager>,
     pub(crate) poke_cooldowns: Mutex<HashMap<(String, Ipv4Addr), Instant>>,
+    pub(crate) failover_cooldowns: Mutex<HashMap<String, Instant>>,
     pub(crate) crash_restarts: Mutex<HashMap<String, (u32, Instant)>>,
     pub update_info: RwLock<Option<UpdateInfo>>,
     pub logs: RwLock<VecDeque<LogEntry>>,
@@ -479,6 +482,7 @@ impl AppState {
             broadcast_relay: Mutex::new(None),
             civ6: Mutex::new(Civ6AddonManager::default()),
             poke_cooldowns: Mutex::new(HashMap::new()),
+            failover_cooldowns: Mutex::new(HashMap::new()),
             crash_restarts: Mutex::new(HashMap::new()),
             update_info: RwLock::new(None),
             logs: RwLock::new(initial_logs),
@@ -486,6 +490,10 @@ impl AppState {
             ws_tx,
             shutdown_notify,
         }))
+    }
+
+    pub(crate) fn next_session_gen() -> u64 {
+        GLOBAL_SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Returns the currently focused active session slot (falling back to the first active slot).
@@ -1451,6 +1459,21 @@ impl AppState {
         let rooms_count = rooms.len();
         let custom_relays_count = custom_relays.len();
         let port_forwards_count = port_forwards.len();
+        if rooms_count > 64 {
+            return Err(format!(
+                "当前保存房间数 ({rooms_count}) 超过备份导出上限 (64)，请清理冗余房间后再导出"
+            ));
+        }
+        if custom_relays_count > 64 {
+            return Err(format!(
+                "当前自定义节点数 ({custom_relays_count}) 超过备份导出上限 (64)，请清理后再导出"
+            ));
+        }
+        if port_forwards_count > 128 {
+            return Err(format!(
+                "当前端口转发规则数 ({port_forwards_count}) 超过备份导出上限 (128)，请清理后再导出"
+            ));
+        }
 
         let payload = crate::backup::BackupPayloadV1 {
             version: 1,
@@ -1785,6 +1808,17 @@ impl AppState {
         }
 
         let should_apply_settings = replace_mode || req.apply_settings;
+        let _replace_op_guard = if replace_mode {
+            let guard = self.session_op_lock.lock().await;
+            if !self.sessions.read().await.is_empty() {
+                return Err(
+                    "覆盖恢复前请先断开当前正在运行的联机房间，以免旧会话与导入配置混用".into(),
+                );
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         let (imported_rooms, skipped_rooms, imported_relays, imported_forwards) = self
             .mutate_persisted(|cfg| {
@@ -1945,6 +1979,11 @@ impl AppState {
                 ))
             })
             .await?;
+        if !replace_mode && (should_apply_settings || imported_relays > 0 || imported_forwards > 0)
+        {
+            self.mark_config_dirty_if_connected("已从加密备份合并配置")
+                .await;
+        }
         self.append_log(
             "info",
             "backup",

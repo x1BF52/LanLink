@@ -80,13 +80,13 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     }
   }
 
-  void _triggerAvatarBounce(String ip) {
+  void _triggerAvatarBounce(String peerKey) {
     _bounceResetTimer?.cancel();
     if (mounted) {
-      setState(() => _bouncingPeerIp = ip);
+      setState(() => _bouncingPeerIp = peerKey);
     }
     _bounceResetTimer = Timer(const Duration(milliseconds: 140), () {
-      if (mounted && _bouncingPeerIp == ip) {
+      if (mounted && _bouncingPeerIp == peerKey) {
         setState(() => _bouncingPeerIp = null);
       }
     });
@@ -99,13 +99,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     if (!snap.session.isConnected || snap.session.mode != 'tun') return;
 
     final now = DateTime.now();
-    _triggerAvatarBounce(p.virtualIp);
+    final peerKey = '${snap.session.sessionId}|${p.virtualIp}';
+    _triggerAvatarBounce(peerKey);
 
     // Opportunistically prune expired bursts / cooldowns so maps never grow unbounded.
     if (_peerTapBursts.length > 32) {
       _peerTapBursts.removeWhere(
-        (ip, list) =>
-            ip != p.virtualIp &&
+        (key, list) =>
+            key != peerKey &&
             (list.isEmpty || now.difference(list.last).inSeconds > 10),
       );
     }
@@ -113,12 +114,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       _peerPokeCooldownUntil.removeWhere((_, until) => !until.isAfter(now));
     }
 
-    final cooldownEnd = _peerPokeCooldownUntil[p.virtualIp];
+    final cooldownEnd = _peerPokeCooldownUntil[peerKey];
     if (cooldownEnd != null && now.isBefore(cooldownEnd)) {
       return;
     }
 
-    final bucket = _peerTapBursts.putIfAbsent(p.virtualIp, () => <DateTime>[]);
+    final bucket = _peerTapBursts.putIfAbsent(peerKey, () => <DateTime>[]);
     bucket.removeWhere((t) => now.difference(t).inMilliseconds > 2200);
     bucket.add(now);
 
@@ -126,7 +127,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       return;
     }
     bucket.clear();
-    _peerPokeCooldownUntil[p.virtualIp] = now.add(const Duration(seconds: 5));
+    _peerPokeCooldownUntil[peerKey] = now.add(const Duration(seconds: 5));
     unawaited(HapticFeedback.mediumImpact());
 
     try {
@@ -281,6 +282,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                       context,
                       session.ipConflictWarning ?? '',
                       isHost: session.role == 'host',
+                      sessionId: session.sessionId,
                     ),
                   ),
                 ),
@@ -497,7 +499,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 ? null
                 : () async {
                     try {
-                      final saved = await c.saveCurrentSessionAsRoom();
+                      final saved = await c.saveCurrentSessionAsRoom(
+                        sessionId: session.sessionId.isNotEmpty
+                            ? session.sessionId
+                            : null,
+                      );
                       if (context.mounted) {
                         context.showToast(
                           s.t(

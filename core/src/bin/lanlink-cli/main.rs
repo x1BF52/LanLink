@@ -24,7 +24,7 @@ use lanlink_core::state::AppState;
 
 use crate::commands::{
     do_backup_command, do_host_command, do_join_command, do_log_command, do_subnet_command,
-    do_wol_command, BackupCmdOpts, HostCmdOpts, WolCmdOpts,
+    do_wol_command, BackupCmdOpts, HostCmdOpts, JoinCmdOpts, WolCmdOpts,
 };
 #[cfg(all(unix, not(target_os = "android")))]
 use crate::daemon::{has_procd_init, has_systemd_unit, is_unix_root};
@@ -121,6 +121,9 @@ enum Commands {
         /// 与当前已连接房间同时并发多连（最多 4 房）
         #[arg(long, short = 'c')]
         concurrent: bool,
+        /// 不打印含密码的邀请口令（适合 Docker / 无人值守服务日志防泄露）
+        #[arg(long)]
+        no_invite: bool,
     },
 
     /// 解析并加入邀请口令（自动保存，支持开机自连）
@@ -143,6 +146,15 @@ enum Commands {
         /// 与当前已连接房间同时并发多连
         #[arg(long, short = 'c')]
         concurrent: bool,
+        /// 固定本机虚拟 IP（可选，需与房间同网段）
+        #[arg(long)]
+        virtual_ip: Option<String>,
+        /// 额外或指定私有中继节点 URI（可多次传入）
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// 禁用默认公共中继节点（仅走私有节点或直连）
+        #[arg(long)]
+        no_public_relays: bool,
     },
 
     /// 打印当前房间的邀请口令与一键分享文案
@@ -592,6 +604,7 @@ fn main() {
             new,
             temp,
             concurrent,
+            no_invite,
         }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
             |client| {
                 do_host_command(
@@ -607,6 +620,7 @@ fn main() {
                         force_new: new,
                         ephemeral: temp,
                         concurrent,
+                        no_invite,
                     },
                     pal,
                 )
@@ -619,16 +633,24 @@ fn main() {
             name,
             temp,
             concurrent,
+            virtual_ip,
+            peers,
+            no_public_relays,
         }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
             |client| {
                 do_join_command(
                     &client,
-                    &invite,
-                    mode.as_deref(),
-                    secret.as_deref(),
-                    name,
-                    temp,
-                    concurrent,
+                    JoinCmdOpts {
+                        raw_invite: invite,
+                        mode_arg: mode,
+                        secret_override: secret,
+                        name_override: name,
+                        ephemeral: temp,
+                        concurrent,
+                        virtual_ip,
+                        peers,
+                        no_public_relays,
+                    },
                     pal,
                 )
             },
@@ -797,17 +819,14 @@ fn main() {
                 DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
                     |client| {
                         let snap = client.snapshot()?;
-                        let ids: Vec<String> = snap
-                            .sessions
-                            .iter()
-                            .filter_map(|s| s.room_id.clone())
-                            .collect();
-                        client.stop_session(None, true)?;
-                        if ids.is_empty() {
+                        if snap.sessions.is_empty() {
                             client.start_active_room(None, false)?;
                         } else {
-                            for (i, id) in ids.iter().enumerate() {
-                                client.start_active_room(Some(id), i > 0)?;
+                            // Smoothly restart each active session in place (preserving ephemeral/temporary rooms too).
+                            for s in &snap.sessions {
+                                let exp_gen = (s.session.engine_generation > 0)
+                                    .then_some(s.session.engine_generation);
+                                client.restart_session(&s.session_id, exp_gen)?;
                             }
                         }
                         let after = client.snapshot()?;

@@ -295,14 +295,18 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
     // Global runtime mutex serializes extraction & version cleanup across different versions.
     #[cfg(windows)]
     let _extract_lock = match NamedMutexGuard::acquire("Local\\LanLink_Runtime_Lock_v1", 30_000) {
-        MutexAcquireResult::Acquired(g) => Some(g),
+        MutexAcquireResult::Acquired(g) => g,
         MutexAcquireResult::TimedOut => {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "timed out waiting for another LanLink instance to finish extracting runtime",
             ));
         }
-        MutexAcquireResult::Failed => None,
+        MutexAcquireResult::Failed => {
+            return Err(io::Error::other(
+                "failed to create runtime synchronization mutex",
+            ));
+        }
     };
 
     let target_dir = root.join(PAYLOAD_HASH);
@@ -373,25 +377,36 @@ fn main() {
 
     #[cfg(windows)]
     let _launch_guard = match NamedMutexGuard::acquire("Local\\LanLink_Launcher_Lock_v1", 20_000) {
-        MutexAcquireResult::Acquired(g) => Some(g),
+        MutexAcquireResult::Acquired(g) => g,
         MutexAcquireResult::TimedOut => {
-            show_error_dialog("另一个 LanLink 实例正在启动或更新中，请稍候片刻后再试。");
+            if is_headless {
+                eprintln!("LanLink headless launch timed out waiting for launcher mutex");
+            } else {
+                show_error_dialog("另一个 LanLink 实例正在启动或更新中，请稍候片刻后再试。");
+            }
             std::process::exit(1);
         }
-        MutexAcquireResult::Failed => None,
+        MutexAcquireResult::Failed => {
+            if is_headless {
+                eprintln!("LanLink headless launch failed to create launcher mutex");
+            } else {
+                show_error_dialog("创建启动互斥锁失败，请重试或检查系统权限。");
+            }
+            std::process::exit(1);
+        }
     };
 
     if is_headless {
-        #[cfg(windows)]
-        if _launch_guard.as_ref().is_some_and(|g| g.already_existed) {
-            let core_already_up = std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], 17890)),
-                Duration::from_millis(150),
-            )
-            .is_ok();
-            if core_already_up {
-                return;
-            }
+        // Always probe whether a core daemon is already listening on 127.0.0.1:17890
+        // (even after the previous launcher exited and released its mutex) so duplicate
+        // scheduled/headless triggers never spawn a conflicting core instance.
+        let core_already_up = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], 17890)),
+            Duration::from_millis(200),
+        )
+        .is_ok();
+        if core_already_up {
+            return;
         }
         // Pure headless launch: extract bundle and start ONLY `lanlink-core.exe` (zero Flutter RAM!).
         let root = runtime_root();
@@ -430,7 +445,10 @@ fn main() {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let _ = cmd.spawn();
+        if let Err(e) = cmd.spawn() {
+            eprintln!("LanLink headless core spawn failed: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -454,7 +472,7 @@ fn main() {
         }
 
         #[cfg(windows)]
-        if _launch_guard.as_ref().is_some_and(|g| g.already_existed) {
+        if _launch_guard.already_existed {
             // Another launcher instance was already starting up; wait for its window and focus it.
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(150));

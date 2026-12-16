@@ -44,5 +44,5 @@ The resulting shared library (`target/aarch64-linux-android/release/libeasytier_
 ## Other Components
 
 - **Wintun** (`wintun.dll`, bundled inside upstream EasyTier Windows release): GPL-2.0-only with prebuilt driver redistribution from WireGuard / EasyTier.
-- **Flutter & Dart packages**: BSD-3-Clause / MIT / Apache-2.0 (see `app/pubspec.yaml` and `app/pubspec.lock`).
-- **Rust crates**: MIT / Apache-2.0 / BSD (see `core/Cargo.toml`, `core/Cargo.lock`, `launcher/Cargo.toml`).
+- **Flutter & Dart packages**: BSD-3-Clause / MIT / Apache-2.0 (see `app/pubspec.yaml`).
+- **Rust crates**: MIT / Apache-2.0 / BSD (see `core/Cargo.toml` and `launcher/Cargo.toml`).

@@ -925,8 +925,8 @@ class UpdateProgress {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.9.4',
-    this.latestVersion = '0.9.4',
+    this.currentVersion = '0.9.5',
+    this.latestVersion = '0.9.5',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -954,10 +954,10 @@ class UpdateInfo {
     return UpdateInfo(
       currentVersion: json['current_version'] is String
           ? json['current_version'] as String
-          : '0.9.4',
+          : '0.9.5',
       latestVersion: json['latest_version'] is String
           ? json['latest_version'] as String
-          : '0.9.4',
+          : '0.9.5',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes:
           json['release_notes'] is String ? json['release_notes'] as String : '',
@@ -1541,7 +1541,7 @@ class PokeEvent {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.9.4',
+    this.coreVersion = '0.9.5',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.sessions = const [],
@@ -1591,7 +1591,7 @@ class AppSnapshot {
   }
 
   /// Find an active session entry matching a saved RoomProfile (prefer exact `roomId`,
-  /// falling back to `roomName` only for legacy/ephemeral sessions without a `roomId`).
+  /// never matching explicit ephemeral/temporary sessions by `roomName` alone).
   ActiveSessionEntry? findRunningSessionForRoom(RoomProfile r) {
     for (final e in sessions) {
       if (e.session.isActive && e.roomId == r.id) {
@@ -1600,6 +1600,7 @@ class AppSnapshot {
     }
     for (final e in sessions) {
       if (e.session.isActive &&
+          !e.isEphemeral &&
           (e.roomId == null || e.roomId!.isEmpty) &&
           e.session.roomName == r.roomName) {
         return e;
@@ -1724,7 +1725,7 @@ class AppSnapshot {
     return AppSnapshot(
       coreVersion: json['core_version'] is String
           ? json['core_version'] as String
-          : '0.9.4',
+          : '0.9.5',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

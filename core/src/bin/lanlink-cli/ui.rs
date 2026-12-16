@@ -176,7 +176,9 @@ pub(crate) fn format_cli_error(err: &str) -> String {
     #[cfg(all(unix, not(target_os = "android")))]
     if clean.contains("Operation not permitted")
         || clean.contains("Permission denied")
-        || clean.contains("TUN")
+        || clean.contains("CAP_NET_ADMIN")
+        || clean.contains("Failed to create tun")
+        || clean.contains("/dev/net/tun")
     {
         return format!(
             "{clean}\n[Linux 提示] TUN 模式需要 root 或 CAP_NET_ADMIN 权限：请使用 `sudo lanlink`，或改用免权限模式 `--mode no-tun`。"
@@ -203,6 +205,59 @@ pub(crate) fn prompt_sync(prompt: &str) -> io::Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(line.trim().to_string()))
+}
+
+/// Read a secret/passphrase from stdin with terminal echo disabled on Unix TTYs.
+/// Strips only trailing `\r`/`\n` so leading/trailing spaces inside passphrases are preserved.
+pub(crate) fn prompt_secret(prompt: &str) -> io::Result<Option<String>> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+
+    #[cfg(unix)]
+    struct EchoRestoreGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+        active: bool,
+    }
+    #[cfg(unix)]
+    impl Drop for EchoRestoreGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let _guard = if io::stdin().is_terminal() {
+        use std::os::unix::io::AsRawFd;
+        let fd = io::stdin().as_raw_fd();
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            let active = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } == 0;
+            Some(EchoRestoreGuard { fd, orig, active })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut line = String::new();
+    let n = io::stdin().read_line(&mut line)?;
+    #[cfg(unix)]
+    if _guard.as_ref().is_some_and(|g| g.active) {
+        println!();
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    let clean = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    Ok(Some(clean))
 }
 
 pub(crate) fn press_enter_to_continue(pal: Palette) {

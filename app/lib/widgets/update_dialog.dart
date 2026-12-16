@@ -409,34 +409,36 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                               ),
                             ),
                           ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: cs.secondaryContainer.withValues(alpha: 0.7),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.verified_user_outlined,
-                                size: 13,
-                                color: cs.onSecondaryContainer,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                t('签名校验', 'Signed'),
-                                style: tt.labelSmall?.copyWith(
+                        if (!Platform.isAndroid && !Platform.isLinux)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color:
+                                  cs.secondaryContainer.withValues(alpha: 0.7),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.verified_user_outlined,
+                                  size: 13,
                                   color: cs.onSecondaryContainer,
-                                  fontWeight: FontWeight.w600,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 4),
+                                Text(
+                                  t('签名校验', 'Signed'),
+                                  style: tt.labelSmall?.copyWith(
+                                    color: cs.onSecondaryContainer,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
                       ],
                     ),
                   ),
@@ -573,15 +575,20 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                             ),
                           )
                         : Text(
-                            Platform.isLinux
+                            Platform.isAndroid
                                 ? t(
-                                    '点击下方前往下载最新 Linux 安装包',
-                                    'Open the release page to download the latest Linux package.',
+                                    '点击下方前往下载最新 Android 安装包 (APK)',
+                                    'Open the release page to download the latest Android APK.',
                                   )
-                                : t(
-                                    '自动择优下载并校验签名，完成后重启生效。',
-                                    'Races mirrors automatically, verifies the official Ed25519 signature, and restarts cleanly.',
-                                  ),
+                                : Platform.isLinux
+                                    ? t(
+                                        '点击下方前往下载最新 Linux 安装包',
+                                        'Open the release page to download the latest Linux package.',
+                                      )
+                                    : t(
+                                        '自动择优下载并校验签名，完成后重启生效。',
+                                        'Races mirrors automatically, verifies the official Ed25519 signature, and restarts cleanly.',
+                                      ),
                             style: tt.bodySmall?.copyWith(
                               color: cs.onSurfaceVariant,
                               height: 1.45,

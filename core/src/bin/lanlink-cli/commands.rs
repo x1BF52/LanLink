@@ -13,7 +13,7 @@ use crate::daemon::{is_procd_active, is_systemd_active};
 use crate::daemon::{daemon_log_path, write_private_file_atomic, DaemonClient};
 use crate::ui::{
     check_linux_tun_hint, extract_invite_token, mode_label, parse_mode_flag, print_invite_card,
-    prompt_sync, sanitize_for_terminal, Palette,
+    sanitize_for_terminal, Palette,
 };
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ pub(crate) struct HostCmdOpts<'a> {
     pub(crate) force_new: bool,
     pub(crate) ephemeral: bool,
     pub(crate) concurrent: bool,
+    pub(crate) no_invite: bool,
 }
 
 pub(crate) fn do_host_command(
@@ -46,6 +47,7 @@ pub(crate) fn do_host_command(
         force_new,
         ephemeral,
         concurrent,
+        no_invite,
     } = opts;
     let mode = mode_arg.map(parse_mode_flag);
     if let Some(m) = mode {
@@ -55,6 +57,33 @@ pub(crate) fn do_host_command(
     }
 
     let snap = client.snapshot()?;
+
+    let has_fixed_room_name = room_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_fixed_room_secret = room_secret
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_fixed_room_secret && !has_fixed_room_name {
+        return Err("使用 `--room-secret` 时必须同时指定 `--room-name <房间号>`".to_string());
+    }
+    if ephemeral && (has_fixed_room_name || force_new || name.is_some()) {
+        return Err(
+            "`--temp`（临时房间）不能与 `--room-name` / `--new` / `--name` 同时使用".to_string(),
+        );
+    }
+    if !has_fixed_room_name
+        && (no_public_relays
+            || !peers.is_empty()
+            || virtual_ip.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()))
+    {
+        return Err(
+            "使用 `--no-public-relays` / `--peer` / `--virtual-ip` 时，请同时指定 `--room-name <房间号> --room-secret <密码>`，以免安全/私有节点策略被忽略"
+                .to_string(),
+        );
+    }
 
     // Deterministic host room setup (ideal for NAS / Docker / unattended Linux servers)
     if let Some(rn) = room_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -70,7 +99,7 @@ pub(crate) fn do_host_command(
         if local_vip.is_some() && !snap.settings.pro_mode {
             let mut next_settings = snap.settings.clone();
             next_settings.pro_mode = true;
-            let _ = client.update_settings(&next_settings);
+            client.update_settings(&next_settings)?;
         }
         let target_id = if let Some(existing) = snap
             .rooms
@@ -130,7 +159,11 @@ pub(crate) fn do_host_command(
         let created = client.create_quick_room(Some(label), mode)?;
         client.start_active_room(Some(&created.id), concurrent)?;
     } else if !concurrent && !snap.sessions.is_empty() && snap.session.role == RoomRole::Host {
-        pal.ok("已有房主房间在后台运行，直接显示当前邀请口令（如需同时多开请加 `-c --new`）：");
+        if no_invite {
+            pal.ok("已有房主房间在后台运行（已启用 --no-invite 隐藏敏感口令；如需同时多开请加 `-c --new`）。");
+        } else {
+            pal.ok("已有房主房间在后台运行，直接显示当前邀请口令（如需同时多开请加 `-c --new`）：");
+        }
     } else if let Some(existing_host) = snap
         .rooms
         .iter()
@@ -168,42 +201,84 @@ pub(crate) fn do_host_command(
     }
 
     let after = client.snapshot()?;
-    let inv = client.generate_invite(&GenerateInviteRequest {
-        include_secret: true,
-        include_relays: true,
-        room_id: None,
-    })?;
-    print_invite_card(&after, &inv, pal);
-    pal.ok("已在后台常驻运行，关闭 SSH 不断线！（查看状态: `lanlink status` · 断开: `lanlink stop`）");
+    if no_invite {
+        pal.ok("已在后台常驻运行（已启用 --no-invite 隐藏敏感口令；如需分享请手动执行 `lanlink url`）");
+    } else {
+        let inv = client.generate_invite(&GenerateInviteRequest {
+            include_secret: true,
+            include_relays: true,
+            room_id: None,
+        })?;
+        print_invite_card(&after, &inv, pal);
+        pal.ok("已在后台常驻运行，关闭 SSH 不断线！（查看状态: `lanlink status` · 断开: `lanlink stop`）");
+    }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct JoinCmdOpts {
+    pub(crate) raw_invite: String,
+    pub(crate) mode_arg: Option<String>,
+    pub(crate) secret_override: Option<String>,
+    pub(crate) name_override: Option<String>,
+    pub(crate) ephemeral: bool,
+    pub(crate) concurrent: bool,
+    pub(crate) virtual_ip: Option<String>,
+    pub(crate) peers: Vec<String>,
+    pub(crate) no_public_relays: bool,
+}
+
 pub(crate) fn do_join_command(
     client: &DaemonClient,
-    raw_invite: &str,
-    mode_arg: Option<&str>,
-    secret_override: Option<&str>,
-    name_override: Option<String>,
-    ephemeral: bool,
-    concurrent: bool,
+    opts: JoinCmdOpts,
     pal: Palette,
 ) -> Result<(), String> {
-    let token = extract_invite_token(raw_invite).unwrap_or_else(|| raw_invite.trim().to_string());
+    let JoinCmdOpts {
+        raw_invite,
+        mode_arg,
+        secret_override,
+        name_override,
+        ephemeral,
+        concurrent,
+        virtual_ip,
+        peers,
+        no_public_relays,
+    } = opts;
+    let token = extract_invite_token(&raw_invite).unwrap_or_else(|| raw_invite.trim().to_string());
     let payload = decode_invite(&token).map_err(|e| e.to_string())?;
     let secret = payload
         .room_secret
         .clone()
         .filter(|s| !s.is_empty())
-        .or_else(|| secret_override.map(|s| s.to_string()))
+        .or(secret_override)
         .ok_or_else(|| "该邀请口令不含房间密码，请通过 `--secret <密码>` 指定".to_string())?;
 
     let mode = mode_arg
+        .as_deref()
         .map(parse_mode_flag)
         .unwrap_or(payload.recommended_mode);
     check_linux_tun_hint(mode, pal);
 
     let snap = client.snapshot()?;
+    let local_vip = virtual_ip
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if local_vip.is_some() && !snap.settings.pro_mode {
+        let mut next_settings = snap.settings.clone();
+        next_settings.pro_mode = true;
+        client.update_settings(&next_settings)?;
+    }
+    let effective_use_public_relays = if no_public_relays {
+        false
+    } else {
+        payload.use_public_relays
+    };
+    let mut effective_peer_uris = payload.peer_uris.clone();
+    for p in peers {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !effective_peer_uris.iter().any(|u| u == trimmed) {
+            effective_peer_uris.push(trimmed.to_string());
+        }
+    }
     let label = name_override
         .clone()
         .or_else(|| payload.label.clone())
@@ -237,14 +312,14 @@ pub(crate) fn do_join_command(
                     mode,
                     room_name: payload.room_name.clone(),
                     room_secret: secret.clone(),
-                    peer_uris: payload.peer_uris.clone(),
-                    use_public_relays: payload.use_public_relays,
+                    peer_uris: effective_peer_uris.clone(),
+                    use_public_relays: effective_use_public_relays,
                     civ6_addon: existing.civ6_addon,
                     broadcast_relay: payload.broadcast_relay,
                     broadcast_ports: payload.broadcast_ports.clone(),
                     game_presets: payload.game_presets.clone(),
                     host_virtual_ip: Some(payload.host_virtual_ip.clone()),
-                    local_virtual_ip: existing.local_virtual_ip.clone(),
+                    local_virtual_ip: local_vip.clone().or_else(|| existing.local_virtual_ip.clone()),
                     proxy_networks: existing.proxy_networks.clone(),
                     accept_routes: existing.accept_routes.clone(),
                     allow_wol_relay: existing.allow_wol_relay,
@@ -260,14 +335,14 @@ pub(crate) fn do_join_command(
                 mode,
                 room_name: payload.room_name.clone(),
                 room_secret: secret.clone(),
-                peer_uris: payload.peer_uris.clone(),
-                use_public_relays: payload.use_public_relays,
+                peer_uris: effective_peer_uris.clone(),
+                use_public_relays: effective_use_public_relays,
                 civ6_addon: false,
                 broadcast_relay: payload.broadcast_relay,
                 broadcast_ports: payload.broadcast_ports.clone(),
                 game_presets: payload.game_presets.clone(),
                 host_virtual_ip: Some(payload.host_virtual_ip.clone()),
-                local_virtual_ip: None,
+                local_virtual_ip: local_vip.clone(),
                 proxy_networks: Vec::new(),
                 accept_routes: Vec::new(),
                 allow_wol_relay: false,
@@ -288,9 +363,9 @@ pub(crate) fn do_join_command(
             room_name: payload.room_name.clone(),
             room_secret: secret,
             mode,
-            peer_uris: payload.peer_uris.clone(),
+            peer_uris: effective_peer_uris,
             enable_kcp: snap.settings.enable_kcp,
-            virtual_ip_override: None,
+            virtual_ip_override: local_vip,
             host_virtual_ip_override: Some(payload.host_virtual_ip.clone()),
             broadcast_relay: payload.broadcast_relay,
             broadcast_ports: payload.broadcast_ports.clone(),
@@ -299,7 +374,7 @@ pub(crate) fn do_join_command(
             room_id: None,
             label: Some(label.clone()),
             game_presets: payload.game_presets.clone(),
-            use_public_relays: Some(payload.use_public_relays),
+            use_public_relays: Some(effective_use_public_relays),
             custom_port_forwards: payload.custom_port_forwards.clone(),
             proxy_networks: Vec::new(),
             accept_routes: Vec::new(),
@@ -481,9 +556,15 @@ pub(crate) fn do_subnet_command(
             .collect();
         println!("  放行远端网段   : {}", safe_routes.join(", "));
     }
-    if !snap.session.discovered_routes.is_empty() {
+    let target_discovered_routes = snap
+        .sessions
+        .iter()
+        .find(|s| s.room_id.as_deref() == Some(final_room.id.as_str()))
+        .map(|s| s.session.discovered_routes.as_slice())
+        .unwrap_or(&[]);
+    if !target_discovered_routes.is_empty() {
         println!("  远端发现网段   :");
-        for d in &snap.session.discovered_routes {
+        for d in target_discovered_routes {
             let tag = if d.accepted {
                 format!("{}[已放行]{}", pal.green, pal.reset)
             } else if d.conflicts_local {
@@ -541,7 +622,7 @@ pub(crate) fn do_wol_command(
         let mut modified = false;
         let mut relay_changed = false;
 
-        if let Some(flag) = relay {
+        if let Some(ref flag) = relay {
             let enable = flag.eq_ignore_ascii_case("on");
             if input.allow_wol_relay != enable {
                 input.allow_wol_relay = enable;
@@ -589,7 +670,13 @@ pub(crate) fn do_wol_command(
         }
     }
 
+    let mut latest_snap = snap;
     if let Some(wake_target) = wake {
+        if relay.is_some() {
+            if let Ok(fresh) = client.snapshot() {
+                latest_snap = fresh;
+            }
+        }
         // Allow waking either by MAC address or by saved device name
         let (mac_to_wake, relay_ip) = if let Some(dev) = final_room.as_ref().and_then(|r| {
             r.wol_devices
@@ -601,7 +688,7 @@ pub(crate) fn do_wol_command(
             (wake_target, via)
         };
         let target_session_id = final_room.as_ref().and_then(|r| {
-            snap.sessions.iter().find_map(|s| {
+            latest_snap.sessions.iter().find_map(|s| {
                 (s.room_id.as_deref() == Some(r.id.as_str())
                     && matches!(
                         s.session.status,
@@ -610,6 +697,9 @@ pub(crate) fn do_wol_command(
                 .then(|| s.session_id.clone())
             })
         });
+        if (room.is_some() || final_room.is_some()) && target_session_id.is_none() {
+            return Err("目标房间当前未处于联机状态，已拒绝跨房间回退发送远程唤醒".to_string());
+        }
         let resp = client.wake_wol(&WakeWolRequest {
             session_id: target_session_id,
             mac: mac_to_wake,
@@ -679,11 +769,11 @@ fn resolve_backup_passphrase(explicit: Option<String>, confirm: bool) -> Result<
             return Ok(env_p);
         }
     }
-    let p1 = prompt_sync("请输入备份加密口令 (至少 6 位): ")
+    let p1 = crate::ui::prompt_secret("请输入备份加密口令 (至少 6 位): ")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "已取消".to_string())?;
     if confirm {
-        let p2 = prompt_sync("请再次确认备份口令: ")
+        let p2 = crate::ui::prompt_secret("请再次确认备份口令: ")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "已取消".to_string())?;
         if p1 != p2 {

@@ -895,7 +895,12 @@ pub(crate) async fn run_daemon_mode(
                     }
                     let mut active_saved: Vec<String> = Vec::new();
                     for entry in &data.sessions {
-                        if entry.session.status == SessionStatus::Connected {
+                        // Include `Starting` as well as `Connected` so a transient hot-reload
+                        // never wipes saved auto-reconnect rooms to `[]`.
+                        if matches!(
+                            entry.session.status,
+                            SessionStatus::Connected | SessionStatus::Starting
+                        ) {
                             if let Some(rid) = &entry.room_id {
                                 if !active_saved.contains(rid) {
                                     active_saved.push(rid.clone());

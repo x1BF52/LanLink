@@ -51,6 +51,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private var pendingVpnResult: MethodChannel.Result? = null
+    private var localEventSink: EventChannel.EventSink? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,11 +75,15 @@ class MainActivity : FlutterActivity() {
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    localEventSink = events
                     eventSink = events
                 }
 
                 override fun onCancel(arguments: Any?) {
-                    eventSink = null
+                    if (eventSink === localEventSink) {
+                        eventSink = null
+                    }
+                    localEventSink = null
                 }
             })
     }
@@ -336,7 +341,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        eventSink = null
+        if (eventSink === localEventSink) {
+            eventSink = null
+        }
+        localEventSink = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

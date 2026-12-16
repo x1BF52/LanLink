@@ -367,6 +367,7 @@ Future<void> showBackupImportDialog(
   var mode = 'merge'; // 'merge' | 'replace'
   var applySettings = false;
   var working = false;
+  var loadSeq = 0;
   String? errorMsg;
 
   await showMd3Dialog<void>(
@@ -381,17 +382,24 @@ Future<void> showBackupImportDialog(
           Future<void> loadFile(String path) async {
             final clean = path.trim().replaceAll('"', '');
             if (clean.isEmpty) return;
+            final mySeq = ++loadSeq;
+            // Clear any previously loaded backup blob immediately so a failed file switch
+            // can never silently import the previous file's ciphertext.
+            setDialogState(() {
+              blobCtrl.clear();
+              errorMsg = null;
+            });
             try {
               final f = File(clean);
               if (!await f.exists()) {
-                if (!ctx.mounted) return;
+                if (!ctx.mounted || mySeq != loadSeq) return;
                 setDialogState(
                   () => errorMsg = s.t('找不到指定备份文件', 'Backup file not found'),
                 );
                 return;
               }
               if (await f.length() > 256 * 1024) {
-                if (!ctx.mounted) return;
+                if (!ctx.mounted || mySeq != loadSeq) return;
                 setDialogState(
                   () => errorMsg = s.t(
                     '备份文件超过 256 KB 上限，请确认选择了正确的 .llbak 文件',
@@ -401,7 +409,7 @@ Future<void> showBackupImportDialog(
                 return;
               }
               final content = await f.readAsString();
-              if (!ctx.mounted) return;
+              if (!ctx.mounted || mySeq != loadSeq) return;
               setDialogState(() {
                 blobCtrl.text = content.trim();
                 errorMsg = null;
@@ -413,7 +421,7 @@ Future<void> showBackupImportDialog(
                 ),
               );
             } catch (e) {
-              if (!ctx.mounted) return;
+              if (!ctx.mounted || mySeq != loadSeq) return;
               setDialogState(() => errorMsg = e.toString());
             }
           }
@@ -451,8 +459,8 @@ Future<void> showBackupImportDialog(
                 icon: Icons.sync_problem_rounded,
                 title: s.t('确认覆盖现有配置？', 'Replace Existing Configuration?'),
                 message: s.t(
-                  '覆盖模式将替换当前设备的房间、节点、规则及偏好，不影响本地开机自启。确定继续吗？',
-                  'Replace mode overwrites all saved rooms, custom relays, port forwards, and portable preferences on this device (local boot settings are kept). Continue?',
+                  '覆盖模式将替换当前设备的房间、节点、规则及偏好（系统开机自启保留，但自动连接房间需重新勾选；若当前正在联机请先断开）。确定继续吗？',
+                  'Replace mode overwrites saved rooms, custom relays, port forwards, and portable preferences (OS boot startup stays intact, but auto-start room selections are cleared; disconnect active rooms first). Continue?',
                 ),
                 confirmLabel: s.t('确认覆盖', 'Replace'),
                 cancelLabel: s.t('取消', 'Cancel'),

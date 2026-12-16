@@ -273,7 +273,8 @@ class DashboardPage extends StatelessWidget {
         enabledList.where((r) => r.reachable == true).length;
     final probedNodes = enabledList.where((r) => r.reachable != null).length;
     final nodesOk = reachableNodes > 0;
-    final allUnreachable = enabledNodes > 0 && probedNodes > 0 && !nodesOk;
+    final allUnreachable =
+        enabledNodes > 0 && probedNodes > 0 && !nodesOk;
     final activePresets = c.activeGenericPresets;
 
     return CommonCard(
@@ -317,11 +318,11 @@ class DashboardPage extends StatelessWidget {
                           '$reachableNodes/$enabledNodes nodes ready',
                         )
                       : (enabledNodes == 0
-                          ? s.t('未启用公共节点', 'No public nodes')
+                          ? s.t('未启用节点', 'No nodes enabled')
                           : (allUnreachable
                               ? s.t(
-                                  '0/$enabledNodes 节点不可达',
-                                  '0/$enabledNodes unreachable',
+                                  '0/$enabledNodes 节点可用',
+                                  '0/$enabledNodes nodes ready',
                                 )
                               : s.t('节点待测速', 'Nodes unprobed'))),
                 ),

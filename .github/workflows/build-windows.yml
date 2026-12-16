@@ -38,10 +38,13 @@ jobs:
             launcher
 
       - name: Test & Lint Rust Core (Windows target)
+        shell: pwsh
         working-directory: core
         run: |
           cargo test --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Rust Core (Release)
         working-directory: core
@@ -136,6 +139,7 @@ jobs:
           Copy-Item -Path "app/build/windows/x64/runner/Release/*" -Destination $dist -Recurse -Force
           Copy-Item -Path "core/target/release/lanlink-core.exe" -Destination $dist -Force
           Copy-Item -Path "bin/*" -Destination "$dist/bin" -Force
+          Copy-Item -Path "LICENSE", "THIRD_PARTY_NOTICES.md" -Destination $dist -Force
           Compress-Archive -Path "$dist/*" -DestinationPath "dist/LanLink-windows-x64.zip" -Force
 
       - name: Build Single-File Portable Launcher (LanLink.exe)
@@ -287,12 +291,21 @@ jobs:
             --ndk-version 26.3.11579264 \
             "${SO_ARGS[@]}"
 
+      - name: Analyze & Test Flutter App (isolated before release signing secrets)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
       - name: Derive Stable Android Release Keystore (from LANLINK_ANDROID_KEYSTORE_SEED)
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           LANLINK_ANDROID_KEYSTORE_SEED: ${{ secrets.LANLINK_ANDROID_KEYSTORE_SEED }}
         run: |
           set -euo pipefail
+          PINNED_CERT_SHA="a36e0c68712ebbfdb6ef89dcc124414b5b6eb40eae77434c845db5110f95622d"
           if [ -n "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
             KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
             echo "::add-mask::$KS_PASS"
@@ -302,33 +315,35 @@ jobs:
               --password "$KS_PASS" \
               --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
             echo "$DERIVE_OUT"
-            EXPECTED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
-            if [ "${#EXPECTED_CERT_SHA}" -ne 64 ]; then
+            DERIVED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+            if [ "${#DERIVED_CERT_SHA}" -ne 64 ]; then
               echo "::error::Failed to parse derived Android release certificate SHA-256 fingerprint!"
+              exit 1
+            fi
+            if [ "$DERIVED_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
+              echo "::error::Derived Android release certificate SHA-256 (${DERIVED_CERT_SHA}) drifted from pinned official fingerprint (${PINNED_CERT_SHA})! Refusing to publish an incompatible APK."
               exit 1
             fi
             echo "LANLINK_ANDROID_KEYSTORE=/tmp/lanlink-release.p12" >> "$GITHUB_ENV"
             echo "LANLINK_ANDROID_KEY_ALIAS=lanlink" >> "$GITHUB_ENV"
             echo "LANLINK_ANDROID_KEY_PASS=$KS_PASS" >> "$GITHUB_ENV"
-            echo "LANLINK_ANDROID_EXPECTED_CERT_SHA256=$EXPECTED_CERT_SHA" >> "$GITHUB_ENV"
-          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "LANLINK_ANDROID_EXPECTED_CERT_SHA256=$PINNED_CERT_SHA" >> "$GITHUB_ENV"
+          else
             echo "::error::Missing LANLINK_ANDROID_KEYSTORE_SEED secret on release tag (${GITHUB_REF}); refusing to publish a debug-signed APK!"
             exit 1
-          else
-            echo "LANLINK_ANDROID_KEYSTORE_SEED secret unavailable (e.g. forked PR); using debug signing."
           fi
 
-      - name: Analyze, Test & Build Flutter Android Release APK (arm64-v8a)
+      - name: Build Flutter Android Release APK (arm64-v8a)
         working-directory: app
         run: |
           set -euo pipefail
           BUILD_NUM="${{ github.run_number }}"
           echo "Using strictly increasing Android versionCode (--build-number): $BUILD_NUM"
-          flutter pub get
-          flutter analyze --no-fatal-infos
-          flutter test
           flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUM"
-          rm -f /tmp/lanlink-release.p12
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f /tmp/lanlink-release.p12
 
       - name: Package Android Release APK
         run: |
@@ -493,6 +508,7 @@ jobs:
           chmod +x "$PKG_DIR/install-linux.sh"
           cp linux-bin/easytier-core linux-bin/easytier-cli "$PKG_DIR/bin/"
           chmod +x "$PKG_DIR/bin/easytier-core" "$PKG_DIR/bin/easytier-cli"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$PKG_DIR/"
           cat > "$PKG_DIR/README-LINUX.txt" <<'EOF'
           LanLink Linux CLI (233boy-style manager + background daemon, static musl binary)
           ================================================================================
@@ -792,6 +808,8 @@ jobs:
     steps:
       - name: Checkout repository (version tag consistency guard)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Verify release tag matches Cargo/pubspec/expectedCoreVersion
         run: |
@@ -882,22 +900,60 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (version tag consistency guard)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches Cargo/pubspec/expectedCoreVersion
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_BASE="${TAG_VER%%-*}"
+          CORE_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' core/Cargo.toml)"
+          PUBSPEC_VER="$(awk '/^version:/{sub(/\+.*/,"",$2); print $2; exit}' app/pubspec.yaml)"
+          CLIENT_VER="$(sed -n "s/.*expectedCoreVersion = '\([^']*\)'.*/\1/p" app/lib/services/core_client.dart | head -n1)"
+          for v in "$CORE_VER" "$PUBSPEC_VER" "$CLIENT_VER"; do
+            if [ "$v" != "$TAG_BASE" ]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} does not match source version (${v} != ${TAG_BASE})!"
+              exit 1
+            fi
+          done
+
       - name: Download Android APK artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: LanLink-android-arm64-apk
           path: dist
 
-      - name: Generate SHA256SUMS
+      - name: Build lanlink-sign (without signing secret)
+        run: cargo build --release --manifest-path core/Cargo.toml --bin lanlink-sign
+
+      - name: Generate signed SHA256SUMS
+        env:
+          LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |
-          (cd dist && sha256sum LanLink-android-arm64.apk > SHA256SUMS)
+          set -euo pipefail
+          if [ -z "${LANLINK_SIGNING_KEY:-}" ]; then
+            echo "::error::Missing LANLINK_SIGNING_KEY secret for tagged Android fix release!"
+            exit 1
+          fi
+          (
+            cd dist
+            printf '# lanlink-release-tag: %s\n' "${GITHUB_REF_NAME}" > SHA256SUMS
+            sha256sum LanLink-android-arm64.apk >> SHA256SUMS
+          )
           cat dist/SHA256SUMS
+          ./core/target/release/lanlink-sign sign dist/SHA256SUMS dist/SHA256SUMS.sig
+          ./core/target/release/lanlink-sign verify dist/SHA256SUMS dist/SHA256SUMS.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
 
       - name: Publish Android Fix Pre-release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: true
+          fail_on_unmatched_files: true
           files: |
             dist/LanLink-android-arm64.apk
             dist/SHA256SUMS
+            dist/SHA256SUMS.sig
           generate_release_notes: true

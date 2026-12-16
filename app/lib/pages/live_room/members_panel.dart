@@ -438,7 +438,9 @@ extension _LiveRoomMembers on _LiveRoomPageState {
       return '${p.virtualIp}$sep$protoSegment$sep$natLabel';
     }
 
-    final isBouncing = _bouncingPeerIp == p.virtualIp;
+    final peerBounceKey =
+        '${widget.controller.snapshot.session.sessionId}|${p.virtualIp}';
+    final isBouncing = _bouncingPeerIp == peerBounceKey;
     final latColor = isPoor
         ? cs.error
         : isFair

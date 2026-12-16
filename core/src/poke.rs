@@ -235,7 +235,7 @@ impl PokeListener {
 
             let mut buf = [0u8; 1024];
             let mut last_by_sender: HashMap<Ipv4Addr, Instant> = HashMap::new();
-            let mut seen_nonces: HashMap<(Ipv4Addr, String), Instant> = HashMap::new();
+            let mut seen_nonces: HashMap<String, Instant> = HashMap::new();
             let mut last_global: Option<Instant> = None;
 
             loop {
@@ -289,10 +289,9 @@ impl PokeListener {
                             continue;
                         };
 
-                        // Reject replayed nonces within the replay window
+                        // Reject replayed nonces globally across all source IPs within the replay window
                         seen_nonces.retain(|_, t| now_inst.duration_since(*t) < REPLAY_CACHE_TTL);
-                        let nonce_key = (sender_ip, nonce);
-                        if seen_nonces.contains_key(&nonce_key) {
+                        if seen_nonces.contains_key(&nonce) {
                             continue;
                         }
                         if seen_nonces.len() >= 256 {
@@ -304,7 +303,7 @@ impl PokeListener {
                                 seen_nonces.remove(&oldest);
                             }
                         }
-                        seen_nonces.insert(nonce_key, now_inst);
+                        seen_nonces.insert(nonce, now_inst);
 
                         last_global = Some(now_inst);
                         if last_by_sender.len() >= 128 {

@@ -63,6 +63,8 @@ class AppController extends ChangeNotifier {
   List<LogEntry>? _cachedMergedLogs;
   int _cachedGlobalErrorsVersion = -1;
   UserSettings? _pendingOfflineSettings;
+  UserSettings? _offlineSettingsBaseline;
+  bool _hasReceivedServerSnapshot = false;
   int _settingsRevision = 0;
   int _settingsWritesInFlight = 0;
   Future<void> _settingsWriteChain = Future<void>.value();
@@ -268,6 +270,7 @@ class AppController extends ChangeNotifier {
 
   DateTime? _logsClearedAtUtc;
   bool _pendingRunAutoStart = false;
+  bool _initInFlight = false;
 
   /// List of currently active generic game presets.
   List<GamePreset> get activeGenericPresets => _presets
@@ -279,6 +282,8 @@ class AppController extends ChangeNotifier {
     if (runAutoStart) {
       _pendingRunAutoStart = true;
     }
+    if (_initInFlight) return;
+    _initInFlight = true;
     if (AndroidBridge.instance.isAndroid && _androidEventSub == null) {
       _androidEventSub = AndroidBridge.instance.events.listen(_onAndroidEvent);
     }
@@ -299,16 +304,42 @@ class AppController extends ChangeNotifier {
         _scheduleReconnect();
       }
     } finally {
+      _initInFlight = false;
       _leaveBusy();
       notifyListeners();
     }
   }
 
-  void _onAndroidEvent(String event) {
+  static final RegExp _androidGenEventRe = RegExp(r'^([A-Za-z_]+):(\d+)$');
+
+  void _onAndroidEvent(String rawEvent) {
     if (_disposed) return;
+    final trimmed = rawEvent.trim();
+    final String event;
+    final int eventGen;
+    if (trimmed.contains(':')) {
+      final m = _androidGenEventRe.firstMatch(trimmed);
+      if (m == null) {
+        // Malformed generational payload: do NOT degrade eventGen to 0 and risk stopping a newer session.
+        addLocalClientLog('warn', '忽略格式异常的 Android 事件: $trimmed');
+        return;
+      }
+      event = m.group(1)!;
+      eventGen = int.tryParse(m.group(2)!) ?? 0;
+    } else {
+      event = trimmed;
+      eventGen = 0;
+    }
     if (event == 'vpn_revoked' ||
         event == 'vpn_stopped' ||
         event == 'vpn_failed') {
+      final curSession = _snapshot.session;
+      final curGen = curSession.engineGeneration;
+      // Ignore stale teardown events from an older Android VpnService generation so they can
+      // NEVER clear the active VPN key or stop a newly connected session!
+      if (eventGen > 0 && curGen > eventGen) {
+        return;
+      }
       final failedKey = _activeAndroidVpnKey;
       _activeAndroidVpnKey = null;
       _activeAndroidNotifKey = null;
@@ -322,19 +353,38 @@ class AppController extends ChangeNotifier {
       } else if (event == 'vpn_revoked') {
         addLocalClientLog('warn', '系统已撤销 VPN 权限（可能被其他 VPN 应用接管），已断开联机');
       }
-      if (_snapshot.session.isActive) {
-        unawaited(_stopSessionAfterIdle());
+      if (curSession.isActive) {
+        final targetSid = curSession.sessionId;
+        final targetGen = eventGen > 0 ? eventGen : curGen;
+        unawaited(
+          _stopSessionAfterIdle(
+            expectedSessionId: targetSid.isNotEmpty ? targetSid : null,
+            expectedEngineGen: targetGen,
+          ),
+        );
       }
     }
   }
 
-  Future<void> _stopSessionAfterIdle() async {
+  Future<void> _stopSessionAfterIdle({
+    String? expectedSessionId,
+    int expectedEngineGen = 0,
+  }) async {
     // Wait briefly if another user action holds `busy` so we never race and stomp it.
     for (var i = 0; i < 40 && busy && !_disposed; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     if (_disposed || !_snapshot.session.isActive) return;
-    await stopSession();
+    final cur = _snapshot.session;
+    if (expectedSessionId != null &&
+        cur.sessionId.isNotEmpty &&
+        cur.sessionId != expectedSessionId) {
+      return;
+    }
+    if (expectedEngineGen > 0 && cur.engineGeneration > expectedEngineGen) {
+      return;
+    }
+    await stopSession(sessionId: expectedSessionId);
   }
 
   void _syncAndroidVpnState(AppSnapshot snap) {
@@ -410,6 +460,18 @@ class AppController extends ChangeNotifier {
             }
           } catch (e) {
             addLocalClientLog('warn', 'Android VPN 启动操作异常: $e');
+            if (!_disposed && _activeAndroidVpnKey == vpnKey) {
+              _activeAndroidVpnKey = null;
+              _activeAndroidNotifKey = null;
+              _androidVpnFailedKey = vpnKey;
+              if (isTun) {
+                try {
+                  await stopSession();
+                } catch (stopErr) {
+                  addLocalClientLog('warn', '启动异常后停止会话失败: $stopErr');
+                }
+              }
+            }
           }
         });
       } else if (_activeAndroidNotifKey != notifKey) {
@@ -514,17 +576,81 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> _flushPendingOfflineSettings() async {
+  UserSettings _mergeOfflineSettingsDiff(
+    UserSettings server,
+    UserSettings baseline,
+    UserSettings edited,
+  ) {
+    return server.copyWith(
+      nickname: edited.nickname != baseline.nickname ? edited.nickname : null,
+      preferredMode: edited.preferredMode != baseline.preferredMode
+          ? edited.preferredMode
+          : null,
+      enableKcp:
+          edited.enableKcp != baseline.enableKcp ? edited.enableKcp : null,
+      themeMode:
+          edited.themeMode != baseline.themeMode ? edited.themeMode : null,
+      seedColorHex: edited.seedColorHex != baseline.seedColorHex
+          ? edited.seedColorHex
+          : null,
+      language: edited.language != baseline.language ? edited.language : null,
+      relayFeedUrl: edited.relayFeedUrl != baseline.relayFeedUrl
+          ? edited.relayFeedUrl
+          : null,
+      nicknameCustomized:
+          edited.nicknameCustomized != baseline.nicknameCustomized
+              ? edited.nicknameCustomized
+              : null,
+      closeToTray: edited.closeToTray != baseline.closeToTray
+          ? edited.closeToTray
+          : null,
+      uiScale: edited.uiScale != baseline.uiScale ? edited.uiScale : null,
+      broadcastRelayEnabled:
+          edited.broadcastRelayEnabled != baseline.broadcastRelayEnabled
+              ? edited.broadcastRelayEnabled
+              : null,
+      proMode: edited.proMode != baseline.proMode ? edited.proMode : null,
+      enableQuicProxy: edited.enableQuicProxy != baseline.enableQuicProxy
+          ? edited.enableQuicProxy
+          : null,
+      latencyFirst: edited.latencyFirst != baseline.latencyFirst
+          ? edited.latencyFirst
+          : null,
+      useSmoltcp:
+          edited.useSmoltcp != baseline.useSmoltcp ? edited.useSmoltcp : null,
+      listenPort:
+          edited.listenPort != baseline.listenPort ? edited.listenPort : null,
+      clearListenPort:
+          edited.listenPort != baseline.listenPort && edited.listenPort == null,
+      mtu: edited.mtu != baseline.mtu ? edited.mtu : null,
+      clearMtu: edited.mtu != baseline.mtu && edited.mtu == null,
+    );
+  }
+
+  Future<void> _flushPendingOfflineSettings({UserSettings? serverBase}) async {
     while (!_disposed &&
         _pendingOfflineSettings != null &&
         _settingsWritesInFlight == 0) {
-      final pending = _pendingOfflineSettings!;
+      final rawPending = _pendingOfflineSettings!;
+      final pending =
+          (serverBase != null && _offlineSettingsBaseline != null)
+              ? _mergeOfflineSettingsDiff(
+                  serverBase,
+                  _offlineSettingsBaseline!,
+                  rawPending,
+                )
+              : rawPending;
       final replayRev = _settingsRevision;
       _settingsWritesInFlight++;
       try {
         await _client.updateSettings(pending);
         if (_settingsRevision == replayRev) {
           _pendingOfflineSettings = null;
+          _offlineSettingsBaseline = null;
+          _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: pending);
+          _snapshot = _snapshot.copyWith(settings: pending, recentLogs: _logs);
+          _confirmedSettingsUntil =
+              DateTime.now().add(_optimisticConfirmWindow);
         }
       } catch (e) {
         addLocalClientLog('warn', '重连回放离线设置失败: $e');
@@ -538,9 +664,12 @@ class AppController extends ChangeNotifier {
 
   Future<void> _syncInitialData() async {
     try {
-      await _flushPendingOfflineSettings();
+      // Fetch authoritative server snapshot FIRST so pre-connect offline UI edits (e.g. theme/locale)
+      // can merge only changed fields onto real persisted settings instead of clobbering them with defaults.
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
+      await _flushPendingOfflineSettings(serverBase: snap.settings);
+      _hasReceivedServerSnapshot = true;
       _applyIncomingSnapshot(snap, allowNotifications: false);
       _presets = presetList;
       _coreConnected = true;
@@ -548,7 +677,7 @@ class AppController extends ChangeNotifier {
       notifyListeners();
       // Drain any offline setting edit that occurred while _syncInitialData was awaiting snapshot
       if (_pendingOfflineSettings != null) {
-        unawaited(_flushPendingOfflineSettings());
+        unawaited(_flushPendingOfflineSettings(serverBase: snap.settings));
       }
       if (_pendingRunAutoStart) {
         _pendingRunAutoStart = false;
@@ -878,6 +1007,29 @@ class AppController extends ChangeNotifier {
 
   AppSnapshot _overlayOptimisticSwitches(AppSnapshot snap) {
     var result = snap;
+    final serverScope = _presetScopeKey(snap);
+    // Apply pending room/session focus switches FIRST so downstream preset/broadcast/adapter
+    // overlays evaluate against the new target scope, and hide stale previous-room port forwards
+    // until the server confirms the newly focused room's own rules.
+    if (_pendingSelectRoomId != null &&
+        result.rooms.any((r) => r.id == _pendingSelectRoomId)) {
+      result = result.copyWith(activeRoomId: _pendingSelectRoomId);
+    }
+    if (_pendingFocusSessionId != null) {
+      for (final e in result.sessions) {
+        if (e.sessionId == _pendingFocusSessionId) {
+          result = result.copyWith(
+            focusedSessionId: e.sessionId,
+            session: e.session,
+            peers: e.peers,
+          );
+          break;
+        }
+      }
+    }
+    if (_presetScopeKey(result) != serverScope) {
+      result = result.copyWith(portForwards: const []);
+    }
     if (_pendingRelayToggles.isNotEmpty) {
       result = result.copyWith(
         relays: result.relays
@@ -1026,22 +1178,6 @@ class AppController extends ChangeNotifier {
         );
       }
     }
-    if (_pendingSelectRoomId != null &&
-        result.rooms.any((r) => r.id == _pendingSelectRoomId)) {
-      result = result.copyWith(activeRoomId: _pendingSelectRoomId);
-    }
-    if (_pendingFocusSessionId != null) {
-      for (final e in result.sessions) {
-        if (e.sessionId == _pendingFocusSessionId) {
-          result = result.copyWith(
-            focusedSessionId: e.sessionId,
-            session: e.session,
-            peers: e.peers,
-          );
-          break;
-        }
-      }
-    }
     return result;
   }
 
@@ -1067,6 +1203,7 @@ class AppController extends ChangeNotifier {
       _lastServerSnapshot.copyWith(
         settings: preservedSettings,
         updateInfo: preservedUpdateInfo,
+        recentLogs: _logs.isEmpty ? _lastServerSnapshot.recentLogs : _logs,
       ),
     );
   }
@@ -1287,11 +1424,11 @@ class AppController extends ChangeNotifier {
         mode: mode ?? 'tun',
       );
 
-  Future<void> switchActiveRoleToClient() async {
+  Future<void> switchActiveRoleToClient({String? sessionId}) async {
     _enterBusy(BusyAction.switching);
     notifyListeners();
     try {
-      await _client.switchActiveRoleToClient();
+      await _client.switchActiveRoleToClient(sessionId: sessionId);
     } finally {
       _leaveBusy();
       notifyListeners();
@@ -2104,34 +2241,49 @@ class AppController extends ChangeNotifier {
     await _wsSub?.cancel();
     await _client.closeWebSocket();
 
-    // Wait for the old service to stop and the freshly deployed LanLinkService to come up.
     var sawDown = false;
     var serviceCameUp = false;
-    for (var i = 0; i < 45; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 220));
-      final info = await _client.fetchHealthInfo(
-        timeout: const Duration(milliseconds: 450),
-      );
-      if (info == null) {
-        sawDown = true;
-        continue;
+    var ok = false;
+    try {
+      // Wait for the old service to stop and the freshly deployed LanLinkService to come up.
+      for (var i = 0; i < 45; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 220));
+        final info = await _client.fetchHealthInfo(
+          timeout: const Duration(milliseconds: 450),
+        );
+        if (info == null) {
+          sawDown = true;
+          continue;
+        }
+        if (info.runMode == 'service' &&
+            (sawDown ||
+                (prevNonce.isNotEmpty && info.bootNonce != prevNonce))) {
+          serviceCameUp = true;
+          break;
+        }
       }
-      if (info.runMode == 'service' &&
-          (sawDown || (prevNonce.isNotEmpty && info.bootNonce != prevNonce))) {
-        serviceCameUp = true;
-        break;
+      onStep?.call('重新挂载服务…');
+      ok = await _client.ensureDaemonRunning();
+      if (ok) {
+        await _syncInitialData();
+        unawaited(_connectWsLoop());
+      } else {
+        _coreConnected = false;
+        _scheduleReconnect();
+        notifyListeners();
       }
-    }
-    onStep?.call('重新挂载服务…');
-    final ok = await _client.ensureDaemonRunning();
-    if (ok) {
-      await _syncInitialData();
-      unawaited(_connectWsLoop());
-    } else {
+    } catch (e) {
+      addLocalClientLog('error', '服务升级后重连异常: $e');
+      _coreConnected = false;
       _scheduleReconnect();
+      notifyListeners();
+      rethrow;
     }
-    if (!serviceCameUp && _snapshot.serviceStatus.activeInThisCore != true) {
-      throw CoreApiException('服务升级或重启超时，请在设置中检查服务状态后重试');
+    if (!ok ||
+        !serviceCameUp ||
+        _client.attachedCoreMode != 'service' ||
+        !_coreConnected) {
+      throw CoreApiException('服务升级或重启未确认完成，请在设置中检查服务状态后重试');
     }
     return 'Windows 系统服务已同步更新并恢复运行';
   }
@@ -2153,12 +2305,14 @@ class AppController extends ChangeNotifier {
       await _wsSub?.cancel();
       await _client.closeWebSocket();
       // Wait for old managed core to exit and SCM to bring up LanLinkService, then hot-attach!
+      var sawService = false;
       for (var i = 0; i < 36; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 200));
         final info = await _client.fetchHealthInfo(
           timeout: const Duration(milliseconds: 450),
         );
         if (info != null && info.runMode == 'service') {
+          sawService = true;
           break;
         }
       }
@@ -2168,6 +2322,9 @@ class AppController extends ChangeNotifier {
         unawaited(_connectWsLoop());
       } else {
         _scheduleReconnect();
+      }
+      if (!sawService || !ok || _client.attachedCoreMode != 'service') {
+        throw CoreApiException('系统服务已部署但未能成功挂载，请稍后重试或检查服务状态');
       }
     }
     return msg;
@@ -2211,13 +2368,16 @@ class AppController extends ChangeNotifier {
   Future<void> updateSettings(UserSettings next) async {
     _confirmedSettingsUntil = null;
     final myRev = ++_settingsRevision;
-    _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
-    notifyListeners();
     if (!_coreConnected) {
-      // Preserve offline edits and replay once core reconnects.
+      _offlineSettingsBaseline ??= _snapshot.settings;
+      _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
+      notifyListeners();
+      // Preserve offline edits and merge/replay once core reconnects.
       _pendingOfflineSettings = next;
       return;
     }
+    _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
+    notifyListeners();
     _settingsWritesInFlight++;
     // Serialize settings writes so older requests never land after newer edits on the core.
     final op = _settingsWriteChain.then((_) async {

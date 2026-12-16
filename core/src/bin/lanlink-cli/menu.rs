@@ -7,7 +7,9 @@ use lanlink_core::models::{
     PortProtocol, RoomProfileInput, RoomRole, SessionStatus,
 };
 
-use crate::commands::{do_host_command, do_join_command, do_log_command, HostCmdOpts};
+use crate::commands::{
+    do_host_command, do_join_command, do_log_command, HostCmdOpts, JoinCmdOpts,
+};
 use crate::daemon::{
     generate_random_token, is_procd_active, is_systemd_active, stop_daemon_service, DaemonClient,
 };
@@ -265,12 +267,17 @@ fn menu_join_invite(client: &DaemonClient, pal: Palette) -> io::Result<()> {
 
     if let Err(e) = do_join_command(
         client,
-        &raw,
-        None,
-        secret.as_deref(),
-        None,
-        false,
-        concurrent,
+        JoinCmdOpts {
+            raw_invite: raw,
+            mode_arg: None,
+            secret_override: secret,
+            name_override: None,
+            ephemeral: false,
+            concurrent,
+            virtual_ip: None,
+            peers: Vec::new(),
+            no_public_relays: false,
+        },
         pal,
     ) {
         pal.err(&format_cli_error(&e));
@@ -560,31 +567,24 @@ fn menu_stop_or_restart(
         },
         "3" => match client.snapshot() {
             Ok(snap) => {
-                let room_ids: Vec<String> = snap
-                    .sessions
-                    .iter()
-                    .filter_map(|s| s.room_id.clone())
-                    .collect();
-                if let Err(e) = client.stop_session(None, true) {
-                    pal.err(&format_cli_error(&e));
+                let mut had_err = false;
+                if snap.sessions.is_empty() {
+                    if let Err(e) = client.start_active_room(None, false) {
+                        pal.err(&format_cli_error(&e));
+                        had_err = true;
+                    }
                 } else {
-                    let mut had_err = false;
-                    if room_ids.is_empty() {
-                        if let Err(e) = client.start_active_room(None, false) {
+                    for s in &snap.sessions {
+                        let exp_gen = (s.session.engine_generation > 0)
+                            .then_some(s.session.engine_generation);
+                        if let Err(e) = client.restart_session(&s.session_id, exp_gen) {
                             pal.err(&format_cli_error(&e));
                             had_err = true;
                         }
-                    } else {
-                        for (i, id) in room_ids.iter().enumerate() {
-                            if let Err(e) = client.start_active_room(Some(id), i > 0) {
-                                pal.err(&format_cli_error(&e));
-                                had_err = true;
-                            }
-                        }
                     }
-                    if !had_err {
-                        pal.ok("已完成重启");
-                    }
+                }
+                if !had_err {
+                    pal.ok("已完成重启");
                 }
             }
             Err(e) => pal.err(&format_cli_error(&e)),

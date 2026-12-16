@@ -112,7 +112,7 @@ Future<void> showPortTestDialog(
               setDialogState(
                 () => result = PortTestResult(
                   reachable: false,
-                  status: 'unreachable',
+                  status: 'unknown',
                   detail: e.toString(),
                 ),
               );
@@ -249,7 +249,11 @@ Future<void> showPortTestDialog(
                         selected: {proto},
                         onSelectionChanged: testing
                             ? null
-                            : (v) => setDialogState(() => proto = v.first),
+                            : (v) => setDialogState(() {
+                                  proto = v.first;
+                                  result = null;
+                                  portError = null;
+                                }),
                       ),
                       AnimatedSize(
                         duration: kMd3MediumDuration,

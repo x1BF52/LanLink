@@ -226,8 +226,10 @@ class _GamesPageState extends State<GamesPage> {
                     ? null
                     : () async {
                         final lp = int.tryParse(localPortCtrl.text.trim()) ?? 0;
-                        final rp =
-                            int.tryParse(remotePortCtrl.text.trim()) ?? lp;
+                        final rawRemotePort = remotePortCtrl.text.trim();
+                        final rp = rawRemotePort.isEmpty
+                            ? lp
+                            : (int.tryParse(rawRemotePort) ?? 0);
                         if (lp <= 0 || lp > 65535 || rp <= 0 || rp > 65535) {
                           setDialogState(
                             () => errorMsg = s.t(
@@ -1272,6 +1274,8 @@ class _GamesPageState extends State<GamesPage> {
     final tt = Theme.of(context).textTheme;
     final snap = c.snapshot;
     final liveNoTun = snap.session.isConnected && snap.session.mode == 'no_tun';
+    final canBindNoTunForwards =
+        liveNoTun && (snap.settings.proMode || snap.session.role == 'client');
     final noTunModeName = Platform.isAndroid
         ? s.t('免 VPN 模式', 'No-VPN mode')
         : s.t('免权限模式', 'No-TUN mode');
@@ -1286,7 +1290,7 @@ class _GamesPageState extends State<GamesPage> {
               CardHeader(
                 icon: Icons.swap_horiz_rounded,
                 title: s.t('当前房间端口转发列表', 'Room Port Forward Rules'),
-                subtitle: liveNoTun
+                subtitle: canBindNoTunForwards
                     ? s.t(
                         '规则已生效，复制本地地址 127.0.0.1:端口 即可连接。',
                         'Active — copy 127.0.0.1:<port> to connect.',
@@ -1401,7 +1405,7 @@ class _GamesPageState extends State<GamesPage> {
                           ),
                           if (r.presetId != null)
                             TonalBadge(label: s.t('预设', 'Preset')),
-                          if (liveNoTun)
+                          if (canBindNoTunForwards && r.enabled)
                             TonalBadge(
                               backgroundColor: cs.primaryContainer,
                               foregroundColor: cs.onPrimaryContainer,
