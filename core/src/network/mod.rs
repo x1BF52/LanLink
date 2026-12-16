@@ -13,12 +13,12 @@ use crate::models::DiagnosticReport;
 
 pub use cidr::{
     cidr_contains_ipv4, cidr_overlaps_local_physical_lan, cidrs_overlap, detect_arp_neighbors,
-    detect_occupied_ipv4_networks, detect_physical_broadcast_addrs,
-    detect_physical_private_lan_cidrs, detect_proxy_tun_from_ips, enumerate_local_ipv4_addrs,
-    enumerate_local_ipv4_networks, has_linux_tun_capability, is_elevated_admin,
-    pick_non_conflicting_host_vip_cidr,
-    sanitize_private_virtual_subnet_cidr, suggest_room_host_vip,
-    validate_and_normalize_private_cidr, validate_private_cidr_or_host_ip, Ipv4Network,
+    detect_occupied_ipv4_networks, detect_occupied_ipv4_networks_excluding,
+    detect_physical_broadcast_addrs, detect_physical_private_lan_cidrs, detect_proxy_tun_from_ips,
+    enumerate_local_ipv4_addrs, enumerate_local_ipv4_networks, has_linux_tun_capability,
+    is_elevated_admin, pick_non_conflicting_host_vip_cidr, sanitize_private_virtual_subnet_cidr,
+    suggest_room_host_vip, validate_and_normalize_private_cidr, validate_private_cidr_or_host_ip,
+    Ipv4Network,
 };
 #[cfg(test)]
 pub use cidr::pick_non_conflicting_host_vip;

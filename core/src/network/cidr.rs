@@ -110,13 +110,13 @@ pub fn has_linux_tun_capability(binary_path: &std::path::Path) -> bool {
 
 /// Returns true if `ip` belongs to one of LanLink's reserved `/24` virtual LAN subnets:
 /// `10.144.{10..=249}.*` (covering both default `10.144.144.0/24` and `suggest_room_host_vip`),
-/// `10.{145..=220}.144.*`, `172.{24..=31}.{144..=148}.*`, or `192.168.{144..=220}.*`.
+/// `10.{145..=220}.144.*`, or `172.{24..=31}.{144..=148}.*`.
+/// Intentionally does NOT match `192.168.*` so real home/office LANs are never falsely ignored.
 pub(crate) fn is_lanlink_virtual_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     (a == 10 && b == 144 && (10..=249).contains(&c))
         || (a == 10 && (145..=220).contains(&b) && c == 144)
         || (a == 172 && (24..=31).contains(&b) && (144..=148).contains(&c))
-        || (a == 192 && b == 168 && (144..=220).contains(&c))
 }
 
 /// Represents an active IPv4 interface address together with its true subnet mask (CIDR).
@@ -278,6 +278,18 @@ pub fn enumerate_local_ipv4_addrs() -> Vec<Ipv4Addr> {
 /// Return all occupied local IPv4 networks with real CIDR masks (e.g. `/8`, `/16`, `/24`).
 pub fn detect_occupied_ipv4_networks() -> Vec<Ipv4Network> {
     enumerate_local_ipv4_networks()
+}
+
+/// Return all occupied local IPv4 networks excluding exact interface IPv4 addresses owned by
+/// a session currently being hot-reloaded, so Host reload never self-conflicts with its own TUN.
+pub fn detect_occupied_ipv4_networks_excluding(exclude_ips: &[Ipv4Addr]) -> Vec<Ipv4Network> {
+    if exclude_ips.is_empty() {
+        return enumerate_local_ipv4_networks();
+    }
+    enumerate_local_ipv4_networks()
+        .into_iter()
+        .filter(|net| !exclude_ips.contains(&net.ip))
+        .collect()
 }
 
 /// Strictly validate and normalize an RFC1918 private IPv4 CIDR (e.g. `192.168.1.55/24` -> `192.168.1.0/24`).
@@ -683,6 +695,7 @@ mod tests {
     fn test_is_lanlink_virtual_ipv4() {
         assert!(is_lanlink_virtual_ipv4(Ipv4Addr::new(10, 144, 42, 1)));
         assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 1, 50)));
+        assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 144, 1)));
     }
 
     #[test]

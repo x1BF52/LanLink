@@ -570,9 +570,9 @@ mod win_impl {
     }
 
     /// Lock service binary directory so non-admins cannot plant/overwrite `lanlink-core.exe` or `easytier-core.exe`.
-    fn restrict_service_bin_dir_acl(dir: &Path) {
+    fn restrict_service_bin_dir_acl(dir: &Path) -> Result<(), String> {
         let dir_str = dir.to_string_lossy().into_owned();
-        let _ = run_hidden(
+        let out = run_hidden(
             "icacls.exe",
             &[
                 &dir_str,
@@ -584,11 +584,20 @@ mod win_impl {
                 "/grant:r",
                 "*S-1-5-32-545:(OI)(CI)(RX)",
             ],
-        );
+        )
+        .map_err(|e| format!("加固服务程序目录权限失败 (icacls): {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "加固服务程序目录权限失败 (icacls exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 
     /// Lock service data directory so SYSTEM, Administrators, and installing user can access configs.
-    fn restrict_service_data_dir_acl(dir: &Path, installer_sid: Option<&str>) {
+    fn restrict_service_data_dir_acl(dir: &Path, installer_sid: Option<&str>) -> Result<(), String> {
         let dir_str = dir.to_string_lossy().into_owned();
         let mut args: Vec<String> = vec![
             dir_str,
@@ -603,7 +612,16 @@ mod win_impl {
             args.push(format!("*{sid}:(OI)(CI)(F)"));
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = run_hidden("icacls.exe", &arg_refs);
+        let out = run_hidden("icacls.exe", &arg_refs)
+            .map_err(|e| format!("加固服务数据目录权限失败 (icacls): {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "加固服务数据目录权限失败 (icacls exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 
     fn wait_pid_exit(pid: u32, max_ms: u32) {
@@ -718,8 +736,8 @@ mod win_impl {
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
         // Lock the binary directory ACL BEFORE writing any executables/DLLs so they are never
-        // briefly exposed under inherited broad Users permissions.
-        restrict_service_bin_dir_acl(&svc_dir);
+        // briefly exposed under inherited broad Users permissions (fail closed on ACL error).
+        restrict_service_bin_dir_acl(&svc_dir)?;
 
         // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
         // skipping unchanged files via SHA-256 to avoid redundant Defender scans.
@@ -776,8 +794,8 @@ mod win_impl {
             sync_data_dir_files(current_data_dir, &svc_data)?;
         }
 
-        // Harden data directory ACL before writing token & registering SYSTEM service
-        restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref());
+        // Harden data directory ACL before writing token & registering SYSTEM service (fail closed on error).
+        restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref())?;
 
         // Preserve existing valid token if upgrading in place, otherwise mint a fresh 256-bit token
         let token = read_trimmed_token(&service_token_path()).unwrap_or_else(generate_runtime_token);

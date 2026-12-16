@@ -32,8 +32,9 @@ services:
       # 方式 1（推荐）：直接粘贴从手机/电脑端复制的邀请口令加入
       # LANLINK_INVITE: "lanlink://v1/..."
       # 方式 2：自定义固定房间名与密码开房（适合自建常驻组网）
-      LANLINK_ROOM_NAME: "my-home-lan"
-      LANLINK_ROOM_SECRET: "change-this-strong-secret"
+      # 安全提示：请务必通过同目录 `.env` 或宿主机环境变量传入高强度密码，切勿使用公开示例密码！
+      LANLINK_ROOM_NAME: "${LANLINK_ROOM_NAME:-my-home-lan}"
+      LANLINK_ROOM_SECRET: "${LANLINK_ROOM_SECRET:?请设置高强度房间密码 LANLINK_ROOM_SECRET（或在上方改用 LANLINK_INVITE）}"
       LANLINK_ROOM_LABEL: "家里 NAS"
       # 网络模式: tun (默认虚拟局域网) 或 no-tun (免特权)
       LANLINK_MODE: "tun"

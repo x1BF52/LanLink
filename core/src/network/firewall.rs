@@ -4,6 +4,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use super::cidr::is_elevated_admin;
+#[cfg(windows)]
 use super::cidr::sanitize_private_virtual_subnet_cidr;
 
 /// Instantly set a LanLink Wintun adapter's IPv4 & IPv6 `InterfaceMetric` via Win32 IP Helper API
@@ -115,10 +116,9 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
     virtual_subnet_cidr: Option<&str>,
     dev_name: &str,
 ) -> Result<String, String> {
-    let subnet_cidr = sanitize_private_virtual_subnet_cidr(virtual_subnet_cidr);
     #[cfg(not(windows))]
     {
-        let _ = (easytier_core_path, subnet_cidr, dev_name);
+        let _ = (easytier_core_path, virtual_subnet_cidr, dev_name);
         Ok("非 Windows 系统无需配置 Windows 防火墙。".to_string())
     }
 
@@ -176,51 +176,54 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
         }
 
         // 3. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
-        //    ONLY when both localip AND remoteip belong to this session's encrypted LanLink /24 subnet.
-        let rule_name_arg = format!("name=LanLink Virtual LAN ({subnet_cidr})");
-        let local_ip_arg = format!("localip={subnet_cidr}");
-        let remote_ip_arg = format!("remoteip={subnet_cidr}");
-        let _ = run_win_cmd_with_timeout(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &rule_name_arg,
-            ],
-            Duration::from_millis(2000),
-        )
-        .await;
-        if let Some(out) = run_win_cmd_with_timeout(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &rule_name_arg,
-                "dir=in",
-                "action=allow",
-                "protocol=any",
-                "enable=yes",
-                "profile=any",
-                &local_ip_arg,
-                &remote_ip_arg,
-            ],
-            Duration::from_millis(2500),
-        )
-        .await
-        {
-            if out.status.success() {
-                actions.push(format!("已放行虚拟网段 {subnet_cidr} 内互通与 Ping"));
+        //    ONLY when a specific active TUN subnet CIDR is provided (never leave orphan default rules when idle).
+        if let Some(raw_cidr) = virtual_subnet_cidr {
+            let clean_cidr = sanitize_private_virtual_subnet_cidr(Some(raw_cidr));
+            let rule_name_arg = format!("name=LanLink Virtual LAN ({clean_cidr})");
+            let local_ip_arg = format!("localip={clean_cidr}");
+            let remote_ip_arg = format!("remoteip={clean_cidr}");
+            let _ = run_win_cmd_with_timeout(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &rule_name_arg,
+                ],
+                Duration::from_millis(2000),
+            )
+            .await;
+            if let Some(out) = run_win_cmd_with_timeout(
+                "netsh",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &rule_name_arg,
+                    "dir=in",
+                    "action=allow",
+                    "protocol=any",
+                    "enable=yes",
+                    "profile=any",
+                    &local_ip_arg,
+                    &remote_ip_arg,
+                ],
+                Duration::from_millis(2500),
+            )
+            .await
+            {
+                if out.status.success() {
+                    actions.push(format!("已放行虚拟网段 {clean_cidr} 内互通与 Ping"));
+                }
             }
         }
 
-        // 4. Best-effort set ONLY LanLink/EasyTier virtual adapters to Private network category
-        //    (runs last because PowerShell 5.1 cold-start takes ~2-3s).
+        // 4. Best-effort set ONLY LanLink-owned virtual adapters to Private network category
+        //    (never modify independent user-deployed EasyTier adapters).
         let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-            Where-Object { $_.InterfaceAlias -match '^(LanLink|EasyTier|et_)' -or $_.Name -match '^(LanLink|EasyTier)' }; \
+            Where-Object { $_.InterfaceAlias -match '^LanLink($|-)' -or $_.Name -match '^LanLink($|-)' }; \
             if ($p) { \
                 foreach ($item in $p) { \
                     Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \

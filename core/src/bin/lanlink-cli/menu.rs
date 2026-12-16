@@ -680,10 +680,15 @@ fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                     let act = prompt_sync("1=启用  2=关闭 [1]: ")?.unwrap_or_default();
                     let enable = act != "2";
                     match client.toggle_game_preset(&p.id, enable) {
-                        Ok(n) => pal.ok(&format!(
-                            "已{}预设「{}」(影响 {n} 条端口规则)",
+                        Ok(true) => pal.ok(&format!(
+                            "已{}预设「{}」",
                             if enable { "启用" } else { "关闭" },
                             sanitize_for_terminal(&p.name_zh)
+                        )),
+                        Ok(false) => pal.info(&format!(
+                            "预设「{}」当前已是{}状态",
+                            sanitize_for_terminal(&p.name_zh),
+                            if enable { "启用" } else { "关闭" }
                         )),
                         Err(e) => pal.err(&format_cli_error(&e)),
                     }

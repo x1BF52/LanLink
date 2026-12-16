@@ -512,37 +512,38 @@ impl AppState {
 
     /// Persist the latest config snapshot off the async worker thread while strictly serializing
     /// writes so concurrent callers can never race or overwrite newer changes with stale snapshots.
-    pub(crate) async fn save_config_snapshot(&self, _cfg: PersistedConfig) -> Result<(), String> {
-        let _write_guard = self.save_mutex.lock().await;
-        let latest = self.persisted.read().await.clone();
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.save(&latest))
-            .await
-            .map_err(|e| format!("后台写盘任务异常: {e}"))?
-            .map_err(|e| e.to_string())
-    }
-
     /// Mutate persisted config atomically and persist it off the async worker thread.
     ///
     /// The closure operates on a draft clone of the current config; if `f` returns `Err`,
     /// no in-memory change is committed and nothing is written to disk. Disk writes are
-    /// serialized via `save_mutex` inside `save_config_snapshot` without holding `persisted`
-    /// across `.await`.
+    /// serialized via `save_mutex` without holding `persisted` across `.await`.
     pub(crate) async fn mutate_persisted<T, F>(&self, f: F) -> Result<T, String>
     where
         F: FnOnce(&mut PersistedConfig) -> Result<T, String>,
     {
-        // Keep lock order consistent with `save_config_snapshot`: save_mutex -> persisted.
+        self.mutate_persisted_opt(|cfg| f(cfg).map(|v| (v, true)))
+            .await
+    }
+
+    /// Like `mutate_persisted`, but skips disk persistence when the closure reports `changed == false`.
+    pub(crate) async fn mutate_persisted_opt<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut PersistedConfig) -> Result<(T, bool), String>,
+    {
         let _write_guard = self.save_mutex.lock().await;
-        let (value, prev) = {
+        let (value, changed, prev, latest) = {
             let mut cfg = self.persisted.write().await;
             let prev = cfg.clone();
             let mut draft = cfg.clone();
-            let value = f(&mut draft)?;
-            *cfg = draft;
-            (value, prev)
+            let (value, changed) = f(&mut draft)?;
+            if changed {
+                *cfg = draft.clone();
+            }
+            (value, changed, prev, draft)
         };
-        let latest = self.persisted.read().await.clone();
+        if !changed {
+            return Ok(value);
+        }
         let store = Arc::clone(&self.store);
         let save_res = tokio::task::spawn_blocking(move || store.save(&latest))
             .await
@@ -871,8 +872,7 @@ impl AppState {
         let _guard = self.autostart_op_lock.lock().await;
         // Persist updated auto_start_room_ids before syncing config.json into ProgramData\LanLink\data
         if let Some(raw_ids) = req.auto_start_room_ids {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
+            self.mutate_persisted(|cfg| {
                 let mut clean = Vec::new();
                 for rid in raw_ids {
                     let t = rid.trim();
@@ -887,9 +887,9 @@ impl AppState {
                     }
                 }
                 cfg.settings.auto_start_room_ids = clean;
-                cfg.clone()
-            };
-            self.save_config_snapshot(cfg_clone).await?;
+                Ok(())
+            })
+            .await?;
         }
 
         let data_dir = self.store.data_dir().to_path_buf();
@@ -965,12 +965,12 @@ impl AppState {
         // In Windows Service mode, updating room selection updates persisted config directly
         // without creating a duplicate Registry / Task Scheduler logon entry!
         if self.run_mode == "service" {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
-                cfg.settings.auto_start_room_ids = clean_room_ids.clone();
-                cfg.clone()
-            };
-            self.save_config_snapshot(cfg_clone).await?;
+            let clean_ids_save = clean_room_ids.clone();
+            self.mutate_persisted(|cfg| {
+                cfg.settings.auto_start_room_ids = clean_ids_save;
+                Ok(())
+            })
+            .await?;
             let status = self.refresh_autostart_status().await;
             self.append_log(
                 "ok",
@@ -1008,15 +1008,16 @@ impl AppState {
         .await
         .map_err(|e| format!("配置开机自启任务异常: {e}"))??;
 
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
-            cfg.settings.auto_start_on_boot = status.enabled;
+        let status_enabled = status.enabled;
+        let clean_ids_save = clean_room_ids.clone();
+        self.mutate_persisted(|cfg| {
+            cfg.settings.auto_start_on_boot = status_enabled;
             cfg.settings.auto_start_silent = silent;
             cfg.settings.auto_start_headless = headless;
-            cfg.settings.auto_start_room_ids = clean_room_ids.clone();
-            cfg.clone()
-        };
-        self.save_config_snapshot(cfg_clone).await?;
+            cfg.settings.auto_start_room_ids = clean_ids_save;
+            Ok(())
+        })
+        .await?;
         *self.auto_start.write().await = status.clone();
 
         let msg = if status.enabled {
@@ -1211,11 +1212,11 @@ impl AppState {
         if active_tun_targets.is_empty() {
             let msg = fix_windows_firewall_for_lanlink_adapter(
                 bins.core_path.as_deref(),
-                Some("10.144.144.0/24"),
+                None,
                 "LanLink",
             )
             .await?;
-            // No active TUN session: apply standard adapter firewall check only.
+            // No active TUN session: apply EasyTier binary rule & LanLink adapter metric only (no orphan default subnet rule).
             msgs.push(msg);
         } else {
             for (cidr, dev, slot) in active_tun_targets {
@@ -1317,45 +1318,45 @@ impl AppState {
             }
         }
         let switched_to_simple = !new_settings.pro_mode;
-        let (dirty_reason, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let mut reason: Option<&str> = None;
-            if cfg.settings.pro_mode != new_settings.pro_mode {
-                reason = Some(if new_settings.pro_mode {
-                    "已切换为专业组网模式，点击重连立即启用专业配置"
-                } else {
-                    "已切回简洁联机模式，点击重连恢复纯净默认配置"
-                });
-            } else if cfg.settings.nickname != new_settings.nickname {
-                reason = Some("联机昵称已修改");
-            } else if cfg.settings.enable_kcp != new_settings.enable_kcp
-                || cfg.settings.enable_quic_proxy != new_settings.enable_quic_proxy
-            {
-                reason = Some("弱网加速协议已变更");
-            } else if cfg.settings.latency_first != new_settings.latency_first {
-                reason = Some("延迟优先路由设置已变更");
-            } else if new_settings.pro_mode
-                && (cfg.settings.use_smoltcp != new_settings.use_smoltcp
-                    || cfg.settings.listen_port != new_settings.listen_port
-                    || cfg.settings.mtu != new_settings.mtu)
-            {
-                reason = Some("专业网络传输参数已变更");
-            }
-            // Preserve OS-managed autostart state when generic settings (nickname/theme/scale) are saved
-            new_settings.auto_start_on_boot = cfg.settings.auto_start_on_boot;
-            new_settings.auto_start_silent = cfg.settings.auto_start_silent;
-            new_settings.auto_start_headless = cfg.settings.auto_start_headless;
-            new_settings.auto_start_room_ids = cfg.settings.auto_start_room_ids.clone();
-            cfg.settings = new_settings;
-            (reason, cfg.clone())
-        };
+        let dirty_reason = self
+            .mutate_persisted(|cfg| {
+                let mut reason: Option<&'static str> = None;
+                if cfg.settings.pro_mode != new_settings.pro_mode {
+                    reason = Some(if new_settings.pro_mode {
+                        "已切换为专业组网模式，点击重连立即启用专业配置"
+                    } else {
+                        "已切回简洁联机模式，点击重连恢复纯净默认配置"
+                    });
+                } else if cfg.settings.nickname != new_settings.nickname {
+                    reason = Some("联机昵称已修改");
+                } else if cfg.settings.enable_kcp != new_settings.enable_kcp
+                    || cfg.settings.enable_quic_proxy != new_settings.enable_quic_proxy
+                {
+                    reason = Some("弱网加速协议已变更");
+                } else if cfg.settings.latency_first != new_settings.latency_first {
+                    reason = Some("延迟优先路由设置已变更");
+                } else if new_settings.pro_mode
+                    && (cfg.settings.use_smoltcp != new_settings.use_smoltcp
+                        || cfg.settings.listen_port != new_settings.listen_port
+                        || cfg.settings.mtu != new_settings.mtu)
+                {
+                    reason = Some("专业网络传输参数已变更");
+                }
+                // Preserve OS-managed autostart state when generic settings (nickname/theme/scale) are saved
+                new_settings.auto_start_on_boot = cfg.settings.auto_start_on_boot;
+                new_settings.auto_start_silent = cfg.settings.auto_start_silent;
+                new_settings.auto_start_headless = cfg.settings.auto_start_headless;
+                new_settings.auto_start_room_ids = cfg.settings.auto_start_room_ids.clone();
+                cfg.settings = new_settings;
+                Ok(reason)
+            })
+            .await?;
         if switched_to_simple {
             let slots = self.sessions.read().await.clone();
             for slot in slots {
                 slot.info.write().await.discovered_routes.clear();
             }
         }
-        self.save_config_snapshot(cfg_clone).await?;
         if let Some(r) = dirty_reason {
             self.mark_config_dirty_if_connected(r).await;
         }
@@ -1556,11 +1557,11 @@ impl AppState {
 
             let mut proxy_networks = Vec::new();
             for pn in &raw_room.proxy_networks {
-                if proxy_networks.len() >= 16 {
+                if proxy_networks.len() >= 8 {
                     break;
                 }
                 let (_, p_prefix, norm_cidr) =
-                    crate::network::validate_private_cidr_or_host_ip(&pn.cidr, 12, 32)?;
+                    crate::network::validate_private_cidr_or_host_ip(&pn.cidr, 16, 32)?;
                 let norm_mapped = match pn
                     .mapped_cidr
                     .as_deref()
@@ -1569,20 +1570,29 @@ impl AppState {
                 {
                     Some(m) => {
                         let (_, m_prefix, m_norm) =
-                            crate::network::validate_private_cidr_or_host_ip(m, 12, 32)?;
+                            crate::network::validate_private_cidr_or_host_ip(m, 16, 32)?;
                         if m_prefix != p_prefix {
                             return Err(format!(
                                 "备份房间 `{label}` 的子网映射前缀不一致: {norm_cidr} -> {m_norm}"
                             ));
                         }
-                        Some(m_norm)
+                        if m_norm == norm_cidr {
+                            None
+                        } else {
+                            Some(m_norm)
+                        }
                     }
                     None => None,
                 };
-                proxy_networks.push(crate::models::ProxyNetworkRule {
-                    cidr: norm_cidr,
-                    mapped_cidr: norm_mapped,
-                });
+                if !proxy_networks
+                    .iter()
+                    .any(|x: &crate::models::ProxyNetworkRule| x.cidr == norm_cidr)
+                {
+                    proxy_networks.push(crate::models::ProxyNetworkRule {
+                        cidr: norm_cidr,
+                        mapped_cidr: norm_mapped,
+                    });
+                }
             }
 
             let mut accept_routes = Vec::new();
@@ -1629,9 +1639,8 @@ impl AppState {
                 });
             }
 
-            let mut broadcast_ports =
+            let broadcast_ports =
                 crate::config::sanitize_broadcast_ports(&raw_room.broadcast_ports, self.listen_port);
-            broadcast_ports.truncate(8);
 
             let encrypted_secret = self
                 .store
@@ -1709,7 +1718,7 @@ impl AppState {
         for pf in &payload.port_forwards {
             if pf.local_port == 0
                 || pf.remote_port == 0
-                || pf.local_port == 17890
+                || pf.local_port == self.listen_port
                 || pf.local_port == crate::poke::POKE_UDP_PORT
                 || pf.local_port == crate::wol::WOL_UDP_PORT
                 || pf.local_port == 1900
@@ -1747,160 +1756,165 @@ impl AppState {
 
         let should_apply_settings = replace_mode || req.apply_settings;
 
-        let (imported_rooms, skipped_rooms, imported_relays, imported_forwards, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let mut room_id_map: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            let mut imported_rooms = 0usize;
-            let mut skipped_rooms = 0usize;
+        let (imported_rooms, skipped_rooms, imported_relays, imported_forwards) = self
+            .mutate_persisted(|cfg| {
+                let mut room_id_map: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                let mut imported_rooms = 0usize;
+                let mut skipped_rooms = 0usize;
 
-            if replace_mode {
-                cfg.rooms.clear();
-                cfg.port_forwards.clear();
-                cfg.relays.retain(|r| r.is_builtin);
-            }
+                if replace_mode {
+                    cfg.rooms.clear();
+                    cfg.port_forwards.clear();
+                    cfg.relays.retain(|r| r.is_builtin);
+                    // Overwrite import must NEVER allow imported rooms (including legacy `"default-room"` IDs)
+                    // to hijack pre-existing OS auto-start targets!
+                    cfg.settings.auto_start_room_ids.clear();
+                }
 
-            // Build lookup of existing (room_name, plaintext_secret) -> room_id for merge deduplication.
-            let mut existing_creds: std::collections::HashMap<(String, String), String> =
-                std::collections::HashMap::new();
-            let mut used_room_ids: std::collections::HashSet<String> =
-                cfg.rooms.iter().map(|r| r.id.clone()).collect();
-            for existing in &cfg.rooms {
-                let sec = self
-                    .store
-                    .decrypt_secret(&existing.encrypted_secret)
-                    .unwrap_or_default();
-                existing_creds.insert((existing.room_name.clone(), sec), existing.id.clone());
-            }
+                // Build lookup of existing (room_name, plaintext_secret) -> room_id for merge deduplication.
+                let mut existing_creds: std::collections::HashMap<(String, String), String> =
+                    std::collections::HashMap::new();
+                let mut used_room_ids: std::collections::HashSet<String> =
+                    cfg.rooms.iter().map(|r| r.id.clone()).collect();
+                for existing in &cfg.rooms {
+                    let sec = self
+                        .store
+                        .decrypt_secret(&existing.encrypted_secret)
+                        .unwrap_or_default();
+                    existing_creds.insert((existing.room_name.clone(), sec), existing.id.clone());
+                }
 
-            for (orig_id, mut stored, r_name, r_secret) in sanitized_rooms {
-                if !replace_mode {
-                    if let Some(existing_id) = existing_creds.get(&(r_name.clone(), r_secret.clone())) {
-                        room_id_map.insert(orig_id, existing_id.clone());
-                        skipped_rooms += 1;
-                        continue;
+                for (orig_id, mut stored, r_name, r_secret) in sanitized_rooms {
+                    if !replace_mode {
+                        if let Some(existing_id) =
+                            existing_creds.get(&(r_name.clone(), r_secret.clone()))
+                        {
+                            room_id_map.insert(orig_id, existing_id.clone());
+                            skipped_rooms += 1;
+                            continue;
+                        }
+                    }
+                    if used_room_ids.contains(&stored.id) {
+                        stored.id = uuid::Uuid::new_v4().to_string();
+                    }
+                    let final_id = stored.id.clone();
+                    used_room_ids.insert(final_id.clone());
+                    room_id_map.insert(orig_id, final_id.clone());
+                    existing_creds.insert((r_name, r_secret), final_id);
+                    cfg.rooms.push(stored);
+                    imported_rooms += 1;
+                }
+
+                // Ensure active_room_id points to a valid room if any exist.
+                if !cfg
+                    .active_room_id
+                    .as_deref()
+                    .is_some_and(|aid| cfg.rooms.iter().any(|r| r.id == aid))
+                {
+                    cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
+                }
+
+                // Merge custom relays deduplicated by normalized URI.
+                let mut existing_uris: std::collections::HashSet<String> = cfg
+                    .relays
+                    .iter()
+                    .map(|r| r.uri.to_ascii_lowercase())
+                    .collect();
+                let mut imported_relays = 0usize;
+                for relay in sanitized_relays {
+                    let key = relay.uri.to_ascii_lowercase();
+                    if existing_uris.insert(key) {
+                        cfg.relays.push(relay);
+                        imported_relays += 1;
                     }
                 }
-                if used_room_ids.contains(&stored.id) {
-                    stored.id = uuid::Uuid::new_v4().to_string();
-                }
-                let final_id = stored.id.clone();
-                used_room_ids.insert(final_id.clone());
-                room_id_map.insert(orig_id, final_id.clone());
-                existing_creds.insert((r_name, r_secret), final_id);
-                cfg.rooms.push(stored);
-                imported_rooms += 1;
-            }
 
-            // Ensure active_room_id points to a valid room if any exist.
-            if !cfg
-                .active_room_id
-                .as_deref()
-                .is_some_and(|aid| cfg.rooms.iter().any(|r| r.id == aid))
-            {
-                cfg.active_room_id = cfg.rooms.first().map(|r| r.id.clone());
-            }
+                // Merge port forwards remapping room_id via room_id_map.
+                let mut imported_forwards = 0usize;
+                for mut pf in sanitized_forwards {
+                    let mapped_rid = match pf.room_id {
+                        Some(ref orig) => room_id_map.get(orig).cloned(),
+                        None => cfg.active_room_id.clone(),
+                    };
+                    let Some(rid) = mapped_rid else {
+                        continue;
+                    };
+                    let dup = cfg.port_forwards.iter().any(|existing| {
+                        existing.room_id.as_deref() == Some(rid.as_str())
+                            && existing.protocol == pf.protocol
+                            && existing.local_port == pf.local_port
+                    });
+                    if dup {
+                        continue;
+                    }
+                    pf.room_id = Some(rid);
+                    cfg.port_forwards.push(pf);
+                    imported_forwards += 1;
+                }
 
-            // Merge custom relays deduplicated by normalized URI.
-            let mut existing_uris: std::collections::HashSet<String> =
-                cfg.relays.iter().map(|r| r.uri.to_ascii_lowercase()).collect();
-            let mut imported_relays = 0usize;
-            for relay in sanitized_relays {
-                let key = relay.uri.to_ascii_lowercase();
-                if existing_uris.insert(key) {
-                    cfg.relays.push(relay);
-                    imported_relays += 1;
+                if should_apply_settings {
+                    let ps = &payload.settings;
+                    let nick = ps.nickname.trim();
+                    if !nick.is_empty()
+                        && nick.chars().count() <= 32
+                        && !crate::models::has_forbidden_control_or_format_chars(nick)
+                    {
+                        cfg.settings.nickname = nick.to_string();
+                        cfg.settings.nickname_customized = true;
+                    }
+                    cfg.settings.preferred_mode = ps.preferred_mode;
+                    cfg.settings.enable_kcp = ps.enable_kcp;
+                    if matches!(ps.theme_mode.as_str(), "system" | "light" | "dark") {
+                        cfg.settings.theme_mode = ps.theme_mode.clone();
+                    }
+                    if ps.seed_color_hex.starts_with('#') && ps.seed_color_hex.len() == 7 {
+                        cfg.settings.seed_color_hex = ps.seed_color_hex.clone();
+                    }
+                    if matches!(ps.language.as_str(), "zh" | "en") {
+                        cfg.settings.language = ps.language.clone();
+                    }
+                    let trimmed_feed = ps.relay_feed_url.trim();
+                    if trimmed_feed.is_empty() || crate::state::relays::is_safe_feed_url(trimmed_feed)
+                    {
+                        cfg.settings.relay_feed_url = trimmed_feed.to_string();
+                    }
+                    if ps.ui_scale.is_finite() {
+                        cfg.settings.ui_scale = ps.ui_scale.clamp(0.85, 1.25);
+                    }
+                    cfg.settings.pro_mode = ps.pro_mode;
+                    cfg.settings.enable_quic_proxy = ps.enable_quic_proxy;
+                    if cfg.settings.enable_quic_proxy {
+                        cfg.settings.enable_kcp = false;
+                    }
+                    cfg.settings.latency_first = ps.latency_first;
+                    cfg.settings.use_smoltcp = ps.use_smoltcp;
+                    cfg.settings.listen_port = ps.listen_port.filter(|&lp| {
+                        lp >= 1024
+                            && lp != self.listen_port
+                            && lp != 1900
+                            && lp != 5353
+                            && lp != crate::poke::POKE_UDP_PORT
+                            && lp != crate::wol::WOL_UDP_PORT
+                    });
+                    cfg.settings.mtu = ps.mtu.filter(|&m| (1200..=1420).contains(&m));
                 }
-            }
 
-            // Merge port forwards remapping room_id via room_id_map.
-            let mut imported_forwards = 0usize;
-            for mut pf in sanitized_forwards {
-                let mapped_rid = match pf.room_id {
-                    Some(ref orig) => room_id_map.get(orig).cloned(),
-                    None => cfg.active_room_id.clone(),
-                };
-                let Some(rid) = mapped_rid else {
-                    continue;
-                };
-                let dup = cfg.port_forwards.iter().any(|existing| {
-                    existing.room_id.as_deref() == Some(rid.as_str())
-                        && existing.protocol == pf.protocol
-                        && existing.local_port == pf.local_port
-                });
-                if dup {
-                    continue;
-                }
-                pf.room_id = Some(rid);
-                cfg.port_forwards.push(pf);
-                imported_forwards += 1;
-            }
+                // Prune auto_start_room_ids if replace_mode removed previously referenced rooms.
+                let valid_ids: std::collections::HashSet<String> =
+                    cfg.rooms.iter().map(|r| r.id.clone()).collect();
+                cfg.settings
+                    .auto_start_room_ids
+                    .retain(|id| valid_ids.contains(id));
 
-            if should_apply_settings {
-                let ps = &payload.settings;
-                let nick = ps.nickname.trim();
-                if !nick.is_empty()
-                    && nick.chars().count() <= 32
-                    && !crate::models::has_forbidden_control_or_format_chars(nick)
-                {
-                    cfg.settings.nickname = nick.to_string();
-                    cfg.settings.nickname_customized = true;
-                }
-                cfg.settings.preferred_mode = ps.preferred_mode;
-                cfg.settings.enable_kcp = ps.enable_kcp;
-                if matches!(ps.theme_mode.as_str(), "system" | "light" | "dark") {
-                    cfg.settings.theme_mode = ps.theme_mode.clone();
-                }
-                if ps.seed_color_hex.starts_with('#') && ps.seed_color_hex.len() == 7 {
-                    cfg.settings.seed_color_hex = ps.seed_color_hex.clone();
-                }
-                if matches!(ps.language.as_str(), "zh" | "en") {
-                    cfg.settings.language = ps.language.clone();
-                }
-                let trimmed_feed = ps.relay_feed_url.trim();
-                if trimmed_feed.is_empty()
-                    || crate::state::relays::is_safe_feed_url(trimmed_feed)
-                {
-                    cfg.settings.relay_feed_url = trimmed_feed.to_string();
-                }
-                if ps.ui_scale.is_finite() {
-                    cfg.settings.ui_scale = ps.ui_scale.clamp(0.85, 1.25);
-                }
-                cfg.settings.pro_mode = ps.pro_mode;
-                cfg.settings.enable_quic_proxy = ps.enable_quic_proxy;
-                if cfg.settings.enable_quic_proxy {
-                    cfg.settings.enable_kcp = false;
-                }
-                cfg.settings.latency_first = ps.latency_first;
-                cfg.settings.use_smoltcp = ps.use_smoltcp;
-                cfg.settings.listen_port = ps.listen_port.filter(|&lp| {
-                    lp >= 1024
-                        && lp != self.listen_port
-                        && lp != 1900
-                        && lp != 5353
-                        && lp != crate::poke::POKE_UDP_PORT
-                        && lp != crate::wol::WOL_UDP_PORT
-                });
-                cfg.settings.mtu = ps.mtu.filter(|&m| (1200..=1420).contains(&m));
-            }
-
-            // Prune auto_start_room_ids if replace_mode removed previously referenced rooms.
-            let valid_ids: std::collections::HashSet<String> =
-                cfg.rooms.iter().map(|r| r.id.clone()).collect();
-            cfg.settings
-                .auto_start_room_ids
-                .retain(|id| valid_ids.contains(id));
-
-            (
-                imported_rooms,
-                skipped_rooms,
-                imported_relays,
-                imported_forwards,
-                cfg.clone(),
-            )
-        };
-
-        self.save_config_snapshot(cfg_clone).await?;
+                Ok((
+                    imported_rooms,
+                    skipped_rooms,
+                    imported_relays,
+                    imported_forwards,
+                ))
+            })
+            .await?;
         self.append_log(
             "info",
             "backup",

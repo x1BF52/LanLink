@@ -368,7 +368,9 @@ class AppController extends ChangeNotifier {
           .join(' · ');
 
       final routesKey = session.acceptRoutes.join(',');
-      final vpnKey = '$vip|$roomCode|$isTun|$routesKey';
+      final mtuKey = session.effectiveMtu ?? 1380;
+      final vpnKey =
+          '$vip|$roomCode|$isTun|$routesKey|${session.engineGeneration}|$mtuKey';
       final notifKey = '$displayTitle|$subtitle|$isTun';
       if (_androidVpnFailedKey == vpnKey) {
         return;
@@ -385,6 +387,8 @@ class AppController extends ChangeNotifier {
               subtitle: subtitle,
               isTun: isTun,
               acceptRoutes: session.acceptRoutes,
+              mtu: session.effectiveMtu,
+              engineGeneration: session.engineGeneration,
             );
             if (!ok && !_disposed && _activeAndroidVpnKey == vpnKey) {
               _activeAndroidVpnKey = null;
@@ -648,6 +652,26 @@ class AppController extends ChangeNotifier {
     _confirmedSettingsUntil = null;
   }
 
+  String _presetScopeKey(AppSnapshot snap, {String? roomId}) {
+    if (roomId != null && roomId.isNotEmpty) return 'room:$roomId';
+    if (snap.session.isActive) {
+      if (snap.session.roomId != null && snap.session.roomId!.isNotEmpty) {
+        return 'room:${snap.session.roomId!}';
+      }
+      if (snap.session.sessionId.isNotEmpty) {
+        return 'sess:${snap.session.sessionId}';
+      }
+      return 'ephemeral';
+    }
+    if (snap.activeRoomId != null && snap.activeRoomId!.isNotEmpty) {
+      return 'room:${snap.activeRoomId!}';
+    }
+    return 'global';
+  }
+
+  String _makePresetToggleKey(String scopeKey, String presetId) =>
+      '$scopeKey|$presetId';
+
   bool _presetSnapshotMatches(AppSnapshot snap, String presetId, bool want) {
     final rules =
         snap.portForwards.where((r) => r.presetId == presetId);
@@ -708,17 +732,22 @@ class AppController extends ChangeNotifier {
     }
 
     if (_confirmedPresetUntil.isNotEmpty) {
-      for (final pid in _confirmedPresetUntil.keys.toList()) {
-        final until = _confirmedPresetUntil[pid]!;
-        final want = _pendingPresetToggles[pid];
+      final activeScope = _presetScopeKey(snap);
+      for (final compoundKey in _confirmedPresetUntil.keys.toList()) {
+        final until = _confirmedPresetUntil[compoundKey]!;
+        final want = _pendingPresetToggles[compoundKey];
         if (want == null) {
-          _confirmedPresetUntil.remove(pid);
+          _confirmedPresetUntil.remove(compoundKey);
           continue;
         }
-        final matched = _presetSnapshotMatches(snap, pid, want);
+        final sepIdx = compoundKey.indexOf('|');
+        final keyScope = sepIdx >= 0 ? compoundKey.substring(0, sepIdx) : '';
+        final pid = sepIdx >= 0 ? compoundKey.substring(sepIdx + 1) : compoundKey;
+        final matched =
+            keyScope == activeScope && _presetSnapshotMatches(snap, pid, want);
         if (matched || expired(until)) {
-          _pendingPresetToggles.remove(pid);
-          _confirmedPresetUntil.remove(pid);
+          _pendingPresetToggles.remove(compoundKey);
+          _confirmedPresetUntil.remove(compoundKey);
         }
       }
     }
@@ -861,9 +890,13 @@ class AppController extends ChangeNotifier {
       );
     }
     if (_pendingPresetToggles.isNotEmpty) {
+      final activeScope = _presetScopeKey(result);
       final nextForwards = [...result.portForwards];
       for (final entry in _pendingPresetToggles.entries) {
-        final pid = entry.key;
+        final sepIdx = entry.key.indexOf('|');
+        final keyScope = sepIdx >= 0 ? entry.key.substring(0, sepIdx) : '';
+        if (keyScope != activeScope) continue;
+        final pid = sepIdx >= 0 ? entry.key.substring(sepIdx + 1) : entry.key;
         final desired = entry.value;
         if (!desired) {
           nextForwards.removeWhere((r) => r.presetId == pid);
@@ -1228,6 +1261,24 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// Hot-reload one specific live session without disturbing sibling concurrent rooms.
+  Future<void> restartSession(
+    String sessionId, {
+    int? expectedGeneration,
+  }) async {
+    _enterBusy(BusyAction.switching);
+    notifyListeners();
+    try {
+      await _client.restartSession(
+        sessionId,
+        expectedGeneration: expectedGeneration,
+      );
+    } finally {
+      _leaveBusy();
+      notifyListeners();
+    }
+  }
+
   // ==================== Rooms & Rich Invites ====================
 
   Future<RoomProfile> createQuickRoom({String? label, String? mode}) =>
@@ -1507,10 +1558,13 @@ class AppController extends ChangeNotifier {
         ? payload.roomSecret!
         : secretOverride;
 
-    // Deduplicate: reuse existing saved client room with the same roomName
+    // Deduplicate ONLY when both roomName AND roomSecret match so an untrusted invite
+    // sharing a room name can never inherit local Pro authorizations (subnet routing / WoL / VIP).
     RoomProfile? existing;
     for (final r in _snapshot.rooms) {
-      if (r.roomName == payload.roomName && r.role == 'client') {
+      if (r.roomName == payload.roomName &&
+          r.role == 'client' &&
+          r.roomSecret == secret) {
         existing = r;
         break;
       }
@@ -1732,45 +1786,6 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  /// Launches Windows built-in Remote Desktop (`mstsc.exe`) strictly to a validated private virtual IPv4
-  /// belonging to the currently active TUN virtual `/24` subnet.
-  Future<bool> launchRemoteDesktopWindows(String virtualIp) async {
-    if (!Platform.isWindows) return false;
-    final ip = virtualIp.trim();
-    final parts = ip.split('.');
-    if (parts.length != 4) return false;
-    final octets = parts.map(int.tryParse).toList();
-    if (octets.any((o) => o == null || o < 0 || o > 255)) return false;
-    final a = octets[0]!;
-    final b = octets[1]!;
-    final isPrivate =
-        a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
-    if (!isPrivate) return false;
-    // Enforce that the target belongs to the active TUN session's /24 virtual subnet
-    // (or is an active peer of the focused session) so hostile peers cannot redirect mstsc to corporate LAN hosts.
-    final sess = _snapshot.session;
-    if (!sess.isConnected || sess.mode != 'tun') return false;
-    final baseIp =
-        sess.virtualIp.isNotEmpty ? sess.virtualIp : sess.hostVirtualIp;
-    final baseParts = baseIp.split('.');
-    if (baseParts.length != 4 ||
-        parts[0] != baseParts[0] ||
-        parts[1] != baseParts[1] ||
-        parts[2] != baseParts[2]) {
-      return false;
-    }
-    try {
-      await Process.start(
-        'mstsc.exe',
-        ['/v:$ip'],
-        runInShell: false,
-      );
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
   // ==================== Relays ====================
 
   Future<void> addRelay({
@@ -1831,10 +1846,12 @@ class AppController extends ChangeNotifier {
   }) async {
     final targetRoomId = roomId ??
         (_snapshot.session.isActive ? _snapshot.session.roomId : null);
-    final myRev = (_presetToggleRev[preset.id] ?? 0) + 1;
-    _presetToggleRev[preset.id] = myRev;
-    _pendingPresetToggles[preset.id] = enable;
-    _confirmedPresetUntil.remove(preset.id);
+    final scopeKey = _presetScopeKey(_snapshot, roomId: targetRoomId);
+    final toggleKey = _makePresetToggleKey(scopeKey, preset.id);
+    final myRev = (_presetToggleRev[toggleKey] ?? 0) + 1;
+    _presetToggleRev[toggleKey] = myRev;
+    _pendingPresetToggles[toggleKey] = enable;
+    _confirmedPresetUntil.remove(toggleKey);
     _reapplyOptimisticFromServer();
     notifyListeners();
     try {
@@ -1843,15 +1860,15 @@ class AppController extends ChangeNotifier {
         enable: enable,
         roomId: targetRoomId,
       );
-      if (_presetToggleRev[preset.id] == myRev) {
-        _confirmedPresetUntil[preset.id] =
+      if (_presetToggleRev[toggleKey] == myRev) {
+        _confirmedPresetUntil[toggleKey] =
             DateTime.now().add(_optimisticConfirmWindow);
         _pruneConfirmedOptimistic(_lastServerSnapshot);
       }
     } catch (_) {
-      if (_presetToggleRev[preset.id] == myRev) {
-        _pendingPresetToggles.remove(preset.id);
-        _confirmedPresetUntil.remove(preset.id);
+      if (_presetToggleRev[toggleKey] == myRev) {
+        _pendingPresetToggles.remove(toggleKey);
+        _confirmedPresetUntil.remove(toggleKey);
         _reapplyOptimisticFromServer();
         notifyListeners();
       }
@@ -2441,7 +2458,7 @@ class AppController extends ChangeNotifier {
       for (final p in players) {
         final lat = p.latencyMs != null ? '${p.latencyMs!.toStringAsFixed(0)}ms' : '-';
         final loss = p.lossRate != null
-            ? '${(p.lossRate! * 100).toStringAsFixed(1)}%'
+            ? '${p.lossRate!.toStringAsFixed(1)}%'
             : '-';
         buf.writeln(
           '- ${p.isSelf ? '[本机] ' : ''}${p.virtualIp} | ${p.routeType}/${p.tunnelProto} | 延迟:$lat | 丢包:$loss | NAT:${p.natType}',

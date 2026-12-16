@@ -180,20 +180,30 @@ impl AppState {
                 .ok_or_else(|| "未找到对应的节点".to_string())?
         };
         let (reachable, rtt_ms) = ping_relay_uri(&uri).await;
-        let (updated, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            let node = cfg
-                .relays
-                .iter_mut()
-                .find(|r| r.id == id)
-                .ok_or_else(|| "未找到对应的节点".to_string())?;
-            node.reachable = Some(reachable);
-            node.last_rtt_ms = rtt_ms;
-            (node.clone(), cfg.clone())
+        let updated = match self
+            .mutate_persisted(|cfg| {
+                let node = cfg
+                    .relays
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| "未找到对应的节点".to_string())?;
+                node.reachable = Some(reachable);
+                node.last_rtt_ms = rtt_ms;
+                Ok(node.clone())
+            })
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("failed to persist relay ping result: {e}");
+                let cfg = self.persisted.read().await;
+                cfg.relays
+                    .iter()
+                    .find(|r| r.id == id)
+                    .cloned()
+                    .ok_or_else(|| "未找到对应的节点".to_string())?
+            }
         };
-        if let Err(e) = self.save_config_snapshot(cfg_clone).await {
-            tracing::warn!("failed to persist relay ping result: {e}");
-        }
         self.broadcast_snapshot().await;
         Ok(updated)
     }
@@ -230,19 +240,24 @@ impl AppState {
             }
         }
 
-        let (updated_list, cfg_clone) = {
-            let mut cfg = self.persisted.write().await;
-            for (id, reachable, rtt) in results {
-                if let Some(node) = cfg.relays.iter_mut().find(|r| r.id == id) {
-                    node.reachable = Some(reachable);
-                    node.last_rtt_ms = rtt;
+        let updated_list = match self
+            .mutate_persisted(|cfg| {
+                for (id, reachable, rtt) in results {
+                    if let Some(node) = cfg.relays.iter_mut().find(|r| r.id == id) {
+                        node.reachable = Some(reachable);
+                        node.last_rtt_ms = rtt;
+                    }
                 }
+                Ok(cfg.relays.clone())
+            })
+            .await
+        {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!("failed to persist ping_all_relays results: {e}");
+                self.persisted.read().await.relays.clone()
             }
-            (cfg.relays.clone(), cfg.clone())
         };
-        if let Err(e) = self.save_config_snapshot(cfg_clone).await {
-            tracing::warn!("failed to persist ping_all_relays results: {e}");
-        }
 
         self.append_log("info", "relays", "已完成所有节点的连通性与延迟测速")
             .await;

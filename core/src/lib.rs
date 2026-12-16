@@ -54,6 +54,11 @@ pub struct Cli {
     #[arg(long)]
     pub auth_token: Option<String>,
 
+    /// Optional one-shot file containing the per-session authentication token (read & deleted at startup
+    /// so elevated launches never expose the token on the process command line)
+    #[arg(long, hide = true)]
+    pub auth_token_file: Option<PathBuf>,
+
     /// Allow unauthenticated local API access when manually running lanlink-core without --auth-token
     #[arg(long, default_value_t = false, hide = true)]
     pub allow_unauthenticated: bool,
@@ -312,12 +317,26 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
         "managed".to_string()
     };
 
+    let cli_auth_token = cli
+        .auth_token
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LANLINK_AUTH_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            cli.auth_token_file.as_ref().and_then(|path| {
+                let raw = std::fs::read_to_string(path).ok();
+                let _ = std::fs::remove_file(path);
+                raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            })
+        });
+
     let (auth_token, headless_tok_path) = if cli.headless {
         let tok_path = win_service::headless_token_path(&data_dir);
-        let tok = cli
-            .auth_token
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(win_service::generate_runtime_token);
+        let tok = cli_auth_token.unwrap_or_else(win_service::generate_runtime_token);
         let owner_sid = win_service::current_user_sid();
         if let Err(e) = win_service::write_runtime_token_file(&tok_path, &tok, owner_sid.as_deref())
         {
@@ -325,7 +344,7 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
             std::process::exit(1);
         }
         (Some(tok), Some(tok_path))
-    } else if let Some(tok) = cli.auth_token.filter(|t| !t.trim().is_empty()) {
+    } else if let Some(tok) = cli_auth_token {
         (Some(tok), None)
     } else if cli.allow_unauthenticated {
         (None, None)

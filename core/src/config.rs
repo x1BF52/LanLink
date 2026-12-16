@@ -414,7 +414,7 @@ impl ConfigStore {
         if is_fresh_config && cfg.rooms.is_empty() {
             let (room_name, secret) = generate_random_room_credentials();
             let enc = self.encrypt_secret(&secret)?;
-            let id = "default-room".to_string();
+            let id = uuid::Uuid::new_v4().to_string();
             cfg.rooms.push(StoredRoomProfile {
                 id: id.clone(),
                 label: "默认联机房间".into(),
@@ -540,10 +540,10 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         let scheme_lower = s.to_ascii_lowercase();
         if !matches!(
             scheme_lower.as_str(),
-            "tcp" | "udp" | "wg" | "ws" | "wss" | "quic"
+            "tcp" | "udp" | "wg" | "ws" | "wss" | "quic" | "faketcp"
         ) {
             return Err(ConfigError::InvalidRelayUri(format!(
-                "不支持的协议 `{scheme_lower}`（请使用 tcp:// / udp:// / wss:// / wg://）"
+                "不支持的协议 `{scheme_lower}`（请使用 tcp:// / udp:// / wss:// / wg:// / quic:// / faketcp://）"
             )));
         }
         (scheme_lower, rest.trim())
@@ -686,6 +686,7 @@ fn scheme_code_to_str(code: u8) -> Option<&'static str> {
         3 => Some("ws"),
         4 => Some("wss"),
         5 => Some("quic"),
+        6 => Some("faketcp"),
         _ => None,
     }
 }
@@ -700,6 +701,7 @@ fn encode_compact_uri(buf: &mut Vec<u8>, raw_uri: &str) -> Result<(), ConfigErro
             "ws" => Some(3u8),
             "wss" => Some(4u8),
             "quic" => Some(5u8),
+            "faketcp" => Some(6u8),
             _ => None,
         };
         if let Some(code) = code_opt {
@@ -1138,7 +1140,7 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
 
 /// Well-known LAN game discovery UDP ports safe to accept automatically from an invite link.
 pub(crate) const SAFE_INVITE_BROADCAST_PORTS: &[u16] =
-    &[4445, 19132, 19133, 27015, 27036, 25565, 7777, 62900];
+    &[4445, 6112, 19132, 19133, 27015, 27036, 25565, 7777, 62900];
 
 /// Sanitizes user-configured UDP broadcast relay ports:
 /// - Rejects privileged ports (<1024), reserved LAN discovery/system ports (1900 SSDP, 5353 mDNS),
@@ -1227,6 +1229,15 @@ mod tests {
             normalize_easytier_uri("wss://relay.example.com/ws").unwrap(),
             "wss://relay.example.com:443/ws"
         );
+        assert_eq!(
+            normalize_easytier_uri("faketcp://relay.example.com:11010").unwrap(),
+            "faketcp://relay.example.com:11010"
+        );
+        assert_eq!(
+            normalize_easytier_uri("faketcp://relay.example.com").unwrap(),
+            "faketcp://relay.example.com:11010"
+        );
+        assert!(SAFE_INVITE_BROADCAST_PORTS.contains(&6112));
         assert!(normalize_easytier_uri("http://bad.com").is_err());
     }
 
@@ -1250,6 +1261,7 @@ mod tests {
         assert!(cfg.relays.len() >= 4);
         assert!(cfg.relays.iter().all(|r| r.is_public));
         assert_eq!(cfg.rooms.len(), 1);
+        assert_ne!(cfg.rooms[0].id, "default-room");
         assert!(cfg.active_room_id.is_some());
         let rooms = store.decrypt_rooms(&cfg.rooms);
         assert!(!rooms[0].room_secret.is_empty());
@@ -1263,7 +1275,10 @@ mod tests {
             room_name: "weekend-lan".into(),
             room_secret: Some("pass123".into()),
             label: Some("周末联机".into()),
-            peer_uris: vec!["tcp://et1.fuis.top:11010".into()],
+            peer_uris: vec![
+                "tcp://et1.fuis.top:11010".into(),
+                "faketcp://ft.example.com:11010".into(),
+            ],
             use_public_relays: true,
             recommended_mode: NetworkMode::Tun,
             host_virtual_ip: "10.144.144.1".into(),
@@ -1283,7 +1298,13 @@ mod tests {
         assert_eq!(decoded.room_name, "weekend-lan");
         assert_eq!(decoded.room_secret.as_deref(), Some("pass123"));
         assert_eq!(decoded.label.as_deref(), Some("周末联机"));
-        assert_eq!(decoded.peer_uris, vec!["tcp://et1.fuis.top:11010"]);
+        assert_eq!(
+            decoded.peer_uris,
+            vec![
+                "tcp://et1.fuis.top:11010",
+                "faketcp://ft.example.com:11010"
+            ]
+        );
         assert!(decoded.use_public_relays);
         assert_eq!(decoded.game_presets, vec!["minecraft_java"]);
         assert_eq!(decoded.custom_port_forwards.len(), 1);

@@ -319,6 +319,10 @@ pub struct StartSessionRequest {
     /// When true, suppresses automatic UDP-loss relay fallback for this session (e.g. after user manually restores P2P).
     #[serde(default)]
     pub disable_auto_relay_fallback: bool,
+    /// Internal runtime-only automatic client IP collision-avoidance override (never accepted from API JSON;
+    /// preserved across Simple-mode hot-reloads unlike user-pinned `virtual_ip_override`).
+    #[serde(skip)]
+    pub auto_virtual_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -326,6 +330,14 @@ pub struct ForceRelayRequest {
     pub force_relay: bool,
     #[serde(default)]
     pub session_id: Option<String>,
+}
+
+/// Request to restart (hot-reload) one specific live session without disturbing other concurrent rooms.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestartSessionRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
 }
 
 /// Connected peer reported by EasyTier RPC (`easytier-cli -o json peer`).
@@ -991,6 +1003,12 @@ pub struct ActiveSessionInfo {
     /// Human-readable reason explaining why relay fallback was activated (if any).
     #[serde(default)]
     pub force_relay_reason: Option<String>,
+    /// Monotonic engine instance generation for this session (increments on every reload/restart).
+    #[serde(default)]
+    pub engine_generation: u64,
+    /// Effective TUN MTU configured for this session (None = default 1380).
+    #[serde(default)]
+    pub effective_mtu: Option<u16>,
 }
 
 /// Summary of an individual live session in multi-connect mode (Desktop supports up to 4 concurrent rooms).

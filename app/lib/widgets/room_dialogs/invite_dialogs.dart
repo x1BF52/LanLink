@@ -722,12 +722,12 @@ Future<RotateRoomSecretResult?> confirmAndRotateRoomSecret(
     title: s.t('重置房间密钥？', 'Reset Room Password?'),
     message: isLive
         ? s.t(
-            '重置「$roomLabel」的密钥后，旧邀请码将立即失效，当前联机将自动热重载，其他成员需使用新邀请码重新加入。',
-            'Resetting "$roomLabel" invalidates the old invite immediately and reloads your live session. Peers must rejoin with the new invite.',
+            '重置「$roomLabel」的密钥后，旧邀请码将无法再加入本房间，当前联机将自动热重载，其他成员需使用新邀请码重新加入。',
+            'Resetting "$roomLabel" prevents old invite codes from joining this room and reloads your live session. Peers must rejoin with the new invite.',
           )
         : s.t(
-            '重置「$roomLabel」的密钥后，旧邀请码将立即失效，后续需将新邀请码分享给好友。',
-            'Resetting "$roomLabel" invalidates the old invite immediately. Share the new invite with friends.',
+            '重置「$roomLabel」的密钥后，旧邀请码将无法再加入本房间，后续需将新邀请码分享给好友。',
+            'Resetting "$roomLabel" prevents old invite codes from joining this room. Share the new invite with friends.',
           ),
     confirmLabel: s.t('重置密钥', 'Reset Password'),
     cancelLabel: s.t('取消', 'Cancel'),

@@ -187,6 +187,8 @@ class ActiveSessionInfo {
     this.ipConflictWarning,
     this.forceRelay = false,
     this.forceRelayReason,
+    this.engineGeneration = 0,
+    this.effectiveMtu,
   });
 
   final String sessionId;
@@ -219,6 +221,8 @@ class ActiveSessionInfo {
   final String? ipConflictWarning;
   final bool forceRelay;
   final String? forceRelayReason;
+  final int engineGeneration;
+  final int? effectiveMtu;
 
   bool get isConnected => status == 'connected';
   bool get isStarting => status == 'starting';
@@ -270,6 +274,8 @@ class ActiveSessionInfo {
       ipConflictWarning: json['ip_conflict_warning'] as String?,
       forceRelay: (json['force_relay'] as bool?) ?? false,
       forceRelayReason: json['force_relay_reason'] as String?,
+      engineGeneration: (json['engine_generation'] as num?)?.toInt() ?? 0,
+      effectiveMtu: (json['effective_mtu'] as num?)?.toInt(),
     );
   }
 }

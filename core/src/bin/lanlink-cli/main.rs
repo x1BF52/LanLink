@@ -158,7 +158,11 @@ enum Commands {
 
     /// 查看后台服务、活跃房间、虚拟 IP 与网络诊断概览
     #[command(visible_aliases = ["s", "info"])]
-    Status,
+    Status {
+        /// 仅用于健康探测：后台未运行或不可达时返回非零退出码
+        #[arg(long)]
+        check: bool,
+    },
 
     /// 查看当前活跃房间的在线成员（IP / 直连或中继 / 延迟 / 流量）
     #[command(visible_alias = "p")]
@@ -496,6 +500,7 @@ async fn run_legacy_foreground(
                 mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
             })
             .await?;
         let after = state.snapshot().await;
@@ -642,16 +647,20 @@ fn main() {
                 },
             )
         }
-        Some(Commands::Status) => {
+        Some(Commands::Status { check }) => {
             if let Some(client) = DaemonClient::try_connect(&data_dir) {
                 let snap = client.snapshot();
                 match snap {
                     Ok(s) => {
-                        print_status_card(&s, Some(client.pid), pal);
+                        if !check {
+                            print_status_card(&s, Some(client.pid), pal);
+                        }
                         Ok(())
                     }
                     Err(e) => Err(e),
                 }
+            } else if check {
+                Err("LanLink 后台守护进程尚未就绪".to_string())
             } else {
                 pal.warn("LanLink 后台守护进程当前未运行。");
                 pal.info("运行 `lanlink` 打开管理面板，或 `lanlink host` / `lanlink join <口令>` 立即启动。");

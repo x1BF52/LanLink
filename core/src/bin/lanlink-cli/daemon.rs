@@ -616,6 +616,21 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub(crate) fn restart_session(
+        &self,
+        session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), String> {
+        let _: serde_json::Value = self.post_json(
+            "/api/v1/session/restart",
+            &serde_json::json!({
+                "session_id": session_id,
+                "expected_generation": expected_generation,
+            }),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn generate_invite(
         &self,
         req: &GenerateInviteRequest,
@@ -645,7 +660,7 @@ impl DaemonClient {
         &self,
         preset_id: &str,
         enable: bool,
-    ) -> Result<usize, String> {
+    ) -> Result<bool, String> {
         let val: serde_json::Value = self.post_json(
             "/api/v1/games/presets/toggle",
             &serde_json::json!({
@@ -653,7 +668,10 @@ impl DaemonClient {
                 "enable": enable,
             }),
         )?;
-        Ok(val.get("changed").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        Ok(val
+            .get("changed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
     }
 
     pub(crate) fn add_port_forward(&self, req: &AddPortForwardRequest) -> Result<(), String> {

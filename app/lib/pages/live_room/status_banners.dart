@@ -106,7 +106,16 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                 ? null
                 : () async {
                     try {
-                      if (c.snapshot.isRunningTemporaryRoom) {
+                      final sid = c.snapshot.session.sessionId;
+                      if (sid.isNotEmpty) {
+                        await c.restartSession(
+                          sid,
+                          expectedGeneration:
+                              c.snapshot.session.engineGeneration > 0
+                                  ? c.snapshot.session.engineGeneration
+                                  : null,
+                        );
+                      } else if (c.snapshot.isRunningTemporaryRoom) {
                         await c.switchNetworkMode(c.snapshot.session.mode);
                       } else {
                         await c.startActiveRoom();

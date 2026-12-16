@@ -1,13 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
+
 const PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
 const PAYLOAD_HASH: &str = env!("LANLINK_PAYLOAD_HASH");
+include!(concat!(env!("OUT_DIR"), "/manifest.rs"));
 
 /// On Windows, check if an existing LanLink window is currently present.
 #[cfg(windows)]
@@ -233,6 +236,28 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
     }
 }
 
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hex::encode(hasher.finalize()) == expected_hex
+}
+
 fn is_bundle_intact(target_dir: &Path) -> bool {
     let marker = target_dir.join(".ready");
     let Ok(marker_content) = fs::read_to_string(&marker) else {
@@ -240,6 +265,15 @@ fn is_bundle_intact(target_dir: &Path) -> bool {
     };
     if marker_content.trim() != PAYLOAD_HASH {
         return false;
+    }
+    for &(rel_path, expected_sha) in BUNDLE_FILE_HASHES {
+        let mut full = target_dir.to_path_buf();
+        for comp in rel_path.split('/') {
+            full.push(comp);
+        }
+        if !verify_file_sha256(&full, expected_sha) {
+            return false;
+        }
     }
     #[cfg(windows)]
     {
@@ -291,8 +325,11 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
         cleanup_old_versions(root, PAYLOAD_HASH);
         return Ok(app_exe);
     }
-    if target_dir.exists() && is_version_dir_in_use(&target_dir) && app_exe.is_file() {
-        return Ok(app_exe);
+    if target_dir.exists() && is_version_dir_in_use(&target_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "active runtime directory failed integrity verification while in use",
+        ));
     }
 
     fs::create_dir_all(root)?;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::objects::{JClass, JString};
-use jni::sys::jint;
+use jni::sys::{jint, jlong};
 use jni::JNIEnv;
 use tokio::sync::Notify;
 use tracing_subscriber::EnvFilter;
@@ -295,6 +295,42 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSession(
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             rt.spawn(async move {
                 st.stop_all_sessions().await;
+                let _ = done_tx.send(());
+            });
+            match done_rx.recv_timeout(Duration::from_millis(2500)) {
+                Ok(()) => 0,
+                Err(_) => -3,
+            }
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+/// Generational session stop: stops ONLY active sessions whose monotonic `gen <= expected_gen`
+/// (if `expected_gen > 0`), preventing an older destroyed `LanLinkVpnService` instance from
+/// tearing down a newly started session.
+/// Returns `0` on clean stop/skip, `-1` if core not running, `-3` if teardown timed out.
+#[no_mangle]
+pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSessionIfGen(
+    _env: JNIEnv,
+    _class: JClass,
+    expected_gen: jlong,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let maybe = core_handle_mutex()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone())));
+        if let Some((st, rt)) = maybe {
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            rt.spawn(async move {
+                if expected_gen > 0 {
+                    st.stop_sessions_up_to_generation(expected_gen as u64).await;
+                } else {
+                    st.stop_all_sessions().await;
+                }
                 let _ = done_tx.send(());
             });
             match done_rx.recv_timeout(Duration::from_millis(2500)) {

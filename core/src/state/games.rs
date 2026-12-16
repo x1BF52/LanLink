@@ -133,77 +133,74 @@ impl AppState {
             let target_room_id_opt = explicit_room_id
                 .or_else(|| focused_slot.as_ref().and_then(|s| s.room_id.clone()));
 
-            let (changed, effective_room_id, cfg_to_save) = {
-                let mut cfg = self.persisted.write().await;
-                let effective_room_id = target_room_id_opt
-                    .clone()
-                    .or_else(|| cfg.active_room_id.clone());
-                let rid_ref = effective_room_id.as_deref();
-                if enable {
-                    let mut added = false;
-                    for port in &preset.ports {
-                        let exists = cfg.port_forwards.iter().any(|r| {
-                            r.room_id.as_deref() == rid_ref
-                                && r.preset_id.as_deref() == Some(preset_id)
-                                && r.remote_port == port.port
-                                && r.protocol == port.protocol
-                        });
-                        if !exists {
-                            cfg.port_forwards.push(PortForwardRule {
-                                id: uuid::Uuid::new_v4().to_string(),
-                                name: format!("{} ({})", preset.name_zh, port.label),
-                                protocol: port.protocol,
-                                local_port: port.port,
-                                remote_port: port.port,
-                                enabled: true,
-                                preset_id: Some(preset.id.clone()),
-                                room_id: effective_room_id.clone(),
-                                remote_ip: None,
+            let (changed, effective_room_id) = self
+                .mutate_persisted_opt(|cfg| {
+                    let effective_room_id = target_room_id_opt
+                        .clone()
+                        .or_else(|| cfg.active_room_id.clone());
+                    let rid_ref = effective_room_id.as_deref();
+                    if enable {
+                        let mut added = false;
+                        for port in &preset.ports {
+                            let exists = cfg.port_forwards.iter().any(|r| {
+                                r.room_id.as_deref() == rid_ref
+                                    && r.preset_id.as_deref() == Some(preset_id)
+                                    && r.remote_port == port.port
+                                    && r.protocol == port.protocol
                             });
-                            added = true;
-                        }
-                    }
-                    if let Some(ref active_id) = effective_room_id {
-                        if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == active_id) {
-                            if !room.game_presets.iter().any(|p| p == preset_id) {
-                                room.game_presets.push(preset_id.to_string());
+                            if !exists {
+                                cfg.port_forwards.push(PortForwardRule {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    name: format!("{} ({})", preset.name_zh, port.label),
+                                    protocol: port.protocol,
+                                    local_port: port.port,
+                                    remote_port: port.port,
+                                    enabled: true,
+                                    preset_id: Some(preset.id.clone()),
+                                    room_id: effective_room_id.clone(),
+                                    remote_ip: None,
+                                });
                                 added = true;
                             }
                         }
-                    }
-                    (added, effective_room_id, added.then(|| cfg.clone()))
-                } else {
-                    let before = cfg.port_forwards.len();
-                    cfg.port_forwards.retain(|r| {
-                        if r.room_id.as_deref() != rid_ref {
-                            return true;
-                        }
-                        if r.preset_id.as_deref() == Some(preset_id) {
-                            return false;
-                        }
-                        !preset.ports.iter().any(|p| {
-                            r.remote_port == p.port
-                                && r.protocol == p.protocol
-                                && r.name.starts_with(&preset.name_zh)
-                        })
-                    });
-                    let mut removed = cfg.port_forwards.len() != before;
-                    if let Some(ref active_id) = effective_room_id {
-                        if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == active_id) {
-                            let room_before = room.game_presets.len();
-                            room.game_presets.retain(|p| p != preset_id);
-                            if room.game_presets.len() != room_before {
-                                removed = true;
+                        if let Some(ref active_id) = effective_room_id {
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == active_id) {
+                                if !room.game_presets.iter().any(|p| p == preset_id) {
+                                    room.game_presets.push(preset_id.to_string());
+                                    added = true;
+                                }
                             }
                         }
+                        Ok(((added, effective_room_id), added))
+                    } else {
+                        let before = cfg.port_forwards.len();
+                        cfg.port_forwards.retain(|r| {
+                            if r.room_id.as_deref() != rid_ref {
+                                return true;
+                            }
+                            if r.preset_id.as_deref() == Some(preset_id) {
+                                return false;
+                            }
+                            !preset.ports.iter().any(|p| {
+                                r.remote_port == p.port
+                                    && r.protocol == p.protocol
+                                    && r.name.starts_with(&preset.name_zh)
+                            })
+                        });
+                        let mut removed = cfg.port_forwards.len() != before;
+                        if let Some(ref active_id) = effective_room_id {
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == active_id) {
+                                let room_before = room.game_presets.len();
+                                room.game_presets.retain(|p| p != preset_id);
+                                if room.game_presets.len() != room_before {
+                                    removed = true;
+                                }
+                            }
+                        }
+                        Ok(((removed, effective_room_id), removed))
                     }
-                    (removed, effective_room_id, removed.then(|| cfg.clone()))
-                }
-            };
-
-            if let Some(cfg_clone) = cfg_to_save {
-                self.save_config_snapshot(cfg_clone).await?;
-            }
+                })
+                .await?;
 
             // Find any live slot matching this saved room so its `last_req.game_presets` & No-TUN reload stay synced.
             let matching_slot = if let Some(ref rid) = effective_room_id {

@@ -14,7 +14,7 @@ ARG PREBUILT_DIR=dist/lanlink-cli-linux-x86_64
 # ---------------------------------------------------------------------------
 # Stage 1: Build static musl `lanlink` CLI binary from source
 # ---------------------------------------------------------------------------
-FROM rust:1.86-alpine AS rust-builder
+FROM rust:1.88-alpine AS rust-builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY core/Cargo.toml core/Cargo.lock* ./core/

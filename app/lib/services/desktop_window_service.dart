@@ -32,6 +32,7 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   VoidCallback? _onShowRequested;
   VoidCallback? _onStopSessionRequested;
+  VoidCallback? _onStopAllSessionsRequested;
   Future<void> Function()? _onCloseRequested;
   Future<void> Function()? _onExitAppRequested;
   VoidCallback? onFrameThemeResyncRequested;
@@ -257,12 +258,14 @@ class DesktopWindowService with TrayListener, WindowListener {
   Future<void> initTray({
     required VoidCallback onShowRequested,
     required VoidCallback onStopSessionRequested,
+    VoidCallback? onStopAllSessionsRequested,
     required Future<void> Function() onCloseRequested,
     required Future<void> Function() onExitAppRequested,
     bool initialIsZh = true,
   }) async {
     _onShowRequested = onShowRequested;
     _onStopSessionRequested = onStopSessionRequested;
+    _onStopAllSessionsRequested = onStopAllSessionsRequested;
     _onCloseRequested = onCloseRequested;
     _onExitAppRequested = onExitAppRequested;
 
@@ -278,6 +281,7 @@ class DesktopWindowService with TrayListener, WindowListener {
         isConnected: false,
         roomLabel: null,
         playerCount: 0,
+        activeSessionCount: 0,
         isZh: initialIsZh,
       );
     } catch (_) {
@@ -292,10 +296,12 @@ class DesktopWindowService with TrayListener, WindowListener {
     required bool isConnected,
     required String? roomLabel,
     required int playerCount,
+    int activeSessionCount = 0,
     required bool isZh,
   }) async {
     if (!_trayReady) return;
-    final sig = '$isConnected|${roomLabel ?? ""}|$playerCount|$isZh';
+    final sig =
+        '$isConnected|${roomLabel ?? ""}|$playerCount|$activeSessionCount|$isZh';
     if (sig == _lastMenuSignature && sig == _desiredMenuSignature) return;
     _desiredMenuSignature = sig;
     final myGen = ++_trayUpdateGen;
@@ -336,7 +342,16 @@ class DesktopWindowService with TrayListener, WindowListener {
             if (isConnected)
               MenuItem(
                 key: 'stop_session',
-                label: isZh ? '断开当前联机' : 'Disconnect Room',
+                label: activeSessionCount > 1
+                    ? (isZh ? '断开当前房间' : 'Disconnect Focused Room')
+                    : (isZh ? '断开当前联机' : 'Disconnect Room'),
+              ),
+            if (isConnected && activeSessionCount > 1)
+              MenuItem(
+                key: 'stop_all_sessions',
+                label: isZh
+                    ? '断开全部房间 ($activeSessionCount)'
+                    : 'Disconnect All ($activeSessionCount)',
               ),
             MenuItem.separator(),
             MenuItem(
@@ -472,6 +487,8 @@ class DesktopWindowService with TrayListener, WindowListener {
         showFromTray();
       case 'stop_session':
         _onStopSessionRequested?.call();
+      case 'stop_all_sessions':
+        (_onStopAllSessionsRequested ?? _onStopSessionRequested)?.call();
       case 'exit_app':
         _onExitAppRequested?.call();
     }

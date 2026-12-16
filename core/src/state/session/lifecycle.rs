@@ -20,7 +20,7 @@ use crate::models::{
 use crate::poke::PokeListener;
 use crate::wol::{parse_and_normalize_mac, WolRelayListener};
 use crate::network::{
-    cleanup_windows_virtual_lan_firewall_rule_for, detect_occupied_ipv4_networks,
+    cleanup_windows_virtual_lan_firewall_rule_for, detect_occupied_ipv4_networks_excluding,
     has_linux_tun_capability, is_elevated_admin, pick_non_conflicting_host_vip_cidr,
     suggest_room_host_vip, Ipv4Network,
 };
@@ -138,6 +138,7 @@ impl AppState {
                 mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
             },
             false,
             profile.civ6_addon,
@@ -148,6 +149,9 @@ impl AppState {
 
     pub async fn start_session(self: &Arc<Self>, req: StartSessionRequest) -> Result<(), String> {
         let _op_guard = self.session_op_lock.lock().await;
+        // Security (P0-01): NEVER implicitly associate a roomless/temporary session with a saved
+        // room by `room_name` alone — an untrusted invite sharing a room name must never inherit
+        // local saved room IDs, presets, broadcast settings, or Pro authorizations.
         let (
             matched_room_id,
             matched_label,
@@ -155,9 +159,9 @@ impl AppState {
             matched_broadcast,
             matched_broadcast_ports,
             matched_presets,
-        ) = {
+        ) = if let Some(ref explicit_id) = req.room_id {
             let cfg = self.persisted.read().await;
-            if let Some(r) = cfg.rooms.iter().find(|r| r.room_name == req.room_name.trim()) {
+            if let Some(r) = cfg.rooms.iter().find(|r| &r.id == explicit_id) {
                 (
                     Some(r.id.clone()),
                     Some(r.label.clone()),
@@ -169,11 +173,13 @@ impl AppState {
             } else {
                 (None, None, false, false, Vec::new(), Vec::new())
             }
+        } else {
+            (None, None, false, false, Vec::new(), Vec::new())
         };
-        let is_ephemeral = req.room_id.is_none() && matched_room_id.is_none();
+        let is_ephemeral = matched_room_id.is_none();
         let effective_civ6 = req.civ6_addon || matched_civ6;
         let req = StartSessionRequest {
-            room_id: req.room_id.or(matched_room_id),
+            room_id: matched_room_id,
             label: req.label.or(matched_label),
             broadcast_relay: req.broadcast_relay || matched_broadcast,
             broadcast_ports: if req.broadcast_ports.is_empty() {
@@ -187,6 +193,7 @@ impl AppState {
             } else {
                 req.game_presets
             },
+            auto_virtual_ip: None,
             ..req
         };
         self.start_session_locked(req, is_ephemeral, effective_civ6, None)
@@ -496,6 +503,20 @@ impl AppState {
             }
         }
 
+        // Collect the replaced slot's own live TUN IP so Host hot-reload never treats its own
+        // active adapter as a conflicting network before tearing it down.
+        let mut replaced_self_ips: Vec<Ipv4Addr> = Vec::new();
+        if let Some(ref repl_id) = replace_slot_id {
+            if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
+                let old_info = old_slot.info.read().await;
+                if old_info.mode == NetworkMode::Tun {
+                    if let Ok(ip) = old_info.virtual_ip.parse::<Ipv4Addr>() {
+                        replaced_self_ips.push(ip);
+                    }
+                }
+            }
+        }
+
         // Subnet allocation + strict multi-session TUN collision check
         let seed = format!(
             "{}:{}",
@@ -503,7 +524,7 @@ impl AppState {
             machine_salt
         );
         let (host_virtual_ip, subnet_avoided_conflict) = if req.role == RoomRole::Host {
-            let mut occupied = detect_occupied_ipv4_networks();
+            let mut occupied = detect_occupied_ipv4_networks_excluding(&replaced_self_ips);
             for (net, _) in &other_tun_subnets {
                 occupied.push(*net);
             }
@@ -549,12 +570,25 @@ impl AppState {
         };
 
         let subnet_prefix = parse_subnet_prefix(&host_virtual_ip);
+        // Only retain internal auto-avoided client IP when still Client on the same /24 subnet.
+        if req.role != RoomRole::Client
+            || req
+                .auto_virtual_ip
+                .as_deref()
+                .is_some_and(|ip| parse_subnet_prefix(ip) != subnet_prefix)
+        {
+            req.auto_virtual_ip = None;
+        }
+        let effective_vip_override = req
+            .auto_virtual_ip
+            .as_deref()
+            .or(req.virtual_ip_override.as_deref());
         let virtual_ip = assign_virtual_ip(
             req.role,
             &nickname,
             &seed,
             subnet_prefix,
-            req.virtual_ip_override.as_deref(),
+            effective_vip_override,
         );
 
         // Pre-validation passed! Now safely tear down the replaced slot (or all slots for single-session start).
@@ -790,6 +824,8 @@ impl AppState {
             force_relay_reason: normalized_req
                 .force_relay
                 .then(|| "已切换稳定中继（防 UDP 直连丢包）".to_string()),
+            engine_generation: my_gen,
+            effective_mtu: normalized_req.mtu,
         };
 
         let slot = Arc::new(SessionSlot {
@@ -827,14 +863,23 @@ impl AppState {
         }
         *self.focused_session_id.write().await = Some(session_id.clone());
 
-        let cfg_clone = {
-            let mut cfg = self.persisted.write().await;
-            cfg.settings.nickname = nickname.clone();
-            cfg.settings.preferred_mode = normalized_req.mode;
-            cfg.settings.enable_kcp = normalized_req.enable_kcp;
-            cfg.clone()
-        };
-        if let Err(e) = self.save_config_snapshot(cfg_clone).await {
+        let nick_save = nickname.clone();
+        let mode_save = normalized_req.mode;
+        let kcp_save = normalized_req.enable_kcp;
+        if let Err(e) = self
+            .mutate_persisted_opt(|cfg| {
+                let changed = cfg.settings.nickname != nick_save
+                    || cfg.settings.preferred_mode != mode_save
+                    || cfg.settings.enable_kcp != kcp_save;
+                if changed {
+                    cfg.settings.nickname = nick_save;
+                    cfg.settings.preferred_mode = mode_save;
+                    cfg.settings.enable_kcp = kcp_save;
+                }
+                Ok(((), changed))
+            })
+            .await
+        {
             tracing::warn!("failed to save settings on start_session: {e}");
         }
 
@@ -1402,6 +1447,118 @@ impl AppState {
         self.stop_session_by_id(None, true).await;
     }
 
+    /// Stop only sessions whose monotonic `gen <= max_gen` (used by Android generational JNI teardown
+    /// so an older destroyed `VpnService` instance can never kill a newly started session).
+    pub async fn stop_sessions_up_to_generation(&self, max_gen: u64) {
+        let _op_guard = self.session_op_lock.lock().await;
+        let target_ids: Vec<String> = self
+            .sessions
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.gen <= max_gen)
+            .map(|s| s.session_id.clone())
+            .collect();
+        if target_ids.is_empty() {
+            return;
+        }
+        for id in target_ids {
+            self.stop_single_slot_locked(&id, false, true, true).await;
+        }
+        if self.sessions.read().await.is_empty() {
+            *self.last_error_session.write().await = None;
+        }
+        self.broadcast_snapshot().await;
+    }
+
+    /// Hot-reload one specific live session (re-hydrating latest saved room & global settings)
+    /// without disturbing any other concurrent room.
+    pub async fn restart_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), String> {
+        let _op_guard = self.session_op_lock.lock().await;
+        let trimmed_sid = session_id.trim();
+        let slot = if trimmed_sid.is_empty() {
+            self.focused_slot().await
+        } else {
+            self.sessions
+                .read()
+                .await
+                .iter()
+                .find(|s| s.session_id == trimmed_sid)
+                .cloned()
+        }
+        .ok_or_else(|| "指定的联机会话不存在或已断开".to_string())?;
+
+        if let Some(exp) = expected_generation {
+            if slot.gen != exp {
+                return Ok(());
+            }
+        }
+
+        let mut req = slot.last_req.read().await.clone();
+        req.auto_virtual_ip = None;
+        let mut force_civ6 = false;
+        {
+            let cfg = self.persisted.read().await;
+            if !cfg.settings.nickname.trim().is_empty() {
+                req.nickname = cfg.settings.nickname.clone();
+            }
+            req.enable_kcp = cfg.settings.enable_kcp;
+
+            if let Some(ref rid) = slot.room_id {
+                if let Some(stored) = cfg.rooms.iter().find(|r| &r.id == rid) {
+                    if let Ok(secret) = self.store.decrypt_secret(&stored.encrypted_secret) {
+                        req.room_secret = secret;
+                    }
+                    req.label = Some(stored.label.clone());
+                    req.role = stored.role;
+                    req.mode = stored.mode;
+                    req.room_name = stored.room_name.clone();
+                    let mut peer_uris = stored.peer_uris.clone();
+                    for u in collect_default_relay_uris(&cfg, stored.use_public_relays) {
+                        if !peer_uris.contains(&u) {
+                            peer_uris.push(u);
+                        }
+                    }
+                    req.peer_uris = peer_uris;
+                    req.use_public_relays = Some(stored.use_public_relays);
+                    req.civ6_addon = stored.civ6_addon;
+                    force_civ6 = stored.civ6_addon;
+                    req.broadcast_relay = stored.broadcast_relay;
+                    req.broadcast_ports = stored.broadcast_ports.clone();
+                    req.game_presets = stored.game_presets.clone();
+                    req.host_virtual_ip_override = stored.host_virtual_ip.clone();
+                    req.virtual_ip_override = stored.local_virtual_ip.clone();
+                    req.proxy_networks = stored.proxy_networks.clone();
+                    req.accept_routes = stored.accept_routes.clone();
+                    req.allow_wol_relay = stored.allow_wol_relay;
+                    req.wol_allowed_macs = if stored.allow_wol_relay && stored.wol_whitelist_only {
+                        Some(stored.wol_devices.iter().map(|d| d.mac.clone()).collect())
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+
+        self.append_log(
+            "info",
+            "session",
+            format!("正在平滑重连房间「{}」以应用最新配置...", slot.label),
+        )
+        .await;
+        self.start_session_locked(
+            req,
+            slot.is_ephemeral,
+            force_civ6,
+            Some(slot.session_id.clone()),
+        )
+        .await
+    }
+
     /// Stop either a specific session (`session_id`), the focused session (`None, false`), or all sessions (`stop_all = true`).
     pub async fn stop_session_by_id(&self, session_id: Option<&str>, stop_all: bool) {
         let _op_guard = self.session_op_lock.lock().await;
@@ -1648,23 +1805,23 @@ impl AppState {
             // Restart / validate FIRST so a TUN subnet collision never mutates saved room mode or drops the live slot!
             self.start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
                 .await?;
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
-                cfg.settings.preferred_mode = mode;
-                if let Some(ref rid) = slot.room_id {
-                    if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                        room.mode = mode;
-                        room.updated_at = Utc::now();
+            let slot_room_id = slot.room_id.clone();
+            let _ = self
+                .mutate_persisted(|cfg| {
+                    cfg.settings.preferred_mode = mode;
+                    if let Some(ref rid) = slot_room_id {
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                            room.mode = mode;
+                            room.updated_at = Utc::now();
+                        }
                     }
-                }
-                cfg.clone()
-            };
-            let _ = self.save_config_snapshot(cfg_clone).await;
+                    Ok(())
+                })
+                .await;
             self.broadcast_snapshot().await;
             Ok(true)
         } else {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
+            self.mutate_persisted(|cfg| {
                 cfg.settings.preferred_mode = mode;
                 if let Some(active_id) = cfg.active_room_id.clone() {
                     if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
@@ -1675,9 +1832,9 @@ impl AppState {
                     first.mode = mode;
                     first.updated_at = Utc::now();
                 }
-                cfg.clone()
-            };
-            self.save_config_snapshot(cfg_clone).await?;
+                Ok(())
+            })
+            .await?;
             self.append_log("info", "session", format!("已切换联机模式为 {mode_label}"))
                 .await;
             self.broadcast_snapshot().await;

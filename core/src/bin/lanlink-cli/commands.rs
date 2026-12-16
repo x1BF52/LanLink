@@ -213,13 +213,16 @@ pub(crate) fn do_join_command(
     ));
 
     if !ephemeral {
-        let room_id = if let Some(existing) = snap
-            .rooms
-            .iter()
-            .find(|r| r.room_name == payload.room_name && r.role == RoomRole::Client)
-        {
-            // Refresh existing saved Client room with the latest invite secret, mode, relay nodes & presets
-            // while preserving local-only Pro settings (pinned VIP, subnet routing, WoL devices).
+        // Security (P0-01): Only refresh an existing saved Client room when BOTH `room_name` AND
+        // `room_secret` match, so an untrusted invite sharing a room name can never inherit
+        // local-only Pro authorizations (pinned VIP, subnet routing, WoL relay/devices).
+        let room_id = if let Some(existing) = snap.rooms.iter().find(|r| {
+            r.room_name == payload.room_name
+                && r.role == RoomRole::Client
+                && r.room_secret == secret
+        }) {
+            // Refresh existing saved Client room with the latest mode, relay nodes & presets
+            // while preserving local-only Pro settings for this exact same cryptographic room.
             let updated = client.update_room(
                 &existing.id,
                 &RoomProfileInput {
@@ -305,6 +308,7 @@ pub(crate) fn do_join_command(
             mtu: None,
             force_relay: false,
             disable_auto_relay_fallback: false,
+            auto_virtual_ip: None,
         })?;
     }
 
@@ -421,17 +425,17 @@ pub(crate) fn do_subnet_command(
             "已更新房间「{}」的子网路由配置",
             sanitize_for_terminal(&updated.label)
         ));
-        let is_live = snap.sessions.iter().any(|s| {
-            s.room_id.as_deref() == Some(updated.id.as_str())
+        let live_sid = snap.sessions.iter().find_map(|s| {
+            (s.room_id.as_deref() == Some(updated.id.as_str())
                 && matches!(
                     s.session.status,
                     SessionStatus::Connected | SessionStatus::Starting
-                )
+                ))
+            .then(|| s.session_id.clone())
         });
-        if is_live {
+        if let Some(sid) = live_sid {
             pal.info("正在平滑重连该房间以立即生效...");
-            let concurrent = snap.sessions.len() > 1;
-            client.start_active_room(Some(&updated.id), concurrent)?;
+            client.restart_session(&sid, None)?;
             pal.ok("子网路由已生效");
         }
         updated
@@ -564,17 +568,17 @@ pub(crate) fn do_wol_command(
                 sanitize_for_terminal(&updated.label)
             ));
             if relay_changed {
-                let is_live = snap.sessions.iter().any(|s| {
-                    s.room_id.as_deref() == Some(updated.id.as_str())
+                let live_sid = snap.sessions.iter().find_map(|s| {
+                    (s.room_id.as_deref() == Some(updated.id.as_str())
                         && matches!(
                             s.session.status,
                             SessionStatus::Connected | SessionStatus::Starting
-                        )
+                        ))
+                    .then(|| s.session_id.clone())
                 });
-                if is_live {
+                if let Some(sid) = live_sid {
                     pal.info("正在平滑重连该房间以启停 WoL 代发监听...");
-                    let concurrent = snap.sessions.len() > 1;
-                    client.start_active_room(Some(&updated.id), concurrent)?;
+                    client.restart_session(&sid, None)?;
                 }
             }
             final_room = Some(updated);
@@ -592,8 +596,18 @@ pub(crate) fn do_wol_command(
         } else {
             (wake_target, via)
         };
+        let target_session_id = final_room.as_ref().and_then(|r| {
+            snap.sessions.iter().find_map(|s| {
+                (s.room_id.as_deref() == Some(r.id.as_str())
+                    && matches!(
+                        s.session.status,
+                        SessionStatus::Connected | SessionStatus::Starting
+                    ))
+                .then(|| s.session_id.clone())
+            })
+        });
         let resp = client.wake_wol(&WakeWolRequest {
-            session_id: None,
+            session_id: target_session_id,
             mac: mac_to_wake,
             relay_ip,
         })?;

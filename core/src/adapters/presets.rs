@@ -149,8 +149,8 @@ pub fn builtin_game_presets() -> Vec<GamePreset> {
             id: "windows_rdp".into(),
             name_zh: "Windows 远程桌面（RDP）".into(),
             name_en: "Windows Remote Desktop (RDP)".into(),
-            description_zh: "远程控制 Windows 电脑（3389 端口）；TUN 模式下可在成员卡片一键启动远程桌面。".into(),
-            description_en: "Remote control Windows PCs over port 3389; 1-click remote desktop launch in TUN mode.".into(),
+            description_zh: "远程控制 Windows 电脑（3389 端口）；连接后可在系统「远程桌面连接」中输入对方虚拟 IP 直连。".into(),
+            description_en: "Remote control Windows PCs over port 3389; connect to a peer's virtual IP using Remote Desktop.".into(),
             category: "remote".into(),
             ports: vec![PresetPort {
                 protocol: PortProtocol::Both,

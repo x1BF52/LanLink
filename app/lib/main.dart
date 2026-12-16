@@ -137,7 +137,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
   late final AppLifecycleListener _lifecycleListener;
   bool _exitDialogOpen = false;
   bool _exiting = false;
-  (bool, String, int, bool)? _lastTrayStatusKey;
+  (bool, String, int, int, bool)? _lastTrayStatusKey;
   String? _cachedSeedHex;
   ThemeData? _cachedLightTheme;
   ThemeData? _cachedDarkTheme;
@@ -196,6 +196,9 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             }
           },
           onStopSessionRequested: () {
+            unawaited(_controller.stopSession());
+          },
+          onStopAllSessionsRequested: () {
             unawaited(_controller.stopSession(stopAll: true));
           },
           onCloseRequested: _handleWindowCloseButton,
@@ -233,7 +236,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
             : (snap.activeRoom?.label ?? snap.session.roomName));
     final playerCount = snap.playerPeers.length;
     final isZh = _controller.strings.isZh;
-    final key = (isConnected, roomLabel, playerCount, isZh);
+    final key = (isConnected, roomLabel, playerCount, activeCount, isZh);
     if (_lastTrayStatusKey == key) return;
     _lastTrayStatusKey = key;
     unawaited(
@@ -241,6 +244,7 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
         isConnected: isConnected,
         roomLabel: roomLabel,
         playerCount: playerCount,
+        activeSessionCount: activeCount,
         isZh: isZh,
       ),
     );

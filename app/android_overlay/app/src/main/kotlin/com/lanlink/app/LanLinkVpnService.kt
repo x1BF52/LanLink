@@ -22,6 +22,7 @@ import java.net.NetworkInterface
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class LanLinkVpnService : VpnService() {
     companion object {
@@ -38,6 +39,20 @@ class LanLinkVpnService : VpnService() {
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_IS_TUN = "is_tun"
         const val EXTRA_ACCEPT_ROUTES = "accept_routes"
+        const val EXTRA_MTU = "mtu"
+        const val EXTRA_ENGINE_GENERATION = "engine_generation"
+
+        /// Monotonic highest EasyTier engine generation observed across Service instance lifetimes.
+        private val latestEngineGen = AtomicLong(0L)
+
+        private fun recordLatestEngineGen(gen: Long) {
+            if (gen <= 0L) return
+            while (true) {
+                val cur = latestEngineGen.get()
+                if (gen <= cur) return
+                if (latestEngineGen.compareAndSet(cur, gen)) return
+            }
+        }
 
         @Volatile
         private var activeInstance: LanLinkVpnService? = null
@@ -81,6 +96,7 @@ class LanLinkVpnService : VpnService() {
         Thread(r, "lanlink-vpn-worker").apply { isDaemon = true }
     }
     private val sessionGen = AtomicInteger(0)
+    private val activeEngineGen = AtomicLong(0L)
     private val latestStartId = AtomicInteger(-1)
 
     @Volatile
@@ -147,6 +163,13 @@ class LanLinkVpnService : VpnService() {
         val roomName = intent.getStringExtra(EXTRA_ROOM_NAME)?.trim().orEmpty()
         val subtitle = intent.getStringExtra(EXTRA_SUBTITLE)?.trim().orEmpty()
         val isTun = intent.getBooleanExtra(EXTRA_IS_TUN, true)
+        val rawMtu = intent.getIntExtra(EXTRA_MTU, 0)
+        val effectiveMtu = if (rawMtu in 1200..1420) rawMtu else 1380
+        val reqEngineGen = intent.getLongExtra(EXTRA_ENGINE_GENERATION, 0L)
+        if (reqEngineGen > 0L) {
+            activeEngineGen.set(reqEngineGen)
+            recordLatestEngineGen(reqEngineGen)
+        }
         val acceptRoutes = if (intent.hasExtra(EXTRA_ACCEPT_ROUTES)) {
             val list = intent.getStringArrayListExtra(EXTRA_ACCEPT_ROUTES) ?: arrayListOf()
             lastAcceptRoutes = list.toList()
@@ -168,18 +191,26 @@ class LanLinkVpnService : VpnService() {
         }
 
         val myGen = sessionGen.incrementAndGet()
+        val myEngineGen = activeEngineGen.get()
         try {
             vpnExecutor.execute {
                 if (sessionGen.get() != myGen) return@execute
                 acquireMulticastLock(myGen)
                 if (isTun) {
-                    val ok = establishTunAndBind(virtualIp, roomName, acceptRoutes, myGen)
+                    val ok = establishTunAndBind(
+                        virtualIp,
+                        roomName,
+                        acceptRoutes,
+                        effectiveMtu,
+                        myGen,
+                    )
                     if (!ok && sessionGen.get() == myGen) {
                         MainActivity.emitAndroidEvent("vpn_failed")
                         teardownLocked(
                             notifyCore = true,
                             eventName = null,
                             expectedGen = myGen,
+                            expectedEngineGen = myEngineGen,
                         )
                         stopSelfResult(startId)
                     }
@@ -204,6 +235,7 @@ class LanLinkVpnService : VpnService() {
         stopStartId: Int? = null,
     ): Boolean {
         val myGen = sessionGen.incrementAndGet()
+        val myEngineGen = activeEngineGen.get()
         val targetStartId = stopStartId ?: latestStartId.get()
         return try {
             vpnExecutor.execute {
@@ -213,6 +245,7 @@ class LanLinkVpnService : VpnService() {
                     notifyCore = notifyCore,
                     eventName = eventName,
                     expectedGen = myGen,
+                    expectedEngineGen = myEngineGen,
                 )
                 if (targetStartId > 0) {
                     stopSelfResult(targetStartId)
@@ -233,11 +266,13 @@ class LanLinkVpnService : VpnService() {
         // the queued stopSession() JNI teardown and close the TUN fd under a still-running EasyTier.
         if (!enqueueStop(notifyCore = true, eventName = "vpn_revoked")) {
             val fallbackGen = sessionGen.get()
+            val fallbackEngineGen = activeEngineGen.get()
             Thread({
                 teardownLocked(
                     notifyCore = true,
                     eventName = "vpn_revoked",
                     expectedGen = fallbackGen,
+                    expectedEngineGen = fallbackEngineGen,
                 )
                 stopSelf()
             }, "lanlink-vpn-revoke-fallback").start()
@@ -253,24 +288,21 @@ class LanLinkVpnService : VpnService() {
         foregroundActive = false
         vpnExecutor.shutdownNow()
         val expectedGen = sessionGen.get()
-        // Detach the TUN fd reference immediately and perform JNI stopSession() + fd close off the
-        // main thread (serialized via teardownMutex) so abrupt system destroy can never ANR or race
-        // with an in-flight teardownLocked().
-        val fdToClose = synchronized(teardownMutex) {
+        val expectedEngineGen = activeEngineGen.get()
+        // Detach the TUN fd reference immediately and perform generational JNI stop + fd close
+        // off the main thread (serialized via teardownMutex) so abrupt system destroy can never
+        // ANR, prematurely close deferred fds, or kill a newly started Service instance's session.
+        val (fdToClose, hasDeferred) = synchronized(teardownMutex) {
             val cur = vpnInterface
             vpnInterface = null
-            cur
+            cur to deferredClosePfds.isNotEmpty()
         }
         if (wasActive) {
             MainActivity.emitAndroidEvent("vpn_stopped")
         }
         Thread({
-            if (fdToClose != null) {
-                stopSessionAndClosePfd(fdToClose, "onDestroy", expectedGen)
-            } else {
-                synchronized(teardownMutex) {
-                    drainDeferredPfdsLocked()
-                }
+            if (fdToClose != null || hasDeferred) {
+                stopSessionAndClosePfd(fdToClose, "onDestroy", expectedGen, expectedEngineGen)
             }
         }, "lanlink-vpn-destroy").start()
         releaseMulticastLock()
@@ -394,6 +426,7 @@ class LanLinkVpnService : VpnService() {
         virtualIp: String,
         roomName: String,
         acceptRoutes: List<String>,
+        effectiveMtu: Int,
         myGen: Int,
     ): Boolean {
         val cleanIp = virtualIp.substringBefore('/').trim()
@@ -413,7 +446,7 @@ class LanLinkVpnService : VpnService() {
                 .setSession(sessionLabel)
                 .addAddress(cleanIp, 24)
                 .addRoute(subnet, 24)
-                .setMtu(1380)
+                .setMtu(effectiveMtu)
 
             val addedRoutes = hashSetOf("$subnet/24")
             for (rawRoute in acceptRoutes.take(16)) {
@@ -494,11 +527,15 @@ class LanLinkVpnService : VpnService() {
         pfd: ParcelFileDescriptor?,
         origin: String,
         expectedGen: Int,
+        expectedEngineGen: Long,
     ) {
         var timedOut = false
         synchronized(teardownMutex) {
-            if (sessionGen.get() != expectedGen) {
-                // A newer session has already started; NEVER call stopSession() on it.
+            val supersededByNewerInstance =
+                expectedEngineGen > 0L && latestEngineGen.get() > expectedEngineGen
+            if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
+                // A newer session (on this or a recreated Service instance) has already started;
+                // NEVER stop it. Close our stale fds cleanly and return.
                 try {
                     pfd?.close()
                 } catch (_: Throwable) {
@@ -508,7 +545,11 @@ class LanLinkVpnService : VpnService() {
             }
             try {
                 if (LanLinkCoreJni.ensureLoaded()) {
-                    val rc = LanLinkCoreJni.stopSession()
+                    val rc = if (expectedEngineGen > 0L) {
+                        LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
+                    } else {
+                        LanLinkCoreJni.stopSession()
+                    }
                     if (rc == -3) {
                         Log.w(TAG, "stopSession JNI timed out in $origin; deferring TUN fd close")
                         timedOut = true
@@ -528,7 +569,11 @@ class LanLinkVpnService : VpnService() {
                     deferredClosePfds.add(pfd)
                 }
                 if (deferredClosePfds.isNotEmpty()) {
-                    scheduleDeferredPfdRetry(expectedGen, allowRetryAfterDestroy = (origin == "onDestroy"))
+                    scheduleDeferredPfdRetry(
+                        expectedGen,
+                        expectedEngineGen,
+                        allowRetryAfterDestroy = (origin == "onDestroy"),
+                    )
                 }
             }
         }
@@ -547,6 +592,7 @@ class LanLinkVpnService : VpnService() {
 
     private fun scheduleDeferredPfdRetry(
         expectedGen: Int,
+        expectedEngineGen: Long,
         allowRetryAfterDestroy: Boolean = false,
     ) {
         Thread({
@@ -559,10 +605,11 @@ class LanLinkVpnService : VpnService() {
                 }
                 var done = false
                 synchronized(teardownMutex) {
+                    val supersededByNewerInstance =
+                        expectedEngineGen > 0L && latestEngineGen.get() > expectedEngineGen
                     if (destroyed && !allowRetryAfterDestroy) {
-                        drainDeferredPfdsLocked()
                         done = true
-                    } else if (sessionGen.get() != expectedGen) {
+                    } else if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
                         // A newer session has started: NEVER call stopSession() (would kill the
                         // fresh session). Old deferred fds are no longer owned by it, so close them.
                         drainDeferredPfdsLocked()
@@ -572,7 +619,11 @@ class LanLinkVpnService : VpnService() {
                     } else {
                         try {
                             if (LanLinkCoreJni.ensureLoaded()) {
-                                val rc = LanLinkCoreJni.stopSession()
+                                val rc = if (expectedEngineGen > 0L) {
+                                    LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
+                                } else {
+                                    LanLinkCoreJni.stopSession()
+                                }
                                 if (rc != -3) {
                                     drainDeferredPfdsLocked()
                                     done = true
@@ -591,6 +642,7 @@ class LanLinkVpnService : VpnService() {
         notifyCore: Boolean,
         eventName: String?,
         expectedGen: Int = sessionGen.get(),
+        expectedEngineGen: Long = activeEngineGen.get(),
     ) {
         foregroundActive = false
         val detachedPfd = synchronized(teardownMutex) {
@@ -599,7 +651,7 @@ class LanLinkVpnService : VpnService() {
             cur
         }
         if (notifyCore) {
-            stopSessionAndClosePfd(detachedPfd, "teardownLocked", expectedGen)
+            stopSessionAndClosePfd(detachedPfd, "teardownLocked", expectedGen, expectedEngineGen)
         } else {
             synchronized(teardownMutex) {
                 try {

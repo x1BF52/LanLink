@@ -395,6 +395,8 @@ impl LanBroadcastRelay {
                 let mut query_sessions: HashMap<(SocketAddrV4, Ipv4Addr), QueryProxySession> =
                     HashMap::new();
                 let mut mc_tcp_proxies: HashMap<(Ipv4Addr, u16), McTcpProxyEntry> = HashMap::new();
+                let mut local_origin_ips: Vec<Ipv4Addr> = allowed_proxy_ips.clone();
+                let mut last_local_ip_refresh = Instant::now();
                 let mut buf = [0u8; 8192];
                 let mut prune_tick = tokio::time::interval(Duration::from_secs(30));
                 prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -594,6 +596,35 @@ impl LanBroadcastRelay {
                                     .await;
                                 counter.fetch_add(1, Ordering::Relaxed);
                             } else {
+                                // Only relay packets genuinely originated from THIS host (loopback, virtual IP,
+                                // or a local OS interface) so external physical-LAN or WAN hosts cannot reflect
+                                // arbitrary UDP packets into the encrypted virtual LAN via our 0.0.0.0 bind.
+                                let is_local_origin = if src_v4.is_loopback()
+                                    || src_v4 == local_vip
+                                    || local_origin_ips.contains(&src_v4)
+                                {
+                                    true
+                                } else if src_v4.is_private()
+                                    && now.duration_since(last_local_ip_refresh)
+                                        >= Duration::from_secs(5)
+                                {
+                                    last_local_ip_refresh = now;
+                                    let mut refreshed: Vec<Ipv4Addr> = enumerate_local_ipv4_addrs()
+                                        .into_iter()
+                                        .filter(|ip| !is_proxy_tun_ip(*ip))
+                                        .collect();
+                                    if !refreshed.contains(&local_vip) {
+                                        refreshed.push(local_vip);
+                                    }
+                                    local_origin_ips = refreshed;
+                                    local_origin_ips.contains(&src_v4)
+                                } else {
+                                    false
+                                };
+                                if !is_local_origin {
+                                    continue;
+                                }
+
                                 // Drop echoes of packets we just re-injected locally
                                 if injected_echoes
                                     .get(&key)

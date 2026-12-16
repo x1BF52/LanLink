@@ -62,9 +62,6 @@ DAEMON_PID=$!
 cleanup() {
   code="${1:-0}"
   echo "[LanLink Docker] Received stop signal, shutting down cleanly..."
-  if [ -n "${TAIL_PID:-}" ]; then
-    kill "$TAIL_PID" 2>/dev/null || true
-  fi
   lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" stop --daemon >/dev/null 2>&1 || true
   kill -TERM "$DAEMON_PID" 2>/dev/null || true
   wait "$DAEMON_PID" 2>/dev/null || true
@@ -72,15 +69,15 @@ cleanup() {
 }
 trap 'cleanup 0' TERM INT
 
-# Wait until local daemon API responds
+# Wait until local daemon API responds (strict `--check` returns non-zero while daemon is booting)
 READY=0
 i=0
-while [ "$i" -lt 30 ]; do
+while [ "$i" -lt 40 ]; do
   if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
     echo "[LanLink Docker] Daemon exited prematurely!" >&2
     exit 1
   fi
-  if lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" status >/dev/null 2>&1; then
+  if lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" status --check >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -240,13 +237,7 @@ fi
 
 lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" status || true
 
-# Stream daemon log to container stdout while monitoring daemon PID
-LOG_FILE="$DATA_DIR/lanlink-core.log"
-touch "$LOG_FILE"
-tail -n 20 -f "$LOG_FILE" &
-TAIL_PID=$!
-
+# Foreground daemon already streams tracing logs directly to container stdout/stderr.
 EXIT_CODE=0
 wait "$DAEMON_PID" || EXIT_CODE=$?
-kill "$TAIL_PID" 2>/dev/null || true
 exit "$EXIT_CODE"

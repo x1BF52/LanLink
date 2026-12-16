@@ -351,14 +351,24 @@ jobs:
           if [ -n "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
             KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
             echo "::add-mask::$KS_PASS"
-            python3 scripts/derive-android-keystore.py \
+            DERIVE_OUT="$(python3 scripts/derive-android-keystore.py \
               --out /tmp/lanlink-release.p12 \
               --alias lanlink \
               --password "$KS_PASS" \
-              --secret-env LANLINK_ANDROID_KEYSTORE_SEED
+              --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
+            echo "$DERIVE_OUT"
+            EXPECTED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+            if [ "${#EXPECTED_CERT_SHA}" -ne 64 ]; then
+              echo "::error::Failed to parse derived Android release certificate SHA-256 fingerprint!"
+              exit 1
+            fi
             echo "LANLINK_ANDROID_KEYSTORE=/tmp/lanlink-release.p12" >> "$GITHUB_ENV"
             echo "LANLINK_ANDROID_KEY_ALIAS=lanlink" >> "$GITHUB_ENV"
             echo "LANLINK_ANDROID_KEY_PASS=$KS_PASS" >> "$GITHUB_ENV"
+            echo "LANLINK_ANDROID_EXPECTED_CERT_SHA256=$EXPECTED_CERT_SHA" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "::error::Missing LANLINK_ANDROID_KEYSTORE_SEED secret on release tag (${GITHUB_REF}); refusing to publish a debug-signed APK!"
+            exit 1
           else
             echo "LANLINK_ANDROID_KEYSTORE_SEED secret unavailable (e.g. forked PR); using debug signing."
           fi
@@ -395,6 +405,19 @@ jobs:
               echo "::error::APK was unexpectedly signed with Android Debug keystore instead of release key!"
               exit 1
             fi
+            if ! echo "$CERT_INFO" | grep -qi "LanLink Android Release"; then
+              echo "::error::APK certificate subject does not match 'LanLink Android Release'!"
+              exit 1
+            fi
+            ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA-256 digest:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+            if [ -z "$ACTUAL_CERT_SHA" ]; then
+              ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+            fi
+            if [ -n "${LANLINK_ANDROID_EXPECTED_CERT_SHA256:-}" ] && [ "$ACTUAL_CERT_SHA" != "$LANLINK_ANDROID_EXPECTED_CERT_SHA256" ]; then
+              echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match expected derived release key (${LANLINK_ANDROID_EXPECTED_CERT_SHA256})!"
+              exit 1
+            fi
+            echo "Verified Android APK release cert SHA-256: $ACTUAL_CERT_SHA"
           fi
           ls -lh dist/LanLink-android-arm64.apk
 
@@ -869,15 +892,19 @@ jobs:
             echo "::error::Missing LANLINK_SIGNING_KEY secret for tagged release!"
             exit 1
           fi
-          (cd dist && sha256sum \
-            LanLink.exe \
-            LanLink-windows-x64.zip \
-            LanLink-android-arm64.apk \
-            LanLink-linux-x64.tar.gz \
-            LanLink-linux-x64.deb \
-            LanLink-cli-linux-x86_64.tar.gz \
-            LanLink-cli-linux-arm64.tar.gz \
-            install-linux.sh > SHA256SUMS)
+          (
+            cd dist
+            printf '# lanlink-release-tag: %s\n' "${GITHUB_REF_NAME}" > SHA256SUMS
+            sha256sum \
+              LanLink.exe \
+              LanLink-windows-x64.zip \
+              LanLink-android-arm64.apk \
+              LanLink-linux-x64.tar.gz \
+              LanLink-linux-x64.deb \
+              LanLink-cli-linux-x86_64.tar.gz \
+              LanLink-cli-linux-arm64.tar.gz \
+              install-linux.sh >> SHA256SUMS
+          )
           echo "=== Unified SHA256SUMS ==="
           cat dist/SHA256SUMS
           chmod +x dist/lanlink-sign

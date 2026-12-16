@@ -159,20 +159,70 @@ pub fn parse_sha256sums_entry(manifest: &str, filename: &str) -> Option<String> 
     ci_match
 }
 
-/// Verify an Ed25519 signature over raw `SHA256SUMS` manifest bytes and return the attested
-/// SHA-256 hex digest for `filename`.
-pub fn verify_sha256sums_manifest_with_key(
+/// Parse an optional signed release-tag header (`# lanlink-release-tag: v0.9.4`) from `SHA256SUMS`.
+pub fn parse_sha256sums_release_tag(manifest: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# lanlink-release-tag:") {
+            let tag = rest.trim();
+            if !tag.is_empty() && !tag.chars().any(char::is_whitespace) {
+                return Some(tag.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Verify an Ed25519 signature over raw `SHA256SUMS` manifest bytes, optionally enforce that a
+/// signed `# lanlink-release-tag:` header matches `expected_tag` (blocking cross-version replay),
+/// and return the attested SHA-256 hex digest for `filename`.
+pub fn verify_sha256sums_manifest_with_key_for_tag(
     manifest_bytes: &[u8],
     sig_text: &str,
     filename: &str,
+    expected_tag: Option<&str>,
     pubkey_b64: &str,
 ) -> Result<String, String> {
     let manifest_sha = hex::encode(Sha256::digest(manifest_bytes));
     verify_release_signature_with_key(&manifest_sha, sig_text, pubkey_b64)?;
     let manifest_str =
         std::str::from_utf8(manifest_bytes).map_err(|_| "SHA256SUMS 文件编码无效".to_string())?;
+    if let (Some(want_tag), Some(signed_tag)) = (
+        expected_tag.map(str::trim).filter(|s| !s.is_empty()),
+        parse_sha256sums_release_tag(manifest_str),
+    ) {
+        if signed_tag != want_tag {
+            return Err(format!(
+                "SHA256SUMS 签名版本标签 ({signed_tag}) 与目标版本 ({want_tag}) 不一致（疑似跨版本回放）"
+            ));
+        }
+    }
     parse_sha256sums_entry(manifest_str, filename)
         .ok_or_else(|| format!("SHA256SUMS 清单中未找到 {filename} 的校验条目"))
+}
+
+pub fn verify_sha256sums_manifest_with_key(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    filename: &str,
+    pubkey_b64: &str,
+) -> Result<String, String> {
+    verify_sha256sums_manifest_with_key_for_tag(manifest_bytes, sig_text, filename, None, pubkey_b64)
+}
+
+pub fn verify_sha256sums_manifest_for_tag(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    filename: &str,
+    expected_tag: Option<&str>,
+) -> Result<String, String> {
+    verify_sha256sums_manifest_with_key_for_tag(
+        manifest_bytes,
+        sig_text,
+        filename,
+        expected_tag,
+        LANLINK_RELEASE_PUBLIC_KEY_B64,
+    )
 }
 
 pub fn verify_sha256sums_manifest(
@@ -180,12 +230,7 @@ pub fn verify_sha256sums_manifest(
     sig_text: &str,
     filename: &str,
 ) -> Result<String, String> {
-    verify_sha256sums_manifest_with_key(
-        manifest_bytes,
-        sig_text,
-        filename,
-        LANLINK_RELEASE_PUBLIC_KEY_B64,
-    )
+    verify_sha256sums_manifest_for_tag(manifest_bytes, sig_text, filename, None)
 }
 
 /// Parse a `v1:<base64_64bytes>` Ed25519 signature text into raw 64-byte signature.
@@ -619,6 +664,10 @@ fn fetch_release_trust(
     }
     if let Some(manifest_canonical) = sig_url.strip_suffix(".sig") {
         if manifest_canonical.ends_with("/SHA256SUMS") {
+            let expected_tag = manifest_canonical
+                .strip_prefix(ALLOWED_DOWNLOAD_PREFIX)
+                .and_then(|rest| rest.split_once('/'))
+                .map(|(tag, _)| tag);
             let prefixes = build_mirror_prefixes(custom_mirror);
             for prefix in &prefixes {
                 let agent = ureq::AgentBuilder::new()
@@ -639,9 +688,12 @@ fn fetch_release_trust(
                 let Ok(sig_text) = s_resp.into_string() else {
                     continue;
                 };
-                if let Ok(expected_sha256) =
-                    verify_sha256sums_manifest(&manifest_bytes, &sig_text, asset_name)
-                {
+                if let Ok(expected_sha256) = verify_sha256sums_manifest_for_tag(
+                    &manifest_bytes,
+                    &sig_text,
+                    asset_name,
+                    expected_tag,
+                ) {
                     return Some(VerifiedReleaseTrust::SignedManifest { expected_sha256 });
                 }
             }
@@ -1711,22 +1763,39 @@ fn download_and_apply_blocking(
         if relaunch_headless {
             relaunch_cmd.arg("--headless").arg("--autostart");
         }
-        let _ = relaunch_cmd
+        match relaunch_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
-        let message = format!(
-            "已通过 {used_mirror} 下载新版{verify_tag}至 {} 并启动新版！",
-            final_path.display()
-        );
-        Ok(ApplyUpdateResponse {
-            ok: true,
-            will_restart: true,
-            downloaded_path: final_path.display().to_string(),
-            mirror_used: used_mirror,
-            message,
-        })
+            .spawn()
+        {
+            Ok(_) => {
+                let message = format!(
+                    "已通过 {used_mirror} 下载新版{verify_tag}至 {} 并启动新版！",
+                    final_path.display()
+                );
+                Ok(ApplyUpdateResponse {
+                    ok: true,
+                    will_restart: true,
+                    downloaded_path: final_path.display().to_string(),
+                    mirror_used: used_mirror,
+                    message,
+                })
+            }
+            Err(e) => {
+                let message = format!(
+                    "已通过 {used_mirror} 下载新版{verify_tag}至 {}，但自动启动失败 ({e})，请手动双击运行新版。",
+                    final_path.display()
+                );
+                Ok(ApplyUpdateResponse {
+                    ok: true,
+                    will_restart: false,
+                    downloaded_path: final_path.display().to_string(),
+                    mirror_used: used_mirror,
+                    message,
+                })
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -1897,6 +1966,35 @@ mod tests {
         assert!(verify_release_signature(sha_hex, &sig_text).is_err());
         // Garbage signature MUST fail
         assert!(verify_release_signature_with_key(sha_hex, "v1:not-valid", &pub_b64).is_err());
+
+        // Signed SHA256SUMS with `# lanlink-release-tag:` header enforces exact tag match
+        let tagged_manifest = format!(
+            "# lanlink-release-tag: v0.9.4\n{sha_hex}  LanLink.exe\n"
+        );
+        let tagged_sha = hex::encode(Sha256::digest(tagged_manifest.as_bytes()));
+        let mut tagged_msg = Vec::new();
+        tagged_msg.extend_from_slice(RELEASE_SIGN_DOMAIN);
+        tagged_msg.extend_from_slice(tagged_sha.as_bytes());
+        let tagged_sig = format!("v1:{}", B64.encode(signing.sign(&tagged_msg).to_bytes()));
+        assert_eq!(
+            verify_sha256sums_manifest_with_key_for_tag(
+                tagged_manifest.as_bytes(),
+                &tagged_sig,
+                "LanLink.exe",
+                Some("v0.9.4"),
+                &pub_b64,
+            )
+            .unwrap(),
+            sha_hex
+        );
+        assert!(verify_sha256sums_manifest_with_key_for_tag(
+            tagged_manifest.as_bytes(),
+            &tagged_sig,
+            "LanLink.exe",
+            Some("v0.9.5"),
+            &pub_b64,
+        )
+        .is_err());
 
         // Unified SHA256SUMS manifest + Ed25519 signature verification
         let exe_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

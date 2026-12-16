@@ -33,5 +33,8 @@ object LanLinkCoreJni {
     external fun stopSession(): Int
 
     @JvmStatic
+    external fun stopSessionIfGen(expectedGen: Long): Int
+
+    @JvmStatic
     external fun stopCore(): Int
 }

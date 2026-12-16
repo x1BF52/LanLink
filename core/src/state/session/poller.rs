@@ -470,7 +470,11 @@ impl AppState {
         }
 
         if let Some(ref next_vip) = synced_host_vip {
-            slot.last_req.write().await.host_virtual_ip_override = Some(next_vip.clone());
+            {
+                let mut lr = slot.last_req.write().await;
+                lr.host_virtual_ip_override = Some(next_vip.clone());
+                lr.auto_virtual_ip = None;
+            }
             let is_civ6_owner =
                 self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
             if is_civ6_owner {
@@ -527,7 +531,7 @@ impl AppState {
                     (cand != my_vip && !used.contains(&cand)).then_some(cand)
                 });
                 if let Some(new_vip) = picked {
-                    slot.last_req.write().await.virtual_ip_override = Some(new_vip.clone());
+                    slot.last_req.write().await.auto_virtual_ip = Some(new_vip.clone());
                     let state_reload = Arc::clone(self);
                     let sid = slot.session_id.clone();
                     tokio::spawn(async move {

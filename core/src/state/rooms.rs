@@ -11,8 +11,7 @@ use crate::models::{
     RotateRoomSecretResponse, SessionStatus, StoredRoomProfile, WolDevice,
 };
 use crate::network::{
-    cidr_contains_ipv4, detect_occupied_ipv4_networks, suggest_room_host_vip,
-    validate_private_cidr_or_host_ip,
+    detect_occupied_ipv4_networks, suggest_room_host_vip, validate_private_cidr_or_host_ip,
 };
 
 use super::AppState;
@@ -201,11 +200,25 @@ impl AppState {
         let clean_broadcast_ports =
             crate::config::sanitize_broadcast_ports(&input.broadcast_ports, self.listen_port);
 
-        let room_v4_candidates: Vec<std::net::Ipv4Addr> = host_virtual_ip
-            .iter()
-            .chain(local_virtual_ip.iter())
-            .filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok())
-            .collect();
+        // Compute all virtual `/24` subnets belonging to this room (always including default `10.144.144.0/24`
+        // when no explicit host VIP is set) so partial-range overlaps like `10.144.144.128/25` are caught too.
+        let mut room_virtual_subnets: Vec<std::net::Ipv4Addr> = Vec::new();
+        let effective_host_v4 = host_virtual_ip
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            .unwrap_or_else(|| HOST_DEFAULT_VIP.parse().unwrap());
+        let ho = effective_host_v4.octets();
+        room_virtual_subnets.push(std::net::Ipv4Addr::new(ho[0], ho[1], ho[2], 0));
+        if let Some(lv) = local_virtual_ip
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+        {
+            let lo = lv.octets();
+            let net = std::net::Ipv4Addr::new(lo[0], lo[1], lo[2], 0);
+            if !room_virtual_subnets.contains(&net) {
+                room_virtual_subnets.push(net);
+            }
+        }
 
         let mut clean_proxy_networks: Vec<ProxyNetworkRule> = Vec::new();
         for rule in &input.proxy_networks {
@@ -218,9 +231,9 @@ impl AppState {
             }
             let (cidr_net, cidr_prefix, norm_cidr) =
                 validate_private_cidr_or_host_ip(raw_cidr, 16, 32)?;
-            if room_v4_candidates
+            if room_virtual_subnets
                 .iter()
-                .any(|&vip| cidr_contains_ipv4(cidr_net, cidr_prefix, vip))
+                .any(|&vnet| crate::network::cidrs_overlap(cidr_net, cidr_prefix, vnet, 24))
             {
                 return Err(format!(
                     "分享子网 `{norm_cidr}` 与本房间的虚拟网段冲突，请更换其他子网"
@@ -241,9 +254,9 @@ impl AppState {
                             "映射网段 `{norm_map}` 的掩码长度（/{map_prefix}）必须与原始网段 `{norm_cidr}`（/{cidr_prefix}）一致"
                         ));
                     }
-                    if room_v4_candidates
+                    if room_virtual_subnets
                         .iter()
-                        .any(|&vip| cidr_contains_ipv4(map_net, map_prefix, vip))
+                        .any(|&vnet| crate::network::cidrs_overlap(map_net, map_prefix, vnet, 24))
                     {
                         return Err(format!(
                             "映射网段 `{norm_map}` 与本房间的虚拟网段冲突，请更换其他映射网段"
@@ -275,9 +288,9 @@ impl AppState {
             }
             let (route_net, route_prefix, norm_route) =
                 validate_private_cidr_or_host_ip(trimmed, 12, 32)?;
-            if room_v4_candidates
+            if room_virtual_subnets
                 .iter()
-                .any(|&vip| cidr_contains_ipv4(route_net, route_prefix, vip))
+                .any(|&vnet| crate::network::cidrs_overlap(route_net, route_prefix, vnet, 24))
             {
                 return Err(format!(
                     "放行远端网段 `{norm_route}` 与本房间的虚拟网段冲突（请让远端配置防冲突映射网段）"
@@ -379,6 +392,41 @@ impl AppState {
             Ok(())
         })
         .await?;
+
+        // Immediately propagate WoL relay toggle / MAC whitelist revocations to any live session
+        // backed by this room so deleted MACs or disabled WoL relay stop taking requests at once.
+        let live_slots = self.sessions.read().await.clone();
+        for slot in live_slots {
+            if slot.room_id.as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            let next_mac_vec = if input.allow_wol_relay && input.wol_whitelist_only {
+                Some(
+                    clean_wol_devices
+                        .iter()
+                        .map(|d| d.mac.clone())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            {
+                let mut lr = slot.last_req.write().await;
+                lr.allow_wol_relay = input.allow_wol_relay;
+                lr.wol_allowed_macs = next_mac_vec.clone();
+            }
+            if !input.allow_wol_relay {
+                if let Some(wol) = slot.wol_listener.lock().await.take() {
+                    wol.stop();
+                }
+                slot.info.write().await.allow_wol_relay = false;
+            } else if let Some(ref wol) = *slot.wol_listener.lock().await {
+                let set_opt = next_mac_vec
+                    .map(|v| v.into_iter().collect::<std::collections::HashSet<String>>());
+                wol.set_allowed_macs(set_opt);
+            }
+        }
+
         self.broadcast_snapshot().await;
 
         Ok(RoomProfile {
@@ -437,12 +485,11 @@ impl AppState {
                 .find(|r| r.id == id)
                 .map(|r| r.room_name.clone())
         };
-        if let Some(ref rname) = target_room_name {
+        if target_room_name.is_some() {
             let slots = self.sessions.read().await.clone();
             for slot in slots {
                 let s = slot.info.read().await;
-                let matches_room = slot.room_id.as_deref() == Some(id)
-                    || (slot.room_id.is_none() && &s.room_name == rname);
+                let matches_room = slot.room_id.as_deref() == Some(id);
                 if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting)
                     && matches_room
                 {

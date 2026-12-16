@@ -49,10 +49,12 @@ class _GamesPageState extends State<GamesPage> {
   }
 
   RoomProfile? _focusedRoomProfile(AppSnapshot snap) {
-    if (snap.session.isActive && snap.session.roomId != null) {
+    if (snap.session.isActive) {
+      if (snap.session.roomId == null) return null;
       for (final r in snap.rooms) {
         if (r.id == snap.session.roomId) return r;
       }
+      return null;
     }
     return snap.activeRoom;
   }

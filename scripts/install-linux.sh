@@ -16,6 +16,7 @@ REPO="x1BF52/LanLink"
 SERVICE_NAME="lanlink"
 ACTION="install"
 REQ_VERSION=""
+EXPECTED_SHA256=""
 NO_SERVICE=0
 KEEP_DATA=0
 
@@ -47,6 +48,7 @@ LanLink Linux / OpenWrt 安装与管理工具
 
 选项:
   --version <TAG>   安装指定 Release 标签（如 v0.9.1 或 v0.9.1-rc7）
+  --expected-sha256 强制校验安装包 SHA-256（由 lanlink update 验签后自动传入）
   --update          更新到最新版本（保留全部房间配置）
   --uninstall       卸载 LanLink（可配 --keep-data 保留配置）
   --keep-data       卸载时保留配置目录
@@ -66,6 +68,24 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       REQ_VERSION="$2"
+      shift 2
+      ;;
+    --expected-sha256)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        err "选项 $1 需要提供 64 位十六进制 SHA-256 摘要"
+        exit 1
+      fi
+      EXPECTED_SHA256="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+      case "$EXPECTED_SHA256" in
+        *[!0-9a-f]*|"")
+          err "--expected-sha256 格式无效"
+          exit 1
+          ;;
+      esac
+      if [ "${#EXPECTED_SHA256}" -ne 64 ]; then
+        err "--expected-sha256 长度必须为 64 位十六进制字符"
+        exit 1
+      fi
       shift 2
       ;;
     --update|update)
@@ -257,40 +277,17 @@ PY
   echo "$tag"
 }
 
-verify_sha256() {
+verify_sha256_value() {
   tar_path="$1"
-  sha_path="$2"
-  target_name="${3:-}"
-  expected=""
-  if [ -n "$target_name" ]; then
-    expected="$(awk -v target="$target_name" '
-      NF >= 2 {
-        f = $2
-        sub(/^\*/, "", f)
-        sub(/^\.\//, "", f)
-        if (f == target) { print tolower($1); exit }
-      }
-    ' "$sha_path")"
-  fi
-  if [ -z "$expected" ]; then
-    case "$sha_path" in
-      */SHA256SUMS|SHA256SUMS)
-        err "SHA256SUMS 中未找到 ${target_name} 的校验条目"
-        return 1
-        ;;
-      *)
-        expected="$(awk 'NF >= 1 { print tolower($1); exit }' "$sha_path")"
-        ;;
-    esac
-  fi
+  expected="$2"
   case "$expected" in
     *[!0-9a-f]*|"")
-      err "SHA-256 校验文件格式无效"
+      err "SHA-256 校验值格式无效"
       return 1
       ;;
   esac
   if [ "${#expected}" -ne 64 ]; then
-    err "SHA-256 校验文件长度无效"
+    err "SHA-256 校验值长度无效"
     return 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then
@@ -307,6 +304,44 @@ verify_sha256() {
   fi
   short_hash="$(printf '%s' "$actual" | cut -c1-16)"
   ok "SHA-256 完整性校验通过 (${short_hash}...)"
+}
+
+verify_sha256() {
+  tar_path="$1"
+  sha_path="$2"
+  target_name="${3:-}"
+  expected_tag="${4:-}"
+  if [ -n "$expected_tag" ]; then
+    signed_tag="$(awk '/^#[[:space:]]*lanlink-release-tag:/ { sub(/^#[[:space:]]*lanlink-release-tag:[[:space:]]*/, ""); gsub(/[[:space:]]+$/, ""); print; exit }' "$sha_path")"
+    if [ -n "$signed_tag" ] && [ "$signed_tag" != "$expected_tag" ]; then
+      err "SHA256SUMS 版本标签 (${signed_tag}) 与目标版本 (${expected_tag}) 不一致，已拒绝安装"
+      return 1
+    fi
+  fi
+  expected=""
+  if [ -n "$target_name" ]; then
+    expected="$(awk -v target="$target_name" '
+      /^[[:space:]]*#/ { next }
+      NF >= 2 {
+        f = $2
+        sub(/^\*/, "", f)
+        sub(/^\.\//, "", f)
+        if (f == target) { print tolower($1); exit }
+      }
+    ' "$sha_path")"
+  fi
+  if [ -z "$expected" ]; then
+    case "$sha_path" in
+      */SHA256SUMS|SHA256SUMS)
+        err "SHA256SUMS 中未找到 ${target_name} 的校验条目"
+        return 1
+        ;;
+      *)
+        expected="$(awk '!/^[[:space:]]*#/ && NF >= 1 { print tolower($1); exit }' "$sha_path")"
+        ;;
+    esac
+  fi
+  verify_sha256_value "$tar_path" "$expected"
 }
 
 do_uninstall() {
@@ -401,17 +436,21 @@ do_install() {
     err "下载 ${tar_name} 失败，请检查网络或设置 LANLINK_MIRROR"
     exit 1
   fi
-  sha_file=""
-  if download_with_mirrors "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS"; then
-    sha_file="${tmp_dir}/SHA256SUMS"
-  elif download_with_mirrors "${base_url}/${tar_name}.sha256" "${tmp_dir}/${tar_name}.sha256"; then
-    sha_file="${tmp_dir}/${tar_name}.sha256"
+  if [ -n "$EXPECTED_SHA256" ]; then
+    verify_sha256_value "${tmp_dir}/${tar_name}" "$EXPECTED_SHA256"
   else
-    err "下载校验文件 SHA256SUMS 失败"
-    exit 1
-  fi
+    sha_file=""
+    if download_with_mirrors "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS"; then
+      sha_file="${tmp_dir}/SHA256SUMS"
+    elif download_with_mirrors "${base_url}/${tar_name}.sha256" "${tmp_dir}/${tar_name}.sha256"; then
+      sha_file="${tmp_dir}/${tar_name}.sha256"
+    else
+      err "下载校验文件 SHA256SUMS 失败"
+      exit 1
+    fi
 
-  verify_sha256 "${tmp_dir}/${tar_name}" "$sha_file" "$tar_name"
+    verify_sha256 "${tmp_dir}/${tar_name}" "$sha_file" "$tar_name" "$tag"
+  fi
 
   info "正在解压并安装..."
   if ! tar -tzf "${tmp_dir}/${tar_name}" > "${tmp_dir}/tar.list"; then

@@ -78,6 +78,8 @@ class AndroidBridge {
     String subtitle = '',
     required bool isTun,
     List<String> acceptRoutes = const [],
+    int? mtu,
+    int engineGeneration = 0,
   }) async {
     if (!isAndroid) return true;
     try {
@@ -87,6 +89,8 @@ class AndroidBridge {
         'subtitle': subtitle,
         'isTun': isTun,
         'acceptRoutes': acceptRoutes,
+        'mtu': mtu ?? 0,
+        'engineGeneration': engineGeneration,
       });
       return ok ?? false;
     } catch (_) {

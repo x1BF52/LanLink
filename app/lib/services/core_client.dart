@@ -202,7 +202,7 @@ class CoreClient {
     return null;
   }
 
-  List<String> _buildCoreArgs(String coreExePath) {
+  List<String> _buildCoreArgs(String coreExePath, {String? authTokenFile}) {
     final sep = Platform.pathSeparator;
     final coreDir = File(coreExePath).parent.path;
     final binDir = '$coreDir${sep}bin';
@@ -213,8 +213,10 @@ class CoreClient {
       '$port',
       '--parent-pid',
       '$pid',
-      '--auth-token',
-      _authToken,
+      if (authTokenFile != null && authTokenFile.isNotEmpty) ...[
+        '--auth-token-file',
+        authTokenFile,
+      ],
       if (dataDir != null) ...['--data-dir', dataDir],
       if (Directory(binDir).existsSync()) ...['--easytier-dir', binDir],
       if (launcherExe != null && launcherExe.trim().isNotEmpty) ...[
@@ -428,6 +430,7 @@ class CoreClient {
         exePath,
         _buildCoreArgs(exePath),
         workingDirectory: File(exePath).parent.path,
+        environment: {'LANLINK_AUTH_TOKEN': _authToken},
         runInShell: false,
       );
       _daemonProcess = proc;
@@ -478,42 +481,58 @@ class CoreClient {
     final previousNonce = previousInfo?.bootNonce ?? '';
 
     final coreDir = File(exePath).parent.path;
-    final args = _buildCoreArgs(exePath);
+    // Pass auth token via a private one-shot file (read & unlinked by lanlink-core on startup)
+    // so elevated launch never leaks the bearer token onto the Windows process command line.
+    final tokenDir = Directory(_resolveDataDir() ?? Directory.systemTemp.path);
+    await tokenDir.create(recursive: true);
+    final tokenFile = File(
+      '${tokenDir.path}${Platform.pathSeparator}.elevate-token-${DateTime.now().microsecondsSinceEpoch}-$pid',
+    );
+    await tokenFile.writeAsString(_authToken, flush: true);
+    final args = _buildCoreArgs(exePath, authTokenFile: tokenFile.path);
     final quotedArgs = args.map(quoteWindowsArg).join(' ');
 
-    await shutdownDaemonCleanly(forceStopExternal: true);
-    final wentDown = await _waitUntilDown(maxAttempts: 20);
-    if (!wentDown) {
-      await _forceStopStaleWindowsCore(previousInfo, allowOwnChild: true);
-      await _waitUntilDown(maxAttempts: 10);
-    }
+    try {
+      await shutdownDaemonCleanly(forceStopExternal: true);
+      final wentDown = await _waitUntilDown(maxAttempts: 20);
+      if (!wentDown) {
+        await _forceStopStaleWindowsCore(previousInfo, allowOwnChild: true);
+        await _waitUntilDown(maxAttempts: 10);
+      }
 
-    // Run ShellExecuteW("runas") off the UI isolate so the UAC dialog never freezes Flutter frames.
-    final launched = await Isolate.run(
-      () => launchElevatedProcessWindows(
-        executablePath: exePath,
-        arguments: quotedArgs,
-        workingDirectory: coreDir,
-      ),
-    );
+      // Run ShellExecuteW("runas") off the UI isolate so the UAC dialog never freezes Flutter frames.
+      final launched = await Isolate.run(
+        () => launchElevatedProcessWindows(
+          executablePath: exePath,
+          arguments: quotedArgs,
+          workingDirectory: coreDir,
+        ),
+      );
 
-    if (!launched) {
-      await ensureDaemonRunning();
-      return false;
-    }
+      if (!launched) {
+        await ensureDaemonRunning();
+        return false;
+      }
 
-    final elevated = await _waitUntilHealthy(
-      maxAttempts: 35,
-      requireElevated: true,
-      verifyAuth: true,
-      requireNonEmptyBootNonce: true,
-      disallowedBootNonce: previousNonce,
-    );
-    if (!elevated) {
-      await ensureDaemonRunning();
-      return false;
+      final elevated = await _waitUntilHealthy(
+        maxAttempts: 35,
+        requireElevated: true,
+        verifyAuth: true,
+        requireNonEmptyBootNonce: true,
+        disallowedBootNonce: previousNonce,
+      );
+      if (!elevated) {
+        await ensureDaemonRunning();
+        return false;
+      }
+      return true;
+    } finally {
+      try {
+        if (await tokenFile.exists()) {
+          await tokenFile.delete();
+        }
+      } catch (_) {}
     }
-    return true;
   }
 
   Future<bool> _waitUntilDown({int maxAttempts = 15}) async {
@@ -1096,6 +1115,23 @@ class CoreClient {
       'switchNetworkMode',
     );
     return (data['restarted'] as bool?) ?? false;
+  }
+
+  /// Hot-reload one specific live session without disturbing other concurrent rooms.
+  Future<void> restartSession(
+    String sessionId, {
+    int? expectedGeneration,
+  }) async {
+    await _request(
+      'POST',
+      '/api/v1/session/restart',
+      body: {
+        'session_id': sessionId,
+        if (expectedGeneration != null)
+          'expected_generation': expectedGeneration,
+      },
+      timeout: const Duration(seconds: 25),
+    );
   }
 
   Future<void> switchActiveRoleToClient() async {

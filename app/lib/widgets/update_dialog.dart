@@ -9,10 +9,10 @@ import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
 
-/// Two-line FlClash / Clash Verge / Mihomo override rules.
+/// Two-line FlClash / Clash Verge / Mihomo override rules (covers all LanLink 10.144.x.0/24 subnets).
 const String kFlClashOverrideRules =
     '- PROCESS-NAME,easytier-core.exe,DIRECT\n'
-    '- IP-CIDR,10.144.144.0/24,DIRECT,no-resolve';
+    '- IP-CIDR,10.144.0.0/16,DIRECT,no-resolve';
 
 /// Shows an MD3 update dialog with release notes, domestic-mirror 1-click self-update,
 /// and browser release page fallback.

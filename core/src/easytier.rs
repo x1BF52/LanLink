@@ -1946,6 +1946,7 @@ mod tests {
             mtu: None,
             force_relay: false,
             disable_auto_relay_fallback: false,
+            auto_virtual_ip: None,
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
@@ -2062,6 +2063,7 @@ mod tests {
             mtu: None,
             force_relay: false,
             disable_auto_relay_fallback: false,
+            auto_virtual_ip: None,
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -2130,6 +2132,7 @@ mod tests {
             mtu: Some(1280),
             force_relay: true,
             disable_auto_relay_fallback: false,
+            auto_virtual_ip: None,
         };
         let toml_str = build_easytier_toml(
             &req,

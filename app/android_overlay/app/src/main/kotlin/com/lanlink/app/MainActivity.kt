@@ -142,6 +142,8 @@ class MainActivity : FlutterActivity() {
                 val isTun = call.argument<Boolean>("isTun") ?: true
                 val acceptRoutesRaw = call.argument<List<*>>("acceptRoutes") ?: emptyList<Any>()
                 val acceptRoutes = ArrayList(acceptRoutesRaw.mapNotNull { it as? String })
+                val mtu = call.argument<Int>("mtu") ?: 0
+                val engineGeneration = (call.argument<Number>("engineGeneration")?.toLong()) ?: 0L
                 if (isTun && VpnService.prepare(this) != null) {
                     result.success(false)
                     return
@@ -152,6 +154,8 @@ class MainActivity : FlutterActivity() {
                     putExtra(LanLinkVpnService.EXTRA_ROOM_NAME, roomName)
                     putExtra(LanLinkVpnService.EXTRA_SUBTITLE, subtitle)
                     putExtra(LanLinkVpnService.EXTRA_IS_TUN, isTun)
+                    putExtra(LanLinkVpnService.EXTRA_MTU, mtu)
+                    putExtra(LanLinkVpnService.EXTRA_ENGINE_GENERATION, engineGeneration)
                     putStringArrayListExtra(LanLinkVpnService.EXTRA_ACCEPT_ROUTES, acceptRoutes)
                 }
                 try {

@@ -77,6 +77,7 @@ impl AppState {
                 mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
             },
             true,
             false,
@@ -214,28 +215,29 @@ impl AppState {
         let ephemeral_forwards: Vec<PortForwardRule> =
             slot.ephemeral_port_forwards.read().await.clone();
         if !ephemeral_forwards.is_empty() {
-            let migrated_cfg = {
-                let mut cfg = self.persisted.write().await;
-                let mut changed = false;
-                for mut rule in ephemeral_forwards {
-                    let duplicate = cfg.port_forwards.iter().any(|existing| {
-                        existing.room_id.as_deref() == Some(saved.id.as_str())
-                            && existing.preset_id == rule.preset_id
-                            && existing.local_port == rule.local_port
-                            && existing.remote_port == rule.remote_port
-                            && existing.protocol == rule.protocol
-                    });
-                    if duplicate {
-                        continue;
+            let saved_id = saved.id.clone();
+            if let Ok(true) = self
+                .mutate_persisted_opt(|cfg| {
+                    let mut changed = false;
+                    for mut rule in ephemeral_forwards {
+                        let duplicate = cfg.port_forwards.iter().any(|existing| {
+                            existing.room_id.as_deref() == Some(saved_id.as_str())
+                                && existing.preset_id == rule.preset_id
+                                && existing.local_port == rule.local_port
+                                && existing.remote_port == rule.remote_port
+                                && existing.protocol == rule.protocol
+                        });
+                        if duplicate {
+                            continue;
+                        }
+                        rule.room_id = Some(saved_id.clone());
+                        cfg.port_forwards.push(rule);
+                        changed = true;
                     }
-                    rule.room_id = Some(saved.id.clone());
-                    cfg.port_forwards.push(rule);
-                    changed = true;
-                }
-                changed.then(|| cfg.clone())
-            };
-            if let Some(cfg_clone) = migrated_cfg {
-                let _ = self.save_config_snapshot(cfg_clone).await;
+                    Ok((changed, changed))
+                })
+                .await
+            {
                 self.broadcast_snapshot().await;
             }
         }
@@ -265,17 +267,21 @@ impl AppState {
         }
         req.role = RoomRole::Client;
         req.virtual_ip_override = None;
+        req.auto_virtual_ip = None;
 
         if let Some(ref rid) = slot.room_id {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                    room.role = RoomRole::Client;
-                    room.updated_at = Utc::now();
-                }
-                cfg.clone()
-            };
-            let _ = self.save_config_snapshot(cfg_clone).await;
+            let rid_owned = rid.clone();
+            let _ = self
+                .mutate_persisted_opt(|cfg| {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
+                        room.role = RoomRole::Client;
+                        room.updated_at = Utc::now();
+                        Ok(((), true))
+                    } else {
+                        Ok(((), false))
+                    }
+                })
+                .await;
         }
         self.append_log(
             "info",
@@ -489,7 +495,15 @@ impl AppState {
                     "远端在线成员当前未广播网段 `{norm_cidr}`，请在房间编辑中手动配置或等待分享端上线"
                 ));
             }
-            if local_vip.is_some_and(|vip| crate::network::cidr_contains_ipv4(net, prefix, vip)) {
+            if local_vip.is_some_and(|vip| {
+                let o = vip.octets();
+                crate::network::cidrs_overlap(
+                    net,
+                    prefix,
+                    Ipv4Addr::new(o[0], o[1], o[2], 0),
+                    24,
+                )
+            }) {
                 return Err(format!(
                     "远端网段 `{norm_cidr}` 与本房间虚拟网段冲突，无法放行"
                 ));
@@ -518,15 +532,19 @@ impl AppState {
         };
 
         if let Some(ref rid) = room_id {
-            let cfg_clone = {
-                let mut cfg = self.persisted.write().await;
-                if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid.as_str()) {
-                    room.accept_routes = updated_routes.clone();
-                    room.updated_at = Utc::now();
-                }
-                cfg.clone()
-            };
-            let _ = self.save_config_snapshot(cfg_clone).await;
+            let rid_owned = rid.clone();
+            let routes_save = updated_routes.clone();
+            let _ = self
+                .mutate_persisted_opt(|cfg| {
+                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
+                        room.accept_routes = routes_save;
+                        room.updated_at = Utc::now();
+                        Ok(((), true))
+                    } else {
+                        Ok(((), false))
+                    }
+                })
+                .await;
         }
 
         if is_connected {
@@ -552,15 +570,19 @@ impl AppState {
             {
                 slot.last_req.write().await.accept_routes = previous_routes.clone();
                 if let Some(ref rid) = room_id {
-                    let cfg_clone = {
-                        let mut cfg = self.persisted.write().await;
-                        if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid.as_str()) {
-                            room.accept_routes = previous_routes.clone();
-                            room.updated_at = Utc::now();
-                        }
-                        cfg.clone()
-                    };
-                    let _ = self.save_config_snapshot(cfg_clone).await;
+                    let rid_owned = rid.clone();
+                    let prev_save = previous_routes.clone();
+                    let _ = self
+                        .mutate_persisted_opt(|cfg| {
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
+                                room.accept_routes = prev_save;
+                                room.updated_at = Utc::now();
+                                Ok(((), true))
+                            } else {
+                                Ok(((), false))
+                            }
+                        })
+                        .await;
                 }
                 self.append_log(
                     "warn",

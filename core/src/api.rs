@@ -15,9 +15,9 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use crate::config::decode_invite;
 use crate::models::{
     AddPortForwardRequest, ContinuousPingRequest, GenerateInviteRequest, InstallServiceRequest,
-    NetworkMode, ParseInviteRequest, PortTestRequest, RelayNodeInput, RoomProfileInput,
-    StartSessionRequest, ToggleAcceptRouteRequest, UpdateAutoStartRequest, UserSettings,
-    WakeWolRequest, WsEvent,
+    NetworkMode, ParseInviteRequest, PortTestRequest, RelayNodeInput, RestartSessionRequest,
+    RoomProfileInput, StartSessionRequest, ToggleAcceptRouteRequest, UpdateAutoStartRequest,
+    UserSettings, WakeWolRequest, WsEvent,
 };
 use crate::network::test_remote_port;
 use crate::state::AppState;
@@ -223,6 +223,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(rotate_room_secret),
         )
         .route("/api/v1/session/start", post(start_session))
+        .route("/api/v1/session/restart", post(restart_session))
         .route("/api/v1/session/quick-host", post(start_quick_ephemeral_host))
         .route("/api/v1/session/save-current", post(save_current_session))
         .route("/api/v1/session/stop", post(stop_session))
@@ -563,6 +564,21 @@ async fn set_session_force_relay_handler(
             Json(serde_json::json!({"ok": true, "force_relay": req.force_relay})),
         )
             .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+async fn restart_session(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RestartSessionRequest>,
+) -> impl IntoResponse {
+    let sid = req.session_id;
+    let expected_gen = req.expected_generation;
+    let res = tokio::spawn(async move { state.restart_session(&sid, expected_gen).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("重连会话任务异常: {e}")));
+    match res {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
@@ -1662,6 +1678,7 @@ mod tests {
                 mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
             };
             Arc::new(crate::state::SessionSlot {
                 session_id: sid.into(),
@@ -1741,6 +1758,7 @@ mod tests {
                 mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
             })
             .await
             .unwrap_err();
@@ -1778,6 +1796,7 @@ mod tests {
                 mtu: None,
                 force_relay: false,
                 disable_auto_relay_fallback: false,
+                auto_virtual_ip: None,
             })
             .await
             .unwrap_err();
@@ -1908,5 +1927,139 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test]
+    async fn test_v094_security_and_isolation_hardening() {
+        let dir = std::env::temp_dir().join(format!("lanlink-v094-{}", uuid::Uuid::new_v4()));
+        let notify = Arc::new(Notify::new());
+        let state = AppState::new(dir.clone(), None, notify).expect("init AppState");
+
+        // 1. Full /24 CIDR overlap rejection (partial /25 inside default 10.144.144.0/24 must fail!)
+        let overlap_proxy_err = state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "CIDR Overlap".into(),
+                    role: crate::models::RoomRole::Host,
+                    mode: NetworkMode::Tun,
+                    room_name: "cidr-test".into(),
+                    room_secret: "secret-123".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: false,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.144.1".into()),
+                    local_virtual_ip: None,
+                    proxy_networks: vec![crate::models::ProxyNetworkRule {
+                        cidr: "10.144.144.128/25".into(),
+                        mapped_cidr: None,
+                    }],
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_whitelist_only: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(overlap_proxy_err.contains("冲突"), "got: {overlap_proxy_err}");
+
+        let overlap_accept_err = state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Accept Overlap".into(),
+                    role: crate::models::RoomRole::Client,
+                    mode: NetworkMode::Tun,
+                    room_name: "cidr-accept".into(),
+                    room_secret: "secret-123".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: false,
+                    civ6_addon: false,
+                    broadcast_relay: false,
+                    broadcast_ports: Vec::new(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: None, // defaults to 10.144.144.1 (/24)
+                    local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: vec!["10.144.144.200/32".into()],
+                    allow_wol_relay: false,
+                    wol_whitelist_only: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(overlap_accept_err.contains("冲突"), "got: {overlap_accept_err}");
+
+        // 2. Backup export + overwrite import preserves up to 16 broadcast ports AND clears auto_start_room_ids
+        let many_ports: Vec<u16> = vec![
+            4445, 6112, 7777, 19132, 19133, 25565, 27015, 27036, 30001, 30002, 30003, 30004,
+        ];
+        let saved = state
+            .upsert_room(
+                None,
+                RoomProfileInput {
+                    label: "Many Ports".into(),
+                    role: crate::models::RoomRole::Host,
+                    mode: NetworkMode::Tun,
+                    room_name: "many-ports-room".into(),
+                    room_secret: "secret-abc".into(),
+                    peer_uris: Vec::new(),
+                    use_public_relays: false,
+                    civ6_addon: false,
+                    broadcast_relay: true,
+                    broadcast_ports: many_ports.clone(),
+                    game_presets: Vec::new(),
+                    host_virtual_ip: Some("10.144.150.1".into()),
+                    local_virtual_ip: None,
+                    proxy_networks: Vec::new(),
+                    accept_routes: Vec::new(),
+                    allow_wol_relay: false,
+                    wol_whitelist_only: false,
+                    wol_devices: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.broadcast_ports.len(), many_ports.len());
+
+        // Seed an autostart room on device, then do replace import -> autostart list MUST be cleared
+        state
+            .mutate_persisted(|cfg| {
+                cfg.settings.auto_start_room_ids = vec![saved.id.clone()];
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let exported = state
+            .export_encrypted_backup("passphrase-123".into())
+            .await
+            .unwrap();
+        state
+            .import_encrypted_backup(crate::backup::ImportBackupRequest {
+                passphrase: "passphrase-123".into(),
+                blob: exported.blob,
+                mode: "replace".into(),
+                apply_settings: true,
+            })
+            .await
+            .unwrap();
+        let snap = state.snapshot().await;
+        assert!(
+            snap.settings.auto_start_room_ids.is_empty(),
+            "replace import must clear auto_start_room_ids"
+        );
+        let restored = snap
+            .rooms
+            .iter()
+            .find(|r| r.room_name == "many-ports-room")
+            .expect("restored room present");
+        assert_eq!(restored.broadcast_ports.len(), many_ports.len());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

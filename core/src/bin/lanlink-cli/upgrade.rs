@@ -147,7 +147,23 @@ fn read_http_bytes_bounded(resp: ureq::Response, max_bytes: u64) -> Option<Vec<u
 }
 
 #[cfg(unix)]
-fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String> {
+struct VerifiedInstallPlan {
+    script_path: PathBuf,
+    tag: String,
+    expected_tarball_sha256: Option<String>,
+}
+
+#[cfg(unix)]
+fn current_linux_cli_tarball_name() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("LanLink-cli-linux-x86_64.tar.gz"),
+        "aarch64" => Some("LanLink-cli-linux-arm64.tar.gz"),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn fetch_install_script_to_temp(version: Option<&str>) -> Result<VerifiedInstallPlan, String> {
     use sha2::{Digest, Sha256};
 
     let agent = ureq::AgentBuilder::new()
@@ -195,10 +211,12 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String
         }
         let sha_hex = hex::encode(Sha256::digest(&body_bytes));
 
-        // 1. Prefer unified SHA256SUMS + SHA256SUMS.sig
+        // 1. Prefer unified SHA256SUMS + SHA256SUMS.sig (verifies BOTH install-linux.sh AND the
+        //    architecture-matched CLI tarball against the embedded Ed25519 public key!)
         let sums_url = format!("{prefix}{sums_canonical}");
         let sums_sig_url = format!("{prefix}{sums_sig_canonical}");
         let mut verified = false;
+        let mut expected_tarball_sha256: Option<String> = None;
         if let (Ok(m_resp), Ok(s_resp)) = (
             agent.get(&sums_url).set("User-Agent", "LanLink-CLI").call(),
             agent
@@ -210,13 +228,34 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String
                 read_http_bytes_bounded(m_resp, 256 * 1024),
                 s_resp.into_string(),
             ) {
-                match lanlink_core::updater::verify_sha256sums_manifest(
+                match lanlink_core::updater::verify_sha256sums_manifest_for_tag(
                     &sums_bytes,
                     &sig_text,
                     "install-linux.sh",
+                    Some(&tag),
                 ) {
                     Ok(expected_sha) if expected_sha == sha_hex => {
-                        verified = true;
+                        if let Some(tar_name) = current_linux_cli_tarball_name() {
+                            match lanlink_core::updater::verify_sha256sums_manifest_for_tag(
+                                &sums_bytes,
+                                &sig_text,
+                                tar_name,
+                                Some(&tag),
+                            ) {
+                                Ok(tar_sha) => {
+                                    expected_tarball_sha256 = Some(tar_sha);
+                                    verified = true;
+                                }
+                                Err(e) => {
+                                    last_err = format!(
+                                        "官方签名清单中缺少当前架构安装包 {tar_name} 的校验条目: {e}"
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            verified = true;
+                        }
                     }
                     Ok(_) => {
                         last_err =
@@ -267,7 +306,11 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<PathBuf, String
         file.write_all(&body_bytes)
             .map_err(|e| format!("写入临时更新脚本失败: {e}"))?;
         let _ = file.sync_all();
-        return Ok(out);
+        return Ok(VerifiedInstallPlan {
+            script_path: out,
+            tag,
+            expected_tarball_sha256,
+        });
     }
     Err(format!(
         "下载并验签在线安装/更新脚本失败: {last_err}"
@@ -282,17 +325,20 @@ pub(crate) fn do_update_command(version: Option<String>, pal: Palette) -> Result
     }
     #[cfg(unix)]
     {
-        pal.info("正在拉取并校验 Ed25519 官方签名安装脚本，执行平滑升级（保留全部房间配置）...");
-        let script = fetch_install_script_to_temp(version.as_deref())?;
+        pal.info("正在拉取并校验 Ed25519 官方签名清单与更新脚本，执行平滑升级（保留全部房间配置）...");
+        let plan = fetch_install_script_to_temp(version.as_deref())?;
         let mut cmd = Command::new("sh");
-        cmd.arg(&script).arg("--update");
-        if let Some(v) = version {
-            cmd.arg("--version").arg(v);
+        cmd.arg(&plan.script_path)
+            .arg("--update")
+            .arg("--version")
+            .arg(&plan.tag);
+        if let Some(ref expected_sha) = plan.expected_tarball_sha256 {
+            cmd.arg("--expected-sha256").arg(expected_sha);
         }
         let status = cmd
             .status()
             .map_err(|e| format!("执行更新脚本失败: {e}"))?;
-        let _ = fs::remove_file(&script);
+        let _ = fs::remove_file(&plan.script_path);
         if status.success() {
             Ok(())
         } else {
@@ -313,7 +359,7 @@ pub(crate) fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), 
             (cached, false)
         } else {
             pal.info("本地未找到卸载脚本缓存，正在拉取并验签官方卸载脚本...");
-            (fetch_install_script_to_temp(None)?, true)
+            (fetch_install_script_to_temp(None)?.script_path, true)
         };
         let mut cmd = Command::new("sh");
         cmd.arg(&script).arg("--uninstall");
