@@ -147,7 +147,9 @@ Color _softenDarkTone(Color c, {double satScale = 0.78, double? maxLightness}) {
 /// steel-blue cast) with whisper-subtle hairline outlines avoids glare on calibrated sRGB
 /// displays across all 6 theme colors.
 ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
-  const calmSurface = Color(0xFF121316);
+  final calmSurface =
+      Color.lerp(const Color(0xFF121316), raw.surface, 0.06) ??
+          const Color(0xFF121316);
   final calmPrimary = _softenDarkTone(raw.primary, satScale: 0.62, maxLightness: 0.64);
   final calmPrimaryContainer =
       _softenDarkTone(raw.primaryContainer, satScale: 0.58, maxLightness: 0.25);

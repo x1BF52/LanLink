@@ -224,7 +224,7 @@ Future<void> showBackupExportDialog(
                               spacing: 8,
                               runSpacing: 8,
                               children: [
-                                FilledButton.tonalIcon(
+                                FilledButton.icon(
                                   onPressed: () async {
                                     await Clipboard.setData(
                                       ClipboardData(text: result!.blob),

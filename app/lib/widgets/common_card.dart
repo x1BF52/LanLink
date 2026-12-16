@@ -203,9 +203,9 @@ class CardHeader extends StatelessWidget {
           child: Text(
             title,
             style: tt.titleMedium?.copyWith(
-              fontSize: 16,
+              fontSize: 16.5,
               height: 1.2,
-              fontWeight: FontWeight.w600,
+              fontWeight: FontWeight.w700,
               color: cs.onSurface,
               leadingDistribution: TextLeadingDistribution.even,
             ),

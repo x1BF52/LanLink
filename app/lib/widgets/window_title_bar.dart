@@ -124,10 +124,9 @@ class _CaptionButtonState extends State<_CaptionButton> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
     final activeAlpha = _pressed ? 0.14 : 0.08;
-    final closeBg = isDark ? cs.errorContainer : cs.error;
-    final closeFg = isDark ? cs.onErrorContainer : cs.onError;
+    final closeBg = cs.error;
+    final closeFg = cs.onError;
     final bg = (_hovered || _pressed)
         ? (widget.isClose
             ? (_pressed ? closeBg.withValues(alpha: 0.85) : closeBg)

@@ -31,7 +31,12 @@ extension _SettingsNetworkSection on _SettingsPageState {
                       maxLength: 24,
                       decoration: InputDecoration(
                         labelText: s.t('联机昵称', 'Display Nickname'),
-                        hintText: s.t('输入昵称', 'Nickname'),
+                        hintText: isCompact
+                            ? s.t('输入昵称', 'Nickname')
+                            : s.t(
+                                '输入你在房间内显示的昵称',
+                                'Nickname shown to peers in the room',
+                              ),
                         prefixIcon: const Icon(
                           Icons.badge_outlined,
                           size: 20,
@@ -527,19 +532,18 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 : null,
           ),
           if (!Platform.isAndroid) ...[
-            Divider(indent: subIndent + 27, endIndent: 2),
+            const Divider(height: 1),
             _diagRow(
               context,
               s.t('TUN 授权状态', 'TUN Authorization'),
               diag.isElevatedAdmin
                   ? s.t('已授权', 'Authorized')
-                  : s.t('未授权', 'Not authorized'),
+                  : s.t('标准权限', 'Standard'),
               ok: diag.isElevatedAdmin,
-              warning: !diag.isElevatedAdmin,
               indent: subIndent,
             ),
           ],
-          Divider(indent: subIndent + 27, endIndent: 2),
+          const Divider(height: 1),
           _diagRow(
             context,
             s.t('公网 IPv6', 'Public IPv6'),
@@ -562,7 +566,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                   )
                 : null,
           ),
-          Divider(indent: subIndent + 27, endIndent: 2),
+          const Divider(height: 1),
           _diagRow(
             context,
             s.t('公网出口 / NAT', 'Public Endpoint / NAT'),
@@ -575,7 +579,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
           ),
           if (!Platform.isAndroid ||
               diag.occupiedSubnets.contains('10.144.144.0/24')) ...[
-            Divider(indent: subIndent + 27, endIndent: 2),
+            const Divider(height: 1),
             _diagRow(
               context,
               Platform.isAndroid

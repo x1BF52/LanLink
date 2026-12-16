@@ -983,7 +983,9 @@ class _LanLinkShellState extends State<LanLinkShell>
         color: cs.surface,
         padding: EdgeInsets.only(
           left: isCompactWidth ? 14 : 18,
-          right: isCompactWidth ? 6 : 10,
+          right: DesktopWindowService.instance.isCustomFramelessActive
+              ? (isCompactWidth ? 6 : 10)
+              : (isCompactWidth ? 10 : 14),
         ),
         child: Row(
           children: [
@@ -1009,9 +1011,9 @@ class _LanLinkShellState extends State<LanLinkShell>
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleLarge?.copyWith(
-                            fontSize: isCompactWidth ? 19 : 21,
+                            fontSize: isCompactWidth ? 20 : 22,
                             height: 1.15,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w700,
                             letterSpacing: -0.2,
                           ),
                         ),

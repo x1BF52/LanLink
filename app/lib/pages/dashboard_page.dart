@@ -321,8 +321,8 @@ class DashboardPage extends StatelessWidget {
                           ? s.t('未启用节点', 'No nodes enabled')
                           : (allUnreachable
                               ? s.t(
-                                  '0/$enabledNodes 节点可用',
-                                  '0/$enabledNodes nodes ready',
+                                  '0/$enabledNodes 节点不可达',
+                                  '0/$enabledNodes unreachable',
                                 )
                               : s.t('节点待测速', 'Nodes unprobed'))),
                 ),
@@ -473,7 +473,7 @@ class DashboardPage extends StatelessWidget {
                     child: Icon(
                       active?.role == 'client'
                           ? Icons.login_rounded
-                          : Icons.lan_rounded,
+                          : Icons.meeting_room_rounded,
                       size: 21,
                       color: cs.onPrimary,
                     ),
@@ -996,7 +996,7 @@ class DashboardPage extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return CommonCard(
-      color: isDark ? cs.surfaceContainerLow : cs.surfaceContainerLowest,
+      color: cs.secondaryContainer.withValues(alpha: isDark ? 0.24 : 0.34),
       padding: const EdgeInsets.all(18),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1220,8 +1220,10 @@ class DashboardPage extends StatelessWidget {
       ),
     );
 
-    return LayoutBuilder(
-      builder: (ctx, sectionBox) {
+    return CommonCard(
+      padding: const EdgeInsets.all(18),
+      child: LayoutBuilder(
+        builder: (ctx, sectionBox) {
         final isNarrow = AppBreakpoints.isCompactToolbar(sectionBox.maxWidth);
         final header = isNarrow
             ? Column(
@@ -1333,11 +1335,8 @@ class DashboardPage extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2),
-              child: header,
-            ),
-            const SizedBox(height: 12),
+            header,
+            const SizedBox(height: 14),
             if (rooms.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 22),
@@ -1361,8 +1360,8 @@ class DashboardPage extends StatelessWidget {
                       const SizedBox(height: 4),
                       Text(
                         s.t(
-                          '点击右上角新建，或粘贴好友口令加入',
-                          'Tap New Room at top right, or paste an invite code to join',
+                          '点击「新建房间」，或粘贴好友口令加入',
+                          'Tap New Room, or paste an invite code to join',
                         ),
                         textAlign: TextAlign.center,
                         style: tt.bodySmall?.copyWith(
@@ -1431,6 +1430,7 @@ class DashboardPage extends StatelessWidget {
           ],
         );
       },
+    ),
     );
   }
 

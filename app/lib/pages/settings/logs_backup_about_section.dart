@@ -175,8 +175,23 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 icon: Icons.receipt_long_outlined,
                 title: s.t('实时运行日志', 'Live Logs'),
                 trailing: isNarrowLog
-                    ? TonalBadge(
-                        label: 'Core v${snap.coreVersion}',
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!Platform.isAndroid && diag.logFilePath != null)
+                            IconButton(
+                              tooltip: s.t('日志目录', 'Log Folder'),
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => controller.openLogsDirectory(),
+                              icon: const Icon(
+                                Icons.folder_open_rounded,
+                                size: 19,
+                              ),
+                            ),
+                          TonalBadge(
+                            label: 'Core v${snap.coreVersion}',
+                          ),
+                        ],
                       )
                     : Wrap(
                         spacing: 8,
@@ -211,24 +226,11 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               ),
               if (isNarrowLog) ...[
                 const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                Row(
                   children: [
-                    copyLogsBtn,
-                    exportLogsBtn,
-                    if ((Platform.isWindows || Platform.isLinux) &&
-                        diag.logFilePath != null)
-                      IconButton(
-                        tooltip: s.t('日志目录', 'Log Folder'),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () => controller.openLogsDirectory(),
-                        icon: const Icon(
-                          Icons.folder_open_outlined,
-                          size: 19,
-                        ),
-                      ),
+                    Expanded(child: copyLogsBtn),
+                    const SizedBox(width: 8),
+                    Expanded(child: exportLogsBtn),
                   ],
                 ),
               ],
@@ -907,7 +909,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
     }
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(indent, 8, 2, 8),
+      padding: EdgeInsets.symmetric(horizontal: indent, vertical: 8),
       child: LayoutBuilder(
         builder: (ctx, box) {
           final isNarrow = box.maxWidth < 440;

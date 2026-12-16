@@ -334,8 +334,16 @@ Future<bool> _showNoTunFallbackDialog(
   final choice = await showMd3Dialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
-      icon: const Icon(Icons.admin_panel_settings_outlined),
-      title: Text(s.t('无法开启 TUN 模式', 'Unable to Enable TUN')),
+      icon: Icon(
+        isAndroid
+            ? Icons.vpn_lock_outlined
+            : Icons.admin_panel_settings_outlined,
+      ),
+      title: Text(
+        isAndroid
+            ? s.t('未授予 VPN 权限', 'VPN Permission Needed')
+            : s.t('无法开启 TUN 模式', 'Unable to Enable TUN'),
+      ),
       content: SizedBox(
         width: responsiveDialogWidth(ctx, 480),
         child: Text(body),

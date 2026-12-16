@@ -100,11 +100,14 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
   late final Animation<double> _scale;
   late final Animation<Offset> _slide;
   Timer? _autoDismissTimer;
+  DateTime? _timerStartedAt;
+  late int _remainingMs;
   bool _dismissing = false;
 
   @override
   void initState() {
     super.initState();
+    _remainingMs = widget.duration.inMilliseconds;
     _ctrl = AnimationController(
       vsync: this,
       duration: kMd3ShortDuration,
@@ -123,17 +126,27 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     ).animate(curved);
     _ctrl.forward();
 
-    _autoDismissTimer = Timer(widget.duration, _dismiss);
+    _startDismissTimer();
+  }
+
+  void _startDismissTimer() {
+    _autoDismissTimer?.cancel();
+    _timerStartedAt = DateTime.now();
+    _autoDismissTimer = Timer(Duration(milliseconds: _remainingMs), _dismiss);
   }
 
   void _pauseDismissTimer() {
+    if (_autoDismissTimer != null && _timerStartedAt != null) {
+      final elapsed = DateTime.now().difference(_timerStartedAt!).inMilliseconds;
+      _remainingMs = (_remainingMs - elapsed).clamp(1200, 10000);
+    }
     _autoDismissTimer?.cancel();
+    _autoDismissTimer = null;
   }
 
   void _resumeDismissTimer() {
     if (_dismissing || !mounted) return;
-    _autoDismissTimer?.cancel();
-    _autoDismissTimer = Timer(const Duration(milliseconds: 1200), _dismiss);
+    _startDismissTimer();
   }
 
   Future<void> _dismiss() async {
@@ -171,13 +184,7 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
 
   ToastTone _inferTone(String text) {
     final lower = text.toLowerCase();
-    const zhInfoHints = ['已取消', '取消', '已暂停', '已停止'];
-    final enInfoPattern =
-        RegExp(r'\b(cancelled|canceled|cancel|paused|stopped)\b');
-    for (final k in zhInfoHints) {
-      if (lower.contains(k)) return ToastTone.info;
-    }
-    if (enInfoPattern.hasMatch(lower)) return ToastTone.info;
+    // Evaluate error hints BEFORE neutral info hints so messages like "取消失败" are never softened to info.
     const zhErrorHints = [
       '失败',
       '错误',
@@ -198,6 +205,13 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
       if (lower.contains(k)) return ToastTone.error;
     }
     if (_enErrorPattern.hasMatch(lower)) return ToastTone.error;
+    const zhInfoHints = ['已取消', '已暂停', '已停止'];
+    final enInfoPattern =
+        RegExp(r'\b(cancelled|canceled|paused|stopped)\b');
+    for (final k in zhInfoHints) {
+      if (lower.contains(k)) return ToastTone.info;
+    }
+    if (enInfoPattern.hasMatch(lower)) return ToastTone.info;
     const zhOkHints = [
       '已复制',
       '已保存',
@@ -226,32 +240,27 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
   ({IconData icon, Color color, Color badgeBg})? _resolveLeadingIcon(
     String text,
     ToastTone tone,
-    ColorScheme cs,
-    bool isDark,
   ) {
     if (_startsWithEmoji(text)) return null;
-    // Note: `inverseSurface` has opposite polarity to `theme.brightness`
-    // (light surface in dark mode, dark surface in light mode).
+    // Floating toast pills always use a calm dark charcoal surface in both light & dark themes,
+    // so bright high-contrast semantic accents remain crisp and glare-free across all 6 color presets.
     switch (tone) {
       case ToastTone.ok:
-        final okColor =
-            isDark ? const Color(0xFF15803D) : const Color(0xFF4ADE80);
+        const okColor = Color(0xFF4ADE80);
         return (
           icon: Icons.check_circle_outline_rounded,
           color: okColor,
           badgeBg: okColor.withValues(alpha: 0.16),
         );
       case ToastTone.warning:
-        final warnColor =
-            isDark ? const Color(0xFFB45309) : const Color(0xFFFBBF24);
+        const warnColor = Color(0xFFFBBF24);
         return (
           icon: Icons.warning_amber_rounded,
           color: warnColor,
           badgeBg: warnColor.withValues(alpha: 0.16),
         );
       case ToastTone.error:
-        final errColor =
-            isDark ? const Color(0xFFB91C1C) : const Color(0xFFFCA5A5);
+        const errColor = Color(0xFFFCA5A5);
         return (
           icon: Icons.error_outline_rounded,
           color: errColor,
@@ -259,10 +268,11 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
         );
       case ToastTone.info:
       case ToastTone.auto:
+        const infoColor = Color(0xFF60A5FA);
         return (
           icon: Icons.info_outline_rounded,
-          color: cs.inversePrimary,
-          badgeBg: cs.inversePrimary.withValues(alpha: 0.16),
+          color: infoColor,
+          badgeBg: infoColor.withValues(alpha: 0.16),
         );
     }
   }
@@ -270,22 +280,21 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final media = MediaQuery.of(context);
-    // Keep the floating toast clear of the bottom NavigationBar (active at width < 620 in main.dart).
+    // Keep the floating toast clear of the bottom NavigationBar (matches AppBreakpoints.mobile = 600).
     final bottomOffset =
-        (media.size.width < 620 ? 84.0 : 22.0) + media.viewPadding.bottom;
+        (AppBreakpoints.isMobileWidth(media.size.width) ? 84.0 : 22.0) +
+            media.viewPadding.bottom;
 
-    final bgColor = cs.inverseSurface;
-    final fgColor = cs.onInverseSurface;
-    final borderColor = cs.onInverseSurface.withValues(alpha: 0.12);
+    final bgColor = isDark ? const Color(0xFF262932) : const Color(0xFF23262E);
+    final fgColor = isDark ? const Color(0xFFF1F3F7) : Colors.white;
+    final borderColor = Colors.white.withValues(alpha: isDark ? 0.12 : 0.08);
     final shadowColor = Colors.black.withValues(alpha: isDark ? 0.52 : 0.24);
     final resolvedTone = widget.tone == ToastTone.auto
         ? _inferTone(widget.message)
         : widget.tone;
-    final leading =
-        _resolveLeadingIcon(widget.message, resolvedTone, cs, isDark);
+    final leading = _resolveLeadingIcon(widget.message, resolvedTone);
 
     return Positioned(
       left: 20,

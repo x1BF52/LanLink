@@ -240,7 +240,6 @@ Future<void> showPortTestDialog(
                       ),
                       const SizedBox(height: 10),
                       SegmentedButton<String>(
-                        showSelectedIcon: false,
                         segments: const [
                           ButtonSegment(value: 'tcp', label: Text('TCP')),
                           ButtonSegment(value: 'udp', label: Text('UDP')),

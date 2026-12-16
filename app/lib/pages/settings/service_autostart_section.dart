@@ -47,7 +47,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                             label: autoStart.headless
                                 ? s.t('无头启动', 'Headless Start')
                                 : (autoStart.isTaskScheduler
-                                    ? s.t('计划任务自启', 'Scheduled Task')
+                                    ? s.t('计划任务 · 免 UAC', 'Task · No UAC')
                                     : s.t('已开启', 'Enabled')),
                           )
                         : null)),
@@ -199,7 +199,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                 settings.autoStartRoomIds.contains(room.id);
                             final modeTag = room.mode == 'tun'
                                 ? 'TUN'
-                                : s.t('免权限', 'No admin');
+                                : s.t('免权限', 'No-TUN');
                             return FilterChip(
                               selected: selected,
                               visualDensity: VisualDensity.compact,
@@ -395,8 +395,10 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: needsRepair
-                              ? cs.errorContainer
-                              : cs.surfaceContainerHigh,
+                              ? cs.errorContainer.withValues(alpha: 0.72)
+                              : (svcStatus.installed
+                                  ? cs.primaryContainer.withValues(alpha: 0.35)
+                                  : cs.surfaceContainerHigh),
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Column(
