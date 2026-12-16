@@ -34,7 +34,11 @@ class AndroidBridge {
         }
       },
       onError: (_) {
+        final sub = _eventSub;
         _eventSub = null;
+        if (sub != null) {
+          unawaited(sub.cancel());
+        }
       },
       onDone: () {
         _eventSub = null;

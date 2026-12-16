@@ -218,7 +218,7 @@ pub async fn run_core_server_with_mode(
             let tok_path = win_service::headless_token_path(&data_dir);
             let owner_sid = win_service::current_user_sid();
             if let Err(e) =
-                win_service::write_runtime_token_file(&tok_path, &tok, owner_sid.as_deref())
+                win_service::write_runtime_token_file(&tok_path, &tok, owner_sid.as_deref(), true)
             {
                 if let Some(tx) = ready_tx {
                     let _ = tx.send(Err(e.clone()));

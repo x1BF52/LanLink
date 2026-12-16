@@ -48,7 +48,10 @@ Future<void> handleTunToggle(
             preSnap.civ6.ownerSessionId == preSnap.session.sessionId);
     final prevRunningSavedRoomIds = <String>[
       for (final entry in preSnap.sessions)
-        if (entry.roomId != null && entry.roomId!.isNotEmpty) entry.roomId!,
+        if (entry.session.isActive &&
+            entry.roomId != null &&
+            entry.roomId!.isNotEmpty)
+          entry.roomId!,
     ];
     InvitePayload? tempRecoveryPayload;
     var elevatedNow = false;
@@ -164,16 +167,21 @@ Future<void> handleTunToggle(
         restarted = true;
       } else if (!wasTempRoom) {
         if (prevRunningSavedRoomIds.isNotEmpty) {
+          var startedCount = 0;
           for (var i = 0; i < prevRunningSavedRoomIds.length; i++) {
-            await controller.startActiveRoom(
-              roomId: prevRunningSavedRoomIds[i],
-              concurrent: i > 0,
-            );
+            try {
+              await controller.startActiveRoom(
+                roomId: prevRunningSavedRoomIds[i],
+                concurrent: startedCount > 0,
+              );
+              startedCount++;
+            } catch (_) {}
           }
+          restarted = startedCount > 0;
         } else {
           await controller.startActiveRoom();
+          restarted = true;
         }
-        restarted = true;
       }
     }
     if (context.mounted) {

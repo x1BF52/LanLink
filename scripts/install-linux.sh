@@ -292,6 +292,8 @@ sha256_of_file() {
     sha256sum "$_path" | awk '{print tolower($1)}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$_path" | awk '{print tolower($1)}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(c) for c in iter(lambda:f.read(65536),b"")]; f.close(); print(h.hexdigest())' "$_path"
   else
     return 1
   fi
@@ -652,7 +654,7 @@ do_install() {
   fi
   pkg_dir_name="lanlink-cli-linux-${arch}"
   if ! awk -v pkgdir="$pkg_dir_name" '
-    /^[hcb]/ { exit 2 }
+    /^[hcbps]/ { exit 2 }
     /^l/ {
       # Normalize spacing around "->" to handle both GNU tar ("a -> b") and BusyBox tar ("a->b")
       line = $0
@@ -798,8 +800,8 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
     then
-      if [ "$unit_existed" -eq 1 ] && [ -f "${UNIT_FILE}.bak" ]; then
-        mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
+      if [ "$unit_existed" -eq 1 ]; then
+        [ -f "${UNIT_FILE}.bak" ] && mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
       else
         rm -f "$UNIT_FILE" "${UNIT_FILE}.bak" 2>/dev/null || true
       fi
@@ -808,8 +810,8 @@ EOF
     fi
     if ! systemctl daemon-reload || ! systemctl enable --now "${SERVICE_NAME}"; then
       warn "新版 systemd 服务启动失败，正在自动回滚旧版..."
-      if [ "$unit_existed" -eq 1 ] && [ -f "${UNIT_FILE}.bak" ]; then
-        mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
+      if [ "$unit_existed" -eq 1 ]; then
+        [ -f "${UNIT_FILE}.bak" ] && mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
       else
         systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
         rm -f "$UNIT_FILE" "${UNIT_FILE}.bak" 2>/dev/null || true
@@ -856,8 +858,8 @@ service_triggers() {
 }
 EOF
     then
-      if [ "$procd_existed" -eq 1 ] && [ -f "${PROCD_INIT}.bak" ]; then
-        mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
+      if [ "$procd_existed" -eq 1 ]; then
+        [ -f "${PROCD_INIT}.bak" ] && mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
       else
         rm -f "$PROCD_INIT" "${PROCD_INIT}.bak" 2>/dev/null || true
       fi
@@ -867,8 +869,8 @@ EOF
     chmod 755 "$PROCD_INIT"
     if ! "$PROCD_INIT" enable || ! "$PROCD_INIT" start; then
       warn "新版 OpenWrt procd 服务启动失败，正在自动回滚旧版..."
-      if [ "$procd_existed" -eq 1 ] && [ -f "${PROCD_INIT}.bak" ]; then
-        mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
+      if [ "$procd_existed" -eq 1 ]; then
+        [ -f "${PROCD_INIT}.bak" ] && mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
       else
         "$PROCD_INIT" disable >/dev/null 2>&1 || true
         rm -f "$PROCD_INIT" "${PROCD_INIT}.bak" 2>/dev/null || true

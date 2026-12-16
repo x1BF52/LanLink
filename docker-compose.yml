@@ -47,8 +47,8 @@ services:
       LANLINK_ROOM_LABEL: "家里 NAS"
       # 网络模式: tun (默认虚拟局域网) 或 no-tun (免特权)
       LANLINK_MODE: "tun"
-      # 固定本机虚拟 IP（可选，建议与房间同网段）
-      LANLINK_LOCAL_VIRTUAL_IP: "10.144.144.1"
+      # 固定本机虚拟 IP（可选；留空时开房默认 10.144.144.1，邀请加入自动分配以免与房主 IP 冲突）
+      LANLINK_LOCAL_VIRTUAL_IP: "${LANLINK_LOCAL_VIRTUAL_IP:-}"
       # 分享单台设备 (/32) 或整段内网 (/24)，支持 `源网段=映射网段` 防冲突，逗号分隔
       # 示例：只暴露 NAS(192.168.1.50) 和路由器(192.168.1.1)，不暴露家里其他设备：
       # LANLINK_SHARE_SUBNETS: "192.168.1.50/32=10.200.1.50/32,192.168.1.1/32=10.200.1.1/32"

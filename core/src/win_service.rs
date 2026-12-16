@@ -180,58 +180,56 @@ pub fn current_user_sid() -> Option<String> {
 }
 
 /// Atomically write a secret runtime token file (and lock ACLs on Windows / mode 0600 on Unix).
+///
+/// When `grant_sid_full` is `false` (SYSTEM/Admin-managed `service_token.txt`), `grant_sid` gets
+/// read-only `(R)` access while `SYSTEM` and `Administrators` retain `(F)`.
+/// When `grant_sid_full` is `true` (user-owned `headless_token.txt` written by a non-elevated
+/// process), `grant_sid` (or `OWNER RIGHTS` fallback `S-1-3-4`) gets `(F)` so the non-elevated
+/// process can write, rename, and delete its own token while all other local accounts have zero access.
 pub fn write_runtime_token_file(
     path: &Path,
     token: &str,
-    grant_read_sid: Option<&str>,
+    grant_sid: Option<&str>,
+    grant_sid_full: bool,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
     }
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
     {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let _empty = opts
-            .open(&tmp)
-            .map_err(|e| format!("创建令牌临时文件失败: {e}"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("创建令牌临时文件失败: {e}"))?;
     // Lock ACLs on the empty temporary file BEFORE writing any secret bytes so the token is
     // never exposed with inherited directory permissions (e.g. Users:RX) even for a single millisecond.
+    // Keep the initial write handle open across ACL hardening so we write directly into the exact
+    // inode/file without a reopen race or filtered-token reopen denial.
     #[cfg(windows)]
     {
-        if let Err(e) = win_impl::restrict_token_file_acl(&tmp, grant_read_sid) {
+        if let Err(e) = win_impl::restrict_token_file_acl(&tmp, grant_sid, grant_sid_full) {
+            drop(f);
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = grant_read_sid;
+        let _ = (grant_sid, grant_sid_full);
     }
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts
-            .open(&tmp)
-            .map_err(|e| format!("打开已锁权限的令牌临时文件失败: {e}"))?;
-        if let Err(e) = f.write_all(token.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("写入令牌文件失败: {e}"));
-        }
-        let _ = f.sync_all();
+    if let Err(e) = f.write_all(token.as_bytes()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入令牌文件失败: {e}"));
     }
+    let _ = f.sync_all();
+    drop(f);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("替换令牌文件失败: {e}"));
@@ -556,9 +554,16 @@ mod win_impl {
     }
 
     /// Lock `service_token.txt` / `headless_token.txt` so ONLY SYSTEM, Administrators, and the
-    /// specific installing/owner user SID can read it (prevents other local accounts from accessing API).
-    pub fn restrict_token_file_acl(path: &Path, grant_read_sid: Option<&str>) -> Result<(), String> {
+    /// specific installing/owner user SID can access it (prevents other local accounts from accessing API).
+    /// `grant_sid_full = false` gives the user `(R)` (for SYSTEM-owned `service_token.txt`);
+    /// `grant_sid_full = true` gives the user `(F)` (for user-owned `headless_token.txt`).
+    pub fn restrict_token_file_acl(
+        path: &Path,
+        grant_sid: Option<&str>,
+        grant_sid_full: bool,
+    ) -> Result<(), String> {
         let path_str = path.to_string_lossy().into_owned();
+        let perm = if grant_sid_full { "(F)" } else { "(R)" };
         let mut args: Vec<String> = vec![
             path_str,
             "/inheritance:r".to_string(),
@@ -567,14 +572,18 @@ mod win_impl {
             "/grant:r".to_string(),
             "*S-1-5-32-544:(F)".to_string(),
         ];
-        if let Some(sid) = grant_read_sid.filter(|s| s.starts_with("S-1-")) {
+        if let Some(sid) = grant_sid.filter(|s| s.starts_with("S-1-")) {
             args.push("/grant:r".to_string());
-            args.push(format!("*{sid}:(R)"));
+            args.push(format!("*{sid}:{perm}"));
+        } else if grant_sid_full {
+            // Fallback to OWNER RIGHTS (S-1-3-4) if `whoami /user` is unavailable so a non-elevated
+            // headless process never locks itself out of its own token file while still blocking others.
+            args.push("/grant:r".to_string());
+            args.push("*S-1-3-4:(F)".to_string());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match run_hidden("icacls.exe", &arg_refs) {
             Ok(out) if !out.status.success() => {
-                let _ = fs::remove_file(path);
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let out_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 return Err(format!(
@@ -585,7 +594,6 @@ mod win_impl {
                 ));
             }
             Err(e) => {
-                let _ = fs::remove_file(path);
                 return Err(format!(
                     "执行 icacls 锁定令牌文件权限失败 ({}): {e}",
                     path.display()
@@ -875,7 +883,8 @@ mod win_impl {
 
         // Preserve existing valid token if upgrading in place, otherwise mint a fresh 256-bit token
         let token = read_trimmed_token(&service_token_path()).unwrap_or_else(generate_runtime_token);
-        write_runtime_token_file(&service_token_path(), &token, installer_sid.as_deref())?;
+        write_runtime_token_file(&service_token_path(), &token, installer_sid.as_deref(), false)?;
+        cleanup_stale_uninstall_helpers();
 
         let user_data_dir_str = prev_meta
             .as_ref()
@@ -1005,6 +1014,7 @@ mod win_impl {
         }
 
         if active_run_mode == "service" {
+            cleanup_stale_uninstall_helpers();
             // Stage detached uninstall helper inside a fresh ACL-locked directory so SYSTEM never
             // executes an unhardened binary directly from shared `%TEMP%`, while still allowing
             // `C:\ProgramData\LanLink\service\` to be deleted cleanly.
@@ -1055,7 +1065,32 @@ mod win_impl {
             ));
         }
         let _ = fs::remove_dir_all(service_bin_dir());
+        cleanup_stale_uninstall_helpers();
         Ok((false, "已卸载 LanLink Windows 系统服务".to_string()))
+    }
+
+    /// Best-effort cleanup of stale `%TEMP%\lanlink-svc-uninstall-*` staging directories left by
+    /// earlier detached service uninstalls (always skipping the currently executing helper's own dir).
+    fn cleanup_stale_uninstall_helpers() {
+        let cur_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("lanlink-svc-uninstall-") {
+                continue;
+            }
+            if cur_dir.as_ref().is_some_and(|cur| cur == &path) {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 
     pub fn helper_start_service(wait_pid: u32) -> Result<(), String> {
@@ -1123,6 +1158,7 @@ mod win_impl {
         let _ = run_hidden("sc.exe", &["delete", SERVICE_NAME]);
         std::thread::sleep(Duration::from_millis(350));
         let _ = fs::remove_dir_all(service_bin_dir());
+        cleanup_stale_uninstall_helpers();
         Ok(())
     }
 
@@ -1222,6 +1258,7 @@ mod win_impl {
                     &token_path,
                     &fresh,
                     meta.as_ref().and_then(|m| m.installer_sid.as_deref()),
+                    false,
                 ) {
                     tracing::error!("LanLinkService failed to write runtime token: {e}");
                     report_status(handle, SERVICE_STOPPED, 0);
@@ -1385,7 +1422,7 @@ SERVICE_NAME: LanLinkService
         let tok_path = root.join("token.txt");
         let tok = generate_runtime_token();
         assert_eq!(tok.len(), 64);
-        write_runtime_token_file(&tok_path, &tok, None).unwrap();
+        write_runtime_token_file(&tok_path, &tok, None, true).unwrap();
         assert_eq!(read_trimmed_token(&tok_path).as_deref(), Some(tok.as_str()));
 
         let bin_dir = root.join("svc_bin");

@@ -307,6 +307,10 @@ class AppController extends ChangeNotifier {
       _leaveBusy();
       notifyListeners();
     }
+    if (!_disposed && _coreConnected && _pendingRunAutoStart) {
+      _pendingRunAutoStart = false;
+      unawaited(_client.runAutoStartRooms().catchError((_) => 0));
+    }
   }
 
   static final RegExp _androidGenEventRe = RegExp(r'^([A-Za-z_]+):(\d+)$');
@@ -2383,6 +2387,7 @@ class AppController extends ChangeNotifier {
         return;
       }
       if (!_coreConnected) {
+        _offlineSettingsBaseline ??= _lastServerSnapshot.settings;
         _pendingOfflineSettings = next;
         return;
       }
@@ -2390,6 +2395,7 @@ class AppController extends ChangeNotifier {
       _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: next);
       if (_settingsRevision == myRev) {
         _pendingOfflineSettings = null;
+        _offlineSettingsBaseline = null;
         _confirmedSettingsUntil =
             DateTime.now().add(_optimisticConfirmWindow);
       }
@@ -2401,8 +2407,11 @@ class AppController extends ChangeNotifier {
       // Only rollback if no newer edit has superseded this write.
       if (_settingsRevision == myRev) {
         if (!_coreConnected) {
+          _offlineSettingsBaseline ??= _lastServerSnapshot.settings;
           _pendingOfflineSettings = next;
         } else {
+          _pendingOfflineSettings = null;
+          _offlineSettingsBaseline = null;
           _snapshot = _snapshot.copyWith(
             settings: _lastServerSnapshot.settings,
             recentLogs: _logs,

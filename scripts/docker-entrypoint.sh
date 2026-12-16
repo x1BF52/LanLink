@@ -210,6 +210,9 @@ elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
     IFS="$OLD_IFS"
   fi
   lanlink "$@"
+elif [ -n "${LANLINK_ROOM_SECRET:-}" ]; then
+  echo "[LanLink Docker] ERROR: LANLINK_ROOM_SECRET is set, but LANLINK_ROOM_NAME is empty (v0.9.5 removed the hardcoded default room name). Set LANLINK_ROOM_NAME explicitly or use LANLINK_INVITE." >&2
+  cleanup 1
 fi
 
 # Reconcile subnet / single-device (/32) gateway rules declaratively when container manages a room:

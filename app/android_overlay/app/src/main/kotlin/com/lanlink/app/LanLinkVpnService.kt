@@ -546,11 +546,20 @@ class LanLinkVpnService : VpnService() {
                 return
             }
             try {
-                if (expectedEngineGen > 0L && LanLinkCoreJni.ensureLoaded()) {
-                    val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
-                    if (rc == -3) {
-                        Log.w(TAG, "stopSession JNI timed out in $origin; deferring TUN fd close")
-                        timedOut = true
+                if (LanLinkCoreJni.ensureLoaded()) {
+                    if (expectedEngineGen > 0L) {
+                        val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
+                        if (rc != 0 && rc != -1) {
+                            Log.w(TAG, "stopSessionIfGen JNI returned $rc in $origin; deferring TUN fd close")
+                            timedOut = true
+                        }
+                    } else if (latest == 0L) {
+                        // Safe fallback only for unversioned sessions when no versioned session exists.
+                        val rc = LanLinkCoreJni.stopSession()
+                        if (rc != 0 && rc != -1) {
+                            Log.w(TAG, "stopSession JNI returned $rc in $origin; deferring TUN fd close")
+                            timedOut = true
+                        }
                     }
                 }
             } catch (t: Throwable) {
@@ -608,7 +617,8 @@ class LanLinkVpnService : VpnService() {
                         (expectedEngineGen > 0L && latest > expectedEngineGen) ||
                             (expectedEngineGen <= 0L && latest > 0L)
                     if (destroyed && !allowRetryAfterDestroy) {
-                        drainDeferredPfdsLocked()
+                        // onDestroy spawns its own teardown thread (allowRetryAfterDestroy = true)
+                        // that owns draining deferred fds safely after JNI teardown completes.
                         done = true
                     } else if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
                         // A newer session has started: NEVER call stopSession() (would kill the
@@ -617,15 +627,20 @@ class LanLinkVpnService : VpnService() {
                         done = true
                     } else if (deferredClosePfds.isEmpty()) {
                         done = true
-                    } else if (expectedEngineGen <= 0L) {
-                        // Without a valid generation token, close stale fds without blindly stopping newer sessions.
+                    } else if (expectedEngineGen <= 0L && latest > 0L) {
+                        // Without a valid generation token while a newer versioned session exists,
+                        // close stale fds without blindly stopping the newer session.
                         drainDeferredPfdsLocked()
                         done = true
                     } else {
                         try {
                             if (LanLinkCoreJni.ensureLoaded()) {
-                                val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
-                                if (rc != -3) {
+                                val rc = if (expectedEngineGen > 0L) {
+                                    LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
+                                } else {
+                                    LanLinkCoreJni.stopSession()
+                                }
+                                if (rc == 0 || rc == -1) {
                                     drainDeferredPfdsLocked()
                                     done = true
                                 }
