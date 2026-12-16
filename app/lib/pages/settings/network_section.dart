@@ -76,7 +76,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                               return;
                             }
                             final ok = await _applySettings(
-                              settings.copyWith(
+                              controller.settings.copyWith(
                                 nickname: name,
                                 nicknameCustomized: true,
                               ),
@@ -148,7 +148,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                     onSelectionChanged: (v) {
                       final mode = v.first;
                       _applySettings(
-                        settings.copyWith(
+                        controller.settings.copyWith(
                           enableKcp: mode == 'kcp',
                           enableQuicProxy: mode == 'quic',
                         ),
@@ -170,7 +170,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 ),
                 value: settings.latencyFirst,
                 onChanged: (v) => _applySettings(
-                  settings.copyWith(latencyFirst: v),
+                  controller.settings.copyWith(latencyFirst: v),
                 ),
               ),
               if (settings.proMode) ...[
@@ -187,7 +187,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                   ),
                   value: settings.useSmoltcp,
                   onChanged: (v) => _applySettings(
-                    settings.copyWith(useSmoltcp: v),
+                    controller.settings.copyWith(useSmoltcp: v),
                   ),
                 ),
                 const Divider(height: 1),
@@ -236,8 +236,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
                         final nextMtu = v.first;
                         _applySettings(
                           nextMtu == 0
-                              ? settings.copyWith(clearMtu: true)
-                              : settings.copyWith(mtu: nextMtu),
+                              ? controller.settings.copyWith(clearMtu: true)
+                              : controller.settings.copyWith(mtu: nextMtu),
                         );
                       },
                     ),
@@ -284,7 +284,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                 final raw = _listenPortCtrl.text.trim();
                                 if (raw.isEmpty) {
                                   final ok = await _applySettings(
-                                    settings.copyWith(
+                                    controller.settings.copyWith(
                                       clearListenPort: true,
                                     ),
                                   );
@@ -310,7 +310,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                   return;
                                 }
                                 final ok = await _applySettings(
-                                  settings.copyWith(listenPort: p),
+                                  controller.settings.copyWith(listenPort: p),
                                 );
                                 if (!ok || !mounted) return;
                                 context.showToast(
@@ -340,7 +340,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                   ),
                   value: settings.closeToTray,
                   onChanged: (v) => _applySettings(
-                    settings.copyWith(closeToTray: v),
+                    controller.settings.copyWith(closeToTray: v),
                   ),
                 ),
               ],

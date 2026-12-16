@@ -72,7 +72,11 @@ pub(crate) fn do_host_command(
             next_settings.pro_mode = true;
             let _ = client.update_settings(&next_settings);
         }
-        let target_id = if let Some(existing) = snap.rooms.iter().find(|r| r.room_name == rn) {
+        let target_id = if let Some(existing) = snap
+            .rooms
+            .iter()
+            .find(|r| r.room_name == rn && r.role == RoomRole::Host && r.room_secret == rs)
+        {
             let mut input = room_to_input(existing);
             input.label = label;
             input.role = RoomRole::Host;

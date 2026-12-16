@@ -158,7 +158,7 @@ if [ "${1:-}" = "--grant-tun" ]; then
     echo "未找到 setcap（Debian/Ubuntu 请先安装: sudo apt install libcap2-bin）" >&2
     exit 1
   fi
-  sudo "$SETCAP_BIN" cap_net_admin,cap_net_bind_service+eip "${SELF_DIR}/bin/easytier-core"
+  sudo "$SETCAP_BIN" cap_net_admin+eip "${SELF_DIR}/bin/easytier-core"
   echo "已为 ${SELF_DIR}/bin/easytier-core 授予 TUN 权限，今后可直接开启 TUN 无需 root。"
 fi
 EOF
@@ -225,7 +225,7 @@ for cand in /usr/sbin/setcap /sbin/setcap /usr/bin/setcap; do
   fi
 done
 if [ -n "$SETCAP_BIN" ] && [ -f /usr/lib/lanlink/bin/easytier-core ]; then
-  if ! "$SETCAP_BIN" cap_net_admin,cap_net_bind_service+eip /usr/lib/lanlink/bin/easytier-core; then
+  if ! "$SETCAP_BIN" cap_net_admin+eip /usr/lib/lanlink/bin/easytier-core; then
     echo "lanlink-gui: warning: setcap failed; TUN mode will prompt via pkexec on first use." >&2
   fi
 else

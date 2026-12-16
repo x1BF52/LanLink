@@ -836,6 +836,21 @@ impl EasyTierRunner {
             // CREATE_NO_WINDOW = 0x08000000 so no black console window flashes
             cmd.creation_flags(0x0800_0000);
         }
+        #[cfg(target_os = "linux")]
+        {
+            // Ask the Linux kernel to terminate child `easytier-core` automatically if `lanlink-core`
+            // is killed abruptly (SIGKILL), preventing orphaned background tunnels/TUN adapters.
+            let parent_pid = std::process::id() as libc::pid_t;
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,

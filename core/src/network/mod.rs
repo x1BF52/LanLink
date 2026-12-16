@@ -203,7 +203,16 @@ mod tests {
     async fn test_port_tester_rejects_public_ips() {
         let resp = test_remote_port("8.8.8.8", 53, PortProtocol::Tcp).await;
         assert!(!resp.reachable);
+        assert_eq!(resp.status, "unreachable");
         assert!(resp.detail.contains("拒绝公网地址"));
+
+        // Silent UDP listener (does not echo empty probe) must report `unknown`, not `unreachable`.
+        let silent_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent_udp.local_addr().unwrap().port();
+        let udp_resp = test_remote_port("127.0.0.1", port, PortProtocol::Udp).await;
+        assert!(!udp_resp.reachable);
+        assert_eq!(udp_resp.status, "unknown");
+        drop(silent_udp);
     }
 
     #[test]

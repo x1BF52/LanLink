@@ -223,12 +223,14 @@ async fn probe_tcp_port(addr: SocketAddr) -> PortTestResponse {
             let rtt = (start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
             PortTestResponse {
                 reachable: true,
+                status: "reachable".to_string(),
                 latency_ms: Some(rtt),
                 detail: format!("TCP {addr} 连接成功（{rtt:.1} ms），网络与目标端口畅通。"),
             }
         }
         Ok(Err(e)) => PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: format!(
                 "TCP {addr} 被拒绝或不可达（{e}）：请确认目标服务已启动，或检查房主防火墙是否放行。"
@@ -236,6 +238,7 @@ async fn probe_tcp_port(addr: SocketAddr) -> PortTestResponse {
         },
         Err(_) => PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: format!(
                 "TCP {addr} 连接超时（3s）：请检查目标端口或房主防火墙是否放行虚拟网卡入站。"
@@ -253,6 +256,7 @@ async fn probe_udp_port(addr: SocketAddr) -> PortTestResponse {
     let Ok(sock) = UdpSocket::bind(bind_addr).await else {
         return PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: "无法绑定本机 UDP 测试端口".to_string(),
         };
@@ -260,24 +264,34 @@ async fn probe_udp_port(addr: SocketAddr) -> PortTestResponse {
     if let Err(e) = sock.connect(addr).await {
         return PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: format!("UDP 路由不可达（{e}）：请确认双方已进入 TUN 虚拟局域网"),
         };
     }
     let start = Instant::now();
-    let _ = sock.send(&[0u8; 4]).await;
+    if let Err(e) = sock.send(&[0u8; 4]).await {
+        return PortTestResponse {
+            reachable: false,
+            status: "unreachable".to_string(),
+            latency_ms: None,
+            detail: format!("UDP {addr} 探测包发送失败（{e}）：请确认虚拟网路由与目标地址可达。"),
+        };
+    }
     let mut buf = [0u8; 256];
     match timeout(Duration::from_millis(800), sock.recv(&mut buf)).await {
         Ok(Ok(_)) => {
             let rtt = (start.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
             PortTestResponse {
                 reachable: true,
+                status: "reachable".to_string(),
                 latency_ms: Some(rtt),
                 detail: format!("UDP {addr} 收到响应（{rtt:.1} ms），通路畅通。"),
             }
         }
         Ok(Err(e)) => PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: format!(
                 "UDP {addr} 端口不可达（{e}）：目标服务可能尚未在该端口监听。"
@@ -285,9 +299,10 @@ async fn probe_udp_port(addr: SocketAddr) -> PortTestResponse {
         },
         Err(_) => PortTestResponse {
             reachable: false,
+            status: "unknown".to_string(),
             latency_ms: None,
             detail: format!(
-                "UDP {addr} 无响应：可能被防火墙拦截，或服务端会静默丢弃空探测包。"
+                "UDP {addr} 已发出探测但无回包（结果不确定）：多数游戏服务端会静默忽略空 UDP 包，不一定代表不通。"
             ),
         },
     }
@@ -302,6 +317,7 @@ pub async fn test_remote_port(
     if port == 0 {
         return PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: "端口号必须在 1~65535 之间".to_string(),
         };
@@ -309,6 +325,7 @@ pub async fn test_remote_port(
     let Ok(ip) = target_ip.trim().parse::<IpAddr>() else {
         return PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: format!("无效目标 IP: {target_ip}"),
         };
@@ -316,6 +333,7 @@ pub async fn test_remote_port(
     if !is_allowed_port_test_target(ip) {
         return PortTestResponse {
             reachable: false,
+            status: "unreachable".to_string(),
             latency_ms: None,
             detail: format!("出于安全限制，端口测试仅允许探测本机或内网/虚拟局域网 IP（拒绝公网地址 {ip}）"),
         };
@@ -327,8 +345,17 @@ pub async fn test_remote_port(
         PortProtocol::Udp => probe_udp_port(addr).await,
         PortProtocol::Both => {
             let (tcp_res, udp_res) = tokio::join!(probe_tcp_port(addr), probe_udp_port(addr));
+            let reachable = tcp_res.reachable || udp_res.reachable;
+            let status = if reachable {
+                "reachable"
+            } else if tcp_res.status == "unknown" || udp_res.status == "unknown" {
+                "unknown"
+            } else {
+                "unreachable"
+            };
             PortTestResponse {
-                reachable: tcp_res.reachable || udp_res.reachable,
+                reachable,
+                status: status.to_string(),
                 latency_ms: tcp_res.latency_ms.or(udp_res.latency_ms),
                 detail: format!("TCP: {} | UDP: {}", tcp_res.detail, udp_res.detail),
             }

@@ -340,8 +340,9 @@ impl AppState {
             }
 
             ticks = ticks.wrapping_add(1);
-            // Fast-poll (800ms) during initial peer discovery (first 16s while no remote peer is visible)
-            // so newly joined rooms surface members quickly, then settle to power-saving 2s polling.
+            // Fast-poll (800ms) during initial peer discovery (first 16s while no remote peer is visible),
+            // 2s for the currently focused room, and 5s for background concurrent rooms (waking within 1s
+            // if the user switches focus onto this room) to cut multi-room `easytier-cli` wakeups.
             let fast_discovery = poller_started_at.elapsed() < Duration::from_secs(16)
                 && !slot_poll
                     .peers
@@ -349,12 +350,33 @@ impl AppState {
                     .await
                     .iter()
                     .any(|p| !p.is_self && !p.is_public_server);
-            let poll_delay = if fast_discovery {
-                Duration::from_millis(800)
+            if fast_discovery {
+                tokio::time::sleep(Duration::from_millis(800)).await;
             } else {
-                Duration::from_secs(2)
-            };
-            tokio::time::sleep(poll_delay).await;
+                let is_focused = state_poll
+                    .focused_session_id
+                    .read()
+                    .await
+                    .as_deref()
+                    .is_none_or(|fid| fid == slot_poll.session_id);
+                if is_focused {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    for _ in 0..5 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if state_poll.is_shutting_down()
+                            || state_poll
+                                .focused_session_id
+                                .read()
+                                .await
+                                .as_deref()
+                                == Some(slot_poll.session_id.as_str())
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 

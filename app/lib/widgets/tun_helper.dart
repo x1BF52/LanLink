@@ -241,14 +241,32 @@ Future<String?> _resolveLinuxTunMode(
     if (context.mounted) {
       final easytierPath = controller.snapshot.diagnostics.easytierPath ??
           '/usr/lib/lanlink/bin/easytier-core';
-      final cmd =
-          'sudo setcap cap_net_admin,cap_net_bind_service+eip $easytierPath';
-      context.showToast(
-        s.t(
-          '授权失败或被取消。可执行 $cmd，或改用免权限模式。',
-          'Authorization failed or cancelled. Run $cmd, or use No-TUN mode.',
+      final cmd = 'sudo setcap cap_net_admin+eip $easytierPath';
+      final fallback = await _showNoTunFallbackDialog(
+        context,
+        controller,
+        body: s.t(
+          '未能获得 Linux TUN 权限（授权失败或已取消）。\n\n可改用「免权限模式」直接连接（仅支持端口映射的联机方式），或稍后手动在终端执行：\n$cmd',
+          'Could not obtain Linux TUN permission (failed or cancelled).\n\nSwitch to No-TUN mode to connect via port forwarding, or run:\n$cmd',
         ),
       );
+      if (fallback) {
+        try {
+          if (downgradeRoomOnFallback) {
+            await controller.downgradeRoomToNoTun(roomId: roomId);
+          } else {
+            await controller.updateSettings(
+              controller.settings.copyWith(preferredMode: 'no_tun'),
+            );
+          }
+        } catch (_) {}
+        if (context.mounted) {
+          context.showToast(
+            s.t('已切换为免权限模式并继续连接', 'Switched to No-TUN mode'),
+          );
+        }
+        return 'no_tun';
+      }
     }
     return null;
   }

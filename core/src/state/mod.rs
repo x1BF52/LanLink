@@ -239,6 +239,8 @@ pub struct AppState {
     pub log_file_path: PathBuf,
     log_file_tx: mpsc::Sender<String>,
     pub persisted: RwLock<PersistedConfig>,
+    persisted_rev: AtomicU64,
+    decrypted_rooms_cache: RwLock<Option<(u64, Vec<crate::models::RoomProfile>)>>,
     save_mutex: Mutex<()>,
     pub(crate) session_op_lock: Mutex<()>,
     pub(crate) firewall_op_lock: Mutex<()>,
@@ -445,6 +447,8 @@ impl AppState {
             log_file_path,
             log_file_tx,
             persisted: RwLock::new(persisted),
+            persisted_rev: AtomicU64::new(0),
+            decrypted_rooms_cache: RwLock::new(None),
             save_mutex: Mutex::new(()),
             session_op_lock: Mutex::new(()),
             firewall_op_lock: Mutex::new(()),
@@ -538,6 +542,8 @@ impl AppState {
             let (value, changed) = f(&mut draft)?;
             if changed {
                 *cfg = draft.clone();
+                self.persisted_rev.fetch_add(1, Ordering::AcqRel);
+                *self.decrypted_rooms_cache.write().await = None;
             }
             (value, changed, prev, draft)
         };
@@ -550,7 +556,10 @@ impl AppState {
             .map_err(|e| format!("后台写盘任务异常: {e}"))
             .and_then(|res| res.map_err(|e| e.to_string()));
         if let Err(err) = save_res {
-            *self.persisted.write().await = prev;
+            let mut cfg = self.persisted.write().await;
+            *cfg = prev;
+            self.persisted_rev.fetch_add(1, Ordering::AcqRel);
+            *self.decrypted_rooms_cache.write().await = None;
             return Err(err);
         }
         Ok(value)
@@ -647,8 +656,29 @@ impl AppState {
     }
 
     pub async fn snapshot(&self) -> AppSnapshot {
-        let persisted = self.persisted.read().await.clone();
-        let rooms = self.store.decrypt_rooms(&persisted.rooms);
+        let (persisted, rev) = {
+            let cfg = self.persisted.read().await;
+            let rev = self.persisted_rev.load(Ordering::Acquire);
+            (cfg.clone(), rev)
+        };
+        let cached_rooms = {
+            let guard = self.decrypted_rooms_cache.read().await;
+            guard
+                .as_ref()
+                .filter(|(cached_rev, _)| *cached_rev == rev)
+                .map(|(_, rooms)| rooms.clone())
+        };
+        let rooms = match cached_rooms {
+            Some(rooms) => rooms,
+            None => {
+                let decrypted = self.store.decrypt_rooms(&persisted.rooms);
+                let mut guard = self.decrypted_rooms_cache.write().await;
+                if self.persisted_rev.load(Ordering::Acquire) == rev {
+                    *guard = Some((rev, decrypted.clone()));
+                }
+                decrypted
+            }
+        };
 
         let slots = self.sessions.read().await.clone();
         let mut session_entries: Vec<ActiveSessionEntry> = Vec::with_capacity(slots.len());

@@ -96,7 +96,7 @@ fn normalize_mirror_prefix(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    if !trimmed.starts_with("https://") {
         return None;
     }
     Some(if trimmed.ends_with('/') {
@@ -187,14 +187,19 @@ pub fn verify_sha256sums_manifest_with_key_for_tag(
     verify_release_signature_with_key(&manifest_sha, sig_text, pubkey_b64)?;
     let manifest_str =
         std::str::from_utf8(manifest_bytes).map_err(|_| "SHA256SUMS 文件编码无效".to_string())?;
-    if let (Some(want_tag), Some(signed_tag)) = (
-        expected_tag.map(str::trim).filter(|s| !s.is_empty()),
-        parse_sha256sums_release_tag(manifest_str),
-    ) {
-        if signed_tag != want_tag {
-            return Err(format!(
-                "SHA256SUMS 签名版本标签 ({signed_tag}) 与目标版本 ({want_tag}) 不一致（疑似跨版本回放）"
-            ));
+    if let Some(want_tag) = expected_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        match parse_sha256sums_release_tag(manifest_str) {
+            Some(signed_tag) if signed_tag == want_tag => {}
+            Some(signed_tag) => {
+                return Err(format!(
+                    "SHA256SUMS 签名版本标签 ({signed_tag}) 与目标版本 ({want_tag}) 不一致（疑似跨版本回放）"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "SHA256SUMS 清单缺少签名版本标签（预期 {want_tag}），已拒绝以防跨版本回放"
+                ));
+            }
         }
     }
     parse_sha256sums_entry(manifest_str, filename)
@@ -301,7 +306,8 @@ pub fn verify_relays_signature(relays_bytes: &[u8], sig_text: &str) -> Result<()
 fn is_pinned_release_url(url: &str) -> bool {
     url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
         && !url.contains("..")
-        && !url.chars().any(char::is_control)
+        && !url.contains(['%', '?', '#', '\\'])
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Strictly require a release URL to live under the exact `/releases/download/{tag}/`
@@ -310,7 +316,8 @@ fn is_pinned_release_url_for_tag(url: &str, tag: &str) -> bool {
     if tag.is_empty()
         || tag.contains('/')
         || tag.contains("..")
-        || tag.chars().any(char::is_control)
+        || tag.contains(['%', '?', '#', '\\'])
+        || tag.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return false;
     }
@@ -321,8 +328,9 @@ fn is_pinned_release_url_for_tag(url: &str, tag: &str) -> bool {
 fn validate_update_release_urls(
     download_url: &str,
     sig_url: Option<&str>,
+    sha256_url: Option<&str>,
     latest_version: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let dl = download_url.trim();
     let tag = dl
         .strip_prefix(ALLOWED_DOWNLOAD_PREFIX)
@@ -345,7 +353,12 @@ fn validate_update_release_urls(
             return Err("更新签名地址与下载地址不属于同一 Release 版本路径，已拒绝".into());
         }
     }
-    Ok(())
+    if let Some(sha_u) = sha256_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_pinned_release_url_for_tag(sha_u, tag) {
+            return Err("校验和地址与下载地址不属于同一 Release 版本路径，已拒绝".into());
+        }
+    }
+    Ok(tag.to_string())
 }
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
@@ -535,11 +548,6 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
             rel.assets
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.sig"))
-                .or_else(|| {
-                    rel.assets
-                        .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case("LanLink.exe.sig"))
-                })
                 .map(|a| a.browser_download_url.clone())
                 .filter(|u| is_pinned_release_url_for_tag(u, &tag))
                 .or_else(|| {
@@ -573,9 +581,14 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
     Err(format!("检查更新失败（{last_err}）"))
 }
 
-/// Fetch official SHA-256 ONLY from direct GitHub (used as secondary check / legacy fallback).
-fn fetch_official_sha256(sha256_url: &str, asset_name: &str, ua: &str) -> Option<String> {
-    if !is_pinned_release_url(sha256_url) {
+/// Fetch official SHA-256 ONLY from direct GitHub under the exact expected release tag.
+fn fetch_official_sha256(
+    sha256_url: &str,
+    expected_tag: &str,
+    asset_name: &str,
+    ua: &str,
+) -> Option<String> {
+    if !is_pinned_release_url_for_tag(sha256_url, expected_tag) {
         return None;
     }
     let direct_agent = ureq::AgentBuilder::new()
@@ -585,6 +598,10 @@ fn fetch_official_sha256(sha256_url: &str, asset_name: &str, ua: &str) -> Option
     let resp = direct_agent.get(sha256_url).set("User-Agent", ua).call().ok()?;
     let text = resp.into_string().ok()?;
     if sha256_url.ends_with("/SHA256SUMS") {
+        let signed_tag = parse_sha256sums_release_tag(&text)?;
+        if signed_tag != expected_tag {
+            return None;
+        }
         parse_sha256sums_entry(&text, asset_name)
     } else {
         parse_sha256sums_entry(&text, asset_name).or_else(|| parse_sha256_hex(&text))
@@ -593,10 +610,8 @@ fn fetch_official_sha256(sha256_url: &str, asset_name: &str, ua: &str) -> Option
 
 #[derive(Debug, Clone)]
 enum VerifiedReleaseTrust {
-    /// Unified `SHA256SUMS` + `SHA256SUMS.sig` verified with embedded Ed25519 public key.
+    /// Unified `SHA256SUMS` + `SHA256SUMS.sig` verified with embedded Ed25519 public key and bound to release tag.
     SignedManifest { expected_sha256: String },
-    /// Legacy per-file `LanLink.exe.sig` verified directly over downloaded file SHA-256.
-    LegacyAssetSignature { sig_text: String },
 }
 
 fn read_bounded_response_bytes(resp: ureq::Response, max_bytes: u64) -> Option<Vec<u8>> {
@@ -625,91 +640,52 @@ fn build_mirror_prefixes(custom_mirror: Option<&str>) -> Vec<String> {
     prefixes
 }
 
-/// Fetch legacy `LanLink.exe.sig` from official GitHub or any mirror.
-fn fetch_release_signature_text(
-    sig_url: &str,
-    custom_mirror: Option<&str>,
-    ua: &str,
-) -> Option<String> {
-    if !is_pinned_release_url(sig_url) {
-        return None;
-    }
-    for prefix in build_mirror_prefixes(custom_mirror) {
-        let url = format!("{prefix}{sig_url}");
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout(Duration::from_secs(6))
-            .build();
-        if let Ok(resp) = agent.get(&url).set("User-Agent", ua).call() {
-            if let Ok(text) = resp.into_string() {
-                if parse_release_signature(&text).is_some() {
-                    return Some(text.trim().to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Fetch and cryptographically verify `SHA256SUMS` + `SHA256SUMS.sig` (or legacy `LanLink.exe.sig`)
+/// Fetch and cryptographically verify `SHA256SUMS` + `SHA256SUMS.sig` (tag-bound)
 /// from official GitHub or any mirror against the hardcoded Ed25519 public key.
 fn fetch_release_trust(
     sig_url: &str,
+    expected_tag: &str,
     asset_name: &str,
     custom_mirror: Option<&str>,
     ua: &str,
 ) -> Option<VerifiedReleaseTrust> {
-    if !is_pinned_release_url(sig_url) {
+    if !is_pinned_release_url_for_tag(sig_url, expected_tag) {
         return None;
     }
-    if let Some(manifest_canonical) = sig_url.strip_suffix(".sig") {
-        if manifest_canonical.ends_with("/SHA256SUMS") {
-            let expected_tag = manifest_canonical
-                .strip_prefix(ALLOWED_DOWNLOAD_PREFIX)
-                .and_then(|rest| rest.split_once('/'))
-                .map(|(tag, _)| tag);
-            let prefixes = build_mirror_prefixes(custom_mirror);
-            for prefix in &prefixes {
-                let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(Duration::from_secs(4))
-                    .timeout(Duration::from_secs(6))
-                    .build();
-                let manifest_url = format!("{prefix}{manifest_canonical}");
-                let sig_fetch_url = format!("{prefix}{sig_url}");
-                let Ok(m_resp) = agent.get(&manifest_url).set("User-Agent", ua).call() else {
-                    continue;
-                };
-                let Some(manifest_bytes) = read_bounded_response_bytes(m_resp, 256 * 1024) else {
-                    continue;
-                };
-                let Ok(s_resp) = agent.get(&sig_fetch_url).set("User-Agent", ua).call() else {
-                    continue;
-                };
-                let Ok(sig_text) = s_resp.into_string() else {
-                    continue;
-                };
-                if let Ok(expected_sha256) = verify_sha256sums_manifest_for_tag(
-                    &manifest_bytes,
-                    &sig_text,
-                    asset_name,
-                    expected_tag,
-                ) {
-                    return Some(VerifiedReleaseTrust::SignedManifest { expected_sha256 });
-                }
-            }
-            // Fallback for older pre-SHA256SUMS releases discovered via HTML redirect
-            if asset_name.eq_ignore_ascii_case("LanLink.exe") {
-                let legacy_sig = manifest_canonical.replace("/SHA256SUMS", "/LanLink.exe.sig");
-                if let Some(sig_text) = fetch_release_signature_text(&legacy_sig, custom_mirror, ua)
-                {
-                    return Some(VerifiedReleaseTrust::LegacyAssetSignature { sig_text });
-                }
-            }
-            return None;
+    let manifest_canonical = sig_url.strip_suffix(".sig")?;
+    if !manifest_canonical.ends_with("/SHA256SUMS") {
+        return None;
+    }
+    let prefixes = build_mirror_prefixes(custom_mirror);
+    for prefix in &prefixes {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .build();
+        let manifest_url = format!("{prefix}{manifest_canonical}");
+        let sig_fetch_url = format!("{prefix}{sig_url}");
+        let Ok(m_resp) = agent.get(&manifest_url).set("User-Agent", ua).call() else {
+            continue;
+        };
+        let Some(manifest_bytes) = read_bounded_response_bytes(m_resp, 256 * 1024) else {
+            continue;
+        };
+        let Ok(s_resp) = agent.get(&sig_fetch_url).set("User-Agent", ua).call() else {
+            continue;
+        };
+        let Ok(sig_text) = s_resp.into_string() else {
+            continue;
+        };
+        if let Ok(expected_sha256) = verify_sha256sums_manifest_for_tag(
+            &manifest_bytes,
+            &sig_text,
+            asset_name,
+            Some(expected_tag),
+        ) {
+            return Some(VerifiedReleaseTrust::SignedManifest { expected_sha256 });
         }
     }
-    fetch_release_signature_text(sig_url, custom_mirror, ua)
-        .map(|sig_text| VerifiedReleaseTrust::LegacyAssetSignature { sig_text })
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -1172,7 +1148,9 @@ fn download_parallel_range(
                             }
                         } else {
                             if let Ok(mut g) = err_slot.lock() {
-                                *g = e;
+                                if g.is_empty() {
+                                    *g = e;
+                                }
                             }
                             abort.store(true, Ordering::Relaxed);
                             return;
@@ -1340,9 +1318,10 @@ fn download_and_apply_blocking(
             });
         }
     };
-    validate_update_release_urls(
+    let expected_tag = validate_update_release_urls(
         &info.download_url,
         info.sig_url.as_deref(),
+        info.sha256_url.as_deref(),
         &info.latest_version,
     )?;
     if !is_newer_version(env!("CARGO_PKG_VERSION"), &info.latest_version) {
@@ -1387,10 +1366,11 @@ fn download_and_apply_blocking(
         let ua_ref = &ua;
         let cm_ref = custom_mirror_owned.as_deref();
         let asset_ref = asset_name_for_verify.as_str();
+        let tag_ref = expected_tag.as_str();
         let sig_handle = s.spawn(move || {
             sig_url_opt
                 .as_deref()
-                .and_then(|u| fetch_release_trust(u, asset_ref, cm_ref, ua_ref))
+                .and_then(|u| fetch_release_trust(u, tag_ref, asset_ref, cm_ref, ua_ref))
         });
         let race_handle = s.spawn(move || race_download_mirrors(&dl_url_trimmed, cm_ref, ua_ref));
         let trust = sig_handle.join().ok().flatten();
@@ -1412,7 +1392,7 @@ fn download_and_apply_blocking(
         } else {
             info.sha256_url
                 .as_deref()
-                .and_then(|u| fetch_official_sha256(u, &asset_name_for_verify, &ua))
+                .and_then(|u| fetch_official_sha256(u, &expected_tag, &asset_name_for_verify, &ua))
         }
     });
 
@@ -1429,9 +1409,6 @@ fn download_and_apply_blocking(
                             "{label}: 安装包 SHA-256 与官方 Ed25519 签名清单不一致，已拒绝"
                         ));
                     }
-                }
-                VerifiedReleaseTrust::LegacyAssetSignature { sig_text } => {
-                    verify_release_signature(actual_sha, sig_text)?;
                 }
             }
             if let Some(ref exp_sha) = official_sha256 {
@@ -1928,18 +1905,29 @@ mod tests {
             "https://github.com/x1BF52/LanLink/releases/download/v0.9.0/LanLink.exe";
         let good_sig =
             "https://github.com/x1BF52/LanLink/releases/download/v0.9.0/SHA256SUMS.sig";
-        assert!(validate_update_release_urls(good_dl, Some(good_sig), "0.9.0").is_ok());
+        let good_sha =
+            "https://github.com/x1BF52/LanLink/releases/download/v0.9.0/SHA256SUMS";
+        assert!(validate_update_release_urls(good_dl, Some(good_sig), Some(good_sha), "0.9.0").is_ok());
         assert!(is_pinned_release_url_for_tag(good_dl, "v0.9.0"));
         assert!(!is_pinned_release_url_for_tag(good_dl, "v0.8.1"));
+        assert!(!is_pinned_release_url(
+            "https://github.com/x1BF52/LanLink/releases/download/v0.9.0/%2e%2e/v0.8.1/LanLink.exe"
+        ));
+        assert!(normalize_mirror_prefix("http://insecure.example.com").is_none());
+        assert!(normalize_mirror_prefix("https://mirror.example.com").is_some());
 
         let cross_tag_sig =
             "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/SHA256SUMS.sig";
-        assert!(validate_update_release_urls(good_dl, Some(cross_tag_sig), "0.9.0").is_err());
+        assert!(validate_update_release_urls(good_dl, Some(cross_tag_sig), Some(good_sha), "0.9.0").is_err());
+
+        let cross_tag_sha =
+            "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/SHA256SUMS";
+        assert!(validate_update_release_urls(good_dl, Some(good_sig), Some(cross_tag_sha), "0.9.0").is_err());
 
         let downgrade_dl =
             "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/LanLink.exe";
-        assert!(validate_update_release_urls(downgrade_dl, Some(good_sig), "0.9.0").is_err());
-        assert!(validate_update_release_urls(downgrade_dl, None, "0.9.0").is_err());
+        assert!(validate_update_release_urls(downgrade_dl, Some(good_sig), Some(good_sha), "0.9.0").is_err());
+        assert!(validate_update_release_urls(downgrade_dl, None, None, "0.9.0").is_err());
     }
 
     #[test]
@@ -2016,6 +2004,15 @@ mod tests {
             .unwrap(),
             exe_sha
         );
+        // Tagless manifest MUST be rejected fail-closed when caller specifies an expected tag.
+        assert!(verify_sha256sums_manifest_with_key_for_tag(
+            manifest.as_bytes(),
+            &manifest_sig,
+            "LanLink.exe",
+            Some("v0.9.4"),
+            &pub_b64,
+        )
+        .is_err());
         assert_eq!(
             verify_sha256sums_manifest_with_key(
                 manifest.as_bytes(),

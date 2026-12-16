@@ -863,7 +863,7 @@ impl AppState {
             let mut guard = self.broadcast_relay.lock().await;
             let should_stop_live = match (&target_slot, self.broadcast_owner_session_id.read().await.as_deref()) {
                 (Some(slot), Some(owner)) => owner == slot.session_id,
-                (None, _) => true,
+                (None, None) => true,
                 _ => false,
             };
             if should_stop_live {

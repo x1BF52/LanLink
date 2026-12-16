@@ -426,12 +426,14 @@ Future<void> showBackupImportDialog(
               rawBlob = blobCtrl.text.trim();
             }
             if (rawBlob.isEmpty) {
-              setDialogState(
-                () => errorMsg = s.t(
-                  '请先粘贴 LLBAK1:... 加密备份内容或载入 .llbak 文件',
-                  'Paste LLBAK1:... backup text or load a .llbak file',
-                ),
-              );
+              if (errorMsg == null) {
+                setDialogState(
+                  () => errorMsg = s.t(
+                    '请先粘贴 LLBAK1:... 加密备份内容或载入 .llbak 文件',
+                    'Paste LLBAK1:... backup text or load a .llbak file',
+                  ),
+                );
+              }
               return;
             }
             if (passCtrl.text.trim().isEmpty || passCtrl.text.length < 6) {

@@ -280,27 +280,24 @@ class LanLinkVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        val wasActive = synchronized(teardownMutex) {
-            foregroundActive || vpnInterface != null
-        }
+        val wasActive = foregroundActive || vpnInterface != null
         destroyed = true
         sessionGen.incrementAndGet()
         foregroundActive = false
         vpnExecutor.shutdownNow()
         val expectedGen = sessionGen.get()
         val expectedEngineGen = activeEngineGen.get()
-        // Detach the TUN fd reference immediately and perform generational JNI stop + fd close
-        // off the main thread (serialized via teardownMutex) so abrupt system destroy can never
-        // ANR, prematurely close deferred fds, or kill a newly started Service instance's session.
-        val (fdToClose, hasDeferred) = synchronized(teardownMutex) {
-            val cur = vpnInterface
-            vpnInterface = null
-            cur to deferredClosePfds.isNotEmpty()
-        }
         if (wasActive) {
             MainActivity.emitAndroidEvent("vpn_stopped")
         }
+        // Detach TUN fd and perform generational JNI stop + fd close entirely off the main thread
+        // (serialized via teardownMutex) so an in-flight worker JNI stop can never ANR onDestroy().
         Thread({
+            val (fdToClose, hasDeferred) = synchronized(teardownMutex) {
+                val cur = vpnInterface
+                vpnInterface = null
+                cur to deferredClosePfds.isNotEmpty()
+            }
             if (fdToClose != null || hasDeferred) {
                 stopSessionAndClosePfd(fdToClose, "onDestroy", expectedGen, expectedEngineGen)
             }
@@ -531,8 +528,10 @@ class LanLinkVpnService : VpnService() {
     ) {
         var timedOut = false
         synchronized(teardownMutex) {
+            val latest = latestEngineGen.get()
             val supersededByNewerInstance =
-                expectedEngineGen > 0L && latestEngineGen.get() > expectedEngineGen
+                (expectedEngineGen > 0L && latest > expectedEngineGen) ||
+                    (expectedEngineGen <= 0L && latest > 0L)
             if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
                 // A newer session (on this or a recreated Service instance) has already started;
                 // NEVER stop it. Close our stale fds cleanly and return.

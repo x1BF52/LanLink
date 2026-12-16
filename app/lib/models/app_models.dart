@@ -770,17 +770,26 @@ class AdapterSummary {
 class PortTestResult {
   const PortTestResult({
     required this.reachable,
+    this.status = '',
     this.latencyMs,
     required this.detail,
   });
 
   final bool reachable;
+  final String status;
   final double? latencyMs;
   final String detail;
 
+  bool get isUnknown => status == 'unknown';
+
   factory PortTestResult.fromJson(Map<String, dynamic> json) {
+    final reachable = (json['reachable'] as bool?) ?? false;
+    final rawStatus = (json['status'] as String?) ?? '';
     return PortTestResult(
-      reachable: (json['reachable'] as bool?) ?? false,
+      reachable: reachable,
+      status: rawStatus.isNotEmpty
+          ? rawStatus
+          : (reachable ? 'reachable' : 'unreachable'),
       latencyMs: (json['latency_ms'] as num?)?.toDouble(),
       detail: (json['detail'] as String?) ?? '',
     );
@@ -916,8 +925,8 @@ class UpdateProgress {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.9.3',
-    this.latestVersion = '0.9.3',
+    this.currentVersion = '0.9.4',
+    this.latestVersion = '0.9.4',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -945,10 +954,10 @@ class UpdateInfo {
     return UpdateInfo(
       currentVersion: json['current_version'] is String
           ? json['current_version'] as String
-          : '0.9.3',
+          : '0.9.4',
       latestVersion: json['latest_version'] is String
           ? json['latest_version'] as String
-          : '0.9.3',
+          : '0.9.4',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes:
           json['release_notes'] is String ? json['release_notes'] as String : '',
@@ -1532,7 +1541,7 @@ class PokeEvent {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.9.3',
+    this.coreVersion = '0.9.4',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.sessions = const [],
@@ -1715,7 +1724,7 @@ class AppSnapshot {
     return AppSnapshot(
       coreVersion: json['core_version'] is String
           ? json['core_version'] as String
-          : '0.9.3',
+          : '0.9.4',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

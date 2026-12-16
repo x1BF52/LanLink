@@ -247,6 +247,7 @@ impl PokeListener {
                     }
                     res = sock.recv_from(&mut buf) => {
                         let Ok((len, src)) = res else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         };
                         let SocketAddr::V4(src_v4) = src else {

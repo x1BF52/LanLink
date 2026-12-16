@@ -127,7 +127,7 @@ if [ "$IS_ROOT" -eq 1 ]; then
     LIB_DIR="/usr/local/lib/lanlink"
   else
     BIN_DIR="/usr/bin"
-    LIB_DIR="/usr/lib/lanlink-cli"
+    LIB_DIR="/usr/lib/lanlink"
   fi
   DATA_DIR="/etc/lanlink"
   UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
@@ -264,8 +264,16 @@ if picked:
 PY
       )"
     else
-      # Lightweight grep/sed fallback when python3 is absent (OpenWrt / Alpine / minimal NAS)
-      tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$tmp_json" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/')"
+      # Lightweight grep/sed fallback when python3 is absent (OpenWrt / Alpine / minimal NAS):
+      # query /releases/latest so draft/prerelease tags are never picked accidentally.
+      tmp_latest="$(mktemp)"
+      if fetch_api_json "https://api.github.com/repos/${REPO}/releases/latest" "$tmp_latest"; then
+        tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$tmp_latest" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/')"
+      fi
+      rm -f "$tmp_latest"
+      if [ -z "$tag" ]; then
+        tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$tmp_json" | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)"/\1/')"
+      fi
     fi
   fi
   rm -f "$tmp_json"
@@ -313,10 +321,20 @@ verify_sha256() {
   expected_tag="${4:-}"
   if [ -n "$expected_tag" ]; then
     signed_tag="$(awk '/^#[[:space:]]*lanlink-release-tag:/ { sub(/^#[[:space:]]*lanlink-release-tag:[[:space:]]*/, ""); gsub(/[[:space:]]+$/, ""); print; exit }' "$sha_path")"
-    if [ -n "$signed_tag" ] && [ "$signed_tag" != "$expected_tag" ]; then
-      err "SHA256SUMS 版本标签 (${signed_tag}) 与目标版本 (${expected_tag}) 不一致，已拒绝安装"
-      return 1
-    fi
+    case "$sha_path" in
+      */SHA256SUMS|SHA256SUMS)
+        if [ -z "$signed_tag" ] || [ "$signed_tag" != "$expected_tag" ]; then
+          err "SHA256SUMS 缺少或版本标签 (${signed_tag:-空}) 与目标版本 (${expected_tag}) 不一致，已拒绝安装"
+          return 1
+        fi
+        ;;
+      *)
+        if [ -n "$signed_tag" ] && [ "$signed_tag" != "$expected_tag" ]; then
+          err "校验清单版本标签 (${signed_tag}) 与目标版本 (${expected_tag}) 不一致，已拒绝安装"
+          return 1
+        fi
+        ;;
+    esac
   fi
   expected=""
   if [ -n "$target_name" ]; then

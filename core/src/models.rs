@@ -484,6 +484,8 @@ pub struct PortTestRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct PortTestResponse {
     pub reachable: bool,
+    /// Three-state probe verdict: `"reachable"` | `"unknown"` (UDP timeout / silent drop) | `"unreachable"`.
+    pub status: String,
     pub latency_ms: Option<f64>,
     pub detail: String,
 }

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Downloads official EasyTier Windows x64 binaries (ALL .exe and .dll files including
     easytier-core.exe, easytier-cli.exe, wintun.dll, Packet.dll) into the target directory.
@@ -14,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

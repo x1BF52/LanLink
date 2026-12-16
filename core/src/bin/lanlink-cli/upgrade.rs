@@ -176,7 +176,6 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<VerifiedInstall
     let script_canonical = format!("{base_canonical}/install-linux.sh");
     let sums_canonical = format!("{base_canonical}/SHA256SUMS");
     let sums_sig_canonical = format!("{base_canonical}/SHA256SUMS.sig");
-    let legacy_sig_canonical = format!("{script_canonical}.sig");
 
     let mut prefixes: Vec<String> = Vec::new();
     if let Ok(mirror) = std::env::var("LANLINK_MIRROR") {
@@ -272,25 +271,11 @@ fn fetch_install_script_to_temp(version: Option<&str>) -> Result<VerifiedInstall
             }
         }
 
-        // 2. Fallback to legacy per-file install-linux.sh.sig (e.g. v0.9.1-rc15)
         if !verified {
-            let legacy_sig_url = format!("{prefix}{legacy_sig_canonical}");
-            let Ok(sig_resp) = agent
-                .get(&legacy_sig_url)
-                .set("User-Agent", "LanLink-CLI")
-                .call()
-            else {
-                last_err = format!("未能下载官方签名文件 ({sums_sig_url})");
-                continue;
-            };
-            let Ok(sig_text) = sig_resp.into_string() else {
-                last_err = "读取签名文件内容失败".to_string();
-                continue;
-            };
-            if let Err(e) = lanlink_core::updater::verify_release_signature(&sha_hex, &sig_text) {
-                last_err = format!("安装脚本 Ed25519 官方签名校验失败（已拒绝执行）: {e}");
-                continue;
+            if last_err.is_empty() {
+                last_err = format!("未能下载并验签官方 SHA256SUMS 清单 ({sums_sig_url})");
             }
+            continue;
         }
 
         use std::os::unix::fs::OpenOptionsExt;
@@ -335,10 +320,9 @@ pub(crate) fn do_update_command(version: Option<String>, pal: Palette) -> Result
         if let Some(ref expected_sha) = plan.expected_tarball_sha256 {
             cmd.arg("--expected-sha256").arg(expected_sha);
         }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("执行更新脚本失败: {e}"))?;
+        let status_res = cmd.status();
         let _ = fs::remove_file(&plan.script_path);
+        let status = status_res.map_err(|e| format!("执行更新脚本失败: {e}"))?;
         if status.success() {
             Ok(())
         } else {
@@ -366,12 +350,11 @@ pub(crate) fn do_uninstall_command(keep_data: bool, pal: Palette) -> Result<(), 
         if keep_data {
             cmd.arg("--keep-data");
         }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("执行卸载脚本失败: {e}"))?;
+        let status_res = cmd.status();
         if is_temp {
             let _ = fs::remove_file(&script);
         }
+        let status = status_res.map_err(|e| format!("执行卸载脚本失败: {e}"))?;
         if status.success() {
             Ok(())
         } else {

@@ -1,0 +1,51 @@
+diff --git a/easytier/src/instance_manager.rs b/easytier/src/instance_manager.rs
+index 229cb86..0bdb606 100644
+--- a/easytier/src/instance_manager.rs
++++ b/easytier/src/instance_manager.rs
+@@ -149,8 +149,22 @@ impl NetworkInstanceManager {
+     ) -> Result<BTreeMap<uuid::Uuid, NetworkInstanceRunningInfo>, anyhow::Error> {
+         let mut ret = BTreeMap::new();
+         for instance in self.instance_map.iter() {
+-            if let Ok(info) = instance.get_running_info().await {
+-                ret.insert(*instance.key(), info);
++            match instance.get_running_info().await {
++                Ok(info) => {
++                    ret.insert(*instance.key(), info);
++                }
++                Err(_) => {
++                    if let Some(err_msg) = instance.get_latest_error_msg() {
++                        ret.insert(
++                            *instance.key(),
++                            NetworkInstanceRunningInfo {
++                                running: false,
++                                error_msg: Some(err_msg),
++                                ..Default::default()
++                            },
++                        );
++                    }
++                }
+             }
+         }
+         for v in self.instance_error_messages.iter() {
+diff --git a/easytier/src/tunnel/common.rs b/easytier/src/tunnel/common.rs
+index 874de25..a8baab6 100644
+--- a/easytier/src/tunnel/common.rs
++++ b/easytier/src/tunnel/common.rs
+@@ -333,7 +333,7 @@ where
+ }
+ 
+ pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
+-    if local_ip.is_unspecified() || local_ip.is_multicast() {
++    if local_ip.is_unspecified() || local_ip.is_multicast() || local_ip.is_loopback() {
+         return None;
+     }
+     let ifaces = network_interface::NetworkInterface::show().ok()?;
+@@ -441,7 +441,7 @@ fn setup_socket2_ext(
+     // #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+     // socket2_socket.set_reuse_port(true)?;
+ 
+-    if bind_addr.ip().is_unspecified() {
++    if bind_addr.ip().is_unspecified() || bind_addr.ip().is_loopback() {
+         return Ok(());
+     }
+ 

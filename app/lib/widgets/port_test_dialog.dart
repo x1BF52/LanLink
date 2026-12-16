@@ -34,17 +34,34 @@ Future<void> showPortTestDialog(
 
           Future<void> runTest() async {
             if (diagTab == 'ping') {
+              final rawPingPort = pingPortCtrl.text.trim();
+              int? optPort;
+              if (rawPingPort.isNotEmpty) {
+                final parsed = int.tryParse(rawPingPort);
+                if (parsed == null || parsed <= 0 || parsed > 65535) {
+                  setDialogState(() {
+                    pingReport = ContinuousPingReport(
+                      targetIp: ipCtrl.text.trim(),
+                      method: 'error',
+                      lossPct: 100,
+                      detail: s.t(
+                        '可选 TCP 端口无效（请输入 1–65535，或留空使用 ICMP Ping）',
+                        'Invalid optional TCP port (enter 1–65535, or leave empty for ICMP Ping)',
+                      ),
+                    );
+                  });
+                  return;
+                }
+                optPort = parsed;
+              }
               setDialogState(() {
                 testing = true;
                 pingReport = null;
               });
               try {
-                final optPort = int.tryParse(pingPortCtrl.text.trim());
                 final rep = await controller.runContinuousPing(
                   targetIp: ipCtrl.text.trim(),
-                  port: (optPort != null && optPort > 0 && optPort <= 65535)
-                      ? optPort
-                      : null,
+                  port: optPort,
                   count: 6,
                 );
                 if (!ctx.mounted) return;
@@ -95,6 +112,7 @@ Future<void> showPortTestDialog(
               setDialogState(
                 () => result = PortTestResult(
                   reachable: false,
+                  status: 'unreachable',
                   detail: e.toString(),
                 ),
               );
@@ -246,7 +264,9 @@ Future<void> showPortTestDialog(
                                   decoration: BoxDecoration(
                                     color: result!.reachable
                                         ? cs.primaryContainer
-                                        : cs.errorContainer,
+                                        : (result!.isUnknown
+                                            ? cs.secondaryContainer
+                                            : cs.errorContainer),
                                     borderRadius: BorderRadius.circular(12),
                                   ),
                                   child: Row(
@@ -256,11 +276,15 @@ Future<void> showPortTestDialog(
                                       Icon(
                                         result!.reachable
                                             ? Icons.check_circle_outline_rounded
-                                            : Icons.error_outline_rounded,
+                                            : (result!.isUnknown
+                                                ? Icons.help_outline_rounded
+                                                : Icons.error_outline_rounded),
                                         size: 18,
                                         color: result!.reachable
                                             ? cs.onPrimaryContainer
-                                            : cs.onErrorContainer,
+                                            : (result!.isUnknown
+                                                ? cs.onSecondaryContainer
+                                                : cs.onErrorContainer),
                                       ),
                                       const SizedBox(width: 8),
                                       Expanded(
@@ -269,7 +293,9 @@ Future<void> showPortTestDialog(
                                           style: tt.bodySmall?.copyWith(
                                             color: result!.reachable
                                                 ? cs.onPrimaryContainer
-                                                : cs.onErrorContainer,
+                                                : (result!.isUnknown
+                                                    ? cs.onSecondaryContainer
+                                                    : cs.onErrorContainer),
                                             fontWeight: FontWeight.w500,
                                           ),
                                         ),

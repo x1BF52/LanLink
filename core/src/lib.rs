@@ -317,21 +317,35 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
         "managed".to_string()
     };
 
+    let auth_token_from_file = cli.auth_token_file.as_ref().and_then(|path| {
+        let raw = std::fs::read_to_string(path);
+        let _ = std::fs::remove_file(path);
+        match raw {
+            Ok(s) => {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    tracing::warn!("--auth-token-file 内容为空，已忽略并删除临时令牌文件");
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            Err(e) => {
+                tracing::warn!("读取 --auth-token-file 失败: {e}");
+                None
+            }
+        }
+    });
+
     let cli_auth_token = cli
         .auth_token
         .filter(|t| !t.trim().is_empty())
+        .or(auth_token_from_file)
         .or_else(|| {
             std::env::var("LANLINK_AUTH_TOKEN")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            cli.auth_token_file.as_ref().and_then(|path| {
-                let raw = std::fs::read_to_string(path).ok();
-                let _ = std::fs::remove_file(path);
-                raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-            })
         });
 
     let (auth_token, headless_tok_path) = if cli.headless {

@@ -93,7 +93,6 @@ Future<void> copyFriendlyInviteMessage(
       includeRelays: true,
       roomId: roomId,
     );
-    controller.markInviteCopied(code);
     final label = resolveInviteRoomLabel(controller, roomId: roomId);
     final msg = buildFriendlyInviteMessage(
       code,
@@ -101,6 +100,7 @@ Future<void> copyFriendlyInviteMessage(
       roomLabel: label,
     );
     await Clipboard.setData(ClipboardData(text: msg));
+    controller.markInviteCopied(code);
     if (context.mounted) {
       context.showToast(
         s.t(

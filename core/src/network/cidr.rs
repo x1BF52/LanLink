@@ -499,11 +499,7 @@ pub(super) fn parse_windows_arp_output(
         let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
             continue;
         };
-        if !ip.is_private() || is_proxy_fake_ipv4(ip) {
-            continue;
-        }
-        let o = ip.octets();
-        if o[0] == 10 && o[2] == 144 && (144..=220).contains(&o[1]) {
+        if !ip.is_private() || is_proxy_fake_ipv4(ip) || is_lanlink_virtual_ipv4(ip) {
             continue;
         }
         let Ok((_, norm_mac)) = crate::wol::parse_and_normalize_mac(cols[1]) else {

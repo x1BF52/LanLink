@@ -63,7 +63,7 @@ class CoreClient {
   // (never embedded in the URL query string so error logs/diagnostics can never leak it).
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.9.3';
+  static const String expectedCoreVersion = '0.9.4';
 
   static final RegExp _externalTokenFormatRe =
       RegExp(r'^[0-9a-fA-F]{32,128}$');
@@ -323,7 +323,7 @@ class CoreClient {
         return null;
       }
       if (!file.existsSync()) return null;
-      final raw = file.readAsStringSync();
+      final raw = file.readAsStringSync().trim();
       return _externalTokenFormatRe.hasMatch(raw) ? raw : null;
     } catch (_) {
       return null;
@@ -644,7 +644,7 @@ class CoreClient {
     try {
       final res = await Process.run(
         'pkexec',
-        [setcapBin, 'cap_net_admin,cap_net_bind_service+eip', targetPath],
+        [setcapBin, 'cap_net_admin+eip', targetPath],
         runInShell: false,
       ).timeout(const Duration(seconds: 60));
       if (res.exitCode == 0) return true;

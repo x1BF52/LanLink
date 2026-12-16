@@ -735,9 +735,10 @@ mod win_impl {
         fs::create_dir_all(&svc_data)
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
-        // Lock the binary directory ACL BEFORE writing any executables/DLLs so they are never
-        // briefly exposed under inherited broad Users permissions (fail closed on ACL error).
+        // Lock both binary AND data directory ACLs BEFORE copying executables or `.secret.key`
+        // so secrets/binaries are never exposed under inherited Users permissions (fail-closed).
         restrict_service_bin_dir_acl(&svc_dir)?;
+        restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref())?;
 
         // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
         // skipping unchanged files via SHA-256 to avoid redundant Defender scans.

@@ -374,6 +374,6 @@ CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --bin lanlink-cli --
 
 ### 开源致谢与协议
 
-- 底层虚拟组网引擎基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)**。
+- 底层虚拟组网引擎基于开源项目 **[EasyTier](https://github.com/EasyTier/EasyTier)**（LGPL-3.0；Android 侧补丁与第三方开源声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 - 文明 6 局域网搜房与桥接思路脱胎并重构自 **[Civilization-VI-online-helper](https://github.com/GWNEVERFADE/Civilization-VI-online-helper)**。
 - 本项目基于 **[MIT License](LICENSE)** 开源。

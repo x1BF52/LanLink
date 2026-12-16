@@ -41,9 +41,12 @@ extension LanLinkUiX on BuildContext {
         );
     final overlay = Overlay.maybeOf(this, rootOverlay: true);
     if (overlay == null) {
-      ScaffoldMessenger.of(this)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(message)));
+      final messenger = ScaffoldMessenger.maybeOf(this);
+      if (messenger != null) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(message)));
+      }
       return;
     }
 

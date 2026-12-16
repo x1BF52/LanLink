@@ -1558,15 +1558,17 @@ class AppController extends ChangeNotifier {
         ? payload.roomSecret!
         : secretOverride;
 
-    // Deduplicate ONLY when both roomName AND roomSecret match so an untrusted invite
+    // Deduplicate ONLY when both roomName AND non-empty roomSecret match so an untrusted invite
     // sharing a room name can never inherit local Pro authorizations (subnet routing / WoL / VIP).
     RoomProfile? existing;
-    for (final r in _snapshot.rooms) {
-      if (r.roomName == payload.roomName &&
-          r.role == 'client' &&
-          r.roomSecret == secret) {
-        existing = r;
-        break;
+    if (secret.isNotEmpty) {
+      for (final r in _snapshot.rooms) {
+        if (r.roomName == payload.roomName &&
+            r.role == 'client' &&
+            r.roomSecret == secret) {
+          existing = r;
+          break;
+        }
       }
     }
 
@@ -1585,7 +1587,8 @@ class AppController extends ChangeNotifier {
         mode: payload.recommendedMode,
         roomName: payload.roomName,
         roomSecret: secret,
-        peerUris: payload.peerUris,
+        peerUris:
+            payload.peerUris.isEmpty ? existing.peerUris : payload.peerUris,
         usePublicRelays: payload.usePublicRelays,
         civ6Addon: payload.civ6AddonSuggested,
         broadcastRelay: payload.broadcastRelay,
@@ -2056,14 +2059,20 @@ class AppController extends ChangeNotifier {
       roomIds: roomIds,
       preferElevated: preferElevated,
     );
+    final updatedSettings = _snapshot.settings.copyWith(
+      autoStartOnBoot: status.enabled,
+      autoStartSilent: silent,
+      autoStartHeadless: headless,
+      autoStartRoomIds: roomIds,
+    );
+    _lastServerSnapshot = _lastServerSnapshot.copyWith(
+      autoStart: status,
+      settings: updatedSettings,
+    );
+    _confirmedSettingsUntil = DateTime.now().add(_optimisticConfirmWindow);
     _snapshot = _snapshot.copyWith(
       autoStart: status,
-      settings: _snapshot.settings.copyWith(
-        autoStartOnBoot: status.enabled,
-        autoStartSilent: silent,
-        autoStartHeadless: headless,
-        autoStartRoomIds: roomIds,
-      ),
+      settings: updatedSettings,
       recentLogs: _logs,
     );
     notifyListeners();

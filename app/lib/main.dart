@@ -332,15 +332,31 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     _exiting = true;
     cleanupWindowsSystemNotification();
     final fut = () async {
-      // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
-      if (DesktopWindowService.instance.isDesktopWindowActive) {
-        await DesktopWindowService.instance.hideToTray();
-      }
-      await _controller.shutdownCleanly();
-      releaseSingleInstanceWindows();
-      await DesktopWindowService.instance.destroyAndExit();
-      if (Platform.isWindows || Platform.isLinux) {
-        exit(0);
+      try {
+        // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
+        if (DesktopWindowService.instance.isDesktopWindowActive) {
+          await DesktopWindowService.instance.hideToTray();
+        }
+        await _controller.shutdownCleanly();
+        releaseSingleInstanceWindows();
+        await DesktopWindowService.instance.destroyAndExit();
+        if (Platform.isWindows || Platform.isLinux) {
+          exit(0);
+        }
+      } catch (e, st) {
+        _exitFuture = null;
+        _exiting = false;
+        final stackFirst = st
+            .toString()
+            .split('\n')
+            .take(3)
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .join(' | ');
+        AppController.recordGlobalClientError(
+          stackFirst.isEmpty ? 'AppExit: $e' : 'AppExit: $e @ $stackFirst',
+        );
+        rethrow;
       }
     }();
     _exitFuture = fut;

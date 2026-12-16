@@ -293,7 +293,7 @@ Future<void> showAddConcurrentRoomDialog(
                                         ),
                                       ),
                                       Text(
-                                        '${r.roomName} · ${r.mode == 'tun' ? 'TUN' : s.t('免权限', 'No-TUN')}',
+                                        '${r.roomName} · ${r.mode == 'tun' ? 'TUN' : (Platform.isAndroid ? s.t('免 VPN', 'No-VPN') : s.t('免权限', 'No-TUN'))}',
                                         style: tt.bodySmall?.copyWith(
                                           color: cs.onSurfaceVariant,
                                         ),

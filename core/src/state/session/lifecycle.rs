@@ -366,17 +366,16 @@ impl AppState {
             *self.last_error_session.write().await = None;
         }
 
-        // Preserve Civ6, broadcast ports, and ephemeral port forwards when replacing an existing slot (inspected BEFORE teardown!)
-        let mut was_civ6_enabled = force_civ6_addon;
+        // Preserve Civ6, broadcast ports, and ephemeral port forwards when replacing an existing slot (inspected BEFORE teardown!).
+        // Respect explicit request intent (`req.civ6_addon` / `req.broadcast_relay`) so `restart_session`
+        // can cleanly disable addons or apply updated broadcast ports without old owner state resurrecting them.
+        let was_civ6_enabled = force_civ6_addon || req.civ6_addon;
         #[allow(unused_variables)]
         let mut was_broadcast_ports: Option<Vec<u16>> = None;
         let mut was_ephemeral_port_forwards: Option<Vec<PortForwardRule>> = None;
         let mut preserve_session_id: Option<String> = None;
 
         if let Some(ref repl_id) = replace_slot_id {
-            if self.civ6_owner_session_id.read().await.as_deref() == Some(repl_id.as_str()) {
-                was_civ6_enabled = was_civ6_enabled || self.civ6.lock().await.is_enabled();
-            }
             if self.broadcast_owner_session_id.read().await.as_deref() == Some(repl_id.as_str()) {
                 was_broadcast_ports = self
                     .broadcast_relay
@@ -1191,17 +1190,21 @@ impl AppState {
         // Per-room LAN Broadcast Relay (OFF by default; only starts if THIS room opted in or bound a broadcast preset)
         if normalized_req.mode == NetworkMode::Tun {
             // Strictly per-room opt-in: ONLY enable broadcast relay when THIS room enabled it,
-            // and ONLY forward THIS room's explicitly configured ports (falling back to 4445 if empty).
-            let desired_ports = if let Some(prev) = was_broadcast_ports {
-                let clean = crate::config::sanitize_broadcast_ports(&prev, self.listen_port);
-                (!clean.is_empty()).then_some(clean)
-            } else if normalized_req.broadcast_relay {
+            // and prefer THIS room's explicitly configured ports (falling back to previous active ports, then 4445).
+            let desired_ports = if normalized_req.broadcast_relay {
                 let custom = crate::config::sanitize_broadcast_ports(
                     &normalized_req.broadcast_ports,
                     self.listen_port,
                 );
                 if !custom.is_empty() {
                     Some(custom)
+                } else if let Some(prev) = was_broadcast_ports {
+                    let clean = crate::config::sanitize_broadcast_ports(&prev, self.listen_port);
+                    if !clean.is_empty() {
+                        Some(clean)
+                    } else {
+                        Some(crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
+                    }
                 } else {
                     Some(crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
                 }
@@ -1530,7 +1533,9 @@ impl AppState {
                     req.broadcast_relay = stored.broadcast_relay;
                     req.broadcast_ports = stored.broadcast_ports.clone();
                     req.game_presets = stored.game_presets.clone();
-                    req.host_virtual_ip_override = stored.host_virtual_ip.clone();
+                    if stored.host_virtual_ip.is_some() || stored.role == RoomRole::Host {
+                        req.host_virtual_ip_override = stored.host_virtual_ip.clone();
+                    }
                     req.virtual_ip_override = stored.local_virtual_ip.clone();
                     req.proxy_networks = stored.proxy_networks.clone();
                     req.accept_routes = stored.accept_routes.clone();

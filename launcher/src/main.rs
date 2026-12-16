@@ -338,6 +338,12 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 
     extract_zip_to(PAYLOAD_ZIP, &staging)?;
     fs::write(staging.join(".ready"), PAYLOAD_HASH)?;
+    if !is_bundle_intact(&staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(io::Error::other(
+            "freshly extracted runtime failed SHA-256 integrity verification",
+        ));
+    }
 
     if target_dir.exists() {
         let _ = fs::remove_dir_all(&target_dir);
@@ -389,8 +395,12 @@ fn main() {
         }
         // Pure headless launch: extract bundle and start ONLY `lanlink-core.exe` (zero Flutter RAM!).
         let root = runtime_root();
-        let Ok(app_exe) = ensure_extracted(&root) else {
-            return;
+        let app_exe = match ensure_extracted(&root) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("LanLink headless extraction failed: {e}");
+                std::process::exit(1);
+            }
         };
         let core_exe = app_exe.parent().map(|d| {
             d.join(if cfg!(windows) {
@@ -400,7 +410,8 @@ fn main() {
             })
         });
         let Some(core_path) = core_exe.filter(|p| p.is_file()) else {
-            return;
+            eprintln!("LanLink headless core executable missing");
+            std::process::exit(1);
         };
         let mut cmd = Command::new(&core_path);
         if let Some(dir) = core_path.parent() {

@@ -652,7 +652,9 @@ fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
 fn is_valid_public_relay_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+    let is_reserved = o[0] == 0 || o[0] >= 240;
     !is_proxy_fake_ipv4(ip)
+        && !is_reserved
         && !ip.is_unspecified()
         && !ip.is_loopback()
         && !ip.is_private()

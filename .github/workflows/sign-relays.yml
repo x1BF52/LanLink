@@ -61,4 +61,4 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add relays.json.sig
           git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
-          git push origin HEAD:main
+          git push origin "HEAD:${GITHUB_REF_NAME}"
