@@ -64,7 +64,6 @@ class AppController extends ChangeNotifier {
   int _cachedGlobalErrorsVersion = -1;
   UserSettings? _pendingOfflineSettings;
   UserSettings? _offlineSettingsBaseline;
-  bool _hasReceivedServerSnapshot = false;
   int _settingsRevision = 0;
   int _settingsWritesInFlight = 0;
   Future<void> _settingsWriteChain = Future<void>.value();
@@ -669,7 +668,6 @@ class AppController extends ChangeNotifier {
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
       await _flushPendingOfflineSettings(serverBase: snap.settings);
-      _hasReceivedServerSnapshot = true;
       _applyIncomingSnapshot(snap, allowNotifications: false);
       _presets = presetList;
       _coreConnected = true;

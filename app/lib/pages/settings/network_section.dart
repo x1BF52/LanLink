@@ -288,7 +288,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                       clearListenPort: true,
                                     ),
                                   );
-                                  if (!ok || !mounted) return;
+                                  if (!ok || !context.mounted) return;
                                   context.showToast(
                                     s.t(
                                       '已恢复自动随机监听端口',
@@ -312,7 +312,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                 final ok = await _applySettings(
                                   controller.settings.copyWith(listenPort: p),
                                 );
-                                if (!ok || !mounted) return;
+                                if (!ok || !context.mounted) return;
                                 context.showToast(
                                   s.t(
                                     '已保存固定监听端口 $p',

@@ -334,7 +334,7 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                       final ok = await _applySettings(
                         controller.settings.copyWith(proMode: nextPro),
                       );
-                      if (!ok || !mounted) return;
+                      if (!ok || !context.mounted) return;
                       context.showToast(
                         nextPro
                             ? s.t(
