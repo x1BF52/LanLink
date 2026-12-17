@@ -745,11 +745,11 @@ try {
         $targetExe = "https://github.com/x1BF52/LanLink/releases/download/$benchTag/LanLink.exe"
         $targetSig = "https://github.com/x1BF52/LanLink/releases/download/$benchTag/SHA256SUMS.sig"
         $mirrors = @(
-            @{ Name = "edgeone.gh-proxy.com"; Prefix = "https://edgeone.gh-proxy.com/" },
-            @{ Name = "ghfast.top"; Prefix = "https://ghfast.top/" },
-            @{ Name = "gh-proxy.com"; Prefix = "https://gh-proxy.com/" },
-            @{ Name = "hk.gh-proxy.com"; Prefix = "https://hk.gh-proxy.com/" },
             @{ Name = "gh-proxy.org"; Prefix = "https://gh-proxy.org/" },
+            @{ Name = "hk.gh-proxy.com"; Prefix = "https://hk.gh-proxy.com/" },
+            @{ Name = "cdn.gh-proxy.org"; Prefix = "https://cdn.gh-proxy.org/" },
+            @{ Name = "edgeone.gh-proxy.com"; Prefix = "https://edgeone.gh-proxy.com/" },
+            @{ Name = "gh-proxy.com"; Prefix = "https://gh-proxy.com/" },
             @{ Name = "GitHub 直连"; Prefix = "" }
         )
 

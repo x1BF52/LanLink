@@ -418,22 +418,93 @@ class _GamesPageState extends State<GamesPage> {
                           ),
                       ],
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      tunOn
-                          ? s.t(
-                              '直连房主 IP $hostIp 即可；需自动搜房可开启下方广播转发。',
-                              'All ports work directly over $hostIp — no port forwarding needed. Enable broadcast relay below for LAN discovery.',
-                            )
-                          : s.t(
-                              '开启预设或添加规则后，在应用中连接 127.0.0.1:端口。',
-                              'Enable a preset or add a rule below, then connect to 127.0.0.1:<port>.',
+                    const SizedBox(height: 5),
+                    if (tunOn)
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            s.t('直连房主 IP', 'Connect directly to'),
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              height: 1.4,
                             ),
-                      style: tt.bodySmall?.copyWith(
-                        color: cs.onSurfaceVariant,
-                        height: 1.4,
+                          ),
+                          Material(
+                            color: cs.primaryContainer.withValues(alpha: 0.72),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              side: BorderSide(
+                                color: cs.primary.withValues(alpha: 0.35),
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: () async {
+                                await Clipboard.setData(
+                                  ClipboardData(text: hostIp),
+                                );
+                                if (context.mounted) {
+                                  context.showToast(
+                                    s.t('已复制 $hostIp', 'Copied $hostIp'),
+                                  );
+                                }
+                              },
+                              child: Padding(
+                                padding: EdgeInsets.fromLTRB(
+                                  8,
+                                  3,
+                                  7,
+                                  3 + kWindowsCjkButtonBottomLift,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      hostIp,
+                                      style: tt.labelLarge?.copyWith(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: cs.onPrimaryContainer,
+                                        fontFeatures: kTabularFigures,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Icon(
+                                      Icons.copy_rounded,
+                                      size: 13.5,
+                                      color: cs.primary,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          Text(
+                            s.t(
+                              '即可；需自动搜房可开启下方广播转发。',
+                              '— no port forwarding needed; enable broadcast below for LAN discovery.',
+                            ),
+                            style: tt.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                              height: 1.4,
+                            ),
+                          ),
+                        ],
+                      )
+                    else
+                      Text(
+                        s.t(
+                          '开启预设或添加规则后，在应用中连接 127.0.0.1:端口。',
+                          'Enable a preset or add a rule below, then connect to 127.0.0.1:<port>.',
+                        ),
+                        style: tt.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          height: 1.4,
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -1303,12 +1374,7 @@ class _GamesPageState extends State<GamesPage> {
                   style: FilledButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     minimumSize: const Size(0, 38),
-                    padding: EdgeInsets.fromLTRB(
-                      12,
-                      0,
-                      14,
-                      Platform.isWindows ? 1.5 : 0,
-                    ),
+                    padding: lanLinkButtonPadding(horizontal: 14, hasIcon: true),
                   ),
                   onPressed: c.coreConnected ? _showAddPortDialog : null,
                   icon: const Icon(Icons.add_rounded, size: 17),

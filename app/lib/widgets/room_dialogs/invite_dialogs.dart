@@ -189,9 +189,6 @@ Widget _buildInvitePreviewCard(
 
   final hasFriendlyLabel =
       payload.label != null && payload.label!.trim().isNotEmpty;
-  final titleText = hasFriendlyLabel
-      ? '${payload.label!.trim()} · ${payload.roomName}'
-      : s.t('房间号：${payload.roomName}', 'Room: ${payload.roomName}');
 
   return Container(
     width: double.infinity,
@@ -203,14 +200,43 @@ Widget _buildInvitePreviewCard(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          titleText,
-          style: tt.titleSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-            color: cs.onSecondaryContainer,
+        if (hasFriendlyLabel) ...[
+          Text(
+            payload.label!.trim(),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: tt.labelLarge?.copyWith(
+              fontWeight: FontWeight.w700,
+              color: cs.onSecondaryContainer.withValues(alpha: 0.84),
+            ),
           ),
+          const SizedBox(height: 3),
+        ],
+        Row(
+          children: [
+            Icon(
+              Icons.tag_rounded,
+              size: 18,
+              color: cs.primary,
+            ),
+            const SizedBox(width: 5),
+            Expanded(
+              child: Text(
+                payload.roomName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.titleLarge?.copyWith(
+                  fontSize: 18.5,
+                  height: 1.2,
+                  fontWeight: FontWeight.w800,
+                  color: cs.onSecondaryContainer,
+                  fontFeatures: kTabularFigures,
+                ),
+              ),
+            ),
+          ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         Wrap(
           spacing: 6,
           runSpacing: 6,

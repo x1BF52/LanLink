@@ -493,23 +493,41 @@ class DashboardPage extends StatelessWidget {
                             fontWeight: FontWeight.w700,
                           ),
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          active != null
-                              ? s.t(
-                                  '房间号：${active.roomName}',
-                                  'Room ID: ${active.roomName}',
-                                )
-                              : s.t(
-                                  '暂无常用房间',
-                                  'No saved rooms',
+                        const SizedBox(height: 5),
+                        Row(
+                          children: [
+                            if (active != null) ...[
+                              Icon(
+                                Icons.tag_rounded,
+                                size: 13.5,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                            Expanded(
+                              child: Text(
+                                active != null
+                                    ? active.roomName
+                                    : s.t(
+                                        '暂无常用房间',
+                                        'No saved rooms',
+                                      ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: tt.labelMedium?.copyWith(
+                                  fontSize: 13,
+                                  height: 1.25,
+                                  fontWeight: active != null
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                  color: active != null
+                                      ? cs.onSurface
+                                      : cs.onSurfaceVariant,
+                                  fontFeatures: kTabularFigures,
                                 ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: tt.bodySmall?.copyWith(
-                            height: 1.3,
-                            color: cs.onSurfaceVariant,
-                          ),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -613,16 +631,19 @@ class DashboardPage extends StatelessWidget {
     final isMultiLive = liveSessions.length >= 2;
     final focusedId = snap.focusedSessionId ?? session.sessionId;
 
-    Widget buildIpChip(String ip) {
+    Widget buildIpChip(String ip, {bool prominent = false}) {
+      final isDark = Theme.of(context).brightness == Brightness.dark;
       return Material(
-        color: cs.surfaceContainerLowest,
+        color: prominent
+            ? cs.primaryContainer.withValues(alpha: isDark ? 0.55 : 0.72)
+            : cs.surfaceContainerLowest,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(999),
+          borderRadius: BorderRadius.circular(prominent ? 12 : 999),
           side: BorderSide(
             color: cs.primary.withValues(
-              alpha: Theme.of(context).brightness == Brightness.dark
-                  ? 0.28
-                  : 0.35,
+              alpha: prominent
+                  ? (isDark ? 0.40 : 0.48)
+                  : (isDark ? 0.28 : 0.35),
             ),
           ),
         ),
@@ -635,19 +656,45 @@ class DashboardPage extends StatelessWidget {
             }
           },
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            padding: prominent
+                ? EdgeInsets.fromLTRB(
+                    12,
+                    6,
+                    11,
+                    6 + kWindowsCjkButtonBottomLift,
+                  )
+                : EdgeInsets.fromLTRB(
+                    10,
+                    4.5,
+                    10,
+                    4.5 + kWindowsCjkButtonBottomLift,
+                  ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.copy_rounded, size: 13, color: cs.primary),
-                const SizedBox(width: 5),
+                if (prominent) ...[
+                  Text(
+                    'IP ',
+                    style: tt.labelSmall?.copyWith(
+                      color: cs.onPrimaryContainer.withValues(alpha: 0.75),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
                 Text(
                   ip,
-                  style: tt.labelMedium?.copyWith(
-                    color: cs.primary,
-                    fontWeight: FontWeight.w700,
+                  style: (prominent ? tt.titleSmall : tt.labelMedium)?.copyWith(
+                    fontSize: prominent ? 15.5 : 13,
+                    color: prominent ? cs.onPrimaryContainer : cs.primary,
+                    fontWeight: FontWeight.w800,
                     fontFeatures: kTabularFigures,
                   ),
+                ),
+                SizedBox(width: prominent ? 6 : 5),
+                Icon(
+                  Icons.copy_rounded,
+                  size: prominent ? 15 : 13.5,
+                  color: cs.primary,
                 ),
               ],
             ),
@@ -851,7 +898,10 @@ class DashboardPage extends StatelessWidget {
                     style: FilledButton.styleFrom(
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       minimumSize: const Size(0, 40),
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: lanLinkButtonPadding(
+                        horizontal: 16,
+                        hasIcon: true,
+                      ),
                     ),
                     onPressed: onOpenLiveRoom,
                     icon: const Icon(Icons.groups_rounded, size: 17),
@@ -861,7 +911,10 @@ class DashboardPage extends StatelessWidget {
                     style: FilledButton.styleFrom(
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       minimumSize: const Size(0, 40),
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: lanLinkButtonPadding(
+                        horizontal: 16,
+                        hasIcon: true,
+                      ),
                     ),
                     onPressed: () => copyFriendlyInviteMessage(context, c),
                     icon: const Icon(Icons.copy_rounded, size: 16),
@@ -886,7 +939,7 @@ class DashboardPage extends StatelessWidget {
                 : '10.144.144.1')
             : '127.0.0.1');
 
-    final hostIpBadge = buildIpChip(hostIp);
+    final hostIpBadge = buildIpChip(hostIp, prominent: true);
 
     return CommonCard(
       selected: true,
@@ -961,7 +1014,10 @@ class DashboardPage extends StatelessWidget {
                       style: FilledButton.styleFrom(
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         minimumSize: const Size(0, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        padding: lanLinkButtonPadding(
+                          horizontal: 16,
+                          hasIcon: true,
+                        ),
                       ),
                       onPressed: onOpenLiveRoom,
                       icon: const Icon(Icons.groups_rounded, size: 17),
@@ -971,7 +1027,10 @@ class DashboardPage extends StatelessWidget {
                       style: FilledButton.styleFrom(
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         minimumSize: const Size(0, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        padding: lanLinkButtonPadding(
+                          horizontal: 16,
+                          hasIcon: true,
+                        ),
                       ),
                       onPressed: () => copyFriendlyInviteMessage(context, c),
                       icon: const Icon(Icons.copy_rounded, size: 16),
@@ -1059,12 +1118,7 @@ class DashboardPage extends StatelessWidget {
               child: FilledButton.tonalIcon(
                 style: FilledButton.styleFrom(
                   minimumSize: const Size(0, 42),
-                  padding: EdgeInsets.fromLTRB(
-                    14,
-                    0,
-                    16,
-                    Platform.isWindows ? 1.5 : 0,
-                  ),
+                  padding: lanLinkButtonPadding(horizontal: 16, hasIcon: true),
                 ),
                 onPressed: c.coreConnected
                     ? () => joinFriendOneClick(context, c)
@@ -1091,12 +1145,11 @@ class DashboardPage extends StatelessWidget {
     final rooms = snap.rooms;
     final activeId = snap.activeRoom?.id;
 
-    final lift = Platform.isWindows ? 1.5 : 0.0;
     final newRoomBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+        padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
       ),
       onPressed: c.coreConnected ? () => showRoomEditorDialog(context, c) : null,
       icon: const Icon(Icons.add_rounded, size: 18),
@@ -1116,7 +1169,7 @@ class DashboardPage extends StatelessWidget {
       style: OutlinedButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+        padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
       ),
       onPressed: (c.coreConnected && !c.busy)
           ? () async {
@@ -1315,7 +1368,10 @@ class DashboardPage extends StatelessWidget {
                           style: OutlinedButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             minimumSize: const Size(0, 40),
-                            padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                            padding: lanLinkButtonPadding(
+                              horizontal: 15,
+                              hasIcon: true,
+                            ),
                           ),
                           onPressed: c.coreConnected
                               ? () => joinFriendOneClick(context, c)

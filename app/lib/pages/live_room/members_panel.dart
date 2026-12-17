@@ -309,34 +309,98 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                 isHost
                     ? s.t(
                         '1. 复制邀请口令发送给好友，打开 LanLink 即可加入；\n'
-                        '2. 在游戏或应用中连接房主 IP：$gameIp，或在应用页开启广播转发。',
+                        '2. 在游戏或应用中直连下方房主 IP，或在应用页开启广播转发。',
                         '1. Share the invite link — friends join automatically in LanLink;\n'
-                        '2. Connect to host IP ($gameIp) in games or remote tools, or enable broadcast relay in Apps.',
+                        '2. Connect to the host IP below in games or remote tools, or enable broadcast relay in Apps.',
                       )
                     : s.t(
-                        '房主上线后自动显示，可在应用中使用 $gameIp 连接。',
-                        'Host appears above once online. Connect via $gameIp.',
+                        '房主上线后自动显示，可在应用中使用下方地址连接：',
+                        'Host appears above once online. Connect via the address below:',
                       ),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                   height: 1.48,
                 ),
               ),
-              if (isHost) ...[
-                const SizedBox(height: 10),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: const Size(0, 40),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (isHost)
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(0, 40),
+                        padding: lanLinkButtonPadding(
+                          horizontal: 15,
+                          hasIcon: true,
+                        ),
+                      ),
+                      onPressed: () => copyFriendlyInviteMessage(context, c),
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: Text(
+                        s.t('复制邀请口令', 'Copy Invite'),
+                      ),
+                    ),
+                  Material(
+                    color: cs.primaryContainer.withValues(alpha: 0.72),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      side: BorderSide(
+                        color: cs.primary.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () async {
+                        await Clipboard.setData(ClipboardData(text: gameIp));
+                        if (context.mounted) {
+                          context.showToast(
+                            s.t('已复制 $gameIp', 'Copied $gameIp'),
+                          );
+                        }
+                      },
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          11,
+                          7,
+                          10,
+                          7 + kWindowsCjkButtonBottomLift,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              s.t('房主 IP ', 'Host IP '),
+                              style: tt.labelSmall?.copyWith(
+                                color: cs.onPrimaryContainer
+                                    .withValues(alpha: 0.78),
+                              ),
+                            ),
+                            Text(
+                              gameIp,
+                              style: tt.titleSmall?.copyWith(
+                                fontSize: 15,
+                                color: cs.onPrimaryContainer,
+                                fontWeight: FontWeight.w800,
+                                fontFeatures: kTabularFigures,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(
+                              Icons.copy_rounded,
+                              size: 14,
+                              color: cs.primary,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
-                  onPressed: () => copyFriendlyInviteMessage(context, c),
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  label: Text(
-                    s.t('复制邀请口令', 'Copy Invite'),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ],
           ),
         ),
@@ -422,20 +486,20 @@ extension _LiveRoomMembers on _LiveRoomPageState {
 
     final protoRaw = p.tunnelProto.trim();
     final hasProto = protoRaw.isNotEmpty && protoRaw != '-';
-    String buildSubtitle({required bool compactCard}) {
+    String buildMetaSuffix({required bool compactCard}) {
       final natLabel =
           _formatNatLabel(p.natType, isZh: s.isZh, compact: compactCard);
       final sep = compactCard ? ' · ' : '  ·  ';
       if (p.isSelf) {
-        return '${p.virtualIp}$sep$natLabel';
+        return '$sep$natLabel';
       }
       final protoSegment = hasProto
           ? protoRaw.toUpperCase()
           : (isP2p ? 'P2P' : s.t('中继', 'Relay'));
       if (loss >= 1.0) {
-        return '${p.virtualIp}$sep$protoSegment$sep${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%';
+        return '$sep$protoSegment$sep${s.t('丢包', 'Loss')} ${loss.toStringAsFixed(0)}%';
       }
-      return '${p.virtualIp}$sep$protoSegment$sep$natLabel';
+      return '$sep$protoSegment$sep$natLabel';
     }
 
     final peerBounceKey =
@@ -488,7 +552,12 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                   if (!compactCard) ...[
                     const SizedBox(width: 6),
                     if (isHostIp) ...[
-                      TonalBadge(label: s.t('房主', 'Host')),
+                      TonalBadge(
+                        icon: Icons.star_rounded,
+                        backgroundColor: cs.primaryContainer,
+                        foregroundColor: cs.onPrimaryContainer,
+                        label: s.t('房主', 'Host'),
+                      ),
                       const SizedBox(width: 4),
                     ],
                     TonalBadge(
@@ -507,7 +576,12 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (isHostIp) ...[
-                        TonalBadge(label: s.t('房主', 'Host')),
+                        TonalBadge(
+                          icon: Icons.star_rounded,
+                          backgroundColor: cs.primaryContainer,
+                          foregroundColor: cs.onPrimaryContainer,
+                          label: s.t('房主', 'Host'),
+                        ),
                         const SizedBox(width: 4),
                       ],
                       TonalBadge(
@@ -533,16 +607,31 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                 ),
               ],
               const SizedBox(height: 3),
-              Text(
-                buildSubtitle(compactCard: compactCard),
+              Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: p.virtualIp,
+                      style: tt.labelMedium?.copyWith(
+                        fontSize: compactCard ? 12 : 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: isPoor ? cs.error : cs.onSurface,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                    TextSpan(
+                      text: buildMetaSuffix(compactCard: compactCard),
+                      style: tt.bodySmall?.copyWith(
+                        fontSize: compactCard ? 11.5 : null,
+                        letterSpacing: compactCard ? -0.1 : null,
+                        color: isPoor ? cs.error : cs.onSurfaceVariant,
+                        fontFeatures: kTabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: tt.bodySmall?.copyWith(
-                  fontSize: compactCard ? 11.5 : null,
-                  letterSpacing: compactCard ? -0.1 : null,
-                  color: isPoor ? cs.error : cs.onSurfaceVariant,
-                  fontFeatures: kTabularFigures,
-                ),
               ),
             ],
           ),
@@ -576,16 +665,37 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                       ),
               ),
               const SizedBox(width: 6),
-              if (latText != null && !compactCard) ...[
-                const SizedBox(width: 4),
-                Text(
-                  latText,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: tt.titleSmall?.copyWith(
-                    color: latColor,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: kTabularFigures,
+              if (lat != null && !compactCard) ...[
+                const SizedBox(width: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 52),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: [
+                      Text(
+                        lat.toStringAsFixed(0),
+                        maxLines: 1,
+                        softWrap: false,
+                        style: tt.titleMedium?.copyWith(
+                          fontSize: 16.5,
+                          height: 1.1,
+                          color: latColor,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Text(
+                        'ms',
+                        style: tt.labelSmall?.copyWith(
+                          color: latColor.withValues(alpha: 0.85),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],

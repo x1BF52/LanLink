@@ -881,9 +881,10 @@ class _LanLinkShellState extends State<LanLinkShell>
                 color: cs.primary.withValues(alpha: 0.28),
                 width: 1,
               ),
-              padding: isCompactWidth
-                  ? const EdgeInsets.fromLTRB(9, 0, 10, 0)
-                  : const EdgeInsets.fromLTRB(12, 0, 14, 0),
+              padding: lanLinkButtonPadding(
+                horizontal: isCompactWidth ? 10 : 14,
+                hasIcon: true,
+              ),
             ),
             onPressed: () => showUpdateDialog(
               context,
@@ -907,7 +908,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: isCompactWidth ? 12 : 13,
-                height: 1.0,
+                height: 1.2,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -922,7 +923,7 @@ class _LanLinkShellState extends State<LanLinkShell>
               ? TextButton.icon(
                   style: TextButton.styleFrom(
                     minimumSize: const Size(0, 36),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    padding: lanLinkButtonPadding(horizontal: 10, hasIcon: true),
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: c.busy
@@ -944,16 +945,13 @@ class _LanLinkShellState extends State<LanLinkShell>
         TextButton.icon(
           style: TextButton.styleFrom(
             minimumSize: const Size(0, 36),
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: lanLinkButtonPadding(horizontal: 12, hasIcon: true),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: Transform.translate(
-            offset: const Offset(0, -1.5),
-            child: const Icon(Icons.badge_outlined, size: 18),
-          ),
+          icon: const Icon(Icons.badge_outlined, size: 18),
           label: Text(
             c.settings.nickname,
             overflow: TextOverflow.ellipsis,
@@ -1106,12 +1104,16 @@ class _LanLinkShellState extends State<LanLinkShell>
                 ),
               ),
             ),
-            label: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 76),
-              child: Center(
-                child: Text(
-                  fabLabel,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
+            extendedPadding: const EdgeInsets.symmetric(horizontal: 20),
+            extendedIconLabelSpacing: 8,
+            label: Padding(
+              padding: EdgeInsets.only(bottom: kWindowsCjkButtonBottomLift),
+              child: Text(
+                fabLabel,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  height: 1.2,
+                  leadingDistribution: TextLeadingDistribution.even,
                 ),
               ),
             ),

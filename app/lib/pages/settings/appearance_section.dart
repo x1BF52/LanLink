@@ -202,11 +202,9 @@ extension _SettingsAppearanceSection on _SettingsPageState {
                     style: OutlinedButton.styleFrom(
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       minimumSize: const Size(0, 38),
-                      padding: EdgeInsets.fromLTRB(
-                        13,
-                        0,
-                        15,
-                        Platform.isWindows ? 1.5 : 0,
+                      padding: lanLinkButtonPadding(
+                        horizontal: 15,
+                        hasIcon: true,
                       ),
                     ),
                     onPressed: () async {

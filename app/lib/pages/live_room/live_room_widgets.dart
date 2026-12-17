@@ -133,21 +133,26 @@ class _CopyIpChipState extends State<_CopyIpChip> {
       message: widget.tooltip,
       child: Material(
         color: _copied
-            ? cs.primaryContainer.withValues(alpha: isDark ? 0.55 : 0.7)
-            : cs.surfaceContainerLowest,
+            ? cs.primaryContainer
+            : cs.primaryContainer.withValues(alpha: isDark ? 0.42 : 0.56),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
           side: BorderSide(
             color: _copied
-                ? cs.primary.withValues(alpha: isDark ? 0.50 : 0.72)
-                : cs.primary.withValues(alpha: isDark ? 0.30 : 0.42),
+                ? cs.primary.withValues(alpha: isDark ? 0.65 : 0.80)
+                : cs.primary.withValues(alpha: isDark ? 0.36 : 0.45),
           ),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: _handleTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+            padding: EdgeInsets.fromLTRB(
+              13,
+              7,
+              12,
+              7 + kWindowsCjkButtonBottomLift,
+            ),
             child: FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerLeft,
@@ -156,19 +161,24 @@ class _CopyIpChipState extends State<_CopyIpChip> {
                 children: [
                   Text(
                     '${widget.label} ',
-                    style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                    style: tt.labelMedium?.copyWith(
+                      color: cs.onPrimaryContainer.withValues(alpha: 0.78),
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                   Text(
                     widget.value,
                     maxLines: 1,
                     softWrap: false,
-                    style: tt.titleSmall?.copyWith(
-                      color: cs.primary,
-                      fontWeight: FontWeight.w700,
+                    style: tt.titleMedium?.copyWith(
+                      fontSize: 16.5,
+                      height: 1.15,
+                      color: cs.onPrimaryContainer,
+                      fontWeight: FontWeight.w800,
                       fontFeatures: kTabularFigures,
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 7),
                   AnimatedSwitcher(
                     duration: kMd3ShortDuration,
                     transitionBuilder: (child, anim) => ScaleTransition(
@@ -178,7 +188,7 @@ class _CopyIpChipState extends State<_CopyIpChip> {
                     child: Icon(
                       _copied ? Icons.check_rounded : Icons.copy_rounded,
                       key: ValueKey(_copied),
-                      size: 15,
+                      size: 16.5,
                       color: cs.primary,
                     ),
                   ),

@@ -239,13 +239,12 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
     final publicRelays = relays.where((r) => r.isPublic).toList();
     final customRelays = relays.where((r) => !r.isPublic).toList();
     final enabledCount = relays.where((r) => r.enabled).length;
-    final lift = Platform.isWindows ? 1.5 : 0.0;
 
     final pingAllBtn = FilledButton.tonalIcon(
       style: FilledButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+        padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
       ),
       onPressed: (_pingingAll || !c.coreConnected)
           ? null
@@ -292,7 +291,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       style: OutlinedButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+        padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
       ),
       onPressed: (_syncingPublic || !c.coreConnected)
           ? null
@@ -400,14 +399,52 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                             ),
                             const SizedBox(width: 10),
                             Flexible(
-                              child: Text(
-                                s.t(
-                                  '已启用 $enabledCount 个节点',
-                                  '$enabledCount nodes enabled',
-                                ),
-                                style: tt.bodySmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
-                                  fontWeight: FontWeight.w500,
+                              child: Text.rich(
+                                TextSpan(
+                                  children: s.isZh
+                                      ? [
+                                          TextSpan(
+                                            text: '已启用 ',
+                                            style: tt.bodySmall?.copyWith(
+                                              color: cs.onSurfaceVariant,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                          TextSpan(
+                                            text: '$enabledCount',
+                                            style: tt.titleMedium?.copyWith(
+                                              fontSize: 16,
+                                              color: cs.primary,
+                                              fontWeight: FontWeight.w800,
+                                              fontFeatures: kTabularFigures,
+                                            ),
+                                          ),
+                                          TextSpan(
+                                            text: ' 个节点',
+                                            style: tt.bodySmall?.copyWith(
+                                              color: cs.onSurfaceVariant,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ]
+                                      : [
+                                          TextSpan(
+                                            text: '$enabledCount',
+                                            style: tt.titleMedium?.copyWith(
+                                              fontSize: 16,
+                                              color: cs.primary,
+                                              fontWeight: FontWeight.w800,
+                                              fontFeatures: kTabularFigures,
+                                            ),
+                                          ),
+                                          TextSpan(
+                                            text: ' nodes enabled',
+                                            style: tt.bodySmall?.copyWith(
+                                              color: cs.onSurfaceVariant,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ],
                                 ),
                               ),
                             ),
@@ -534,7 +571,10 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                         style: FilledButton.styleFrom(
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           minimumSize: const Size(0, 40),
-                          padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                          padding: lanLinkButtonPadding(
+                            horizontal: 15,
+                            hasIcon: true,
+                          ),
                         ),
                         onPressed:
                             c.coreConnected ? _showAddRelayDialog : null,

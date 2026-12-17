@@ -492,7 +492,20 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
                                   children: [
+                                    Icon(
+                                      stage == 'racing'
+                                          ? Icons.speed_rounded
+                                          : stage == 'verifying'
+                                              ? Icons.verified_user_outlined
+                                              : stage == 'downloading'
+                                                  ? Icons.downloading_rounded
+                                                  : Icons.sync_rounded,
+                                      size: 17,
+                                      color: cs.primary,
+                                    ),
+                                    const SizedBox(width: 7),
                                     Expanded(
                                       child: Text(
                                         stageLabel,
@@ -514,7 +527,9 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                         curve: Curves.easeOutCubic,
                                         builder: (_, pct, __) => Text(
                                           '${pct.round()}%',
-                                          style: tt.labelLarge?.copyWith(
+                                          style: tt.headlineSmall?.copyWith(
+                                            fontSize: 21,
+                                            height: 1.1,
                                             color: cs.primary,
                                             fontWeight: FontWeight.w800,
                                             fontFeatures: kTabularFigures,
@@ -528,7 +543,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                   borderRadius: BorderRadius.circular(999),
                                   child: isIndeterminate || stage == 'verifying'
                                       ? const LinearProgressIndicator(
-                                          minHeight: 8,
+                                          minHeight: 11,
                                         )
                                       : TweenAnimationBuilder<double>(
                                           tween: Tween<double>(
@@ -541,17 +556,21 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                           builder: (_, animatedVal, __) =>
                                               LinearProgressIndicator(
                                             value: animatedVal,
-                                            minHeight: 8,
+                                            minHeight: 11,
                                           ),
                                         ),
                                 ),
-                                const SizedBox(height: 9),
+                                const SizedBox(height: 10),
                                 Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.baseline,
+                                  textBaseline: TextBaseline.alphabetic,
                                   children: [
                                     Text(
                                       sizeText,
                                       style: tt.bodySmall?.copyWith(
                                         color: cs.onSurfaceVariant,
+                                        fontWeight: FontWeight.w500,
                                         fontFeatures: kTabularFigures,
                                       ),
                                     ),
@@ -562,9 +581,10 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                         textAlign: TextAlign.right,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: tt.bodySmall?.copyWith(
+                                        style: tt.titleSmall?.copyWith(
+                                          fontSize: 13.5,
                                           color: cs.primary,
-                                          fontWeight: FontWeight.w600,
+                                          fontWeight: FontWeight.w700,
                                           fontFeatures: kTabularFigures,
                                         ),
                                       ),

@@ -420,7 +420,6 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
   Widget _buildBackupCard(BuildContext context) {
     final c = widget.controller;
     final s = c.strings;
-    final lift = Platform.isWindows ? 1.5 : 0.0;
 
     return CommonCard(
       child: CardHeader(
@@ -438,7 +437,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               style: OutlinedButton.styleFrom(
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 minimumSize: const Size(0, 38),
-                padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
               ),
               onPressed: !c.coreConnected
                   ? null
@@ -450,7 +449,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               style: FilledButton.styleFrom(
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 minimumSize: const Size(0, 38),
-                padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
               ),
               onPressed: !c.coreConnected
                   ? null
@@ -618,7 +617,6 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 '已是最新版本 v${info.currentVersion}',
                 'Up to date: v${info.currentVersion}',
               );
-    final lift = Platform.isWindows ? 1.5 : 0.0;
 
     return CommonCard(
       selected: hasUpdate,
@@ -638,7 +636,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               style: OutlinedButton.styleFrom(
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 minimumSize: const Size(0, 38),
-                padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
               ),
               onPressed: (!c.coreConnected || c.checkingUpdate)
                   ? null
@@ -687,7 +685,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 style: FilledButton.styleFrom(
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   minimumSize: const Size(0, 38),
-                  padding: EdgeInsets.fromLTRB(13, 0, 15, lift),
+                  padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
                 ),
                 onPressed: () => showUpdateDialog(
                   context,

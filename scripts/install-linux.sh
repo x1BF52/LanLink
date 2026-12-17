@@ -209,10 +209,11 @@ download_with_mirrors() {
     fi
   fi
   for _cand in \
-    "$_raw_url" \
-    "https://gh-proxy.com/${_raw_url}" \
+    "https://gh-proxy.org/${_raw_url}" \
     "https://hk.gh-proxy.com/${_raw_url}" \
-    "https://ghfast.top/${_raw_url}"
+    "https://cdn.gh-proxy.org/${_raw_url}" \
+    "https://gh-proxy.com/${_raw_url}" \
+    "$_raw_url"
   do
     if fetch_url "$_cand" "$_out_dest" 0; then
       return 0
@@ -230,7 +231,7 @@ fetch_api_json() {
       return 0
     fi
   fi
-  for url in "$api_url" "https://gh-proxy.com/${api_url}"; do
+  for url in "https://gh-proxy.org/${api_url}" "https://gh-proxy.com/${api_url}" "$api_url"; do
     if fetch_url "$url" "$out" 1; then
       return 0
     fi

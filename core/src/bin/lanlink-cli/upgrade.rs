@@ -16,11 +16,12 @@ use lanlink_core::network::is_elevated_admin;
 
 #[cfg(unix)]
 const RELEASE_MIRROR_PREFIXES: &[&str] = &[
-    "",
+    "https://gh-proxy.org/",
+    "https://hk.gh-proxy.com/",
+    "https://cdn.gh-proxy.org/",
     "https://edgeone.gh-proxy.com/",
     "https://gh-proxy.com/",
-    "https://hk.gh-proxy.com/",
-    "https://ghfast.top/",
+    "",
 ];
 
 #[cfg(unix)]

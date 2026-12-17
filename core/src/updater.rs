@@ -16,7 +16,6 @@ use crate::models::{UpdateInfo, UpdateProgress};
 
 const GITHUB_REPO: &str = "x1BF52/LanLink";
 const GITHUB_API_LATEST: &str = "https://api.github.com/repos/x1BF52/LanLink/releases/latest";
-const GITHUB_WEB_LATEST: &str = "https://github.com/x1BF52/LanLink/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/x1BF52/LanLink/releases/download/";
 
 /// Embedded Ed25519 public key used to cryptographically verify `LanLink.exe.sig`
@@ -27,11 +26,11 @@ pub const RELAYS_SIGN_DOMAIN: &[u8] = b"LanLink-Relays-v1\n";
 
 /// Verified public GitHub acceleration mirrors + direct GitHub for concurrent racing.
 const DEFAULT_GH_DOWNLOAD_MIRRORS: &[(&str, &str)] = &[
-    ("edgeone.gh-proxy.com", "https://edgeone.gh-proxy.com/"),
-    ("ghfast.top", "https://ghfast.top/"),
-    ("gh-proxy.com", "https://gh-proxy.com/"),
-    ("hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
     ("gh-proxy.org", "https://gh-proxy.org/"),
+    ("hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
+    ("cdn.gh-proxy.org", "https://cdn.gh-proxy.org/"),
+    ("edgeone.gh-proxy.com", "https://edgeone.gh-proxy.com/"),
+    ("gh-proxy.com", "https://gh-proxy.com/"),
     ("GitHub 直连", ""),
 ];
 
@@ -415,169 +414,203 @@ pub async fn check_for_update(custom_mirror: Option<String>) -> Result<UpdateInf
         .map_err(|e| format!("检查更新任务异常: {e}"))?
 }
 
-fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let ua = format!("LanLink/{current}");
-
-    let mut endpoints: Vec<(String, String, u64)> = Vec::new();
-    if let Some(prefix) = custom_mirror.and_then(normalize_mirror_prefix) {
-        endpoints.push((
-            "自定义镜像".to_string(),
-            format!("{prefix}{GITHUB_API_LATEST}"),
-            6,
-        ));
+fn build_update_info_from_release(
+    rel: GhReleaseApi,
+    label: String,
+    current: &str,
+) -> Option<UpdateInfo> {
+    let tag = rel.tag_name.trim().to_string();
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return None;
     }
-    // 1. Official GitHub API first with crisp 3.5s timeout (authoritative metadata + asset digest)
-    endpoints.push(("GitHub 官方".to_string(), GITHUB_API_LATEST.to_string(), 4));
-    // 2. Verified fast domestic mirror fallbacks when direct GitHub is unreachable
-    endpoints.push((
-        "edgeone.gh-proxy.com".to_string(),
-        format!("https://edgeone.gh-proxy.com/{GITHUB_API_LATEST}"),
-        6,
-    ));
-    endpoints.push((
-        "gh-proxy.org".to_string(),
-        format!("https://gh-proxy.org/{GITHUB_API_LATEST}"),
-        6,
-    ));
-    endpoints.push((
-        "gh-proxy.com".to_string(),
-        format!("https://gh-proxy.com/{GITHUB_API_LATEST}"),
-        6,
-    ));
-    endpoints.push((
-        "hk.gh-proxy.com".to_string(),
-        format!("https://hk.gh-proxy.com/{GITHUB_API_LATEST}"),
-        6,
-    ));
-    // 3. Fallback via ghfast.top JSON redirect on releases/latest
-    endpoints.push((
-        "ghfast.top".to_string(),
-        format!("https://ghfast.top/{GITHUB_WEB_LATEST}"),
-        6,
-    ));
+    let latest = tag.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(current, &latest);
 
-    let mut last_err = String::from("所有更新源均连接超时");
-    for (label, url, timeout_secs) in endpoints {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(if timeout_secs <= 4 { 3500 } else { 5000 }))
-            .timeout(Duration::from_secs(timeout_secs))
-            .build();
-        let resp = match agent
-            .get(&url)
-            .set("User-Agent", &ua)
-            .set("Accept", "application/json")
-            .call()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = format!("{label}: {e}");
-                continue;
-            }
-        };
-        let Ok(text) = resp.into_string() else {
-            last_err = format!("{label}: 读取响应失败");
-            continue;
-        };
-        let Ok(rel) = serde_json::from_str::<GhReleaseApi>(&text) else {
-            last_err = format!("{label}: 响应非有效 Release JSON");
-            continue;
-        };
-        let tag = rel.tag_name.trim().to_string();
-        if tag.is_empty()
-            || !tag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        {
-            continue;
+    let target_asset = if cfg!(target_os = "android") {
+        "LanLink-android-arm64.apk"
+    } else if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "aarch64") {
+            "LanLink-cli-linux-arm64.tar.gz"
+        } else {
+            "LanLink-linux-x64.tar.gz"
         }
-        let latest = tag.trim_start_matches(['v', 'V']).to_string();
-        let has_update = is_newer_version(&current, &latest);
+    } else {
+        "LanLink.exe"
+    };
+    let canonical_asset_url =
+        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{target_asset}");
+    let exe_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(target_asset));
+    let download_url = exe_asset
+        .map(|a| a.browser_download_url.clone())
+        .filter(|u| is_pinned_release_url_for_tag(u, &tag))
+        .unwrap_or(canonical_asset_url);
 
-        let target_asset = if cfg!(target_os = "android") {
-            "LanLink-android-arm64.apk"
-        } else if cfg!(target_os = "linux") {
-            if cfg!(target_arch = "aarch64") {
-                "LanLink-cli-linux-arm64.tar.gz"
-            } else {
-                "LanLink-linux-x64.tar.gz"
-            }
-        } else {
-            "LanLink.exe"
-        };
-        let canonical_asset_url =
-            format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{target_asset}");
-        let exe_asset = rel
-            .assets
+    // Only trust API-inline digest when it came directly from official GitHub API!
+    // Never allow a third-party mirror's JSON response to self-attest a SHA-256 hash.
+    let sha256 = if label == "GitHub 官方" {
+        exe_asset
+            .and_then(|a| a.digest.as_deref())
+            .and_then(parse_sha256_hex)
+    } else {
+        None
+    };
+    let legacy_sha_name = format!("{target_asset}.sha256");
+    let sha256_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS"))
+        .or_else(|| {
+            rel.assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&legacy_sha_name))
+        })
+        .map(|a| a.browser_download_url.clone())
+        .filter(|u| is_pinned_release_url_for_tag(u, &tag))
+        .or_else(|| {
+            Some(format!(
+                "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS"
+            ))
+        });
+    let sig_url = if cfg!(any(target_os = "android", target_os = "linux")) {
+        None
+    } else {
+        rel.assets
             .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(target_asset));
-        let download_url = exe_asset
-            .map(|a| a.browser_download_url.clone())
-            .filter(|u| is_pinned_release_url_for_tag(u, &tag))
-            .unwrap_or(canonical_asset_url);
-
-        // Only trust API-inline digest when it came directly from official GitHub API!
-        // Never allow a third-party mirror's JSON response to self-attest a SHA-256 hash.
-        let sha256 = if label == "GitHub 官方" {
-            exe_asset
-                .and_then(|a| a.digest.as_deref())
-                .and_then(parse_sha256_hex)
-        } else {
-            None
-        };
-        let legacy_sha_name = format!("{target_asset}.sha256");
-        let sha256_url = rel
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS"))
-            .or_else(|| {
-                rel.assets
-                    .iter()
-                    .find(|a| a.name.eq_ignore_ascii_case(&legacy_sha_name))
-            })
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.sig"))
             .map(|a| a.browser_download_url.clone())
             .filter(|u| is_pinned_release_url_for_tag(u, &tag))
             .or_else(|| {
                 Some(format!(
-                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS"
+                    "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.sig"
                 ))
-            });
-        let sig_url = if cfg!(any(target_os = "android", target_os = "linux")) {
-            None
-        } else {
-            rel.assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.sig"))
-                .map(|a| a.browser_download_url.clone())
-                .filter(|u| is_pinned_release_url_for_tag(u, &tag))
-                .or_else(|| {
-                    Some(format!(
-                        "https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.sig"
-                    ))
-                })
-        };
+            })
+    };
 
-        let release_url = rel
-            .html_url
-            .filter(|s| s.starts_with(&format!("https://github.com/{GITHUB_REPO}/")))
-            .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"));
+    let release_url = rel
+        .html_url
+        .filter(|s| s.starts_with(&format!("https://github.com/{GITHUB_REPO}/")))
+        .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"));
 
-        return Ok(UpdateInfo {
-            current_version: current,
-            latest_version: latest,
-            has_update,
-            release_notes: rel.body.trim().chars().take(1500).collect(),
-            download_url,
-            release_url,
-            asset_name: target_asset.to_string(),
-            sha256,
-            sha256_url,
-            sig_url,
-            published_at: rel.published_at,
-            checked_via: label,
-        });
+    Some(UpdateInfo {
+        current_version: current.to_string(),
+        latest_version: latest,
+        has_update,
+        release_notes: rel.body.trim().chars().take(1500).collect(),
+        download_url,
+        release_url,
+        asset_name: target_asset.to_string(),
+        sha256,
+        sha256_url,
+        sig_url,
+        published_at: rel.published_at,
+        checked_via: label,
+    })
+}
+
+fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let ua = format!("LanLink/{current}");
+
+    let mut endpoints: Vec<(String, String, bool)> = Vec::new();
+    if let Some(prefix) = custom_mirror.and_then(normalize_mirror_prefix) {
+        endpoints.push((
+            "自定义镜像".to_string(),
+            format!("{prefix}{GITHUB_API_LATEST}"),
+            false,
+        ));
+    }
+    endpoints.push(("GitHub 官方".to_string(), GITHUB_API_LATEST.to_string(), true));
+    for &(label, prefix) in DEFAULT_GH_DOWNLOAD_MIRRORS {
+        if !prefix.is_empty() {
+            endpoints.push((
+                label.to_string(),
+                format!("{prefix}{GITHUB_API_LATEST}"),
+                false,
+            ));
+        }
     }
 
+    let total = endpoints.len();
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Result<UpdateInfo, String>)>();
+    for (label, url, is_official) in endpoints {
+        let ua_i = ua.clone();
+        let cur_i = current.clone();
+        let tx_i = tx.clone();
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_millis(3000))
+                .timeout(Duration::from_secs(5))
+                .build();
+            let res = (|| -> Result<UpdateInfo, String> {
+                let resp = agent
+                    .get(&url)
+                    .set("User-Agent", &ua_i)
+                    .set("Accept", "application/json")
+                    .call()
+                    .map_err(|e| format!("{label}: {e}"))?;
+                let bytes = read_bounded_response_bytes(resp, 512 * 1024)
+                    .ok_or_else(|| format!("{label}: 读取响应失败"))?;
+                let rel = serde_json::from_slice::<GhReleaseApi>(&bytes)
+                    .map_err(|_| format!("{label}: 响应非有效 Release JSON"))?;
+                build_update_info_from_release(rel, label.clone(), &cur_i)
+                    .ok_or_else(|| format!("{label}: Release 标签格式无效"))
+            })();
+            let _ = tx_i.send((is_official, res));
+        });
+    }
+    drop(tx);
+
+    // Concurrently race official GitHub API + domestic mirrors:
+    // return immediately on official response; if a mirror wins first, give official a tiny
+    // 250ms grace window before returning the fast mirror so domestic users finish in ~1s.
+    let race_start = Instant::now();
+    let max_budget = Duration::from_secs(6);
+    let mut first_mirror_ok: Option<(Instant, UpdateInfo)> = None;
+    let mut last_err = String::from("所有更新源均连接超时");
+    let mut received = 0usize;
+
+    while received < total {
+        let hard_rem = max_budget.saturating_sub(race_start.elapsed());
+        if hard_rem.is_zero() {
+            break;
+        }
+        let wait = if let Some((won_at, _)) = &first_mirror_ok {
+            let grace = Duration::from_millis(250).saturating_sub(won_at.elapsed());
+            if grace.is_zero() {
+                break;
+            }
+            hard_rem.min(grace)
+        } else {
+            hard_rem
+        };
+        match rx.recv_timeout(wait) {
+            Ok((is_official, Ok(info))) => {
+                received += 1;
+                if is_official {
+                    return Ok(info);
+                }
+                if first_mirror_ok.is_none() {
+                    first_mirror_ok = Some((Instant::now(), info));
+                }
+            }
+            Ok((_, Err(e))) => {
+                received += 1;
+                last_err = e;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if let Some((_, info)) = first_mirror_ok {
+        return Ok(info);
+    }
     Err(format!("检查更新失败（{last_err}）"))
 }
 
@@ -620,8 +653,10 @@ enum ReleaseTrustFetch {
     Unavailable,
 }
 
-/// Fetch and cryptographically verify `SHA256SUMS` + `SHA256SUMS.sig` (tag-bound)
-/// from official GitHub or any mirror against the hardcoded Ed25519 public key.
+/// Concurrently race all mirrors (plus direct GitHub) to fetch and cryptographically verify
+/// `SHA256SUMS` + `SHA256SUMS.sig` (tag-bound) against the hardcoded Ed25519 public key.
+/// Returns immediately on the first verified response (~0.8s) instead of blocking serially
+/// on direct GitHub or dead mirrors.
 fn fetch_release_trust(
     sig_url: &str,
     expected_tag: &str,
@@ -643,45 +678,84 @@ fn fetch_release_trust(
         );
     }
     let prefixes = build_mirror_prefixes(custom_mirror);
-    let mut last_verify_err: Option<String> = None;
-    for prefix in &prefixes {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout(Duration::from_secs(6))
-            .build();
+    let total = prefixes.len();
+    let (tx, rx) = std::sync::mpsc::channel::<ReleaseTrustFetch>();
+
+    for prefix in prefixes {
         let manifest_url = format!("{prefix}{manifest_canonical}");
         let sig_fetch_url = format!("{prefix}{sig_url}");
-        let Ok(m_resp) = agent.get(&manifest_url).set("User-Agent", ua).call() else {
-            continue;
-        };
-        let Some(manifest_bytes) = read_bounded_response_bytes(m_resp, 256 * 1024) else {
-            continue;
-        };
-        let Ok(s_resp) = agent.get(&sig_fetch_url).set("User-Agent", ua).call() else {
-            continue;
-        };
-        let Some(sig_bytes) = read_bounded_response_bytes(s_resp, 4 * 1024) else {
-            continue;
-        };
-        let Ok(sig_text) = String::from_utf8(sig_bytes) else {
-            continue;
-        };
-        match verify_sha256sums_manifest_for_tag(
-            &manifest_bytes,
-            &sig_text,
-            asset_name,
-            Some(expected_tag),
-        ) {
-            Ok(expected_sha256) => {
-                return ReleaseTrustFetch::Verified(VerifiedReleaseTrust::SignedManifest {
-                    expected_sha256,
-                });
+        let tag_owned = expected_tag.to_string();
+        let asset_owned = asset_name.to_string();
+        let ua_owned = ua.to_string();
+        let tx_i = tx.clone();
+
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_millis(2500))
+                .timeout(Duration::from_millis(4500))
+                .build();
+            let outcome = (|| -> ReleaseTrustFetch {
+                let Ok(m_resp) = agent.get(&manifest_url).set("User-Agent", &ua_owned).call()
+                else {
+                    return ReleaseTrustFetch::Unavailable;
+                };
+                let Some(manifest_bytes) = read_bounded_response_bytes(m_resp, 256 * 1024) else {
+                    return ReleaseTrustFetch::Unavailable;
+                };
+                let Ok(s_resp) = agent.get(&sig_fetch_url).set("User-Agent", &ua_owned).call()
+                else {
+                    return ReleaseTrustFetch::Unavailable;
+                };
+                let Some(sig_bytes) = read_bounded_response_bytes(s_resp, 4 * 1024) else {
+                    return ReleaseTrustFetch::Unavailable;
+                };
+                let Ok(sig_text) = String::from_utf8(sig_bytes) else {
+                    return ReleaseTrustFetch::Unavailable;
+                };
+                match verify_sha256sums_manifest_for_tag(
+                    &manifest_bytes,
+                    &sig_text,
+                    &asset_owned,
+                    Some(&tag_owned),
+                ) {
+                    Ok(expected_sha256) => {
+                        ReleaseTrustFetch::Verified(VerifiedReleaseTrust::SignedManifest {
+                            expected_sha256,
+                        })
+                    }
+                    Err(e) => ReleaseTrustFetch::VerificationFailed(e),
+                }
+            })();
+            let _ = tx_i.send(outcome);
+        });
+    }
+    drop(tx);
+
+    let race_start = Instant::now();
+    let max_budget = Duration::from_millis(6500);
+    let mut last_verify_err: Option<String> = None;
+    let mut received = 0usize;
+
+    while received < total {
+        let rem = max_budget.saturating_sub(race_start.elapsed());
+        if rem.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(ReleaseTrustFetch::Verified(trust)) => {
+                return ReleaseTrustFetch::Verified(trust);
             }
-            Err(e) => {
+            Ok(ReleaseTrustFetch::VerificationFailed(e)) => {
+                received += 1;
                 last_verify_err = Some(e);
             }
+            Ok(ReleaseTrustFetch::Unavailable) => {
+                received += 1;
+            }
+            Err(_) => break,
         }
     }
+
     match last_verify_err {
         Some(e) => ReleaseTrustFetch::VerificationFailed(e),
         None => ReleaseTrustFetch::Unavailable,
@@ -740,8 +814,8 @@ fn race_download_mirrors(
         let tx_i = tx.clone();
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_millis(2200))
-                .timeout_read(Duration::from_millis(2500))
+                .timeout_connect(Duration::from_millis(1800))
+                .timeout_read(Duration::from_millis(2000))
                 .build();
             let start = Instant::now();
             let resp = match agent
@@ -826,10 +900,10 @@ fn race_download_mirrors(
     drop(tx);
 
     // Early-cutoff collector: start downloading as soon as 2 live Range mirrors respond
-    // (or 450ms after the first live Range mirror arrives, capped at 2.4s max) instead of
+    // (or 300ms after the first live Range mirror arrives, capped at 2.0s max) instead of
     // blocking 7+ seconds on a single dead/blocked mirror like direct GitHub.
     let race_start = Instant::now();
-    let max_budget = Duration::from_millis(2400);
+    let max_budget = Duration::from_millis(2000);
     let mut results: Vec<Option<MirrorCandidate>> = vec![None; total_candidates];
     let mut received = 0usize;
     let mut live_range_count = 0usize;
@@ -841,7 +915,7 @@ fn race_download_mirrors(
             break;
         }
         let wait = if let Some(t_first) = first_live_at {
-            let grace = Duration::from_millis(450).saturating_sub(t_first.elapsed());
+            let grace = Duration::from_millis(300).saturating_sub(t_first.elapsed());
             if grace.is_zero() {
                 break;
             }

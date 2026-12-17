@@ -413,7 +413,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       style: FilledButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 40),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 0),
+        padding: lanLinkButtonPadding(horizontal: 15, hasIcon: true),
       ),
       onPressed: () => copyFriendlyInviteMessage(context, c),
       icon: const Icon(Icons.copy_rounded, size: 16),
@@ -770,8 +770,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     Md3PulseDot(
                       active: session.isConnected || session.isStarting,
                       color: cs.primary,
+                      size: 10,
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 9),
                     Expanded(
                       child: Row(
                         children: [
@@ -780,7 +781,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                               roomTitle,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: tt.titleMedium?.copyWith(
+                              style: tt.titleLarge?.copyWith(
+                                fontSize: 19,
+                                height: 1.2,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
@@ -850,14 +853,17 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                   Md3PulseDot(
                     active: session.isConnected || session.isStarting,
                     color: cs.primary,
+                    size: 10,
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 9),
                   Expanded(
                     child: Text(
                       roomTitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: tt.titleMedium?.copyWith(
+                      style: tt.titleLarge?.copyWith(
+                        fontSize: 18,
+                        height: 1.2,
                         fontWeight: FontWeight.w700,
                       ),
                     ),

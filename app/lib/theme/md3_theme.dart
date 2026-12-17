@@ -57,8 +57,26 @@ const List<SeedColorPreset> kSeedColorPresets = [
 ];
 
 /// Optical bottom padding lift for Windows `Microsoft YaHei UI` whose intrinsic metrics
-/// sit ~1px below the geometric em-box midpoint on single-line buttons and chips.
-double get kWindowsCjkButtonBottomLift => Platform.isWindows ? 1.5 : 0.0;
+/// sit slightly below the geometric em-box midpoint on single-line buttons and chips.
+double get kWindowsCjkButtonBottomLift => Platform.isWindows ? 1.0 : 0.0;
+
+/// Unified button padding helper so CJK & Latin labels stay optically centered both
+/// horizontally and vertically across Windows (Microsoft YaHei UI), Android, and Linux.
+/// - Text-only buttons (`hasIcon: false`) use strictly symmetric horizontal padding.
+/// - Leading-icon buttons (`hasIcon: true`) trim 2px on the icon side for optical balance.
+EdgeInsets lanLinkButtonPadding({
+  double horizontal = 16,
+  bool hasIcon = false,
+  double vertical = 0,
+}) {
+  final left = hasIcon ? (horizontal - 2).clamp(8.0, horizontal) : horizontal;
+  return EdgeInsets.fromLTRB(
+    left,
+    vertical,
+    horizontal,
+    vertical + kWindowsCjkButtonBottomLift,
+  );
+}
 
 /// Tabular numeral feature so live latency, traffic, and timers never jitter.
 const List<FontFeature> kTabularFigures = [FontFeature.tabularFigures()];
@@ -259,12 +277,12 @@ ThemeData buildLanLinkTheme({
         borderRadius: BorderRadius.circular(12),
       ),
     ),
-    // Optical CJK centering (vertical lift on Windows YaHei UI + subtle +2px right balance for icon buttons).
+    // Optical CJK centering (strictly symmetric horizontal padding for plain buttons + uniform Windows baseline lift).
     filledButtonTheme: FilledButtonThemeData(
       style: ButtonStyle(
         alignment: Alignment.center,
         padding: WidgetStateProperty.all(
-          EdgeInsets.fromLTRB(16, 0, 18, cjkLift),
+          EdgeInsets.fromLTRB(16, 0, 16, cjkLift),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -272,7 +290,7 @@ ThemeData buildLanLinkTheme({
             fontFamilyFallback: kLanLinkFontFallback,
             fontSize: 13.5,
             fontWeight: FontWeight.w600,
-            height: 1.15,
+            height: 1.2,
             leadingDistribution: TextLeadingDistribution.even,
           ),
         ),
@@ -296,7 +314,7 @@ ThemeData buildLanLinkTheme({
           );
         }),
         padding: WidgetStateProperty.all(
-          EdgeInsets.fromLTRB(16, 0, 18, cjkLift),
+          EdgeInsets.fromLTRB(16, 0, 16, cjkLift),
         ),
         textStyle: WidgetStateProperty.all(
           const TextStyle(
@@ -304,7 +322,7 @@ ThemeData buildLanLinkTheme({
             fontFamilyFallback: kLanLinkFontFallback,
             fontSize: 13.5,
             fontWeight: FontWeight.w600,
-            height: 1.15,
+            height: 1.2,
             leadingDistribution: TextLeadingDistribution.even,
           ),
         ),
@@ -322,7 +340,7 @@ ThemeData buildLanLinkTheme({
             fontFamilyFallback: kLanLinkFontFallback,
             fontSize: 13.5,
             fontWeight: FontWeight.w600,
-            height: 1.15,
+            height: 1.2,
             leadingDistribution: TextLeadingDistribution.even,
           ),
         ),
@@ -375,7 +393,7 @@ ThemeData buildLanLinkTheme({
             fontFamilyFallback: kLanLinkFontFallback,
             fontSize: 13.5,
             fontWeight: FontWeight.w500,
-            height: 1.15,
+            height: 1.2,
             leadingDistribution: TextLeadingDistribution.even,
           ),
         ),
