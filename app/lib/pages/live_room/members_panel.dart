@@ -369,32 +369,36 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                           10,
                           7 + kWindowsCjkButtonBottomLift,
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              s.t('房主 IP ', 'Host IP '),
-                              style: tt.labelSmall?.copyWith(
-                                color: cs.onPrimaryContainer
-                                    .withValues(alpha: 0.78),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerLeft,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                s.t('房主 IP ', 'Host IP '),
+                                style: tt.labelSmall?.copyWith(
+                                  color: cs.onPrimaryContainer
+                                      .withValues(alpha: 0.78),
+                                ),
                               ),
-                            ),
-                            Text(
-                              gameIp,
-                              style: tt.titleSmall?.copyWith(
-                                fontSize: 15,
-                                color: cs.onPrimaryContainer,
-                                fontWeight: FontWeight.w800,
-                                fontFeatures: kTabularFigures,
+                              Text(
+                                gameIp,
+                                style: tt.titleSmall?.copyWith(
+                                  fontSize: 15,
+                                  color: cs.onPrimaryContainer,
+                                  fontWeight: FontWeight.w800,
+                                  fontFeatures: kTabularFigures,
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 6),
-                            Icon(
-                              Icons.copy_rounded,
-                              size: 14,
-                              color: cs.primary,
-                            ),
-                          ],
+                              const SizedBox(width: 6),
+                              Icon(
+                                Icons.copy_rounded,
+                                size: 14,
+                                color: cs.primary,
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),

@@ -459,25 +459,29 @@ class _GamesPageState extends State<GamesPage> {
                                   7,
                                   3 + kWindowsCjkButtonBottomLift,
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      hostIp,
-                                      style: tt.labelLarge?.copyWith(
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w800,
-                                        color: cs.onPrimaryContainer,
-                                        fontFeatures: kTabularFigures,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        hostIp,
+                                        style: tt.labelLarge?.copyWith(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: cs.onPrimaryContainer,
+                                          fontFeatures: kTabularFigures,
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Icon(
-                                      Icons.copy_rounded,
-                                      size: 13.5,
-                                      color: cs.primary,
-                                    ),
-                                  ],
+                                      const SizedBox(width: 5),
+                                      Icon(
+                                        Icons.copy_rounded,
+                                        size: 13.5,
+                                        color: cs.primary,
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),

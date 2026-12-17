@@ -669,34 +669,39 @@ class DashboardPage extends StatelessWidget {
                     10,
                     4.5 + kWindowsCjkButtonBottomLift,
                   ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (prominent) ...[
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (prominent) ...[
+                    Text(
+                      'IP ',
+                      style: tt.labelSmall?.copyWith(
+                        color: cs.onPrimaryContainer.withValues(alpha: 0.75),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                   Text(
-                    'IP ',
-                    style: tt.labelSmall?.copyWith(
-                      color: cs.onPrimaryContainer.withValues(alpha: 0.75),
-                      fontWeight: FontWeight.w600,
+                    ip,
+                    style:
+                        (prominent ? tt.titleSmall : tt.labelMedium)?.copyWith(
+                      fontSize: prominent ? 15.5 : 13,
+                      color: prominent ? cs.onPrimaryContainer : cs.primary,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: kTabularFigures,
                     ),
                   ),
-                ],
-                Text(
-                  ip,
-                  style: (prominent ? tt.titleSmall : tt.labelMedium)?.copyWith(
-                    fontSize: prominent ? 15.5 : 13,
-                    color: prominent ? cs.onPrimaryContainer : cs.primary,
-                    fontWeight: FontWeight.w800,
-                    fontFeatures: kTabularFigures,
+                  SizedBox(width: prominent ? 6 : 5),
+                  Icon(
+                    Icons.copy_rounded,
+                    size: prominent ? 15 : 13.5,
+                    color: cs.primary,
                   ),
-                ),
-                SizedBox(width: prominent ? 6 : 5),
-                Icon(
-                  Icons.copy_rounded,
-                  size: prominent ? 15 : 13.5,
-                  color: cs.primary,
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
