@@ -894,9 +894,9 @@ Future<void> showShareInviteDialog(
               snap.civ6.ownerSessionId == targetSid))
       : (resolvedTargetRoom?.civ6Addon ?? false);
   final isTun = isLive
-      ? targetRunningEntry.session.isTun
+      ? targetRunningEntry.session.mode == 'tun'
       : (resolvedTargetRoom != null
-          ? resolvedTargetRoom.isTun
+          ? resolvedTargetRoom.mode == 'tun'
           : controller.isTunEnabled);
 
   var regenSeq = 0;
