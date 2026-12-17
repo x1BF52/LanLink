@@ -160,10 +160,10 @@ pub(crate) fn read_autostart_rooms(data_dir: &Path) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
 }
 
-pub(crate) fn write_autostart_rooms(data_dir: &Path, room_ids: &[String]) {
-    if let Ok(json) = serde_json::to_vec_pretty(room_ids) {
-        let _ = write_private_file_atomic(&autostart_rooms_path(data_dir), &json);
-    }
+pub(crate) fn write_autostart_rooms(data_dir: &Path, room_ids: &[String]) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(room_ids)
+        .map_err(|e| format!("序列化自启动房间列表失败: {e}"))?;
+    write_private_file_atomic(&autostart_rooms_path(data_dir), &json)
 }
 
 pub(crate) fn generate_random_token() -> String {
@@ -747,6 +747,9 @@ impl DaemonClient {
 // ============================================================================
 
 pub(crate) fn pick_available_port(preferred: u16) -> Result<u16, String> {
+    if preferred == 0 {
+        return Err("守护进程端口不能为 0（请指定 1-65535 的有效端口）".to_string());
+    }
     if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
         return Ok(preferred);
     }
@@ -909,8 +912,14 @@ pub(crate) async fn run_daemon_mode(
                         }
                     }
                     if last_written.as_ref() != Some(&active_saved) {
-                        write_autostart_rooms(&data_dir_watch, &active_saved);
-                        last_written = Some(active_saved);
+                        match write_autostart_rooms(&data_dir_watch, &active_saved) {
+                            Ok(()) => {
+                                last_written = Some(active_saved);
+                            }
+                            Err(e) => {
+                                tracing::warn!("写入自启动房间列表失败（将在下次快照重试）: {e}");
+                            }
+                        }
                     }
                 }
                 Ok(_) => {}

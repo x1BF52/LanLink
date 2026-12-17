@@ -12,7 +12,9 @@ use crate::easytier::discover_easytier_binaries;
 use crate::models::DiagnosticReport;
 
 pub use cidr::{
-    cidr_contains_ipv4, cidr_overlaps_local_physical_lan, cidrs_overlap, detect_arp_neighbors,
+    cidr_contains_ipv4, cidr_overlaps_local_physical_lan,
+    cidr_overlaps_local_physical_lan_excluding, cidr_overlaps_occupied_networks, cidrs_overlap,
+    detect_arp_neighbors,
     detect_occupied_ipv4_networks, detect_occupied_ipv4_networks_excluding,
     detect_physical_broadcast_addrs, detect_physical_private_lan_cidrs, detect_proxy_tun_from_ips,
     enumerate_local_ipv4_addrs, enumerate_local_ipv4_networks, has_linux_tun_capability,

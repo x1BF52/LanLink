@@ -470,7 +470,7 @@ pub(crate) fn do_relay_server_command(
                         generate_hex_token(12),
                     ),
                 };
-                let next = RelayServerConfig {
+                RelayServerConfig {
                     port: opts.port,
                     whitelist,
                     rpc_only: opts.rpc_only,
@@ -480,14 +480,7 @@ pub(crate) fn do_relay_server_command(
                     host,
                     network_name,
                     network_secret,
-                };
-                let cfg_json = serde_json::to_string_pretty(&next)
-                    .map_err(|e| format!("序列化中继配置失败: {e}"))?;
-                write_private_file_atomic(
-                    &relay_server_config_path(data_dir),
-                    cfg_json.as_bytes(),
-                )?;
-                next
+                }
             };
 
             let bins = discover_easytier_binaries(easytier_dir);
@@ -497,7 +490,15 @@ pub(crate) fn do_relay_server_command(
             })?;
 
             let rpc_port = pick_free_loopback_port();
+            // Validate & build complete TOML BEFORE overwriting relay_server.json so an invalid
+            // update never corrupts an existing working relay configuration.
             let toml_text = build_relay_server_toml(&cfg, rpc_port)?;
+            let cfg_json = serde_json::to_string_pretty(&cfg)
+                .map_err(|e| format!("序列化中继配置失败: {e}"))?;
+            write_private_file_atomic(
+                &relay_server_config_path(data_dir),
+                cfg_json.as_bytes(),
+            )?;
             let toml_path = relay_server_toml_path(data_dir);
             write_private_file_atomic(&toml_path, toml_text.as_bytes())?;
 

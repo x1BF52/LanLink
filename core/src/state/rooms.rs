@@ -63,11 +63,11 @@ impl AppState {
     ) -> Result<RoomProfile, String> {
         let room_name = input.room_name.trim().to_string();
         let room_secret = input.room_secret.trim().to_string();
-        if room_name.is_empty() || room_name.chars().count() > 64 {
-            return Err("房间名称不能为空且最多 64 个字符".into());
+        if room_name.is_empty() || room_name.chars().count() > 64 || room_name.len() > 250 {
+            return Err("房间名称不能为空且最多 64 个字符（UTF-8 不超过 250 字节）".into());
         }
-        if room_secret.is_empty() || room_secret.chars().count() > 128 {
-            return Err("房间密码不能为空且最多 128 个字符".into());
+        if room_secret.is_empty() || room_secret.chars().count() > 128 || room_secret.len() > 250 {
+            return Err("房间密码不能为空且最多 128 个字符（UTF-8 不超过 250 字节）".into());
         }
         if crate::models::has_forbidden_control_or_format_chars(&room_name)
             || crate::models::has_forbidden_control_or_format_chars(&room_secret)
@@ -80,9 +80,10 @@ impl AppState {
             input.label.trim().to_string()
         };
         if label.chars().count() > 64
+            || label.len() > 250
             || crate::models::has_forbidden_control_or_format_chars(&label)
         {
-            return Err("房间显示名称最多 64 个字符且不能包含控制或隐藏格式字符".into());
+            return Err("房间显示名称最多 64 个字符（UTF-8 不超过 250 字节）且不能包含控制或隐藏格式字符".into());
         }
 
         let mut normalized_peers = Vec::new();

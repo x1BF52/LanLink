@@ -22,7 +22,7 @@ function Invoke-Checked {
 
 function Test-EasyTierReady {
     param([string]$Dir)
-    foreach ($f in @("easytier-core.exe", "Packet.dll", "wintun.dll")) {
+    foreach ($f in @("easytier-core.exe", "easytier-cli.exe", "Packet.dll", "wintun.dll")) {
         $p = Join-Path $Dir $f
         if (-not (Test-Path $p -PathType Leaf)) { return $false }
         if ((Get-Item $p).Length -le 0) { return $false }

@@ -604,19 +604,27 @@ do_install() {
   ok "目标版本: ${tag}"
 
   # Anti-downgrade guard: when upgrading automatically (without explicit --version), refuse if a
-  # stale mirror returns an older SemVer than the already-installed lanlink binary.
+  # stale mirror returns an older SemVer (including prerelease downgrade like 0.9.8 -> 0.9.8-rc1)
+  # than the already-installed lanlink binary.
   if [ -z "$REQ_VERSION" ] && [ -x "${BIN_DIR}/lanlink" ]; then
     cur_ver="$("${BIN_DIR}/lanlink" --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+/) { sub(/^v/, "", $i); print $i; exit }}' || true)"
-    new_ver="$(printf '%s' "$tag" | sed 's/^v//; s/-.*$//')"
-    if [ -n "$cur_ver" ] && [ -n "$new_ver" ]; then
-      if awk -v a="$new_ver" -v b="$cur_ver" '
+    new_ver_full="$(printf '%s' "$tag" | sed 's/^v//')"
+    if [ -n "$cur_ver" ] && [ -n "$new_ver_full" ]; then
+      if awk -v a="$new_ver_full" -v b="$cur_ver" '
         BEGIN {
+          apre = ""; bpre = "";
+          if (index(a, "-") > 0) { apre = substr(a, index(a, "-") + 1); a = substr(a, 1, index(a, "-") - 1); }
+          if (index(b, "-") > 0) { bpre = substr(b, index(b, "-") + 1); b = substr(b, 1, index(b, "-") - 1); }
           split(a, av, "."); split(b, bv, ".");
           for (i = 1; i <= 3; i++) {
             ai = av[i] + 0; bi = bv[i] + 0;
             if (ai < bi) exit 0;
             if (ai > bi) exit 1;
           }
+          # Same major.minor.patch: prerelease < stable
+          if (apre != "" && bpre == "") exit 0;
+          if (apre == "" && bpre != "") exit 1;
+          if (apre != "" && bpre != "" && apre < bpre) exit 0;
           exit 1;
         }'; then
         err "检测到目标版本 (${tag}) 低于当前已安装版本 (v${cur_ver})，疑似镜像缓存过期，已拒绝降级！如确需回退请显式传 --version ${tag}"
@@ -628,7 +636,14 @@ do_install() {
   tar_name="LanLink-cli-linux-${arch}.tar.gz"
   base_url="https://github.com/${REPO}/releases/download/${tag}"
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "${tmp_dir:-}"' EXIT
+  lock_dir="${DATA_DIR}/.install.lock"
+  mkdir -p "$DATA_DIR"
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    rm -rf "$tmp_dir"
+    err "检测到另一个 LanLink 安装/升级进程正在运行（锁目录：${lock_dir}），请稍候重试"
+    exit 1
+  fi
+  trap 'rm -rf "${tmp_dir:-}" "${lock_dir:-}"' EXIT
 
   info "正在下载 ${tar_name}（自动支持国内加速镜像回退）..."
   if ! download_with_mirrors "${base_url}/${tar_name}" "${tmp_dir}/${tar_name}"; then
@@ -793,6 +808,13 @@ do_install() {
     exit 1
   fi
 
+  # Preserve bundled MIT license and third-party notices alongside installed binaries
+  for _notice in LICENSE THIRD_PARTY_NOTICES.md; do
+    if [ -f "${extracted}/${_notice}" ]; then
+      cp -f "${extracted}/${_notice}" "${LIB_DIR}/${_notice}" 2>/dev/null || true
+    fi
+  done
+
   # Cache a local copy of this installer for instant offline uninstall
   if [ -f "${extracted}/install-linux.sh" ]; then
     install_exec "${extracted}/install-linux.sh" "${LIB_DIR}/install-linux.sh" || true
@@ -854,13 +876,13 @@ EOF
     fi
     _ready=0
     _i=0
-    while [ "$_i" -lt 20 ]; do
+    while [ "$_i" -lt 12 ]; do
       if "${BIN_DIR}/lanlink" --data-dir "$DATA_DIR" --easytier-dir "${LIB_DIR}/bin" status --check >/dev/null 2>&1; then
         _ready=1
         break
       fi
       _i=$((_i + 1))
-      sleep 0.5
+      sleep 1
     done
     if [ "$_ready" -ne 1 ]; then
       warn "新版 systemd 守护进程未通过健康检查 (status --check)，正在自动回滚旧版..."
@@ -921,8 +943,7 @@ EOF
       rollback_binaries
       exit 1
     fi
-    chmod 755 "$PROCD_INIT"
-    if ! "$PROCD_INIT" enable || ! "$PROCD_INIT" start; then
+    if ! chmod 755 "$PROCD_INIT" || ! "$PROCD_INIT" enable || ! "$PROCD_INIT" start; then
       warn "新版 OpenWrt procd 服务启动失败，正在自动回滚旧版..."
       if [ "$procd_existed" -eq 1 ]; then
         [ -f "${PROCD_INIT}.bak" ] && mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
@@ -935,13 +956,13 @@ EOF
     fi
     _ready=0
     _i=0
-    while [ "$_i" -lt 20 ]; do
+    while [ "$_i" -lt 12 ]; do
       if "${BIN_DIR}/lanlink" --data-dir "$DATA_DIR" --easytier-dir "${LIB_DIR}/bin" status --check >/dev/null 2>&1; then
         _ready=1
         break
       fi
       _i=$((_i + 1))
-      sleep 0.5
+      sleep 1
     done
     if [ "$_ready" -ne 1 ]; then
       warn "新版 OpenWrt procd 守护进程未通过健康检查 (status --check)，正在自动回滚旧版..."

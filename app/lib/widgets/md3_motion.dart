@@ -23,12 +23,16 @@ Future<T?> showMd3Dialog<T>({
     transitionDuration: const Duration(milliseconds: 220),
     pageBuilder: (ctx, animation, secondaryAnimation) {
       final isCompact = AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
-      if (!isCompact) return builder(ctx);
       final baseTheme = Theme.of(ctx);
+      // Always keep the exact same Theme wrapper depth across the 600dp breakpoint so resizing
+      // or rotating while a dialog is open never remounts `DialogControllerScope` and disposes
+      // TextEditingControllers still referenced by the dialog builder closure.
       return Theme(
         data: baseTheme.copyWith(
           dialogTheme: baseTheme.dialogTheme.copyWith(
-            insetPadding: AppBreakpoints.mobileDialogInsetPadding,
+            insetPadding: isCompact
+                ? AppBreakpoints.mobileDialogInsetPadding
+                : AppBreakpoints.desktopDialogInsetPadding,
           ),
         ),
         child: builder(ctx),

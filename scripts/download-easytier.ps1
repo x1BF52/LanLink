@@ -56,7 +56,18 @@ try {
     if (-not ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
         throw "EasyTier release asset $($asset.name) is missing a valid sha256 digest from GitHub API; refusing unverified binary."
     }
-    $expectedSha = $Matches[1].ToLower()
+    $apiSha = $Matches[1].ToLower()
+    $pinnedShas = @{
+        "v2.6.4" = "27af91e270e554709b048bd32327fefd2dfce5062ae1e8701af7550c6f525f84"
+    }
+    if ($pinnedShas.ContainsKey($release.tag_name)) {
+        $expectedSha = $pinnedShas[$release.tag_name]
+        if ($apiSha -ne $expectedSha) {
+            throw "EasyTier $($release.tag_name) upstream digest drifted from pinned SHA-256! pinned=$expectedSha api=$apiSha"
+        }
+    } else {
+        $expectedSha = $apiSha
+    }
     $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
     if ($actualSha -ne $expectedSha) {
         throw "EasyTier SHA-256 mismatch! expected=$expectedSha actual=$actualSha"

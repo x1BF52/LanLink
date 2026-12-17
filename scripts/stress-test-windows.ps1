@@ -252,7 +252,7 @@ try {
     $verOut = (& $resolvedCore --version 2>&1 | Out-String).Trim()
     if ($verOut -match "(\d+\.\d+\.\d+)") { $detectedVer = $Matches[1] }
 } catch {}
-$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.7" }
+$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.8" }
 $keepCurExe = Join-Path $updatesDir "LanLink-v$keepCurVer.exe"
 foreach ($f in @($staleExe, $stalePart, $stalePs1, $keepCurExe)) {
     [System.IO.File]::WriteAllText($f, "dummy")
@@ -618,8 +618,12 @@ try {
             }).AddArgument($Port).AddArgument($script:AuthToken).AddArgument($act.Method).AddArgument($act.Path).AddArgument($act.Body)
             $jobs += [PSCustomObject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
         }
+        $chaosErrors = @()
         foreach ($j in $jobs) {
-            $null = $j.PS.EndInvoke($j.Handle)
+            $res = @($j.PS.EndInvoke($j.Handle)) -join " "
+            if ($res -match '^ERR:' -and $res -notmatch '\(400\)|\(409\)') {
+                $chaosErrors += $res
+            }
             $j.PS.Dispose()
         }
         $pool.Close()
@@ -629,10 +633,10 @@ try {
         Start-Sleep -Milliseconds 400
         $snapChaos = Invoke-CoreApi -Method "GET" -Path "/api/v1/snapshot" -TimeoutSec 5
         $etChaos = Get-ChildEasyTierPids $coreProc.Id
-        if ($snapChaos.session.status -eq "disconnected" -and $etChaos.Count -eq 0) {
-            Add-Result "PASS" "并发竞态抗死锁" "6 路并发冲突请求 + 终态断开全部完成 ($($chaosSw.ElapsedMilliseconds)ms)，状态干净且 0 残留进程"
+        if ($chaosErrors.Count -eq 0 -and $snapChaos.session.status -eq "disconnected" -and $etChaos.Count -eq 0) {
+            Add-Result "PASS" "并发竞态抗死锁" "6 路并发冲突请求 + 终态断开全部完成 ($($chaosSw.ElapsedMilliseconds)ms)，无 5xx/超时，状态干净且 0 残留进程"
         } else {
-            Add-Result "FAIL" "并发竞态抗死锁" "终态 status=$($snapChaos.session.status)，残留 easytier=$($etChaos.Count)"
+            Add-Result "FAIL" "并发竞态抗死锁" "errors=$($chaosErrors.Count) ($($chaosErrors -join '; ')), status=$($snapChaos.session.status), easytier=$($etChaos.Count)"
         }
     } catch {
         Add-Result "FAIL" "并发竞态抗死锁" "$_"

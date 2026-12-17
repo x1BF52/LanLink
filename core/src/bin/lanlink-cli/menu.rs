@@ -574,7 +574,12 @@ fn menu_stop_or_restart(
                         had_err = true;
                     }
                 } else {
-                    for s in &snap.sessions {
+                    let target = snap
+                        .focused_session_id
+                        .as_deref()
+                        .and_then(|fid| snap.sessions.iter().find(|s| s.session_id == fid))
+                        .or_else(|| snap.sessions.first());
+                    if let Some(s) = target {
                         let exp_gen = (s.session.engine_generation > 0)
                             .then_some(s.session.engine_generation);
                         if let Err(e) = client.restart_session(&s.session_id, exp_gen) {

@@ -393,20 +393,57 @@ pub fn cidrs_overlap(net1: Ipv4Addr, p1: u8, net2: Ipv4Addr, p2: u8) -> bool {
     (u32::from(net1) & mask) == (u32::from(net2) & mask)
 }
 
-/// Returns true if the given private CIDR overlaps any active local physical private LAN adapter
-/// (excluding LanLink's own `10.144..220.144.0/24` virtual subnets).
-pub fn cidr_overlaps_local_physical_lan(cidr: &str) -> bool {
-    let Ok((net, prefix, _)) = validate_private_cidr_or_host_ip(cidr, 12, 32) else {
+/// Pure helper: returns true if `cidr` overlaps any real local private network in `occupied`,
+/// skipping only networks explicitly owned by live LanLink TUN sessions (`exclude_live_subnets`).
+/// Unlike UI subnet recommendation (`detect_physical_private_lan_cidrs`), this checks ALL prefix
+/// lengths (`1..=32`, including enterprise `/8`, `/12`, `/15`, `/31`, `/32`) without blindly
+/// exempting reserved address ranges that may belong to a real physical LAN.
+pub fn cidr_overlaps_occupied_networks(
+    cidr: &str,
+    occupied: &[Ipv4Network],
+    exclude_live_subnets: &[Ipv4Network],
+) -> bool {
+    let Ok((net, prefix, _)) = validate_private_cidr_or_host_ip(cidr, 8, 32) else {
         return false;
     };
-    for local_cidr in detect_physical_private_lan_cidrs() {
-        if let Ok((lnet, lp, _)) = validate_and_normalize_private_cidr(&local_cidr, 12, 30) {
-            if cidrs_overlap(net, prefix, lnet, lp) {
-                return true;
-            }
+    for local in occupied {
+        let lp = local.prefix_len();
+        if lp == 0 || lp > 32 || !local.ip.is_private() || is_proxy_fake_ipv4(local.ip) {
+            continue;
+        }
+        let lnet = local.network_addr();
+        let is_live_lanlink = exclude_live_subnets
+            .iter()
+            .any(|ex| ex.network_addr() == lnet && ex.prefix_len() == lp);
+        if is_live_lanlink {
+            continue;
+        }
+        if cidrs_overlap(net, prefix, lnet, lp) {
+            return true;
         }
     }
     false
+}
+
+/// Returns true if the given private CIDR overlaps any active local physical private LAN adapter
+/// (excluding only explicitly passed live LanLink TUN session subnets, or when none are passed,
+/// falling back to excluding LanLink's `/24` virtual blocks only when `exclude_live_subnets` is `None`).
+pub fn cidr_overlaps_local_physical_lan_excluding(
+    cidr: &str,
+    exclude_live_subnets: &[Ipv4Network],
+) -> bool {
+    let occupied = detect_occupied_ipv4_networks();
+    cidr_overlaps_occupied_networks(cidr, &occupied, exclude_live_subnets)
+}
+
+/// Returns true if the given private CIDR overlaps any active local physical private LAN adapter
+/// across all real interface mask lengths (`/8` through `/32`).
+pub fn cidr_overlaps_local_physical_lan(cidr: &str) -> bool {
+    let occupied: Vec<Ipv4Network> = detect_occupied_ipv4_networks()
+        .into_iter()
+        .filter(|n| !(n.prefix_len() == 24 && is_lanlink_virtual_ipv4(n.network_addr())))
+        .collect();
+    cidr_overlaps_occupied_networks(cidr, &occupied, &[])
 }
 
 /// Zero-scan read-only lookup of local OS ARP neighbor cache (RFC1918 private IPv4 + unicast MAC).
@@ -692,6 +729,26 @@ mod tests {
         assert!(is_lanlink_virtual_ipv4(Ipv4Addr::new(10, 144, 42, 1)));
         assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 1, 50)));
         assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 144, 1)));
+    }
+
+    #[test]
+    fn test_cidr_overlaps_occupied_networks_all_prefix_lengths() {
+        let corp_slash8 = Ipv4Network::from_prefix(Ipv4Addr::new(10, 0, 0, 1), 8);
+        let p2p_slash31 = Ipv4Network::from_prefix(Ipv4Addr::new(172, 16, 5, 2), 31);
+        let host_slash32 = Ipv4Network::from_prefix(Ipv4Addr::new(192, 168, 99, 7), 32);
+        let live_tun = Ipv4Network::from_prefix(Ipv4Addr::new(10, 144, 144, 1), 24);
+        let occupied = vec![corp_slash8, p2p_slash31, host_slash32, live_tun];
+
+        // Enterprise /8, /31 and /32 interfaces must all trigger overlap protection
+        assert!(cidr_overlaps_occupied_networks("10.200.1.0/24", &occupied, &[live_tun]));
+        assert!(cidr_overlaps_occupied_networks("172.16.5.0/24", &occupied, &[live_tun]));
+        assert!(cidr_overlaps_occupied_networks("192.168.99.0/24", &occupied, &[live_tun]));
+        // Unrelated LAN must not trigger
+        assert!(!cidr_overlaps_occupied_networks("192.168.50.0/24", &occupied, &[live_tun]));
+        // A real physical 10.144.x.0/24 NOT in exclude_live_subnets must still be protected
+        let phys_10_144 = Ipv4Network::from_prefix(Ipv4Addr::new(10, 144, 20, 1), 24);
+        assert!(cidr_overlaps_occupied_networks("10.144.20.0/24", &[phys_10_144], &[]));
+        assert!(!cidr_overlaps_occupied_networks("10.144.20.0/24", &[phys_10_144], &[phys_10_144]));
     }
 
     #[test]

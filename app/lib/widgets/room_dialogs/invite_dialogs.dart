@@ -821,16 +821,43 @@ Future<void> showShareInviteDialog(
   String? roomId,
 }) async {
   final s = controller.strings;
+  // Pin target room / ephemeral session identity BEFORE the first async RPC so focus switches
+  // or disconnects during generation/regeneration can never cross-contaminate another room's invite!
+  final snap = controller.snapshot;
+  final resolvedRoomId = (roomId != null && roomId.isNotEmpty)
+      ? roomId
+      : (snap.session.isActive
+          ? ((snap.session.roomId != null && snap.session.roomId!.isNotEmpty)
+              ? snap.session.roomId
+              : null)
+          : snap.activeRoom?.id);
+  final pinnedEphemeralSessionId =
+      (resolvedRoomId == null && snap.session.isActive && snap.session.sessionId.isNotEmpty)
+          ? snap.session.sessionId
+          : null;
+  final pinnedLabel = resolveInviteRoomLabel(controller, roomId: resolvedRoomId);
+
   var includeSecret = true;
   var includeRelays = true;
   String? generated;
   String? errorMsg;
 
   Future<String?> buildNow() async {
+    if (pinnedEphemeralSessionId != null) {
+      final cur = controller.snapshot.session;
+      if (!cur.isActive || cur.sessionId != pinnedEphemeralSessionId) {
+        throw Exception(
+          s.t(
+            '该临时房间已断开或已切换焦点，请重新打开分享窗口',
+            'This temporary room disconnected or lost focus — please reopen Share Invite',
+          ),
+        );
+      }
+    }
     return controller.generateInvite(
       includeSecret: includeSecret,
       includeRelays: includeRelays,
-      roomId: roomId,
+      roomId: resolvedRoomId,
     );
   }
 
@@ -841,14 +868,6 @@ Future<void> showShareInviteDialog(
   }
   if (!context.mounted) return;
 
-  final snap = controller.snapshot;
-  final resolvedRoomId = (roomId != null && roomId.isNotEmpty)
-      ? roomId
-      : (snap.session.isActive
-          ? ((snap.session.roomId != null && snap.session.roomId!.isNotEmpty)
-              ? snap.session.roomId
-              : null)
-          : snap.activeRoom?.id);
   RoomProfile? targetRoom;
   if (resolvedRoomId != null && resolvedRoomId.isNotEmpty) {
     for (final r in snap.rooms) {
@@ -1088,10 +1107,7 @@ Future<void> showShareInviteDialog(
                       final msg = buildFriendlyInviteMessage(
                         codeToCopy,
                         isZh: s.isZh,
-                        roomLabel: resolveInviteRoomLabel(
-                          controller,
-                          roomId: resolvedRoomId,
-                        ),
+                        roomLabel: pinnedLabel,
                       );
                       try {
                         await Clipboard.setData(ClipboardData(text: msg));

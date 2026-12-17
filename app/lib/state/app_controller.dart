@@ -133,6 +133,7 @@ class AppController extends ChangeNotifier {
   /// Optional UI hook fired when an authenticated peer poke arrives over the virtual LAN.
   void Function(PokeEvent event)? onPokeReceived;
 
+  String? _peerBaselineSessionKey;
   bool _peerBaselineReady = false;
   DateTime? _connectedAtUtc;
   Map<String, String> _knownRemotePeers = const {};
@@ -347,9 +348,14 @@ class AppController extends ChangeNotifier {
         event == 'vpn_failed') {
       final curSession = _snapshot.session;
       final curGen = curSession.engineGeneration;
-      // Ignore stale teardown events from an older Android VpnService generation so they can
-      // NEVER clear the active VPN key or stop a newly connected session!
+      // Ignore stale teardown events from an older Android VpnService generation, AND ignore
+      // unversioned (`eventGen == 0`) teardown events whenever a versioned session (`curGen > 0`)
+      // is already live so an unversioned legacy/stale event can never kill a newer session!
       if (eventGen > 0 && curGen > eventGen) {
+        return;
+      }
+      if (eventGen == 0 && curGen > 0) {
+        addLocalClientLog('warn', '忽略无代次 Android 事件 ($event)，当前会话代次=$curGen');
         return;
       }
       final failedKey = _activeAndroidVpnKey;
@@ -396,7 +402,10 @@ class AppController extends ChangeNotifier {
     if (expectedEngineGen > 0 && cur.engineGeneration > expectedEngineGen) {
       return;
     }
-    await stopSession(sessionId: expectedSessionId);
+    await stopSession(
+      sessionId: expectedSessionId,
+      expectedGeneration: expectedEngineGen > 0 ? expectedEngineGen : null,
+    );
   }
 
   void _syncAndroidVpnState(AppSnapshot snap) {
@@ -421,7 +430,7 @@ class AppController extends ChangeNotifier {
           : strings.t('已加入', 'Joined');
       final addrPart = isTun
           ? (isHost ? vip : '${strings.t('房主', 'Host')} $hostIp')
-          : strings.t('免 VPN', 'No-TUN');
+          : strings.t('免 VPN', 'No-VPN');
       final playersPart = players > 0
           ? strings.t('$players 人在线', '$players online')
           : '';
@@ -645,43 +654,52 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _flushPendingOfflineSettings({UserSettings? serverBase}) async {
-    while (!_disposed &&
-        _pendingOfflineSettings != null &&
-        _settingsWritesInFlight == 0) {
-      final rawPending = _pendingOfflineSettings!;
-      final pending =
-          (serverBase != null && _offlineSettingsBaseline != null)
-              ? _mergeOfflineSettingsDiff(
-                  serverBase,
-                  _offlineSettingsBaseline!,
-                  rawPending,
-                )
-              : rawPending;
-      final replayRev = _settingsRevision;
-      _settingsWritesInFlight++;
-      try {
-        await _client.updateSettings(pending);
-        if (_settingsRevision == replayRev) {
-          _pendingOfflineSettings = null;
-          _offlineSettingsBaseline = null;
-          _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: pending);
-          _snapshot = _snapshot.copyWith(settings: pending, recentLogs: _logs);
-          _confirmedSettingsUntil =
-              DateTime.now().add(_optimisticConfirmWindow);
+    if (_disposed || _pendingOfflineSettings == null) return;
+    // Always serialize offline settings replay through `_settingsWriteChain` so it can NEVER
+    // race concurrently with online `updateSettings()` PUT calls or get permanently skipped.
+    final op = _settingsWriteChain.then((_) async {
+      while (!_disposed && _pendingOfflineSettings != null) {
+        final rawPending = _pendingOfflineSettings!;
+        final effectiveBase = serverBase ?? _lastServerSnapshot.settings;
+        final pending = _offlineSettingsBaseline != null
+            ? _mergeOfflineSettingsDiff(
+                effectiveBase,
+                _offlineSettingsBaseline!,
+                rawPending,
+              )
+            : rawPending;
+        final replayRev = _settingsRevision;
+        _settingsWritesInFlight++;
+        try {
+          await _client.updateSettings(pending);
+          if (_settingsRevision == replayRev) {
+            _pendingOfflineSettings = null;
+            _offlineSettingsBaseline = null;
+            _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: pending);
+            _snapshot = _snapshot.copyWith(settings: pending, recentLogs: _logs);
+            _confirmedSettingsUntil =
+                DateTime.now().add(_optimisticConfirmWindow);
+            notifyListeners();
+          }
+        } catch (e) {
+          // Keep the server-merged pending settings AND sync UI snapshot to the merged value
+          // so a later retry or online edit never reverts to unmerged defaults.
+          if (_settingsRevision == replayRev) {
+            _pendingOfflineSettings = pending;
+            _offlineSettingsBaseline = null;
+            _snapshot = _snapshot.copyWith(settings: pending, recentLogs: _logs);
+            notifyListeners();
+          }
+          addLocalClientLog('warn', '重连回放离线设置失败: $e');
+          break;
+        } finally {
+          _settingsWritesInFlight =
+              _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
         }
-      } catch (e) {
-        // Keep the server-merged pending settings so a later retry never reverts to unmerged defaults.
-        if (_settingsRevision == replayRev && serverBase != null) {
-          _pendingOfflineSettings = pending;
-          _offlineSettingsBaseline = null;
-        }
-        addLocalClientLog('warn', '重连回放离线设置失败: $e');
-        break;
-      } finally {
-        _settingsWritesInFlight =
-            _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
       }
-    }
+    });
+    _settingsWriteChain = op.catchError((_) {});
+    await op;
   }
 
   Future<bool> _syncInitialData() async {
@@ -1272,6 +1290,7 @@ class AppController extends ChangeNotifier {
     _syncAndroidVpnState(snap);
 
     if (!snap.session.isConnected) {
+      _peerBaselineSessionKey = null;
       _peerBaselineReady = false;
       _connectedAtUtc = null;
       _knownRemotePeers = const {};
@@ -1285,7 +1304,14 @@ class AppController extends ChangeNotifier {
       currentRemote[key] = p.hostname.isNotEmpty ? p.hostname : key;
     }
 
-    if (!wasConnected || _connectedAtUtc == null) {
+    // Scope peer diff baseline to the focused session (`sessionId:engineGeneration`) so switching
+    // focus between two live rooms never triggers false join/leave toasts or chimes!
+    final sessionKey =
+        '${snap.session.sessionId}:${snap.session.engineGeneration}';
+    if (!wasConnected ||
+        _connectedAtUtc == null ||
+        _peerBaselineSessionKey != sessionKey) {
+      _peerBaselineSessionKey = sessionKey;
       _connectedAtUtc = DateTime.now().toUtc();
       _knownRemotePeers = currentRemote;
       _peerBaselineReady = currentRemote.isNotEmpty;
@@ -1332,6 +1358,7 @@ class AppController extends ChangeNotifier {
     if (_disposed || gen != _wsGeneration) return;
     _coreConnected = false;
     _clearOptimisticSwitchState();
+    _reapplyOptimisticFromServer();
     notifyListeners();
     _scheduleReconnect();
   }
@@ -1354,7 +1381,9 @@ class AppController extends ChangeNotifier {
       final sid = _snapshot.session.sessionId;
       await stopSession(sessionId: sid.isNotEmpty ? sid : null);
     } else if (_snapshot.activeRoom != null) {
-      await startActiveRoom();
+      // Always pass the visible selected roomId explicitly so clicking FAB right after an
+      // optimistic `selectRoom(B)` can never start the previous room A.
+      await startActiveRoom(roomId: _snapshot.activeRoom!.id);
     } else {
       await startQuickTemporaryHost();
     }
@@ -1371,11 +1400,19 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> stopSession({String? sessionId, bool stopAll = false}) async {
+  Future<void> stopSession({
+    String? sessionId,
+    bool stopAll = false,
+    int? expectedGeneration,
+  }) async {
     _enterBusy(BusyAction.stopping);
     notifyListeners();
     try {
-      await _client.stopSession(sessionId: sessionId, stopAll: stopAll);
+      await _client.stopSession(
+        sessionId: sessionId,
+        stopAll: stopAll,
+        expectedGeneration: expectedGeneration,
+      );
     } finally {
       _leaveBusy();
       notifyListeners();
@@ -2305,8 +2342,12 @@ class AppController extends ChangeNotifier {
       onStep?.call('重新挂载服务…');
       ok = await _client.ensureDaemonRunning();
       if (ok) {
-        await _syncInitialData();
-        unawaited(_connectWsLoop());
+        final synced = await _syncInitialData();
+        if (synced) {
+          unawaited(_connectWsLoop());
+        } else {
+          _scheduleReconnect();
+        }
       } else {
         _coreConnected = false;
         _scheduleReconnect();
@@ -2357,13 +2398,13 @@ class AppController extends ChangeNotifier {
         }
       }
       final ok = await _client.ensureDaemonRunning();
-      if (ok) {
-        await _syncInitialData();
+      final synced = ok ? await _syncInitialData() : false;
+      if (synced) {
         unawaited(_connectWsLoop());
       } else {
         _scheduleReconnect();
       }
-      if (!sawService || !ok || _client.attachedCoreMode != 'service') {
+      if (!sawService || !ok || !synced || _client.attachedCoreMode != 'service') {
         throw CoreApiException('系统服务已部署但未能成功挂载，请稍后重试或检查服务状态');
       }
     }
@@ -2395,8 +2436,8 @@ class AppController extends ChangeNotifier {
       }
       await Future<void>.delayed(const Duration(milliseconds: 180));
       final ok = await _client.ensureDaemonRunning();
-      if (ok) {
-        await _syncInitialData();
+      final synced = ok ? await _syncInitialData() : false;
+      if (synced) {
         unawaited(_connectWsLoop());
       } else {
         _scheduleReconnect();

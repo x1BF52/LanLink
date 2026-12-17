@@ -221,13 +221,27 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True, type=Path, help="Output PKCS#12 keystore path")
     parser.add_argument("--alias", default="lanlink", help="Key alias inside keystore")
-    parser.add_argument("--password", required=True, help="Keystore & key password")
+    parser.add_argument("--password", default=None, help="Keystore & key password (legacy CLI flag)")
+    parser.add_argument(
+        "--password-env",
+        default=None,
+        help="Environment variable containing keystore & key password (preferred over --password)",
+    )
     parser.add_argument(
         "--secret-env",
         default="LANLINK_SIGNING_KEY",
         help="Environment variable containing the repository signing secret",
     )
     args = parser.parse_args()
+
+    password = (
+        os.environ.get(args.password_env, "")
+        if args.password_env
+        else (args.password or "")
+    )
+    if not password:
+        print("Error: keystore password must be supplied via --password-env or --password.", file=sys.stderr)
+        return 1
 
     secret = os.environ.get(args.secret_env, "").strip()
     if not secret:
@@ -253,6 +267,9 @@ def main() -> int:
         cert_pem.write_text(_to_pem("CERTIFICATE", cert_der), encoding="ascii")
 
         # Export standard PKCS#12 keystore compatible with Java/Gradle/apksigner
+        # Pass password via private child env var (`env:`) so it never appears in process argv.
+        child_env = os.environ.copy()
+        child_env["LANLINK_P12_PASSOUT"] = password
         subprocess.check_call(
             [
                 "openssl",
@@ -267,8 +284,9 @@ def main() -> int:
                 "-out",
                 str(args.out),
                 "-passout",
-                f"pass:{args.password}",
-            ]
+                "env:LANLINK_P12_PASSOUT",
+            ],
+            env=child_env,
         )
 
     print(f"Derived deterministic Android release keystore: {args.out}")

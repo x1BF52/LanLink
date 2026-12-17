@@ -538,37 +538,29 @@ impl AppState {
     }
 
     /// Like `mutate_persisted`, but skips disk persistence when the closure reports `changed == false`.
+    /// Persists the draft to disk BEFORE publishing into in-memory `self.persisted` so readers and
+    /// snapshots can never observe uncommitted state if disk persistence fails.
     pub(crate) async fn mutate_persisted_opt<T, F>(&self, f: F) -> Result<T, String>
     where
         F: FnOnce(&mut PersistedConfig) -> Result<(T, bool), String>,
     {
         let _write_guard = self.save_mutex.lock().await;
-        let (value, changed, prev, latest) = {
-            let mut cfg = self.persisted.write().await;
-            let prev = cfg.clone();
-            let mut draft = cfg.clone();
-            let (value, changed) = f(&mut draft)?;
-            if changed {
-                *cfg = draft.clone();
-                self.persisted_rev.fetch_add(1, Ordering::AcqRel);
-                *self.decrypted_rooms_cache.write().await = None;
-            }
-            (value, changed, prev, draft)
-        };
+        let mut draft = self.persisted.read().await.clone();
+        let (value, changed) = f(&mut draft)?;
         if !changed {
             return Ok(value);
         }
         let store = Arc::clone(&self.store);
-        let save_res = tokio::task::spawn_blocking(move || store.save(&latest))
+        let to_save = draft.clone();
+        tokio::task::spawn_blocking(move || store.save(&to_save))
             .await
             .map_err(|e| format!("后台写盘任务异常: {e}"))
-            .and_then(|res| res.map_err(|e| e.to_string()));
-        if let Err(err) = save_res {
+            .and_then(|res| res.map_err(|e| e.to_string()))?;
+        {
             let mut cfg = self.persisted.write().await;
-            *cfg = prev;
+            *cfg = draft;
             self.persisted_rev.fetch_add(1, Ordering::AcqRel);
             *self.decrypted_rooms_cache.write().await = None;
-            return Err(err);
         }
         Ok(value)
     }
@@ -908,7 +900,10 @@ impl AppState {
         req: InstallServiceRequest,
     ) -> Result<(bool, String), String> {
         let _guard = self.autostart_op_lock.lock().await;
-        // Persist updated auto_start_room_ids before syncing config.json into ProgramData\LanLink\data
+        let prev_autostart_ids = self.persisted.read().await.settings.auto_start_room_ids.clone();
+        let mut updated_autostart_ids = false;
+        // Persist updated auto_start_room_ids before syncing config.json into ProgramData\LanLink\data,
+        // and roll back if the subsequent service installation fails.
         if let Some(raw_ids) = req.auto_start_room_ids {
             self.mutate_persisted(|cfg| {
                 let mut clean = Vec::new();
@@ -928,13 +923,14 @@ impl AppState {
                 Ok(())
             })
             .await?;
+            updated_autostart_ids = true;
         }
 
         let data_dir = self.store.data_dir().to_path_buf();
         let easytier_dir = self.easytier_dir.clone();
         let elevated = is_elevated_admin();
         let run_mode = self.run_mode.clone();
-        let (needs_handoff, msg) = tokio::task::spawn_blocking(move || {
+        let install_res = tokio::task::spawn_blocking(move || {
             crate::win_service::install_or_upgrade_windows_service(
                 &data_dir,
                 easytier_dir.as_deref(),
@@ -943,7 +939,23 @@ impl AppState {
             )
         })
         .await
-        .map_err(|e| format!("安装 Windows 系统服务任务异常: {e}"))??;
+        .map_err(|e| format!("安装 Windows 系统服务任务异常: {e}"))
+        .and_then(|r| r);
+
+        let (needs_handoff, msg) = match install_res {
+            Ok(v) => v,
+            Err(err) => {
+                if updated_autostart_ids {
+                    let _ = self
+                        .mutate_persisted(|cfg| {
+                            cfg.settings.auto_start_room_ids = prev_autostart_ids.clone();
+                            Ok(())
+                        })
+                        .await;
+                }
+                return Err(err);
+            }
+        };
 
         if !needs_handoff {
             let _ = self.refresh_autostart_status().await;
@@ -1412,15 +1424,17 @@ impl AppState {
         let cfg = self.persisted.read().await.clone();
 
         let mut rooms = Vec::with_capacity(cfg.rooms.len());
+        let mut undecryptable_rooms: Vec<String> = Vec::new();
         for stored in &cfg.rooms {
             let room_secret = match self.store.decrypt_secret(&stored.encrypted_secret) {
                 Ok(secret) if !secret.trim().is_empty() => secret,
                 _ => {
                     tracing::warn!(
-                        "导出备份时跳过无法解密或密码为空的损坏房间 `{}` ({})",
+                        "导出备份时发现无法解密或密码为空的房间 `{}` ({})",
                         stored.label,
                         stored.id
                     );
+                    undecryptable_rooms.push(stored.label.clone());
                     continue;
                 }
             };
@@ -1447,10 +1461,18 @@ impl AppState {
                 updated_at: stored.updated_at,
             });
         }
+        if !undecryptable_rooms.is_empty() {
+            return Err(format!(
+                "以下房间密钥损坏或无法解密，已拒绝生成不完整备份（请先编辑重置密码或删除这些房间）：{}",
+                undecryptable_rooms.join("、")
+            ));
+        }
+        // Only export user-added private/custom relays (never synced public feed relays, which have
+        // `is_public == true` and are re-synced automatically via `portable_settings.relay_feed_url`).
         let custom_relays: Vec<crate::models::RelayNode> = cfg
             .relays
             .iter()
-            .filter(|r| !r.is_builtin)
+            .filter(|r| !r.is_builtin && !r.is_public)
             .cloned()
             .collect();
         let port_forwards = cfg.port_forwards.clone();
@@ -1836,9 +1858,11 @@ impl AppState {
                     cfg.settings.auto_start_room_ids.clear();
                 }
 
-                // Build lookup of existing (room_name, plaintext_secret) -> room_id for merge deduplication.
-                let mut existing_creds: std::collections::HashMap<(String, String), String> =
-                    std::collections::HashMap::new();
+                // Build lookup of existing (room_name, plaintext_secret, role) -> room_id for merge deduplication.
+                let mut existing_creds: std::collections::HashMap<
+                    (String, String, crate::models::RoomRole),
+                    String,
+                > = std::collections::HashMap::new();
                 let mut used_room_ids: std::collections::HashSet<String> =
                     cfg.rooms.iter().map(|r| r.id.clone()).collect();
                 for existing in &cfg.rooms {
@@ -1846,13 +1870,17 @@ impl AppState {
                         .store
                         .decrypt_secret(&existing.encrypted_secret)
                         .unwrap_or_default();
-                    existing_creds.insert((existing.room_name.clone(), sec), existing.id.clone());
+                    existing_creds.insert(
+                        (existing.room_name.clone(), sec, existing.role),
+                        existing.id.clone(),
+                    );
                 }
 
                 for (orig_id, mut stored, r_name, r_secret) in sanitized_rooms {
+                    let role = stored.role;
                     if !replace_mode {
                         if let Some(existing_id) =
-                            existing_creds.get(&(r_name.clone(), r_secret.clone()))
+                            existing_creds.get(&(r_name.clone(), r_secret.clone(), role))
                         {
                             room_id_map.insert(orig_id, existing_id.clone());
                             skipped_rooms += 1;
@@ -1865,7 +1893,7 @@ impl AppState {
                     let final_id = stored.id.clone();
                     used_room_ids.insert(final_id.clone());
                     room_id_map.insert(orig_id, final_id.clone());
-                    existing_creds.insert((r_name, r_secret), final_id);
+                    existing_creds.insert((r_name, r_secret, role), final_id);
                     cfg.rooms.push(stored);
                     imported_rooms += 1;
                 }
@@ -2063,6 +2091,8 @@ impl AppState {
             self.launcher_exe.clone(),
             self.parent_pid,
             self.run_mode == "headless",
+            Some(self.listen_port),
+            self.easytier_dir.clone(),
             Some(progress_cb),
         )
         .await?;

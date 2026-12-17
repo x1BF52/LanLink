@@ -241,10 +241,16 @@ jobs:
         if: steps.cache-easytier-android.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          PINNED_ET_COMMIT="8428a89d2dabc94c97d370ec607c6ca142473626"
           sudo apt-get update -qq && sudo apt-get install -qqy mold
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
           export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git /tmp/easytier-src
+          ACTUAL_ET_COMMIT="$(git -C /tmp/easytier-src rev-parse HEAD)"
+          if [ "$ACTUAL_ET_COMMIT" != "$PINNED_ET_COMMIT" ]; then
+            echo "::error::EasyTier v2.6.4 commit SHA mismatch: expected=${PINNED_ET_COMMIT} actual=${ACTUAL_ET_COMMIT}"
+            exit 1
+          fi
           git -C /tmp/easytier-src apply --verbose "${{ github.workspace }}/patches/easytier-v2.6.4-android.patch"
           cd /tmp/easytier-src/easytier-contrib/easytier-ffi
           rustup target add aarch64-linux-android
@@ -328,7 +334,24 @@ jobs:
           echo "Using strictly increasing Android versionCode (--build-number): $BUILD_NUM"
           flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUM"
 
-      - name: Sign & Verify Android Release APK (isolated apksigner, never exposed to Gradle/GITHUB_ENV)
+      - name: Package Unsigned/Debug Android APK (non-tag builds, zero release secrets)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          RAW_APK="app/build/app/outputs/flutter-apk/app-release.apk"
+          OUT_APK="dist/LanLink-android-arm64.apk"
+          cp "$RAW_APK" "$OUT_APK"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$OUT_APK" || true
+          fi
+          sha256sum "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Sign & Verify Android Release APK (tag-only, isolated apksigner & env password)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           LANLINK_ANDROID_KEYSTORE_SEED: ${{ secrets.LANLINK_ANDROID_KEYSTORE_SEED }}
         run: |
@@ -340,39 +363,38 @@ jobs:
           APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
           ZIPALIGN="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)"
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            PINNED_CERT_SHA="a36e0c68712ebbfdb6ef89dcc124414b5b6eb40eae77434c845db5110f95622d"
-            if [ -z "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
-              echo "::error::Missing LANLINK_ANDROID_KEYSTORE_SEED secret on release tag (${GITHUB_REF}); refusing to publish a debug-signed APK!"
-              exit 1
-            fi
-            if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ] || [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ]; then
-              echo "::error::Android build-tools apksigner/zipalign not found under ${SDK_DIR}/build-tools"
-              exit 1
-            fi
-            SIGN_TMP="$(mktemp -d)"
-            chmod 700 "$SIGN_TMP"
-            trap 'rm -rf "${SIGN_TMP:-}"' EXIT
+          PINNED_CERT_SHA="a36e0c68712ebbfdb6ef89dcc124414b5b6eb40eae77434c845db5110f95622d"
+          if [ -z "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
+            echo "::error::Missing LANLINK_ANDROID_KEYSTORE_SEED secret on release tag (${GITHUB_REF}); refusing to publish a debug-signed APK!"
+            exit 1
+          fi
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ] || [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ]; then
+            echo "::error::Android build-tools apksigner/zipalign not found under ${SDK_DIR}/build-tools"
+            exit 1
+          fi
+          SIGN_TMP="$(mktemp -d)"
+          chmod 700 "$SIGN_TMP"
+          trap 'rm -rf "${SIGN_TMP:-}"' EXIT
 
-            KS_PATH="${SIGN_TMP}/lanlink-release.p12"
-            KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
-            echo "::add-mask::$KS_PASS"
-            DERIVE_OUT="$(python3 scripts/derive-android-keystore.py \
-              --out "$KS_PATH" \
-              --alias lanlink \
-              --password "$KS_PASS" \
-              --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
-            echo "$DERIVE_OUT"
-            DERIVED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
-            if [ "${#DERIVED_CERT_SHA}" -ne 64 ] || [ "$DERIVED_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
-              echo "::error::Derived Android release certificate SHA-256 (${DERIVED_CERT_SHA:-empty}) drifted from pinned official fingerprint (${PINNED_CERT_SHA})!"
-              exit 1
-            fi
+          KS_PATH="${SIGN_TMP}/lanlink-release.p12"
+          KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
+          echo "::add-mask::$KS_PASS"
+          DERIVE_OUT="$(KS_PASS="$KS_PASS" python3 scripts/derive-android-keystore.py \
+            --out "$KS_PATH" \
+            --alias lanlink \
+            --password-env KS_PASS \
+            --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
+          echo "$DERIVE_OUT"
+          DERIVED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+          if [ "${#DERIVED_CERT_SHA}" -ne 64 ] || [ "$DERIVED_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
+            echo "::error::Derived Android release certificate SHA-256 (${DERIVED_CERT_SHA:-empty}) drifted from pinned official fingerprint (${PINNED_CERT_SHA})!"
+            exit 1
+          fi
 
-            # Strip debug META-INF signature entries, re-align 4-byte/page boundaries, and sign with release key
-            STRIPPED_APK="${SIGN_TMP}/unsigned.apk"
-            ALIGNED_APK="${SIGN_TMP}/aligned.apk"
-            python3 - "$RAW_APK" "$STRIPPED_APK" <<'PY'
+          # Strip debug META-INF signature entries, re-align 4-byte/page boundaries, and sign with release key
+          STRIPPED_APK="${SIGN_TMP}/unsigned.apk"
+          ALIGNED_APK="${SIGN_TMP}/aligned.apk"
+          python3 - "$RAW_APK" "$STRIPPED_APK" <<'PY'
           import sys, zipfile
           src, dst = sys.argv[1], sys.argv[2]
           with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
@@ -386,42 +408,36 @@ jobs:
                   data = zin.read(name)
                   zout.writestr(info, data, compress_type=info.compress_type)
           PY
-            "$ZIPALIGN" -f -p 4 "$STRIPPED_APK" "$ALIGNED_APK"
-            KS_PASS="$KS_PASS" "$APKSIGNER" sign \
-              --ks "$KS_PATH" \
-              --ks-type PKCS12 \
-              --ks-key-alias lanlink \
-              --ks-pass env:KS_PASS \
-              --key-pass env:KS_PASS \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              --v3-signing-enabled true \
-              --out "$OUT_APK" \
-              "$ALIGNED_APK"
-            rm -f "$KS_PATH"
+          "$ZIPALIGN" -f -p 4 "$STRIPPED_APK" "$ALIGNED_APK"
+          KS_PASS="$KS_PASS" "$APKSIGNER" sign \
+            --ks "$KS_PATH" \
+            --ks-type PKCS12 \
+            --ks-key-alias lanlink \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KS_PASS \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            "$ALIGNED_APK"
+          rm -f "$KS_PATH"
 
-            CERT_INFO="$("$APKSIGNER" verify --print-certs "$OUT_APK")"
-            echo "$CERT_INFO"
-            if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
-              echo "::error::APK was unexpectedly signed with Android Debug keystore instead of release key!"
-              exit 1
-            fi
-            if ! echo "$CERT_INFO" | grep -qi "LanLink Android Release"; then
-              echo "::error::APK certificate subject does not match 'LanLink Android Release'!"
-              exit 1
-            fi
-            ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA-256 digest:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
-            if [ "$ACTUAL_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
-              echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match pinned release key (${PINNED_CERT_SHA})!"
-              exit 1
-            fi
-            echo "Verified Android APK release cert SHA-256: $ACTUAL_CERT_SHA"
-          else
-            cp "$RAW_APK" "$OUT_APK"
-            if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-              "$APKSIGNER" verify --print-certs "$OUT_APK" || true
-            fi
+          CERT_INFO="$("$APKSIGNER" verify --print-certs "$OUT_APK")"
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK was unexpectedly signed with Android Debug keystore instead of release key!"
+            exit 1
           fi
+          if ! echo "$CERT_INFO" | grep -qi "LanLink Android Release"; then
+            echo "::error::APK certificate subject does not match 'LanLink Android Release'!"
+            exit 1
+          fi
+          ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA-256 digest:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+          if [ "$ACTUAL_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
+            echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match pinned release key (${PINNED_CERT_SHA})!"
+            exit 1
+          fi
+          echo "Verified Android APK release cert SHA-256: $ACTUAL_CERT_SHA"
           sha256sum "$OUT_APK"
           ls -lh "$OUT_APK"
 
@@ -514,7 +530,13 @@ jobs:
               dreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
               with urllib.request.urlopen(dreq, timeout=120) as r, open(zpath, "wb") as f:
                   shutil.copyfileobj(r, f)
-              expected = digest.split(":", 1)[1].lower()
+              expected = {
+                  "x86_64": "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
+                  "arm64": "f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f",
+              }[os.environ["EXPECTED_ARCH"]]
+              api_digest = digest.split(":", 1)[1].lower()
+              if api_digest != expected:
+                  raise SystemExit(f"EasyTier upstream digest drifted from pinned SHA-256: pinned={expected} api={api_digest}")
               actual = hashlib.sha256(open(zpath, "rb").read()).hexdigest().lower()
               if actual != expected:
                   raise SystemExit(f"SHA-256 mismatch: expected={expected} actual={actual}")
@@ -683,7 +705,10 @@ jobs:
               dreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
               with urllib.request.urlopen(dreq, timeout=120) as r, open(zpath, "wb") as f:
                   shutil.copyfileobj(r, f)
-              expected = digest.split(":", 1)[1].lower()
+              expected = "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6"
+              api_digest = digest.split(":", 1)[1].lower()
+              if api_digest != expected:
+                  raise SystemExit(f"EasyTier upstream digest drifted from pinned SHA-256: pinned={expected} api={api_digest}")
               actual = hashlib.sha256(open(zpath, "rb").read()).hexdigest().lower()
               if actual != expected:
                   raise SystemExit(f"SHA-256 mismatch: expected={expected} actual={actual}")

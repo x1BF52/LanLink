@@ -803,6 +803,9 @@ impl EasyTierRunner {
 
         let runtime_dir = data_dir.join("runtime");
         std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("创建临时运行目录失败: {e}"))?;
+        let runtime_dir = std::fs::canonicalize(&runtime_dir)
+            .map(strip_windows_verbatim_prefix)
+            .unwrap_or(runtime_dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -21,7 +21,6 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -108,7 +107,15 @@ class LanLinkVpnService : VpnService() {
     @Volatile
     private var activeTunConfigKey: String? = null
 
-    private val deferredReaperRunning = AtomicBoolean(false)
+    @Volatile
+    private var stopPending: Boolean = false
+
+    // All deferred reaper state is synchronized via `teardownMutex` so `onDestroy()` can upgrade
+    // an already-running reaper's `allowAfterDestroy` flag instead of losing handoff to CAS.
+    private var deferredReaperActive: Boolean = false
+    private var deferredReaperAllowAfterDestroy: Boolean = false
+    private var deferredReaperExpectedGen: Int = 0
+    private var deferredReaperExpectedEngineGen: Long = 0L
 
     private val teardownMutex = Any()
     private val deferredClosePfds = mutableListOf<ParcelFileDescriptor>()
@@ -195,9 +202,13 @@ class LanLinkVpnService : VpnService() {
         } else {
             null
         }
-        // If FlutterEngine recreated while the exact same live TUN interface is already running,
-        // refresh notification in place instead of tearing down and rebuilding the active tunnel.
-        if (isTun && vpnInterface != null && activeTunConfigKey == requestedTunKey) {
+        // If FlutterEngine recreated while the exact same live TUN interface is already stably
+        // running (and NO stop task is queued in `vpnExecutor`), refresh notification in place
+        // instead of tearing down and rebuilding the active tunnel.
+        val canReuseTunInPlace = synchronized(teardownMutex) {
+            isTun && !stopPending && vpnInterface != null && activeTunConfigKey == requestedTunKey
+        }
+        if (canReuseTunInPlace) {
             val notif = buildNotification(roomName, virtualIp, subtitle, true)
             try {
                 startAsForeground(notif)
@@ -210,7 +221,10 @@ class LanLinkVpnService : VpnService() {
 
         // Increment generation BEFORE entering foreground so any queued stop task from an earlier
         // session cannot pass the generation guard and revoke the newly started foreground state.
-        val myGen = sessionGen.incrementAndGet()
+        val myGen = synchronized(teardownMutex) {
+            stopPending = false
+            sessionGen.incrementAndGet()
+        }
         val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
         try {
             startAsForeground(notif)
@@ -269,7 +283,10 @@ class LanLinkVpnService : VpnService() {
         eventName: String?,
         stopStartId: Int? = null,
     ): Boolean {
-        val myGen = sessionGen.incrementAndGet()
+        val myGen = synchronized(teardownMutex) {
+            stopPending = true
+            sessionGen.incrementAndGet()
+        }
         val myEngineGen = activeEngineGen.get()
         val targetStartId = stopStartId ?: latestStartId.get()
         return try {
@@ -282,6 +299,11 @@ class LanLinkVpnService : VpnService() {
                     expectedGen = myGen,
                     expectedEngineGen = myEngineGen,
                 )
+                synchronized(teardownMutex) {
+                    if (sessionGen.get() == myGen) {
+                        stopPending = false
+                    }
+                }
                 if (targetStartId > 0) {
                     stopSelfResult(targetStartId)
                 } else {
@@ -635,7 +657,22 @@ class LanLinkVpnService : VpnService() {
         expectedEngineGen: Long,
         allowRetryAfterDestroy: Boolean = false,
     ) {
-        if (!deferredReaperRunning.compareAndSet(false, true)) {
+        val shouldSpawn = synchronized(teardownMutex) {
+            deferredReaperExpectedGen = expectedGen
+            if (expectedEngineGen > deferredReaperExpectedEngineGen) {
+                deferredReaperExpectedEngineGen = expectedEngineGen
+            }
+            if (allowRetryAfterDestroy) {
+                deferredReaperAllowAfterDestroy = true
+            }
+            if (deferredReaperActive) {
+                false
+            } else {
+                deferredReaperActive = true
+                true
+            }
+        }
+        if (!shouldSpawn) {
             return
         }
         Thread({
@@ -657,31 +694,29 @@ class LanLinkVpnService : VpnService() {
                     }
                     var done = false
                     synchronized(teardownMutex) {
+                        val targetGen = deferredReaperExpectedGen
+                        val targetEngineGen = deferredReaperExpectedEngineGen
+                        val allowAfterDestroy = deferredReaperAllowAfterDestroy
                         val latest = latestEngineGen.get()
                         val supersededByNewerInstance =
-                            (expectedEngineGen > 0L && latest > expectedEngineGen) ||
-                                (expectedEngineGen <= 0L && latest > 0L)
-                        if (destroyed && !allowRetryAfterDestroy) {
-                            // onDestroy spawns its own teardown thread (allowRetryAfterDestroy = true)
-                            // that owns draining deferred fds safely after JNI teardown completes.
+                            (targetEngineGen > 0L && latest > targetEngineGen) ||
+                                (targetEngineGen <= 0L && latest > 0L)
+                        if (deferredClosePfds.isEmpty()) {
                             done = true
-                        } else if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
+                        } else if (destroyed && !allowAfterDestroy) {
+                            // Keep waiting for onDestroy's teardown thread to upgrade allowAfterDestroy
+                            // or drain deferred fds directly; do not strand fds by exiting early.
+                            done = false
+                        } else if (sessionGen.get() != targetGen || supersededByNewerInstance) {
                             // A newer session has started: NEVER call stopSession() (would kill the
                             // fresh session). Old deferred fds are no longer owned by it, so close them.
-                            drainDeferredPfdsLocked()
-                            done = true
-                        } else if (deferredClosePfds.isEmpty()) {
-                            done = true
-                        } else if (expectedEngineGen <= 0L && latest > 0L) {
-                            // Without a valid generation token while a newer versioned session exists,
-                            // close stale fds without blindly stopping the newer session.
                             drainDeferredPfdsLocked()
                             done = true
                         } else {
                             try {
                                 if (LanLinkCoreJni.ensureLoaded()) {
-                                    val rc = if (expectedEngineGen > 0L) {
-                                        LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
+                                    val rc = if (targetEngineGen > 0L) {
+                                        LanLinkCoreJni.stopSessionIfGen(targetEngineGen)
                                     } else {
                                         LanLinkCoreJni.stopSession()
                                     }
@@ -698,10 +733,15 @@ class LanLinkVpnService : VpnService() {
                 }
                 Log.w(
                     TAG,
-                    "Deferred TUN fd reaper exhausted $maxAttempts attempts for gen=$expectedEngineGen; keeping fds deferred to avoid use-after-close"
+                    "Deferred TUN fd reaper exhausted $maxAttempts attempts; keeping fds deferred to avoid use-after-close"
                 )
             } finally {
-                deferredReaperRunning.set(false)
+                synchronized(teardownMutex) {
+                    deferredReaperActive = false
+                    if (deferredClosePfds.isEmpty()) {
+                        deferredReaperAllowAfterDestroy = false
+                    }
+                }
             }
         }, "lanlink-vpn-fd-reaper").start()
     }

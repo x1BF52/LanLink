@@ -63,7 +63,7 @@ class CoreClient {
   // (never embedded in the URL query string so error logs/diagnostics can never leak it).
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.9.7';
+  static const String expectedCoreVersion = '0.9.8';
 
   static final RegExp _externalTokenFormatRe =
       RegExp(r'^[0-9a-fA-F]{32,128}$');
@@ -1006,10 +1006,16 @@ class CoreClient {
     return RoomProfile.fromJson(_expectMap(data, 'saveCurrentSessionAsRoom'));
   }
 
-  Future<void> stopSession({String? sessionId, bool stopAll = false}) async {
+  Future<void> stopSession({
+    String? sessionId,
+    bool stopAll = false,
+    int? expectedGeneration,
+  }) async {
     await _request('POST', '/api/v1/session/stop', body: {
       if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
       if (stopAll) 'all': true,
+      if (expectedGeneration != null && expectedGeneration > 0)
+        'expected_generation': expectedGeneration,
     });
   }
 

@@ -470,8 +470,20 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
                 mq.size.width / uiScale,
                 mq.size.height / uiScale,
               );
+              EdgeInsets scaleInsets(EdgeInsets e) => EdgeInsets.fromLTRB(
+                    e.left / uiScale,
+                    e.top / uiScale,
+                    e.right / uiScale,
+                    e.bottom / uiScale,
+                  );
               content = MediaQuery(
-                data: mq.copyWith(size: scaledSize),
+                data: mq.copyWith(
+                  size: scaledSize,
+                  padding: scaleInsets(mq.padding),
+                  viewPadding: scaleInsets(mq.viewPadding),
+                  viewInsets: scaleInsets(mq.viewInsets),
+                  systemGestureInsets: scaleInsets(mq.systemGestureInsets),
+                ),
                 child: OverflowBox(
                   alignment: Alignment.topLeft,
                   minWidth: scaledSize.width,

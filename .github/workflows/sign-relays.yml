@@ -17,6 +17,7 @@ concurrency:
 jobs:
   sign-relays:
     name: Sign relays.json (Ed25519)
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -119,5 +120,8 @@ jobs:
           git add relays.json.sig
           git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch origin main --depth=1
+          git rebase origin/main
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
             push origin "HEAD:${GITHUB_REF_NAME}"

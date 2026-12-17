@@ -230,16 +230,31 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                       } else {
                                         nextIds.remove(room.id);
                                       }
-                                      _applyAutoStart(
-                                        enabled: true,
-                                        silent: settings.autoStartSilent,
-                                        headless: autoStart.headless ||
-                                            settings.autoStartHeadless,
-                                        roomIds: nextIds,
-                                        preferElevated:
-                                            autoStart.isTaskScheduler ||
-                                                diag.isElevatedAdmin,
-                                      );
+                                      if (autoStart.enabled || svcStatus.installed) {
+                                        _applyAutoStart(
+                                          enabled: autoStart.enabled,
+                                          silent: settings.autoStartSilent,
+                                          headless: autoStart.headless ||
+                                              settings.autoStartHeadless,
+                                          roomIds: nextIds,
+                                          preferElevated:
+                                              autoStart.isTaskScheduler ||
+                                                  diag.isElevatedAdmin,
+                                        );
+                                      } else {
+                                        // Preserve disabled auto-start toggle when user merely pre-selects rooms.
+                                        controller
+                                            .updateSettings(
+                                              settings.copyWith(
+                                                autoStartRoomIds: nextIds,
+                                              ),
+                                            )
+                                            .catchError((e) {
+                                          if (context.mounted) {
+                                            context.showToast(e.toString());
+                                          }
+                                        });
+                                      }
                                     },
                             );
                           }).toList(),

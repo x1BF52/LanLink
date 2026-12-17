@@ -16,6 +16,7 @@ class AndroidBridge {
   static const EventChannel _events = EventChannel('com.lanlink.app/android_events');
 
   StreamSubscription<dynamic>? _eventSub;
+  Timer? _resubTimer;
   final StreamController<String> _eventController = StreamController<String>.broadcast();
 
   bool get isAndroid => !kIsWeb && Platform.isAndroid;
@@ -25,8 +26,18 @@ class AndroidBridge {
     return _eventController.stream;
   }
 
+  void _scheduleEventResubscribe() {
+    if (!isAndroid || _resubTimer?.isActive == true) return;
+    _resubTimer = Timer(const Duration(seconds: 2), () {
+      _resubTimer = null;
+      _ensureEventListening();
+    });
+  }
+
   void _ensureEventListening() {
     if (!isAndroid || _eventSub != null) return;
+    _resubTimer?.cancel();
+    _resubTimer = null;
     _eventSub = _events.receiveBroadcastStream().listen(
       (event) {
         if (event is String && event.isNotEmpty) {
@@ -39,9 +50,11 @@ class AndroidBridge {
         if (sub != null) {
           unawaited(sub.cancel());
         }
+        _scheduleEventResubscribe();
       },
       onDone: () {
         _eventSub = null;
+        _scheduleEventResubscribe();
       },
     );
   }

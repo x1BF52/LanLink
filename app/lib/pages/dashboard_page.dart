@@ -329,8 +329,8 @@ class DashboardPage extends StatelessWidget {
                           ? s.t('未启用节点', 'No nodes enabled')
                           : (allUnreachable
                               ? s.t(
-                                  '0/$enabledNodes 节点不可达',
-                                  '0/$enabledNodes unreachable',
+                                  '0/$enabledNodes 节点可用',
+                                  '0/$enabledNodes ready',
                                 )
                               : (partialUnreachable
                                   ? s.t(

@@ -203,12 +203,15 @@ enum Commands {
         daemon: bool,
     },
 
-    /// 重启当前活跃房间（加 --daemon 重启整个后台服务并自动重连）
+    /// 重启当前焦点房间（加 --all 重启全部活跃房间，加 --daemon 重启整个后台服务）
     #[command(visible_alias = "r")]
     Restart {
         /// 重启后台守护进程本身
         #[arg(long)]
         daemon: bool,
+        /// 重启全部活跃房间（默认仅重启当前焦点房间）
+        #[arg(long)]
+        all: bool,
     },
 
     /// 公共节点查看、测速与一键同步（lanlink relays [list|ping|sync]）
@@ -752,7 +755,7 @@ fn main() {
                 Ok(())
             }
         }
-        Some(Commands::Restart { daemon }) => {
+        Some(Commands::Restart { daemon, all }) => {
             if daemon {
                 #[cfg(all(unix, not(target_os = "android")))]
                 if is_unix_root() && has_systemd_unit() && data_dir == Path::new("/etc/lanlink") {
@@ -821,9 +824,19 @@ fn main() {
                         let snap = client.snapshot()?;
                         if snap.sessions.is_empty() {
                             client.start_active_room(None, false)?;
-                        } else {
-                            // Smoothly restart each active session in place (preserving ephemeral/temporary rooms too).
+                        } else if all {
                             for s in &snap.sessions {
+                                let exp_gen = (s.session.engine_generation > 0)
+                                    .then_some(s.session.engine_generation);
+                                client.restart_session(&s.session_id, exp_gen)?;
+                            }
+                        } else {
+                            let target = snap
+                                .focused_session_id
+                                .as_deref()
+                                .and_then(|fid| snap.sessions.iter().find(|s| s.session_id == fid))
+                                .or_else(|| snap.sessions.first());
+                            if let Some(s) = target {
                                 let exp_gen = (s.session.engine_generation > 0)
                                     .then_some(s.session.engine_generation);
                                 client.restart_session(&s.session_id, exp_gen)?;

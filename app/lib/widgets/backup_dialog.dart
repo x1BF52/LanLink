@@ -367,7 +367,9 @@ Future<void> showBackupImportDialog(
   var mode = 'merge'; // 'merge' | 'replace'
   var applySettings = false;
   var working = false;
+  var loadingFile = false;
   var loadSeq = 0;
+  String? loadedFromPath;
   String? errorMsg;
 
   await showMd3Dialog<void>(
@@ -386,6 +388,8 @@ Future<void> showBackupImportDialog(
             // Clear any previously loaded backup blob immediately so a failed file switch
             // can never silently import the previous file's ciphertext.
             setDialogState(() {
+              loadingFile = true;
+              loadedFromPath = null;
               blobCtrl.clear();
               errorMsg = null;
             });
@@ -393,24 +397,28 @@ Future<void> showBackupImportDialog(
               final f = File(clean);
               if (!await f.exists()) {
                 if (!ctx.mounted || mySeq != loadSeq) return;
-                setDialogState(
-                  () => errorMsg = s.t('找不到指定备份文件', 'Backup file not found'),
-                );
+                setDialogState(() {
+                  loadingFile = false;
+                  errorMsg = s.t('找不到指定备份文件', 'Backup file not found');
+                });
                 return;
               }
               if (await f.length() > 256 * 1024) {
                 if (!ctx.mounted || mySeq != loadSeq) return;
-                setDialogState(
-                  () => errorMsg = s.t(
+                setDialogState(() {
+                  loadingFile = false;
+                  errorMsg = s.t(
                     '备份文件超过 256 KB 上限，请确认选择了正确的 .llbak 文件',
                     'Backup file exceeds 256 KB limit',
-                  ),
-                );
+                  );
+                });
                 return;
               }
               final content = await f.readAsString();
               if (!ctx.mounted || mySeq != loadSeq) return;
               setDialogState(() {
+                loadingFile = false;
+                loadedFromPath = clean;
                 blobCtrl.text = content.trim();
                 errorMsg = null;
               });
@@ -422,14 +430,23 @@ Future<void> showBackupImportDialog(
               );
             } catch (e) {
               if (!ctx.mounted || mySeq != loadSeq) return;
-              setDialogState(() => errorMsg = e.toString());
+              setDialogState(() {
+                loadingFile = false;
+                errorMsg = e.toString();
+              });
             }
           }
 
           Future<void> runImport() async {
+            if (loadingFile) return;
+            final cleanPath = filePathCtrl.text.trim().replaceAll('"', '');
             var rawBlob = blobCtrl.text.trim();
-            if (rawBlob.isEmpty && filePathCtrl.text.trim().isNotEmpty) {
-              await loadFile(filePathCtrl.text);
+            // If the user typed a different file path after loading an earlier file, reload
+            // from the newly entered path instead of silently importing stale ciphertext.
+            if (cleanPath.isNotEmpty &&
+                (rawBlob.isEmpty ||
+                    (loadedFromPath != null && loadedFromPath != cleanPath))) {
+              await loadFile(cleanPath);
               if (!ctx.mounted) return;
               rawBlob = blobCtrl.text.trim();
             }
@@ -547,6 +564,19 @@ Future<void> showBackupImportDialog(
                           Expanded(
                             child: TextField(
                               controller: filePathCtrl,
+                              onChanged: (v) {
+                                final clean = v.trim().replaceAll('"', '');
+                                if (loadedFromPath != null &&
+                                    loadedFromPath != clean) {
+                                  loadSeq++;
+                                  setDialogState(() {
+                                    loadingFile = false;
+                                    loadedFromPath = null;
+                                    blobCtrl.clear();
+                                    errorMsg = null;
+                                  });
+                                }
+                              },
                               decoration: InputDecoration(
                                 isDense: true,
                                 labelText: s.t(
@@ -559,7 +589,9 @@ Future<void> showBackupImportDialog(
                           ),
                           const SizedBox(width: 8),
                           OutlinedButton(
-                            onPressed: () => loadFile(filePathCtrl.text),
+                            onPressed: (working || loadingFile)
+                                ? null
+                                : () => loadFile(filePathCtrl.text),
                             child: Text(s.t('载入文件', 'Load File')),
                           ),
                         ],
@@ -570,9 +602,13 @@ Future<void> showBackupImportDialog(
                       controller: blobCtrl,
                       maxLines: 3,
                       onChanged: (_) {
-                        if (errorMsg != null) {
-                          setDialogState(() => errorMsg = null);
-                        }
+                        // Invalidate any in-flight file read when user manually edits ciphertext.
+                        loadSeq++;
+                        setDialogState(() {
+                          loadingFile = false;
+                          loadedFromPath = null;
+                          if (errorMsg != null) errorMsg = null;
+                        });
                       },
                       decoration: InputDecoration(
                         labelText: s.t(
@@ -588,7 +624,10 @@ Future<void> showBackupImportDialog(
                             );
                             final text = data?.text?.trim() ?? '';
                             if (text.isNotEmpty && ctx.mounted) {
+                              loadSeq++;
                               setDialogState(() {
+                                loadingFile = false;
+                                loadedFromPath = null;
                                 blobCtrl.text = text;
                                 errorMsg = null;
                               });
@@ -700,7 +739,7 @@ Future<void> showBackupImportDialog(
                 child: Text(s.t('取消', 'Cancel')),
               ),
               FilledButton.icon(
-                onPressed: working ? null : runImport,
+                onPressed: (working || loadingFile) ? null : runImport,
                 icon: working
                     ? const SizedBox(
                         width: 14,

@@ -25,6 +25,7 @@ struct EmbeddedCoreHandle {
 }
 
 static CORE_HANDLE: OnceLock<Mutex<Option<EmbeddedCoreHandle>>> = OnceLock::new();
+static STOPPING_HANDLES: OnceLock<Mutex<Vec<Arc<(Mutex<bool>, Condvar)>>>> = OnceLock::new();
 static CORE_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CORE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -32,8 +33,42 @@ fn core_handle_mutex() -> &'static Mutex<Option<EmbeddedCoreHandle>> {
     CORE_HANDLE.get_or_init(|| Mutex::new(None))
 }
 
+fn stopping_handles_mutex() -> &'static Mutex<Vec<Arc<(Mutex<bool>, Condvar)>>> {
+    STOPPING_HANDLES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn core_lifecycle_mutex() -> &'static Mutex<()> {
     CORE_LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn drain_stopping_handles(timeout: Duration) -> bool {
+    let pending = {
+        let mut g = stopping_handles_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    let mut still_running = Vec::new();
+    for done in pending {
+        if !wait_for_exit(&done, timeout) {
+            still_running.push(done);
+        }
+    }
+    let all_done = still_running.is_empty();
+    if !all_done {
+        let mut g = stopping_handles_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.extend(still_running);
+    }
+    all_done
+}
+
+fn record_stopping_handle(done: Arc<(Mutex<bool>, Condvar)>) {
+    let mut g = stopping_handles_mutex()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.push(done);
 }
 
 fn wait_for_exit(exit_done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
@@ -117,6 +152,13 @@ fn start_core_impl(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
+    // Wait for any previously timed-out teardown to fully exit before spawning a fresh runtime,
+    // so two runtimes never overlap on the process-global EasyTier Android FFI state.
+    if !drain_stopping_handles(Duration::from_secs(3)) {
+        tracing::error!("Refusing startCore: previous LanLink Core instance has not finished exiting");
+        return -6;
+    }
+
     let old_handle = {
         let mut guard = match core_handle_mutex().lock() {
             Ok(g) => g,
@@ -140,7 +182,11 @@ fn start_core_impl(
         // Use notify_one() (stores permit) instead of notify_waiters() so shutdown is never lost
         // if axum::serve has not yet polled shutdown_notify.notified().
         old.shutdown.notify_one();
-        let _ = wait_for_exit(&old.exit_done, Duration::from_secs(2));
+        if !wait_for_exit(&old.exit_done, Duration::from_secs(3)) {
+            record_stopping_handle(old.exit_done);
+            tracing::error!("Previous LanLink Core did not exit within 3s; aborting startCore to prevent dual runtime overlap");
+            return -6;
+        }
     }
 
     // Re-check once after stopping any previous instance without holding the mutex across spawn/recv_timeout.
@@ -160,7 +206,11 @@ fn start_core_impl(
         if let Some(displaced) = guard.take() {
             drop(guard);
             displaced.shutdown.notify_one();
-            let _ = wait_for_exit(&displaced.exit_done, Duration::from_secs(2));
+            if !wait_for_exit(&displaced.exit_done, Duration::from_secs(3)) {
+                record_stopping_handle(displaced.exit_done);
+                tracing::error!("Displaced LanLink Core did not exit within 3s; aborting startCore");
+                return -6;
+            }
         }
     }
 
@@ -256,7 +306,9 @@ fn start_core_impl(
         Err(_) => {
             tracing::error!("Timed out waiting for embedded LanLink Core startup");
             shutdown_notify.notify_one();
-            let _ = wait_for_exit(&exit_done, Duration::from_secs(2));
+            if !wait_for_exit(&exit_done, Duration::from_secs(3)) {
+                record_stopping_handle(exit_done);
+            }
             -5
         }
     }
@@ -383,9 +435,10 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
             .take();
         if let Some(handle) = taken {
             handle.shutdown.notify_one();
-            if wait_for_exit(&handle.exit_done, Duration::from_secs(2)) {
+            if wait_for_exit(&handle.exit_done, Duration::from_secs(3)) {
                 0
             } else {
+                record_stopping_handle(handle.exit_done);
                 -2
             }
         } else {

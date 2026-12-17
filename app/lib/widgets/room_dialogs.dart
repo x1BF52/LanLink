@@ -87,17 +87,27 @@ Future<void> copyFriendlyInviteMessage(
   String? roomId,
 }) async {
   final s = controller.strings;
+  // Pin the target roomId and label BEFORE awaiting core RPC so a background focus switch
+  // cannot attach room B's label to room A's invite (or vice versa).
+  final snap = controller.snapshot;
+  final pinnedRoomId = (roomId != null && roomId.isNotEmpty)
+      ? roomId
+      : (snap.session.isActive
+          ? ((snap.session.roomId != null && snap.session.roomId!.isNotEmpty)
+              ? snap.session.roomId
+              : null)
+          : snap.activeRoom?.id);
+  final pinnedLabel = resolveInviteRoomLabel(controller, roomId: pinnedRoomId);
   try {
     final code = await controller.generateInvite(
       includeSecret: true,
       includeRelays: true,
-      roomId: roomId,
+      roomId: pinnedRoomId,
     );
-    final label = resolveInviteRoomLabel(controller, roomId: roomId);
     final msg = buildFriendlyInviteMessage(
       code,
       isZh: s.isZh,
-      roomLabel: label,
+      roomLabel: pinnedLabel,
     );
     await Clipboard.setData(ClipboardData(text: msg));
     controller.markInviteCopied(code);

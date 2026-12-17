@@ -422,6 +422,8 @@ try {
 
     # ==================== 5. Background / Foreground Lifecycle ====================
     Write-Section "5. 退后台 -> 回前台存活复检"
+    Write-Host "  -> 记录切后台前进程 PID..." -ForegroundColor DarkGray
+    $pidBeforeBg = Get-AppPid
     Write-Host "  -> 切回桌面（使用 HOME Intent，免安全输入权限）..." -ForegroundColor DarkGray
     $rHome = Invoke-Adb -AdbArgs @("shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
     if ($rHome.ExitCode -ne 0) {
@@ -439,10 +441,12 @@ try {
     Start-Sleep -Seconds 2
     Write-Host "  -> 检查前台进程 PID..." -ForegroundColor DarkGray
     $pidAfter = Get-AppPid
-    if ($rhBg.Status -eq 200 -and $pidAfter) {
-        Add-Pass "前后台切换存活" "后台健康探测=200，回前台 PID=$pidAfter"
+    if ($rhBg.Status -eq 200 -and $pidAfter -and (-not $pidBeforeBg -or $pidAfter -eq $pidBeforeBg)) {
+        Add-Pass "前后台切换存活" "后台健康探测=200，回前台同进程存活 PID=$pidAfter"
+    } elseif ($rhBg.Status -eq 200 -and $pidAfter) {
+        Add-Warn "前后台切换存活" "后台健康探测=200，但进程 PID 发生变化 ($pidBeforeBg -> $pidAfter，可能曾被系统回收重启)"
     } else {
-        Add-Fail "前后台切换存活" "bgHealth=$($rhBg.Status), pidAfter=$pidAfter"
+        Add-Fail "前后台切换存活" "bgHealth=$($rhBg.Status), pidBefore=$pidBeforeBg, pidAfter=$pidAfter"
     }
     Check-LogcatHealth "前后台切换后"
 

@@ -529,7 +529,7 @@ impl ConfigStore {
                 .create_new(true)
                 .open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
-            let _ = f.sync_all();
+            f.sync_all()?;
         }
         if let Err(e) = fs::rename(&tmp_path, &self.config_path) {
             let _ = fs::remove_file(&tmp_path);

@@ -252,11 +252,14 @@ extension _LiveRoomMembers on _LiveRoomPageState {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final isHost = snap.session.role == 'host';
+    final isNoTunClient = !isHost && snap.session.mode != 'tun';
     final gameIp = isHost
         ? (snap.session.virtualIp.isNotEmpty ? snap.session.virtualIp : '10.144.144.1')
-        : (snap.session.hostVirtualIp.isNotEmpty
-            ? snap.session.hostVirtualIp
-            : '10.144.144.1');
+        : (isNoTunClient
+            ? '127.0.0.1'
+            : (snap.session.hostVirtualIp.isNotEmpty
+                ? snap.session.hostVirtualIp
+                : '10.144.144.1'));
 
     if (!onlySelf && _searchQuery.isNotEmpty) {
       return Center(
@@ -313,10 +316,15 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                         '1. Share the invite link — friends join automatically in LanLink;\n'
                         '2. Connect to the host IP below in games or remote tools, or enable broadcast relay in Apps.',
                       )
-                    : s.t(
-                        '房主上线后自动显示，可在应用中使用下方地址连接：',
-                        'Host appears above once online. Connect via the address below:',
-                      ),
+                    : (isNoTunClient
+                        ? s.t(
+                            '免 VPN/免权限模式下，请在游戏或应用中连接下方本机映射地址（127.0.0.1:本地端口，可在「应用」页查看端口）：',
+                            'In No-VPN / No-TUN mode, connect in-game to the local loopback forward address below (127.0.0.1:<port>, see Apps tab):',
+                          )
+                        : s.t(
+                            '房主上线后自动显示，可在应用中使用下方地址连接：',
+                            'Host appears above once online. Connect via the address below:',
+                          )),
                 style: tt.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                   height: 1.48,

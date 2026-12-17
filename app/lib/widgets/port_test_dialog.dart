@@ -13,12 +13,17 @@ Future<void> showPortTestDialog(
   String defaultIp,
 ) async {
   final s = controller.strings;
+  final pinnedSessionId = controller.snapshot.session.isActive &&
+          controller.snapshot.session.sessionId.isNotEmpty
+      ? controller.snapshot.session.sessionId
+      : null;
   final ipCtrl = TextEditingController(text: defaultIp);
   final portCtrl = TextEditingController(text: '25565');
   final pingPortCtrl = TextEditingController();
   var diagTab = 'port'; // 'port' | 'ping'
   var proto = 'tcp';
   bool testing = false;
+  var reqSeq = 0;
   String? portError;
   PortTestResult? result;
   ContinuousPingReport? pingReport;
@@ -33,6 +38,7 @@ Future<void> showPortTestDialog(
           final tt = Theme.of(ctx).textTheme;
 
           Future<void> runTest() async {
+            final mySeq = ++reqSeq;
             if (diagTab == 'ping') {
               final rawPingPort = pingPortCtrl.text.trim();
               int? optPort;
@@ -63,11 +69,12 @@ Future<void> showPortTestDialog(
                   targetIp: ipCtrl.text.trim(),
                   port: optPort,
                   count: 6,
+                  sessionId: pinnedSessionId,
                 );
-                if (!ctx.mounted) return;
+                if (!ctx.mounted || mySeq != reqSeq) return;
                 setDialogState(() => pingReport = rep);
               } catch (e) {
-                if (!ctx.mounted) return;
+                if (!ctx.mounted || mySeq != reqSeq) return;
                 setDialogState(
                   () => pingReport = ContinuousPingReport(
                     targetIp: ipCtrl.text.trim(),
@@ -77,7 +84,7 @@ Future<void> showPortTestDialog(
                   ),
                 );
               } finally {
-                if (ctx.mounted) {
+                if (ctx.mounted && mySeq == reqSeq) {
                   setDialogState(() => testing = false);
                 }
               }
@@ -105,10 +112,10 @@ Future<void> showPortTestDialog(
                 port: p,
                 protocol: proto,
               );
-              if (!ctx.mounted) return;
+              if (!ctx.mounted || mySeq != reqSeq) return;
               setDialogState(() => result = res);
             } catch (e) {
-              if (!ctx.mounted) return;
+              if (!ctx.mounted || mySeq != reqSeq) return;
               setDialogState(
                 () => result = PortTestResult(
                   reachable: false,
@@ -117,7 +124,7 @@ Future<void> showPortTestDialog(
                 ),
               );
             } finally {
-              if (ctx.mounted) {
+              if (ctx.mounted && mySeq == reqSeq) {
                 setDialogState(() => testing = false);
               }
             }
@@ -199,8 +206,10 @@ Future<void> showPortTestDialog(
                                   ? null
                                   : () {
                                       setDialogState(() {
+                                        reqSeq++;
                                         portCtrl.text = preset.$2;
                                         portError = null;
+                                        result = null;
                                         proto = preset.$3;
                                       });
                                     },
@@ -214,6 +223,12 @@ Future<void> showPortTestDialog(
                             flex: 3,
                             child: TextField(
                               controller: ipCtrl,
+                              onChanged: (_) => setDialogState(() {
+                                reqSeq++;
+                                testing = false;
+                                result = null;
+                                pingReport = null;
+                              }),
                               decoration: InputDecoration(
                                 labelText: s.t('目标虚拟 IP', 'Target IP'),
                               ),

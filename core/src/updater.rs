@@ -1328,6 +1328,7 @@ pub type UpdateProgressCallback = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
 /// Download the latest single-file `LanLink.exe` via concurrent mirror racing + 4-thread Range
 /// chunking, verify Windows PE header, file size, and embedded-key Ed25519 signature, and
 /// (on Windows portable SFX launches) schedule automatic replacement + relaunch cleanly.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_and_apply_update(
     data_dir: PathBuf,
     info: UpdateInfo,
@@ -1335,6 +1336,8 @@ pub async fn download_and_apply_update(
     launcher_exe_override: Option<PathBuf>,
     parent_gui_pid: Option<u32>,
     relaunch_headless: bool,
+    relaunch_port: Option<u16>,
+    relaunch_easytier_dir: Option<PathBuf>,
     on_progress: Option<UpdateProgressCallback>,
 ) -> Result<ApplyUpdateResponse, String> {
     tokio::task::spawn_blocking(move || {
@@ -1345,6 +1348,8 @@ pub async fn download_and_apply_update(
             launcher_exe_override.as_deref(),
             parent_gui_pid,
             relaunch_headless,
+            relaunch_port,
+            relaunch_easytier_dir.as_deref(),
             on_progress.as_deref(),
         )
     })
@@ -1353,6 +1358,7 @@ pub async fn download_and_apply_update(
 }
 
 #[cfg(target_os = "android")]
+#[allow(clippy::too_many_arguments)]
 fn download_and_apply_blocking(
     _data_dir: &Path,
     _info: &UpdateInfo,
@@ -1360,6 +1366,8 @@ fn download_and_apply_blocking(
     _launcher_exe_override: Option<&Path>,
     _parent_gui_pid: Option<u32>,
     _relaunch_headless: bool,
+    _relaunch_port: Option<u16>,
+    _relaunch_easytier_dir: Option<&Path>,
     _on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
     Ok(ApplyUpdateResponse {
@@ -1372,6 +1380,7 @@ fn download_and_apply_blocking(
 }
 
 #[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
 fn download_and_apply_blocking(
     data_dir: &Path,
     info: &UpdateInfo,
@@ -1379,6 +1388,8 @@ fn download_and_apply_blocking(
     launcher_exe_override: Option<&Path>,
     parent_gui_pid: Option<u32>,
     relaunch_headless: bool,
+    relaunch_port: Option<u16>,
+    relaunch_easytier_dir: Option<&Path>,
     on_progress: Option<&(dyn Fn(UpdateProgress) + Send + Sync)>,
 ) -> Result<ApplyUpdateResponse, String> {
     if cfg!(target_os = "linux") {
@@ -1388,7 +1399,7 @@ fn download_and_apply_blocking(
         );
     }
     #[cfg(not(windows))]
-    let _ = relaunch_headless;
+    let _ = (relaunch_headless, relaunch_port, relaunch_easytier_dir);
     let emit = |downloaded_bytes: u64,
                 total_bytes: Option<u64>,
                 mirror: &str,
@@ -1791,6 +1802,9 @@ fn download_and_apply_blocking(
                 &target_exe,
                 parent_gui_pid.unwrap_or(0),
                 relaunch_headless,
+                relaunch_port,
+                Some(data_dir),
+                relaunch_easytier_dir,
             );
             let script_arg = script_path.to_string_lossy().into_owned();
             let wrote_script = OpenOptions::new()
@@ -1856,6 +1870,13 @@ fn download_and_apply_blocking(
         relaunch_cmd.arg("--after-update");
         if relaunch_headless {
             relaunch_cmd.arg("--headless").arg("--autostart");
+            if let Some(p) = relaunch_port.filter(|&p| p != 0 && p != 17890) {
+                relaunch_cmd.arg("--port").arg(p.to_string());
+            }
+            relaunch_cmd.arg("--data-dir").arg(data_dir);
+            if let Some(et_dir) = relaunch_easytier_dir {
+                relaunch_cmd.arg("--easytier-dir").arg(et_dir);
+            }
         }
         match relaunch_cmd
             .stdin(Stdio::null())
@@ -1910,22 +1931,39 @@ fn download_and_apply_blocking(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn build_apply_update_powershell_script(
     verified_sha256: &str,
     src: &Path,
     target_exe: &Path,
     gui_pid: u32,
     relaunch_headless: bool,
+    relaunch_port: Option<u16>,
+    relaunch_data_dir: Option<&Path>,
+    relaunch_easytier_dir: Option<&Path>,
 ) -> String {
     let verified_sha256 = verified_sha256.trim().to_ascii_lowercase();
     let src_esc = src.to_string_lossy().replace('\'', "''");
     let dst_esc = target_exe.to_string_lossy().replace('\'', "''");
     let expected_hash_esc = verified_sha256.replace('\'', "''");
-    let ps_arg_list = if relaunch_headless {
-        "@('--after-update','--headless','--autostart')"
-    } else {
-        "'--after-update'"
-    };
+    let mut ps_args: Vec<String> = vec!["'--after-update'".to_string()];
+    if relaunch_headless {
+        ps_args.push("'--headless'".to_string());
+        ps_args.push("'--autostart'".to_string());
+        if let Some(p) = relaunch_port.filter(|&p| p != 0 && p != 17890) {
+            ps_args.push("'--port'".to_string());
+            ps_args.push(format!("'{p}'"));
+        }
+        if let Some(dd) = relaunch_data_dir {
+            ps_args.push("'--data-dir'".to_string());
+            ps_args.push(format!("'{}'", dd.to_string_lossy().replace('\'', "''")));
+        }
+        if let Some(ed) = relaunch_easytier_dir {
+            ps_args.push("'--easytier-dir'".to_string());
+            ps_args.push(format!("'{}'", ed.to_string_lossy().replace('\'', "''")));
+        }
+    }
+    let ps_arg_list = format!("@({})", ps_args.join(","));
     format!(
         "\u{FEFF}$src = '{src_esc}'\n\
          $dst = '{dst_esc}'\n\
@@ -1949,13 +1987,12 @@ fn build_apply_update_powershell_script(
          for ($i = 0; $i -lt 20; $i++) {{\n\
              try {{\n\
                  if (Test-Path -LiteralPath $dst) {{\n\
-                     Copy-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction SilentlyContinue\n\
+                     Copy-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction Stop\n\
                  }}\n\
                  Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop\n\
                  $tmpHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash\n\
                  if ($tmpHash.ToLower() -ne '{expected_hash_esc}') {{ throw 'hash mismatch' }}\n\
                  Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop\n\
-                 Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
                  $replaced = $true\n\
                  break\n\
              }} catch {{\n\
@@ -1967,7 +2004,21 @@ fn build_apply_update_powershell_script(
              }}\n\
          }}\n\
          if ($replaced) {{\n\
-             Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
+             try {{\n\
+                 $proc = Start-Process -FilePath $dst -ArgumentList {ps_arg_list} -PassThru -ErrorAction Stop\n\
+                 Start-Sleep -Milliseconds 1200\n\
+                 if ($proc.HasExited -and $proc.ExitCode -ne 0 -and (Test-Path -LiteralPath $bak)) {{\n\
+                     Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
+                     Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
+                 }} else {{\n\
+                     Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
+                 }}\n\
+             }} catch {{\n\
+                 if (Test-Path -LiteralPath $bak) {{\n\
+                     Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
+                     Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
+                 }}\n\
+             }}\n\
          }} else {{\n\
              Start-Process -FilePath $src -ArgumentList {ps_arg_list}\n\
          }}\n",

@@ -22,7 +22,11 @@ Future<void> handleTunToggle(
   final s = controller.strings;
   try {
     if (!enable) {
-      final restarted = await controller.switchNetworkMode('no_tun');
+      final curSnap = controller.snapshot;
+      final sid = curSnap.session.isActive && curSnap.session.sessionId.isNotEmpty
+          ? curSnap.session.sessionId
+          : null;
+      final restarted = await controller.switchNetworkMode('no_tun', sessionId: sid);
       if (context.mounted) {
         final modeNameZh = Platform.isAndroid ? '免 VPN 模式' : '免权限模式';
         final modeNameEn = Platform.isAndroid ? 'No-VPN' : 'No-TUN';
@@ -42,6 +46,11 @@ Future<void> handleTunToggle(
     final preSnap = controller.snapshot;
     final wasActive = preSnap.session.isActive;
     final wasTempRoom = preSnap.isRunningTemporaryRoom;
+    final targetSavedRoomId = !wasTempRoom
+        ? ((preSnap.session.roomId != null && preSnap.session.roomId!.isNotEmpty)
+            ? preSnap.session.roomId
+            : preSnap.activeRoom?.id)
+        : null;
     final prevRole = preSnap.session.role;
     final wasCiv6ForThisRoom = preSnap.civ6.enabled &&
         (preSnap.civ6.ownerSessionId == null ||
@@ -129,8 +138,10 @@ Future<void> handleTunToggle(
       final elevated = await controller.elevateCoreInPlaceWindows();
       if (!elevated) {
         // Core may have been restarted in standard mode after UAC cancel; transparently restore
-        // the previously running No-TUN session(s) so cancelling UAC never drops the user's room.
+        // BOTH temporary and saved previously running No-TUN sessions so cancelling UAC never drops any room.
+        var failedRestoreCount = 0;
         if (wasActive && !controller.snapshot.session.isActive) {
+          var restoredCount = 0;
           if (wasTempRoom &&
               tempRecoveryPayload != null &&
               (tempRecoveryPayload.roomSecret?.isNotEmpty ?? false)) {
@@ -150,27 +161,35 @@ Future<void> handleTunToggle(
                 usePublicRelays: tempRecoveryPayload.usePublicRelays,
                 customPortForwards: tempRecoveryPayload.customPortForwards,
               );
-            } catch (_) {}
-          } else if (prevRunningSavedRoomIds.isNotEmpty) {
-            var restoredCount = 0;
-            for (final rid in prevRunningSavedRoomIds) {
-              try {
-                await controller.startActiveRoom(
-                  roomId: rid,
-                  concurrent: restoredCount > 0,
-                );
-                restoredCount++;
-              } catch (_) {}
+              restoredCount++;
+            } catch (_) {
+              failedRestoreCount++;
+            }
+          }
+          for (final rid in prevRunningSavedRoomIds) {
+            try {
+              await controller.startActiveRoom(
+                roomId: rid,
+                concurrent: restoredCount > 0,
+              );
+              restoredCount++;
+            } catch (_) {
+              failedRestoreCount++;
             }
           }
         }
         if (context.mounted) {
           context.showToast(
-            s.t(
-              '已取消授权，保持免权限模式',
-              'Authorization cancelled; staying in No-TUN mode',
-            ),
-            tone: ToastTone.info,
+            failedRestoreCount > 0
+                ? s.t(
+                    '已取消授权，但有 $failedRestoreCount 个原房间未能自动恢复，请手动重连',
+                    'Authorization cancelled; $failedRestoreCount previous room(s) failed to restore',
+                  )
+                : s.t(
+                    '已取消授权，保持免权限模式',
+                    'Authorization cancelled; staying in No-TUN mode',
+                  ),
+            tone: failedRestoreCount > 0 ? ToastTone.warning : ToastTone.info,
           );
         }
         return;
@@ -182,8 +201,8 @@ Future<void> handleTunToggle(
     var failedRestarts = 0;
     if (wasActive && elevatedNow) {
       // Elevating core restarted the daemon (which cleanly stopped the old session).
-      // NEVER call untargeted `switchNetworkMode('tun')` here when no session is running, or
-      // Rust would mutate an unrelated saved `active_room_id` when elevating a temporary room!
+      // ONLY switch the explicitly targeted room to TUN — keep all sibling concurrent saved rooms
+      // in their original configured mode instead of silently mutating their profiles!
       if (wasTempRoom &&
           tempRecoveryPayload != null &&
           (tempRecoveryPayload.roomSecret?.isNotEmpty ?? false)) {
@@ -208,35 +227,37 @@ Future<void> handleTunToggle(
         var startedCount = restarted ? 1 : 0;
         for (final rid in prevRunningSavedRoomIds) {
           try {
-            RoomProfile? room;
-            for (final r in controller.snapshot.rooms) {
-              if (r.id == rid) {
-                room = r;
-                break;
+            if (targetSavedRoomId != null && rid == targetSavedRoomId) {
+              RoomProfile? room;
+              for (final r in controller.snapshot.rooms) {
+                if (r.id == rid) {
+                  room = r;
+                  break;
+                }
               }
-            }
-            if (room != null && room.mode != 'tun') {
-              await controller.saveRoom(
-                id: room.id,
-                label: room.label,
-                role: room.role,
-                mode: 'tun',
-                roomName: room.roomName,
-                roomSecret: room.roomSecret,
-                peerUris: room.peerUris,
-                usePublicRelays: room.usePublicRelays,
-                civ6Addon: room.civ6Addon,
-                broadcastRelay: room.broadcastRelay,
-                broadcastPorts: room.broadcastPorts,
-                gamePresets: room.gamePresets,
-                hostVirtualIp: room.hostVirtualIp,
-                localVirtualIp: room.localVirtualIp,
-                proxyNetworks: room.proxyNetworks,
-                acceptRoutes: room.acceptRoutes,
-                allowWolRelay: room.allowWolRelay,
-                wolWhitelistOnly: room.wolWhitelistOnly,
-                wolDevices: room.wolDevices,
-              );
+              if (room != null && room.mode != 'tun') {
+                await controller.saveRoom(
+                  id: room.id,
+                  label: room.label,
+                  role: room.role,
+                  mode: 'tun',
+                  roomName: room.roomName,
+                  roomSecret: room.roomSecret,
+                  peerUris: room.peerUris,
+                  usePublicRelays: room.usePublicRelays,
+                  civ6Addon: room.civ6Addon,
+                  broadcastRelay: room.broadcastRelay,
+                  broadcastPorts: room.broadcastPorts,
+                  gamePresets: room.gamePresets,
+                  hostVirtualIp: room.hostVirtualIp,
+                  localVirtualIp: room.localVirtualIp,
+                  proxyNetworks: room.proxyNetworks,
+                  acceptRoutes: room.acceptRoutes,
+                  allowWolRelay: room.allowWolRelay,
+                  wolWhitelistOnly: room.wolWhitelistOnly,
+                  wolDevices: room.wolDevices,
+                );
+              }
             }
             await controller.startActiveRoom(
               roomId: rid,
@@ -250,7 +271,7 @@ Future<void> handleTunToggle(
         }
       } else if (!wasTempRoom) {
         await controller.switchNetworkMode('tun');
-        await controller.startActiveRoom();
+        await controller.startActiveRoom(roomId: targetSavedRoomId);
         restarted = true;
       }
     } else {
@@ -470,7 +491,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
       controller,
       body: s.t(
         '虚拟局域网 (TUN) 需要 Android VPN 授权，仅路由虚拟网段；也可改用免 VPN 模式。',
-        'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also join in No-TUN mode.',
+        'TUN mode needs Android VPN consent (only virtual LAN traffic is routed). You can also join in No-VPN mode.',
       ),
     );
     if (fallbackNoTun) {

@@ -84,7 +84,7 @@ trap 'cleanup 0' TERM INT
 # Wait until local daemon API responds (strict `--check` returns non-zero while daemon is booting)
 READY=0
 i=0
-while [ "$i" -lt 40 ]; do
+while [ "$i" -lt 20 ]; do
   if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
     echo "[LanLink Docker] Daemon exited prematurely!" >&2
     exit 1
@@ -94,7 +94,7 @@ while [ "$i" -lt 40 ]; do
     break
   fi
   i=$((i + 1))
-  sleep 0.5
+  sleep 1
 done
 if [ "$READY" -ne 1 ]; then
   echo "[LanLink Docker] Timed out waiting for daemon API readiness!" >&2
@@ -229,8 +229,12 @@ fi
 
 # Reconcile subnet / single-device (/32) gateway rules declaratively when container manages a room:
 # clearing both env vars on restart revokes previously persisted subnet/route authorizations.
+# Fail closed if revocation fails so the container never runs with stale subnet/WoL grants.
 if [ -n "${LANLINK_INVITE:-}" ] || [ -n "${LANLINK_ROOM_NAME:-}" ]; then
-  lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" subnet --clear >/dev/null || true
+  if ! lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" subnet --clear >/dev/null; then
+    echo "[LanLink Docker] ERROR: Failed to clear previous subnet/route rules; aborting to prevent stale exposure." >&2
+    cleanup 1
+  fi
   if [ -n "${LANLINK_SHARE_SUBNETS:-}" ]; then
     OLD_IFS="$IFS"
     IFS=','
@@ -267,7 +271,10 @@ if [ -n "${LANLINK_INVITE:-}" ] || [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   if is_true "${LANLINK_ALLOW_WOL_RELAY:-false}"; then
     lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" wol --relay on
   else
-    lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" wol --relay off >/dev/null || true
+    if ! lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" wol --relay off >/dev/null; then
+      echo "[LanLink Docker] ERROR: Failed to revoke previous WoL relay grant; aborting." >&2
+      cleanup 1
+    fi
   fi
 fi
 

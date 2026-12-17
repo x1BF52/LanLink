@@ -326,9 +326,22 @@ impl AppState {
 
         // Never accept routes that overlap this host's physical LAN (covers direct API start
         // as well as automatic hot-reload after Wi-Fi / network changes).
+        // Only exclude live LanLink TUN session subnets so enterprise /8 /12 /31 /32 and
+        // real physical 10.144.* networks remain strictly protected.
+        let live_tun_nets: Vec<Ipv4Network> = {
+            let mut nets = Vec::new();
+            for s in self.sessions.read().await.iter() {
+                let info = s.info.read().await;
+                if info.mode == NetworkMode::Tun {
+                    let (a, b, c) = parse_subnet_prefix(&info.host_virtual_ip);
+                    nets.push(Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24));
+                }
+            }
+            nets
+        };
         let mut conflicting_accept_routes: Vec<String> = Vec::new();
         req.accept_routes.retain(|r| {
-            if crate::network::cidr_overlaps_local_physical_lan(r) {
+            if crate::network::cidr_overlaps_local_physical_lan_excluding(r, &live_tun_nets) {
                 conflicting_accept_routes.push(r.clone());
                 false
             } else {
@@ -1144,6 +1157,33 @@ impl AppState {
 
         if civ6_enabled {
             let prev_civ6_owner = self.civ6_owner_session_id.read().await.clone();
+            let prev_owner_restore = if let Some(ref prev_oid) = prev_civ6_owner {
+                if prev_oid != &slot.session_id {
+                    let prev_enabled = self.civ6.lock().await.snapshot().await.enabled;
+                    if prev_enabled {
+                        if let Some(ps) = self.find_slot(Some(prev_oid)).await {
+                            let info = ps.info.read().await;
+                            let port = *ps.civ6_notun_tunnel_port.read().await;
+                            Some((
+                                prev_oid.clone(),
+                                info.mode,
+                                info.role,
+                                info.virtual_ip.clone(),
+                                info.host_virtual_ip.clone(),
+                                port,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let enable_res = {
                 let mut civ6 = self.civ6.lock().await;
                 civ6.enable(
@@ -1170,6 +1210,42 @@ impl AppState {
                 Err(e) => {
                     self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
                         .await;
+                    // Restore previous owner's Civ6 bridge if auto-enable tore it down before failing
+                    let restored_prev = if let Some((
+                        ref prev_oid,
+                        prev_mode,
+                        prev_role,
+                        ref prev_local,
+                        ref prev_host,
+                        prev_port,
+                    )) = prev_owner_restore
+                    {
+                        let mut civ6 = self.civ6.lock().await;
+                        civ6.set_target_host_ip(prev_host.clone());
+                        match civ6
+                            .enable(prev_mode, prev_role, prev_local, prev_host, prev_port)
+                            .await
+                        {
+                            Ok(()) => Some(prev_oid.clone()),
+                            Err(_) => {
+                                civ6.disable();
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(prev_oid) = restored_prev {
+                        *self.civ6_owner_session_id.write().await = Some(prev_oid.clone());
+                        if let Some(prev_slot) = self.find_slot(Some(&prev_oid)).await {
+                            prev_slot.info.write().await.civ6_addon = true;
+                        }
+                    } else if let Some(prev_oid) = prev_civ6_owner.as_deref() {
+                        *self.civ6_owner_session_id.write().await = None;
+                        if let Some(prev_slot) = self.find_slot(Some(prev_oid)).await {
+                            prev_slot.info.write().await.civ6_addon = false;
+                        }
+                    }
                 }
             }
         }
@@ -1618,11 +1694,34 @@ impl AppState {
 
     /// Stop either a specific session (`session_id`), the focused session (`None, false`), or all sessions (`stop_all = true`).
     pub async fn stop_session_by_id(&self, session_id: Option<&str>, stop_all: bool) {
+        self.stop_session_by_id_if_gen(session_id, stop_all, None)
+            .await;
+    }
+
+    /// Like `stop_session_by_id`, with optional atomic `expected_generation` guard so a stale
+    /// Android VPN teardown event can never stop a newer session generation under the same ID.
+    pub async fn stop_session_by_id_if_gen(
+        &self,
+        session_id: Option<&str>,
+        stop_all: bool,
+        expected_generation: Option<u64>,
+    ) {
         let _op_guard = self.session_op_lock.lock().await;
         *self.last_error_session.write().await = None;
         if stop_all {
             self.stop_all_sessions_locked(true).await;
         } else if let Some(slot) = self.find_slot(session_id).await {
+            if let Some(exp_gen) = expected_generation {
+                if exp_gen > 0 && slot.gen != exp_gen {
+                    tracing::debug!(
+                        "Skip stale stop_session_by_id_if_gen (session={}, expected_gen={}, actual_gen={})",
+                        slot.session_id,
+                        exp_gen,
+                        slot.gen
+                    );
+                    return;
+                }
+            }
             self.stop_single_slot_locked(&slot.session_id, true, true, true)
                 .await;
         } else {
@@ -2023,6 +2122,47 @@ impl AppState {
         only_if_notun: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         self.hot_reload_session_slot_for_gen(session_id, None, reason, only_if_notun)
+    }
+
+    pub(crate) fn hot_reload_session_slot_result<'a>(
+        self: &'a Arc<Self>,
+        session_id: &'a str,
+        reason: &'a str,
+        only_if_notun: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let _op_guard = self.session_op_lock.lock().await;
+            let Some(slot) = self.find_slot(Some(session_id)).await else {
+                return Err("目标会话已断开，无法热重载".to_string());
+            };
+            let pro_mode = self.persisted.read().await.settings.pro_mode;
+            let should_reload = {
+                let s = slot.info.read().await;
+                s.status == SessionStatus::Connected
+                    && (!only_if_notun
+                        || (s.mode == NetworkMode::NoTun
+                            && (s.role == RoomRole::Client || pro_mode)))
+            };
+            if !should_reload {
+                return Ok(());
+            }
+            let req = slot.last_req.read().await.clone();
+            self.append_log(
+                "info",
+                "session",
+                format!("检测到{reason}，正在热重载房间「{}」使其立即生效...", slot.label),
+            )
+            .await;
+            if let Err(e) = self
+                .start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
+                .await
+            {
+                self.append_log("warn", "session", format!("热重载失败: {e}"))
+                    .await;
+                return Err(e);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn hot_reload_session_slot_for_gen<'a>(

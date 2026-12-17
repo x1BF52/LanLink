@@ -93,16 +93,9 @@ impl AppState {
                     }
                 } else {
                     let before = rules.len();
-                    rules.retain(|r| {
-                        if r.preset_id.as_deref() == Some(preset_id) {
-                            return false;
-                        }
-                        !preset.ports.iter().any(|p| {
-                            r.remote_port == p.port
-                                && r.protocol == p.protocol
-                                && r.name.starts_with(&preset.name_zh)
-                        })
-                    });
+                    // Only remove rules explicitly belonging to this preset (never delete manual
+                    // user rules that happen to share a name prefix or port).
+                    rules.retain(|r| r.preset_id.as_deref() != Some(preset_id));
                     if rules.len() != before {
                         changed = true;
                     }
@@ -178,14 +171,7 @@ impl AppState {
                             if r.room_id.as_deref() != rid_ref {
                                 return true;
                             }
-                            if r.preset_id.as_deref() == Some(preset_id) {
-                                return false;
-                            }
-                            !preset.ports.iter().any(|p| {
-                                r.remote_port == p.port
-                                    && r.protocol == p.protocol
-                                    && r.name.starts_with(&preset.name_zh)
-                            })
+                            r.preset_id.as_deref() != Some(preset_id)
                         });
                         let mut removed = cfg.port_forwards.len() != before;
                         if let Some(ref active_id) = effective_room_id {
@@ -1131,23 +1117,33 @@ impl AppState {
             && session.role == RoomRole::Client
             && notun_port.is_none()
         {
+            let prev_host_override = slot.last_req.read().await.host_virtual_ip_override.clone();
             slot.last_req.write().await.host_virtual_ip_override = Some(host_ip.clone());
-            if let Some(prev_owner) = prev_owner_id {
-                if prev_owner != slot.session_id {
-                    if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
-                        prev_slot.info.write().await.civ6_addon = false;
-                    }
-                }
-            }
-            *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
-            slot.info.write().await.civ6_addon = true;
             // Persist target host IP and immediately hot-reload the No-TUN slot so EasyTier allocates
             // the dedicated UDP tunnel port and starts Civ6 in the exact No-TUN Client role.
             self.civ6.lock().await.set_target_host_ip(host_ip.clone());
             let reload_sid = slot.session_id.clone();
             drop(op_guard);
-            self.hot_reload_session_slot(&reload_sid, "启用文明 6 插件", true)
-                .await;
+            if let Err(err) = self
+                .hot_reload_session_slot_result(&reload_sid, "启用文明 6 插件", true)
+                .await
+            {
+                slot.last_req.write().await.civ6_addon = prev_slot_civ6;
+                slot.last_req.write().await.host_virtual_ip_override = prev_host_override;
+                slot.info.write().await.civ6_addon = prev_slot_civ6;
+                if let Some(ref rid) = target_room_id {
+                    let _ = self
+                        .mutate_persisted(|cfg| {
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                                room.civ6_addon = prev_room_civ6;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+                self.broadcast_snapshot().await;
+                return Err(format!("启用文明 6 插件后热重载失败: {err}"));
+            }
             return Ok(());
         }
 

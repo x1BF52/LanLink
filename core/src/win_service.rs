@@ -248,35 +248,133 @@ pub fn write_runtime_token_file(
     Ok(())
 }
 
-/// Copy `config.json`, `.secret.key`, and optional `plugins/` JSON files between two data directories.
+/// Copy `config.json`, `.secret.key`, and optional `plugins/` JSON files between two data directories
+/// transactionally via a staging folder, verifying that the staged `.secret.key` can decrypt all
+/// rooms in the staged `config.json` before replacing the destination files.
 pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
     if src == dst {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| format!("创建数据目录 {} 失败: {e}", dst.display()))?;
-    for fname in ["config.json", ".secret.key"] {
-        let s = src.join(fname);
-        if s.is_file() {
-            fs::copy(&s, dst.join(fname))
-                .map_err(|e| format!("同步 {fname} 到 {} 失败: {e}", dst.display()))?;
+
+    let stage_dir = dst.join(format!(".sync-stage-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("创建数据同步暂存目录 {} 失败: {e}", stage_dir.display()))?;
+
+    let result = (|| -> Result<(), String> {
+        let mut staged_core_files: Vec<&str> = Vec::new();
+        for fname in ["config.json", ".secret.key"] {
+            let s = src.join(fname);
+            if s.is_file() {
+                fs::copy(&s, stage_dir.join(fname))
+                    .map_err(|e| format!("暂存 {fname} 到 {} 失败: {e}", stage_dir.display()))?;
+                staged_core_files.push(fname);
+            }
         }
-    }
-    let src_plugins = src.join("plugins");
-    if src_plugins.is_dir() {
-        let dst_plugins = dst.join("plugins");
-        let _ = fs::create_dir_all(&dst_plugins);
-        if let Ok(entries) = fs::read_dir(&src_plugins) {
-            for entry in entries.flatten() {
+
+        // Verify staged config.json + .secret.key decrypt cleanly together before touching dst.
+        if staged_core_files.contains(&"config.json") && staged_core_files.contains(&".secret.key") {
+            let staged_store = crate::config::ConfigStore::new(stage_dir.clone())
+                .map_err(|e| format!("校验暂存数据目录失败: {e}"))?;
+            let (cfg, warning) = staged_store
+                .load_with_warning()
+                .map_err(|e| format!("校验暂存 config.json 失败: {e}"))?;
+            if let Some(w) = warning {
+                return Err(format!("暂存 config.json 校验异常，已取消迁移: {w}"));
+            }
+            for room in &cfg.rooms {
+                staged_store
+                    .decrypt_secret(&room.encrypted_secret)
+                    .map_err(|e| {
+                        format!(
+                            "暂存配置与密钥不匹配（无法解密房间「{}」），已取消迁移: {e}",
+                            room.label
+                        )
+                    })?;
+            }
+        }
+
+        // Stage plugins strictly before committing
+        let mut staged_plugins: Vec<std::ffi::OsString> = Vec::new();
+        let src_plugins = src.join("plugins");
+        if src_plugins.is_dir() {
+            let stage_plugins = stage_dir.join("plugins");
+            fs::create_dir_all(&stage_plugins)
+                .map_err(|e| format!("创建暂存插件目录失败: {e}"))?;
+            let entries = fs::read_dir(&src_plugins)
+                .map_err(|e| format!("读取源插件目录 {} 失败: {e}", src_plugins.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("遍历源插件目录失败: {e}"))?;
                 let p = entry.path();
                 if p.is_file() {
-                    if let Some(name) = p.file_name() {
-                        let _ = fs::copy(&p, dst_plugins.join(name));
-                    }
+                    let name = entry.file_name();
+                    fs::copy(&p, stage_plugins.join(&name))
+                        .map_err(|e| format!("暂存插件 {} 失败: {e}", name.to_string_lossy()))?;
+                    staged_plugins.push(name);
                 }
             }
         }
-    }
-    Ok(())
+
+        // Back up previous destination core files, commit staged files, and roll back on any failure.
+        let mut backups: Vec<(&str, PathBuf)> = Vec::new();
+        for &fname in &staged_core_files {
+            let dst_file = dst.join(fname);
+            if dst_file.is_file() {
+                let bak = dst.join(format!("{fname}.sync-bak"));
+                let _ = fs::remove_file(&bak);
+                fs::copy(&dst_file, &bak)
+                    .map_err(|e| format!("备份旧 {fname} 失败，已中止迁移: {e}"))?;
+                backups.push((fname, bak));
+            }
+        }
+
+        let commit_core = (|| -> Result<(), String> {
+            for &fname in &staged_core_files {
+                let from = stage_dir.join(fname);
+                let to = dst.join(fname);
+                if fs::rename(&from, &to).is_err() {
+                    fs::copy(&from, &to)
+                        .map_err(|e| format!("提交 {fname} 到 {} 失败: {e}", dst.display()))?;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(commit_err) = commit_core {
+            for (fname, bak) in &backups {
+                let to = dst.join(fname);
+                if fs::rename(bak, &to).is_err() {
+                    let _ = fs::copy(bak, &to);
+                }
+            }
+            return Err(commit_err);
+        }
+
+        for (_, bak) in backups {
+            let _ = fs::remove_file(bak);
+        }
+
+        if !staged_plugins.is_empty() {
+            let dst_plugins = dst.join("plugins");
+            fs::create_dir_all(&dst_plugins)
+                .map_err(|e| format!("创建目标插件目录 {} 失败: {e}", dst_plugins.display()))?;
+            let stage_plugins = stage_dir.join("plugins");
+            for name in staged_plugins {
+                let from = stage_plugins.join(&name);
+                let to = dst_plugins.join(&name);
+                if fs::rename(&from, &to).is_err() {
+                    fs::copy(&from, &to).map_err(|e| {
+                        format!("提交插件 {} 失败: {e}", name.to_string_lossy())
+                    })?;
+                }
+            }
+        }
+
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    result
 }
 
 pub fn read_service_meta() -> Option<ServiceMeta> {
@@ -1019,7 +1117,19 @@ mod win_impl {
             return Ok((false, "Windows 系统服务配置已同步更新".to_string()));
         }
         if active_run_mode == "upgrade_cli" {
-            let _ = run_hidden("sc.exe", &["start", SERVICE_NAME]);
+            let start_out = run_hidden("sc.exe", &["start", SERVICE_NAME])
+                .map_err(|e| format!("升级后启动 Windows 服务失败: {e}"))?;
+            if !start_out.status.success() {
+                let (_, running) = query_sc_status();
+                if !running {
+                    return Err(format!(
+                        "Windows 服务已更新但重启失败 (sc start exit {:?}): {} {}",
+                        start_out.status.code(),
+                        String::from_utf8_lossy(&start_out.stdout).trim(),
+                        String::from_utf8_lossy(&start_out.stderr).trim()
+                    ));
+                }
+            }
             return Ok((false, "Windows 系统服务已原地升级并重启".to_string()));
         }
 
@@ -1043,7 +1153,9 @@ mod win_impl {
             if !m.user_data_dir.trim().is_empty() {
                 let user_dir = PathBuf::from(&m.user_data_dir);
                 if svc_data.is_dir() && user_dir != svc_data {
-                    let _ = sync_data_dir_files(&svc_data, &user_dir);
+                    sync_data_dir_files(&svc_data, &user_dir).map_err(|e| {
+                        format!("卸载前同步服务配置回本地用户目录失败，已中止卸载以防丢失房间数据: {e}")
+                    })?;
                 }
             }
         }
@@ -1081,12 +1193,17 @@ mod win_impl {
         }
 
         let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
+        let mut stopped_cleanly = false;
         for _ in 0..40 {
             let (inst, _, stopped) = query_sc_status_full();
             if !inst || stopped {
+                stopped_cleanly = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+        if !stopped_cleanly {
+            return Err("停止 LanLinkService 超时，服务仍在运行中，请稍后重试卸载".to_string());
         }
         let del_out = run_hidden("sc.exe", &["delete", SERVICE_NAME])
             .map_err(|e| format!("执行 sc delete 失败: {e}"))?;
@@ -1473,14 +1590,23 @@ SERVICE_NAME: LanLinkService
         let src = root.join("src");
         let dst = root.join("dst");
         fs::create_dir_all(src.join("plugins")).unwrap();
-        fs::write(src.join("config.json"), r#"{"ok":true}"#).unwrap();
-        fs::write(src.join(".secret.key"), [42u8; 32]).unwrap();
+        let src_store = crate::config::ConfigStore::new(src.clone()).unwrap();
+        let (cfg, warn) = src_store.load_with_warning().unwrap();
+        assert!(warn.is_none());
+        src_store.save(&cfg).unwrap();
+        let src_cfg_raw = fs::read_to_string(src.join("config.json")).unwrap();
+        let src_key_raw = fs::read(src.join(".secret.key")).unwrap();
         fs::write(src.join("plugins").join("custom.json"), r#"[]"#).unwrap();
 
         sync_data_dir_files(&src, &dst).unwrap();
-        assert_eq!(fs::read_to_string(dst.join("config.json")).unwrap(), r#"{"ok":true}"#);
-        assert_eq!(fs::read(dst.join(".secret.key")).unwrap(), vec![42u8; 32]);
+        assert_eq!(fs::read_to_string(dst.join("config.json")).unwrap(), src_cfg_raw);
+        assert_eq!(fs::read(dst.join(".secret.key")).unwrap(), src_key_raw);
         assert!(dst.join("plugins").join("custom.json").is_file());
+
+        // Corrupt source key -> sync must reject mismatched config+key and keep dst intact
+        fs::write(src.join(".secret.key"), [7u8; 32]).unwrap();
+        assert!(sync_data_dir_files(&src, &dst).is_err());
+        assert_eq!(fs::read(dst.join(".secret.key")).unwrap(), src_key_raw);
 
         let tok_path = root.join("token.txt");
         let tok = generate_runtime_token();

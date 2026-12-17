@@ -441,14 +441,24 @@ fn main() {
             if std::io::Write::write_all(&mut stream, req.as_bytes()).is_err() {
                 return false;
             }
-            let mut buf = [0u8; 512];
-            match std::io::Read::read(&mut stream, &mut buf) {
-                Ok(n) if n > 0 => {
-                    let s = String::from_utf8_lossy(&buf[..n]);
-                    s.contains("\"app\"") && s.contains("LanLink")
+            let mut resp = Vec::with_capacity(512);
+            let mut chunk = [0u8; 512];
+            while resp.len() < 4096 {
+                match std::io::Read::read(&mut stream, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => resp.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
                 }
-                _ => false,
             }
+            if resp.is_empty() {
+                return false;
+            }
+            let s = String::from_utf8_lossy(&resp);
+            let status_ok = s
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("HTTP/1.") && line.contains(" 200"));
+            status_ok && s.contains("\"service\"") && s.contains("lanlink-core")
         };
 
         if after_update {

@@ -499,6 +499,8 @@ struct StopSessionRequest {
     session_id: Option<String>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    expected_generation: Option<u64>,
 }
 
 async fn stop_session(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
@@ -508,9 +510,12 @@ async fn stop_session(State(state): State<Arc<AppState>>, body: Bytes) -> impl I
     };
     let session_id = req.session_id;
     let all = req.all;
+    let expected_generation = req.expected_generation;
     // Shield stop_session() from HTTP client cancellation so Wintun & firewall cleanup always completes.
     let _ = tokio::spawn(async move {
-        state.stop_session_by_id(session_id.as_deref(), all).await;
+        state
+            .stop_session_by_id_if_gen(session_id.as_deref(), all, expected_generation)
+            .await;
     })
     .await;
     (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
