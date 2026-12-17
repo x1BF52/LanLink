@@ -426,7 +426,7 @@ pub fn detect_arp_neighbors() -> Vec<crate::models::ArpNeighbor> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        if let Ok(output) = std::process::Command::new("arp")
+        if let Ok(output) = std::process::Command::new(crate::win_util::system32_tool("arp.exe"))
             .arg("-a")
             .creation_flags(0x0800_0000)
             .output()

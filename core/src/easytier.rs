@@ -243,6 +243,9 @@ pub fn discover_easytier_binaries(custom_dir: Option<&Path>) -> EasyTierBinaries
             search_dirs.push(parent.join("bin"));
             if let Some(grand) = parent.parent() {
                 search_dirs.push(grand.join("bin"));
+                // Prefer CLI's dedicated `/usr/lib/lanlink-cli/bin` ahead of GUI's `/usr/lib/lanlink/bin`
+                // so `/usr/bin/lanlink` never accidentally loads stale/GUI-bundled EasyTier binaries.
+                search_dirs.push(grand.join("lib").join("lanlink-cli").join("bin"));
                 search_dirs.push(grand.join("lib").join("lanlink").join("bin"));
             }
         }
@@ -580,26 +583,30 @@ pub fn build_easytier_toml(
         }) {
             continue;
         }
+        let mapped_cidr = match rule.mapped_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw_mapped) => {
+                let Ok((map_net, map_prefix, norm_map)) =
+                    crate::network::validate_private_cidr_or_host_ip(raw_mapped, 16, 32)
+                else {
+                    // Explicit mapping requested but invalid: reject the whole rule instead of
+                    // silently downgrading to unmapped raw physical subnet sharing.
+                    continue;
+                };
+                if map_prefix != cidr_prefix
+                    || norm_map == norm_cidr
+                    || virtual_net.is_some_and(|vnet| {
+                        crate::network::cidrs_overlap(map_net, map_prefix, vnet.network_addr(), 24)
+                    })
+                {
+                    continue;
+                }
+                Some(sanitize(&norm_map))
+            }
+        };
         if !seen_proxy_cidrs.insert(norm_cidr.clone()) {
             continue;
         }
-        let mapped_cidr = rule.mapped_cidr.as_ref().and_then(|raw_mapped| {
-            let Ok((map_net, map_prefix, norm_map)) =
-                crate::network::validate_private_cidr_or_host_ip(raw_mapped, 16, 32)
-            else {
-                return None;
-            };
-            if map_prefix == cidr_prefix
-                && norm_map != norm_cidr
-                && !virtual_net.is_some_and(|vnet| {
-                    crate::network::cidrs_overlap(map_net, map_prefix, vnet.network_addr(), 24)
-                })
-            {
-                Some(sanitize(&norm_map))
-            } else {
-                None
-            }
-        });
         proxy_networks.push(TomlProxyNetwork {
             cidr: sanitize(&norm_cidr),
             mapped_cidr,

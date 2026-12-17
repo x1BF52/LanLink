@@ -265,9 +265,12 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                 if (showRelayBar) true,
                 if (showAddonStrip) true,
               ].length;
+              final estimatedHeaderHeight =
+                  (isCompact ? 176.0 : 128.0) + activeHeaderBannerCount * 68.0;
               final useWholePageScroll = compactHeight ||
                   box.maxHeight < 520 ||
-                  activeHeaderBannerCount >= 4;
+                  activeHeaderBannerCount >= 3 ||
+                  (box.maxHeight - estimatedHeaderHeight) < 260;
               final headerItems = <Widget>[
                 if (snap.sessions.length >= 2) ...[
                   _buildMultiSessionBar(context, snap),

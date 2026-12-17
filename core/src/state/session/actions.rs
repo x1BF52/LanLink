@@ -331,6 +331,11 @@ impl AppState {
         if target_ip == local_vip {
             return Err("不能戳自己".into());
         }
+        let lo = local_vip.octets();
+        let to = target_ip.octets();
+        if to[0] != lo[0] || to[1] != lo[1] || to[2] != lo[2] || to[3] == 0 || to[3] == 255 {
+            return Err("目标成员虚拟 IP 不在当前房间虚拟子网内".into());
+        }
 
         // Verify target IP is currently a live non-self peer in this room
         let target_name = {
@@ -413,6 +418,11 @@ impl AppState {
         let relay_ip: Ipv4Addr = relay_str
             .parse()
             .map_err(|_| format!("代发节点虚拟 IP 无效：`{relay_str}`"))?;
+        let lo = local_vip.octets();
+        let ro = relay_ip.octets();
+        if ro[0] != lo[0] || ro[1] != lo[1] || ro[2] != lo[2] || ro[3] == 0 || ro[3] == 255 {
+            return Err(format!("代发节点虚拟 IP `{relay_ip}` 不在当前房间虚拟子网内"));
+        }
 
         if relay_ip != local_vip {
             if mode != NetworkMode::Tun {

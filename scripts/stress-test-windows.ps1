@@ -252,7 +252,7 @@ try {
     $verOut = (& $resolvedCore --version 2>&1 | Out-String).Trim()
     if ($verOut -match "(\d+\.\d+\.\d+)") { $detectedVer = $Matches[1] }
 } catch {}
-$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.6" }
+$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.7" }
 $keepCurExe = Join-Path $updatesDir "LanLink-v$keepCurVer.exe"
 foreach ($f in @($staleExe, $stalePart, $stalePs1, $keepCurExe)) {
     [System.IO.File]::WriteAllText($f, "dummy")
@@ -287,6 +287,8 @@ function Write-CoreCrashDiagnostics([string]$Context) {
     }
 }
 
+$prevOfflineEnv = $env:LANLINK_OFFLINE_TEST
+$env:LANLINK_OFFLINE_TEST = "1"
 try {
     # Launch isolated lanlink-core daemon
     $argString = "--port $Port --data-dir `"$tempDataDir`" --easytier-dir `"$easytierDir`" --auth-token $($script:AuthToken)"
@@ -1073,6 +1075,11 @@ try {
         try { $coreProc.Kill() } catch {}
     }
 } finally {
+    if ($null -eq $prevOfflineEnv) {
+        Remove-Item Env:LANLINK_OFFLINE_TEST -ErrorAction SilentlyContinue
+    } else {
+        $env:LANLINK_OFFLINE_TEST = $prevOfflineEnv
+    }
     if ($coreProc -and -not $coreProc.HasExited) {
         try { $coreProc.Kill() } catch {}
     }

@@ -337,7 +337,7 @@ impl AppState {
         let _ = ensure_plugins_dir(store.data_dir());
         let (persisted, load_warning) = store
             .load_with_warning()
-            .unwrap_or_else(|e| (PersistedConfig::default(), Some(format!("加载配置失败: {e}"))));
+            .map_err(|e| format!("加载配置失败: {e}"))?;
         let (ws_tx, _) = broadcast::channel(128);
         let logs_dir = store.data_dir().join("logs");
         let _ = fs::create_dir_all(&logs_dir);

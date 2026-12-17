@@ -301,13 +301,21 @@ class ActiveSessionEntry {
       peers.where((p) => !p.isPublicServer).toList();
 
   factory ActiveSessionEntry.fromJson(Map<String, dynamic> json) {
+    final entrySessionId = (json['session_id'] as String?) ?? '';
+    final rawSession = json['session'] is Map<String, dynamic>
+        ? Map<String, dynamic>.from(json['session'] as Map<String, dynamic>)
+        : <String, dynamic>{};
+    if ((rawSession['session_id'] as String? ?? '').isEmpty &&
+        entrySessionId.isNotEmpty) {
+      rawSession['session_id'] = entrySessionId;
+    }
     return ActiveSessionEntry(
-      sessionId: (json['session_id'] as String?) ?? '',
+      sessionId: entrySessionId,
       roomId: json['room_id'] as String?,
       label: (json['label'] as String?) ?? '',
       isEphemeral: (json['is_ephemeral'] as bool?) ?? false,
-      session: json['session'] is Map<String, dynamic>
-          ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
+      session: rawSession.isNotEmpty
+          ? ActiveSessionInfo.fromJson(rawSession)
           : const ActiveSessionInfo(),
       peers: ((json['peers'] as List?) ?? const [])
           .whereType<Map<String, dynamic>>()
@@ -925,8 +933,8 @@ class UpdateProgress {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.9.6',
-    this.latestVersion = '0.9.6',
+    this.currentVersion = '0.9.7',
+    this.latestVersion = '0.9.7',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -954,10 +962,10 @@ class UpdateInfo {
     return UpdateInfo(
       currentVersion: json['current_version'] is String
           ? json['current_version'] as String
-          : '0.9.6',
+          : '0.9.7',
       latestVersion: json['latest_version'] is String
           ? json['latest_version'] as String
-          : '0.9.6',
+          : '0.9.7',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes:
           json['release_notes'] is String ? json['release_notes'] as String : '',
@@ -1541,7 +1549,7 @@ class PokeEvent {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.9.6',
+    this.coreVersion = '0.9.7',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.sessions = const [],
@@ -1725,7 +1733,7 @@ class AppSnapshot {
     return AppSnapshot(
       coreVersion: json['core_version'] is String
           ? json['core_version'] as String
-          : '0.9.6',
+          : '0.9.7',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

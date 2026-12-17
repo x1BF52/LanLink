@@ -57,10 +57,11 @@ Future<void> showNicknameDialog(
           title: Text(s.t('设置联机昵称', 'Set Multiplayer Nickname')),
           content: SizedBox(
             width: responsiveDialogWidth(ctx, 480),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                 Text(
                   s.t(
                     '好友在房间成员列表中看到的名字：',
@@ -119,6 +120,7 @@ Future<void> showNicknameDialog(
                   ),
                 ],
               ],
+            ),
             ),
           ),
           actions: [
@@ -847,19 +849,55 @@ Future<void> showShareInviteDialog(
               ? snap.session.roomId
               : null)
           : snap.activeRoom?.id);
-  final isLive = snap.session.isActive;
-  final activePresets = controller.activeGenericPresets;
+  RoomProfile? targetRoom;
+  if (resolvedRoomId != null && resolvedRoomId.isNotEmpty) {
+    for (final r in snap.rooms) {
+      if (r.id == resolvedRoomId) {
+        targetRoom = r;
+        break;
+      }
+    }
+  }
+  final ActiveSessionEntry? targetRunningEntry = targetRoom != null
+      ? snap.findRunningSessionForRoom(targetRoom)
+      : (snap.session.isActive &&
+              (resolvedRoomId == null || resolvedRoomId.isEmpty)
+          ? ActiveSessionEntry(
+              sessionId: snap.session.sessionId,
+              roomId: snap.session.roomId,
+              label: snap.session.label,
+              isEphemeral: snap.isRunningTemporaryRoom,
+              session: snap.session,
+              peers: snap.peers,
+            )
+          : null);
+  final isLive = targetRunningEntry != null;
+  final targetSid = targetRunningEntry?.sessionId;
+  final resolvedTargetRoom = targetRoom;
+  final activePresets = resolvedTargetRoom != null
+      ? controller.presets
+          .where(
+            (p) =>
+                !p.requiresSpecialAdapter &&
+                resolvedTargetRoom.gamePresets.contains(p.id),
+          )
+          .toList()
+      : controller.activeGenericPresets;
   final broadcastOn = isLive
       ? (snap.broadcastRelay.enabled &&
           (snap.broadcastRelay.ownerSessionId == null ||
-              snap.broadcastRelay.ownerSessionId == snap.session.sessionId))
-      : (snap.activeRoom?.broadcastRelay ?? false);
+              snap.broadcastRelay.ownerSessionId == targetSid))
+      : (resolvedTargetRoom?.broadcastRelay ?? false);
   final civ6On = isLive
       ? (snap.civ6.enabled &&
           (snap.civ6.ownerSessionId == null ||
-              snap.civ6.ownerSessionId == snap.session.sessionId))
-      : (snap.activeRoom?.civ6Addon ?? false);
-  final isTun = controller.isTunEnabled;
+              snap.civ6.ownerSessionId == targetSid))
+      : (resolvedTargetRoom?.civ6Addon ?? false);
+  final isTun = isLive
+      ? targetRunningEntry.session.isTun
+      : (resolvedTargetRoom != null
+          ? resolvedTargetRoom.isTun
+          : controller.isTunEnabled);
 
   var regenSeq = 0;
   var regenerating = false;
@@ -901,10 +939,11 @@ Future<void> showShareInviteDialog(
           title: Text(s.t('分享一键联机链接', 'Share Invite Link')),
           content: SizedBox(
             width: responsiveDialogWidth(ctx, 560),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                 Text(
                   s.t(
                     '复制口令发给好友，打开 LanLink 即可加入：',
@@ -1009,6 +1048,7 @@ Future<void> showShareInviteDialog(
                   ),
               ],
             ),
+            ),
           ),
           actions: [
             if (resolvedRoomId != null)
@@ -1050,7 +1090,7 @@ Future<void> showShareInviteDialog(
                         isZh: s.isZh,
                         roomLabel: resolveInviteRoomLabel(
                           controller,
-                          roomId: roomId,
+                          roomId: resolvedRoomId,
                         ),
                       );
                       try {

@@ -274,7 +274,9 @@ class DashboardPage extends StatelessWidget {
     final probedNodes = enabledList.where((r) => r.reachable != null).length;
     final nodesOk = reachableNodes > 0;
     final allUnreachable =
-        enabledNodes > 0 && probedNodes > 0 && !nodesOk;
+        enabledNodes > 0 && probedNodes == enabledNodes && !nodesOk;
+    final partialUnreachable =
+        enabledNodes > 0 && probedNodes > 0 && probedNodes < enabledNodes && !nodesOk;
     final activePresets = c.activeGenericPresets;
 
     return CommonCard(
@@ -299,19 +301,25 @@ class DashboardPage extends StatelessWidget {
                       ? Icons.check_circle_rounded
                       : (allUnreachable
                           ? Icons.cloud_off_rounded
-                          : (enabledNodes == 0
-                              ? Icons.cloud_queue_rounded
-                              : Icons.speed_rounded)),
+                          : (partialUnreachable
+                              ? Icons.warning_amber_rounded
+                              : (enabledNodes == 0
+                                  ? Icons.cloud_queue_rounded
+                                  : Icons.speed_rounded))),
                   backgroundColor: nodesOk
                       ? cs.primaryContainer
                       : (allUnreachable
                           ? cs.errorContainer
-                          : cs.surfaceContainerHighest),
+                          : (partialUnreachable
+                              ? cs.tertiaryContainer
+                              : cs.surfaceContainerHighest)),
                   foregroundColor: nodesOk
                       ? cs.onPrimaryContainer
                       : (allUnreachable
                           ? cs.onErrorContainer
-                          : cs.onSurfaceVariant),
+                          : (partialUnreachable
+                              ? cs.onTertiaryContainer
+                              : cs.onSurfaceVariant)),
                   label: nodesOk
                       ? s.t(
                           '$reachableNodes/$enabledNodes 节点可用',
@@ -324,7 +332,12 @@ class DashboardPage extends StatelessWidget {
                                   '0/$enabledNodes 节点不可达',
                                   '0/$enabledNodes unreachable',
                                 )
-                              : s.t('节点待测速', 'Nodes unprobed'))),
+                              : (partialUnreachable
+                                  ? s.t(
+                                      '已测 $probedNodes/$enabledNodes 不可达',
+                                      '0/$probedNodes tested ok',
+                                    )
+                                  : s.t('节点待测速', 'Nodes unprobed')))),
                 ),
               ),
               if (activePresets.isNotEmpty)
@@ -739,7 +752,7 @@ class DashboardPage extends StatelessWidget {
                   style: TextButton.styleFrom(
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     minimumSize: const Size(0, 34),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    padding: lanLinkButtonPadding(horizontal: 10),
                     foregroundColor: cs.error,
                   ),
                   onPressed: c.busy

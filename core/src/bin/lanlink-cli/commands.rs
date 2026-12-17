@@ -4,8 +4,9 @@ use std::process::Command;
 
 use lanlink_core::config::decode_invite;
 use lanlink_core::models::{
-    AppSnapshot, GenerateInviteRequest, NetworkMode, ProxyNetworkRule, RoomProfile,
-    RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest, WakeWolRequest, WolDevice,
+    AddPortForwardRequest, AppSnapshot, GenerateInviteRequest, NetworkMode, ProxyNetworkRule,
+    RoomProfile, RoomProfileInput, RoomRole, SessionStatus, StartSessionRequest, WakeWolRequest,
+    WolDevice,
 };
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -177,8 +178,11 @@ pub(crate) fn do_host_command(
                     mode_label(m),
                     sanitize_for_terminal(&existing_host.label)
                 ));
+                // Persist target mode BEFORE starting so `--mode no-tun` never tries TUN first.
+                let mut upd = room_to_input(existing_host);
+                upd.mode = m;
+                client.update_room(&existing_host.id, &upd)?;
                 client.start_active_room(Some(&existing_host.id), concurrent)?;
-                client.switch_mode(m, None)?;
             } else {
                 pal.info(&format!(
                     "正在后台启动房主房间「{}」...",
@@ -351,6 +355,29 @@ pub(crate) fn do_join_command(
             })?;
             saved.id
         };
+        // Migrate any custom port forwards carried by the invite onto the saved room (avoiding duplicates).
+        if !payload.custom_port_forwards.is_empty() {
+            let latest_snap = client.snapshot().unwrap_or_else(|_| snap.clone());
+            for cf in &payload.custom_port_forwards {
+                let already_exists = latest_snap.port_forwards.iter().any(|existing| {
+                    existing.room_id.as_deref() == Some(room_id.as_str())
+                        && existing.protocol == cf.protocol
+                        && existing.local_port == cf.local_port
+                        && existing.remote_port == cf.remote_port
+                });
+                if !already_exists {
+                    let _ = client.add_port_forward(&AddPortForwardRequest {
+                        name: cf.name.clone(),
+                        protocol: cf.protocol,
+                        local_port: cf.local_port,
+                        remote_port: cf.remote_port,
+                        preset_id: None,
+                        remote_ip: None,
+                        room_id: Some(room_id.clone()),
+                    });
+                }
+            }
+        }
         client.start_active_room(Some(&room_id), concurrent)?;
         let after = client.snapshot()?;
         if after.session.mode != mode {
@@ -475,7 +502,7 @@ pub(crate) fn do_subnet_command(
     }
     let mut modified = false;
     let mut input = room_to_input(&target);
-    if clear {
+    if clear && (!input.proxy_networks.is_empty() || !input.accept_routes.is_empty()) {
         input.proxy_networks.clear();
         input.accept_routes.clear();
         modified = true;
@@ -494,7 +521,10 @@ pub(crate) fn do_subnet_command(
     }
 
     let final_room = if modified {
-        if !snap.settings.pro_mode {
+        // Only auto-enable Pro mode when adding/keeping subnet rules; clearing rules must never flip `pro_mode = true`.
+        if !snap.settings.pro_mode
+            && (!input.proxy_networks.is_empty() || !input.accept_routes.is_empty())
+        {
             let mut next_settings = snap.settings.clone();
             next_settings.pro_mode = true;
             let _ = client.update_settings(&next_settings);
@@ -867,7 +897,9 @@ pub(crate) fn do_log_command(
             return Ok(());
         }
 
-        let log_file = if data_dir.join("lanlink-core.log").is_file() {
+        let log_file = if data_dir.join("logs").join("lanlink-core.log").is_file() {
+            data_dir.join("logs").join("lanlink-core.log")
+        } else if data_dir.join("lanlink-core.log").is_file() {
             data_dir.join("lanlink-core.log")
         } else {
             daemon_log_path(data_dir)
@@ -919,7 +951,9 @@ pub(crate) fn do_log_command(
     }
 
     // Fallback to on-disk log file (bounded to last 256 KB so huge log files never OOM)
-    let log_file = if data_dir.join("lanlink-core.log").is_file() {
+    let log_file = if data_dir.join("logs").join("lanlink-core.log").is_file() {
+        data_dir.join("logs").join("lanlink-core.log")
+    } else if data_dir.join("lanlink-core.log").is_file() {
         data_dir.join("lanlink-core.log")
     } else {
         daemon_log_path(data_dir)

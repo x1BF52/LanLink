@@ -321,7 +321,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun detectExternalVpnActive(): Boolean {
-        if (LanLinkVpnService.isInstancePresent()) {
+        if (LanLinkVpnService.isTunActive()) {
             return false
         }
         return try {

@@ -128,6 +128,42 @@ Future<void> handleTunToggle(
 
       final elevated = await controller.elevateCoreInPlaceWindows();
       if (!elevated) {
+        // Core may have been restarted in standard mode after UAC cancel; transparently restore
+        // the previously running No-TUN session(s) so cancelling UAC never drops the user's room.
+        if (wasActive && !controller.snapshot.session.isActive) {
+          if (wasTempRoom &&
+              tempRecoveryPayload != null &&
+              (tempRecoveryPayload.roomSecret?.isNotEmpty ?? false)) {
+            try {
+              await controller.startTemporarySession(
+                role: prevRole,
+                roomName: tempRecoveryPayload.roomName,
+                roomSecret: tempRecoveryPayload.roomSecret!,
+                mode: 'no_tun',
+                peerUris: tempRecoveryPayload.peerUris,
+                hostVirtualIp: tempRecoveryPayload.hostVirtualIp,
+                broadcastRelay: tempRecoveryPayload.broadcastRelay,
+                broadcastPorts: tempRecoveryPayload.broadcastPorts,
+                civ6Addon: wasCiv6ForThisRoom,
+                gamePresets: tempRecoveryPayload.gamePresets,
+                label: tempRecoveryPayload.label,
+                usePublicRelays: tempRecoveryPayload.usePublicRelays,
+                customPortForwards: tempRecoveryPayload.customPortForwards,
+              );
+            } catch (_) {}
+          } else if (prevRunningSavedRoomIds.isNotEmpty) {
+            var restoredCount = 0;
+            for (final rid in prevRunningSavedRoomIds) {
+              try {
+                await controller.startActiveRoom(
+                  roomId: rid,
+                  concurrent: restoredCount > 0,
+                );
+                restoredCount++;
+              } catch (_) {}
+            }
+          }
+        }
         if (context.mounted) {
           context.showToast(
             s.t(
@@ -142,10 +178,12 @@ Future<void> handleTunToggle(
       elevatedNow = true;
     }
 
-    var restarted = await controller.switchNetworkMode('tun');
-    // Elevating core restarted the daemon (which cleanly stopped the old No-TUN session),
-    // so reconnect automatically for both saved rooms and temporary rooms.
-    if (wasActive && elevatedNow && !restarted) {
+    var restarted = false;
+    var failedRestarts = 0;
+    if (wasActive && elevatedNow) {
+      // Elevating core restarted the daemon (which cleanly stopped the old session).
+      // NEVER call untargeted `switchNetworkMode('tun')` here when no session is running, or
+      // Rust would mutate an unrelated saved `active_room_id` when elevating a temporary room!
       if (wasTempRoom &&
           tempRecoveryPayload != null &&
           (tempRecoveryPayload.roomSecret?.isNotEmpty ?? false)) {
@@ -165,30 +203,74 @@ Future<void> handleTunToggle(
           customPortForwards: tempRecoveryPayload.customPortForwards,
         );
         restarted = true;
-      } else if (!wasTempRoom) {
-        if (prevRunningSavedRoomIds.isNotEmpty) {
-          var startedCount = 0;
-          for (var i = 0; i < prevRunningSavedRoomIds.length; i++) {
-            try {
-              await controller.startActiveRoom(
-                roomId: prevRunningSavedRoomIds[i],
-                concurrent: startedCount > 0,
-              );
-              startedCount++;
-            } catch (_) {}
-          }
-          restarted = startedCount > 0;
-        } else {
-          await controller.startActiveRoom();
-          restarted = true;
-        }
       }
+      if (prevRunningSavedRoomIds.isNotEmpty) {
+        var startedCount = restarted ? 1 : 0;
+        for (final rid in prevRunningSavedRoomIds) {
+          try {
+            RoomProfile? room;
+            for (final r in controller.snapshot.rooms) {
+              if (r.id == rid) {
+                room = r;
+                break;
+              }
+            }
+            if (room != null && room.mode != 'tun') {
+              await controller.saveRoom(
+                id: room.id,
+                label: room.label,
+                role: room.role,
+                mode: 'tun',
+                roomName: room.roomName,
+                roomSecret: room.roomSecret,
+                peerUris: room.peerUris,
+                usePublicRelays: room.usePublicRelays,
+                civ6Addon: room.civ6Addon,
+                broadcastRelay: room.broadcastRelay,
+                broadcastPorts: room.broadcastPorts,
+                gamePresets: room.gamePresets,
+                hostVirtualIp: room.hostVirtualIp,
+                localVirtualIp: room.localVirtualIp,
+                proxyNetworks: room.proxyNetworks,
+                acceptRoutes: room.acceptRoutes,
+                allowWolRelay: room.allowWolRelay,
+                wolWhitelistOnly: room.wolWhitelistOnly,
+                wolDevices: room.wolDevices,
+              );
+            }
+            await controller.startActiveRoom(
+              roomId: rid,
+              concurrent: startedCount > 0,
+            );
+            startedCount++;
+            restarted = true;
+          } catch (_) {
+            failedRestarts++;
+          }
+        }
+      } else if (!wasTempRoom) {
+        await controller.switchNetworkMode('tun');
+        await controller.startActiveRoom();
+        restarted = true;
+      }
+    } else {
+      final sid = preSnap.session.sessionId;
+      restarted = await controller.switchNetworkMode(
+        'tun',
+        sessionId: wasActive && sid.isNotEmpty ? sid : null,
+      );
     }
     if (context.mounted) {
       context.showToast(
-        restarted
-            ? s.t('已开启 TUN 并自动重连', 'TUN enabled & reconnected')
-            : s.t('已选 TUN 模式，开房时请求授权', 'TUN selected (authorizes on start)'),
+        failedRestarts > 0
+            ? s.t(
+                '已开启 TUN，但有 $failedRestarts 个房间未能自动重连，请手动启动',
+                'TUN enabled, but $failedRestarts room(s) could not auto-reconnect',
+              )
+            : (restarted
+                ? s.t('已开启 TUN 并自动重连', 'TUN enabled & reconnected')
+                : s.t('已选 TUN 模式，开房时请求授权', 'TUN selected (authorizes on start)')),
+        tone: failedRestarts > 0 ? ToastTone.warning : ToastTone.auto,
       );
     }
   } catch (e) {

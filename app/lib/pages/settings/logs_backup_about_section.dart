@@ -27,7 +27,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
       style: OutlinedButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 38),
-        padding: const EdgeInsets.symmetric(horizontal: 12),
+        padding: lanLinkButtonPadding(horizontal: 12, hasIcon: true),
       ),
       onPressed: () async {
         final report = controller.buildSanitizedDiagnosticLog(
@@ -58,7 +58,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
       style: OutlinedButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(0, 38),
-        padding: const EdgeInsets.symmetric(horizontal: 12),
+        padding: lanLinkButtonPadding(horizontal: 12, hasIcon: true),
       ),
       onPressed: _exportingLog
           ? null

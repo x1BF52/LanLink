@@ -397,15 +397,72 @@ fn main() {
     };
 
     if is_headless {
-        // Always probe whether a core daemon is already listening on 127.0.0.1:17890
-        // (even after the previous launcher exited and released its mutex) so duplicate
-        // scheduled/headless triggers never spawn a conflicting core instance.
-        let core_already_up = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], 17890)),
-            Duration::from_millis(200),
-        )
-        .is_ok();
-        if core_already_up {
+        // Parse optional `--port`, `--data-dir`, `--easytier-dir` so headless mode honors custom flags.
+        let mut target_port: u16 = 17890;
+        let mut custom_data_dir: Option<String> = None;
+        let mut custom_easytier_dir: Option<String> = None;
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--port" if i + 1 < args.len() => {
+                    if let Ok(p) = args[i + 1].parse::<u16>() {
+                        if p > 0 {
+                            target_port = p;
+                        }
+                    }
+                    i += 2;
+                }
+                "--data-dir" if i + 1 < args.len() => {
+                    custom_data_dir = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--easytier-dir" if i + 1 < args.len() => {
+                    custom_easytier_dir = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+
+        let is_lanlink_core_up = |port: u16| -> bool {
+            let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(200),
+            ) else {
+                return false;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let req = format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if std::io::Write::write_all(&mut stream, req.as_bytes()).is_err() {
+                return false;
+            }
+            let mut buf = [0u8; 512];
+            match std::io::Read::read(&mut stream, &mut buf) {
+                Ok(n) if n > 0 => {
+                    let s = String::from_utf8_lossy(&buf[..n]);
+                    s.contains("\"app\"") && s.contains("LanLink")
+                }
+                _ => false,
+            }
+        };
+
+        if after_update {
+            // Wait up to 8s for the previous headless core to finish graceful shutdown after an update.
+            for _ in 0..40 {
+                if !is_lanlink_core_up(target_port) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        // Always probe whether a LanLink core daemon is already listening on `target_port`
+        // so duplicate scheduled/headless triggers never spawn a conflicting core instance.
+        if is_lanlink_core_up(target_port) {
             return;
         }
         // Pure headless launch: extract bundle and start ONLY `lanlink-core.exe` (zero Flutter RAM!).
@@ -433,6 +490,15 @@ fn main() {
             cmd.current_dir(dir);
         }
         cmd.arg("--headless");
+        if target_port != 17890 {
+            cmd.arg("--port").arg(target_port.to_string());
+        }
+        if let Some(ref dd) = custom_data_dir {
+            cmd.arg("--data-dir").arg(dd);
+        }
+        if let Some(ref ed) = custom_easytier_dir {
+            cmd.arg("--easytier-dir").arg(ed);
+        }
         if is_autostart {
             cmd.arg("--autostart");
         }

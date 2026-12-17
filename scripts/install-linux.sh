@@ -4,10 +4,10 @@
 #
 # 一键安装（支持 bash 或 OpenWrt 默认 sh）:
 #   sh -c "$(curl -fsSL https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
-# 国内加速:
-#   sh -c "$(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/x1BF52/LanLink/main/scripts/install-linux.sh)"
+# 国内下载加速（仅用于下载已带 Ed25519 签名的发行包，脚本本身建议直连官方源或校验 SHA256SUMS）:
+#   LANLINK_MIRROR=https://gh-proxy.org sh ./install-linux.sh
 # 指定版本 / 卸载:
-#   sh -c "$(curl -fsSL ...)" -- --version v0.9.1
+#   sh -c "$(curl -fsSL ...)" -- --version v0.9.7
 #   sh -c "$(curl -fsSL ...)" -- --uninstall
 
 set -eu
@@ -183,15 +183,21 @@ fetch_url() {
   _is_api="${3:-0}"
   if command -v curl >/dev/null 2>&1; then
     if [ "$_is_api" -eq 1 ]; then
-      curl -fsSL --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" -H "User-Agent: LanLink-Installer" -o "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+      curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 8 --max-time 20 -H "Accept: application/vnd.github+json" -H "User-Agent: LanLink-Installer" -o "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
     else
-      curl -fsSL --connect-timeout 8 --max-time 180 -o "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+      curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 8 --max-time 180 -o "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
     fi
   elif command -v wget >/dev/null 2>&1; then
+    _wget_tls=""
+    if wget --help 2>&1 | grep -q -- '--secure-protocol'; then
+      _wget_tls="--secure-protocol=TLSv1_2"
+    fi
     if [ "$_is_api" -eq 1 ]; then
-      wget -q -T 15 -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+      # shellcheck disable=SC2086
+      wget -q $_wget_tls -T 15 -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
     else
-      wget -q -T 20 -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
+      # shellcheck disable=SC2086
+      wget -q $_wget_tls -T 20 -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ]
     fi
   else
     return 1
@@ -329,8 +335,11 @@ verify_ed25519_manifest() {
   # Method 1: OpenSSL 1.1.1+ / 3.x (supports Ed25519 pkeyutl -verify -rawin)
   if command -v openssl >/dev/null 2>&1; then
     _pub_pem="${_work_dir}/lanlink_release_pub.pem"
-    printf '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' \
-      "$LANLINK_RELEASE_PUBKEY_SPKI_B64" > "$_pub_pem"
+    # Always start printf format with '%s' so dash (/bin/sh on Debian/Ubuntu) never treats '-----' as an option!
+    printf '%s\n%s\n%s\n' \
+      '-----BEGIN PUBLIC KEY-----' \
+      "$LANLINK_RELEASE_PUBKEY_SPKI_B64" \
+      '-----END PUBLIC KEY-----' > "$_pub_pem"
     if openssl pkey -pubin -in "$_pub_pem" -noout >/dev/null 2>&1 && \
        openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
       _msg_file="${_work_dir}/lanlink_sig_msg.bin"
@@ -594,6 +603,28 @@ do_install() {
   tag="$(resolve_release_tag "$arch")"
   ok "目标版本: ${tag}"
 
+  # Anti-downgrade guard: when upgrading automatically (without explicit --version), refuse if a
+  # stale mirror returns an older SemVer than the already-installed lanlink binary.
+  if [ -z "$REQ_VERSION" ] && [ -x "${BIN_DIR}/lanlink" ]; then
+    cur_ver="$("${BIN_DIR}/lanlink" --version 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+/) { sub(/^v/, "", $i); print $i; exit }}' || true)"
+    new_ver="$(printf '%s' "$tag" | sed 's/^v//; s/-.*$//')"
+    if [ -n "$cur_ver" ] && [ -n "$new_ver" ]; then
+      if awk -v a="$new_ver" -v b="$cur_ver" '
+        BEGIN {
+          split(a, av, "."); split(b, bv, ".");
+          for (i = 1; i <= 3; i++) {
+            ai = av[i] + 0; bi = bv[i] + 0;
+            if (ai < bi) exit 0;
+            if (ai > bi) exit 1;
+          }
+          exit 1;
+        }'; then
+        err "检测到目标版本 (${tag}) 低于当前已安装版本 (v${cur_ver})，疑似镜像缓存过期，已拒绝降级！如确需回退请显式传 --version ${tag}"
+        exit 1
+      fi
+    fi
+  fi
+
   tar_name="LanLink-cli-linux-${arch}.tar.gz"
   base_url="https://github.com/${REPO}/releases/download/${tag}"
   tmp_dir="$(mktemp -d)"
@@ -821,8 +852,31 @@ EOF
       rollback_binaries
       exit 1
     fi
+    _ready=0
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+      if "${BIN_DIR}/lanlink" --data-dir "$DATA_DIR" --easytier-dir "${LIB_DIR}/bin" status --check >/dev/null 2>&1; then
+        _ready=1
+        break
+      fi
+      _i=$((_i + 1))
+      sleep 0.5
+    done
+    if [ "$_ready" -ne 1 ]; then
+      warn "新版 systemd 守护进程未通过健康检查 (status --check)，正在自动回滚旧版..."
+      systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
+      if [ "$unit_existed" -eq 1 ]; then
+        [ -f "${UNIT_FILE}.bak" ] && mv -f "${UNIT_FILE}.bak" "$UNIT_FILE" 2>/dev/null || true
+      else
+        systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        rm -f "$UNIT_FILE" "${UNIT_FILE}.bak" 2>/dev/null || true
+      fi
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      rollback_binaries
+      exit 1
+    fi
     rm -f "${UNIT_FILE}.bak"
-    ok "systemd 后台服务已启动并设为开机自启"
+    ok "systemd 后台服务已启动并通过健康检查（开机自启已开启）"
   elif has_procd; then
     info "检测到 OpenWrt 环境，正在配置并启动 procd 常驻服务 (${PROCD_INIT})..."
     procd_existed=0
@@ -879,8 +933,30 @@ EOF
       rollback_binaries
       exit 1
     fi
+    _ready=0
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+      if "${BIN_DIR}/lanlink" --data-dir "$DATA_DIR" --easytier-dir "${LIB_DIR}/bin" status --check >/dev/null 2>&1; then
+        _ready=1
+        break
+      fi
+      _i=$((_i + 1))
+      sleep 0.5
+    done
+    if [ "$_ready" -ne 1 ]; then
+      warn "新版 OpenWrt procd 守护进程未通过健康检查 (status --check)，正在自动回滚旧版..."
+      "$PROCD_INIT" stop >/dev/null 2>&1 || true
+      if [ "$procd_existed" -eq 1 ]; then
+        [ -f "${PROCD_INIT}.bak" ] && mv -f "${PROCD_INIT}.bak" "$PROCD_INIT" 2>/dev/null || true
+      else
+        "$PROCD_INIT" disable >/dev/null 2>&1 || true
+        rm -f "$PROCD_INIT" "${PROCD_INIT}.bak" 2>/dev/null || true
+      fi
+      rollback_binaries
+      exit 1
+    fi
     rm -f "${PROCD_INIT}.bak"
-    ok "OpenWrt procd 后台服务已启动并设为开机自启"
+    ok "OpenWrt procd 后台服务已启动并通过健康检查（开机自启已开启）"
     if [ ! -e /dev/net/tun ]; then
       warn "未检测到 /dev/net/tun 虚拟网卡设备；如需启用 TUN 子网网关请先安装：opkg update && opkg install kmod-tun"
     fi

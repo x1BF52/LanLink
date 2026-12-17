@@ -88,21 +88,12 @@ function Find-AdbExe([string]$Hint) {
 }
 
 function Find-ApkPath([string]$Hint) {
-    if ($Hint) {
-        if (Test-Path -LiteralPath $Hint -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $Hint).Path
-        }
+    # Never silently overwrite-install a random APK from CWD/dist unless -ApkPath was explicitly passed!
+    if ([string]::IsNullOrWhiteSpace($Hint)) {
         return ""
     }
-    $candidates = @(
-        (Join-Path (Get-Location).Path "LanLink-android-arm64.apk"),
-        (Join-Path $PSScriptRoot "..\dist\LanLink-android-arm64.apk"),
-        (Join-Path $PSScriptRoot "..\app\build\app\outputs\flutter-apk\app-release.apk")
-    )
-    foreach ($p in $candidates) {
-        if (Test-Path -LiteralPath $p) {
-            return (Resolve-Path -LiteralPath $p).Path
-        }
+    if (Test-Path -LiteralPath $Hint -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $Hint).Path
     }
     return ""
 }
@@ -308,7 +299,8 @@ try {
     }
     if (-not $script:ResolvedSerial) {
         if ($onlineDevices.Count -gt 1) {
-            Add-Warn "多设备提示" "检测到 $($onlineDevices.Count) 台设备，默认使用第一台 $($onlineDevices[0])（可用 -Serial 指定）"
+            Add-Fail "多设备安全保护" "检测到 $($onlineDevices.Count) 台在线设备 ($($onlineDevices -join ', '))，为防误操作其他手机已中止，请显式传 -Serial <设备号>"
+            throw "multiple adb devices without -Serial"
         }
         $script:ResolvedSerial = $onlineDevices[0]
     } elseif ($onlineDevices -notcontains $script:ResolvedSerial) {

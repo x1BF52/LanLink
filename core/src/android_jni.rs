@@ -25,10 +25,15 @@ struct EmbeddedCoreHandle {
 }
 
 static CORE_HANDLE: OnceLock<Mutex<Option<EmbeddedCoreHandle>>> = OnceLock::new();
+static CORE_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CORE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn core_handle_mutex() -> &'static Mutex<Option<EmbeddedCoreHandle>> {
     CORE_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+fn core_lifecycle_mutex() -> &'static Mutex<()> {
+    CORE_LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn wait_for_exit(exit_done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
@@ -105,6 +110,12 @@ fn start_core_impl(
         return -4;
     };
     let auth_token_opt = Some(auth_token_val);
+
+    // Serialize startCore / stopCore end-to-end so concurrent JNI lifecycle calls cannot race
+    // across `wait_for_exit` or `ready_rx.recv_timeout` and leave an orphan Tokio server running.
+    let _lifecycle_guard = core_lifecycle_mutex()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let old_handle = {
         let mut guard = match core_handle_mutex().lock() {
@@ -363,6 +374,9 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopCore(
     _class: JClass,
 ) -> jint {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _lifecycle_guard = core_lifecycle_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let taken = core_handle_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

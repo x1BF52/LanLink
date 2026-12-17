@@ -235,15 +235,21 @@ pub async fn run_core_server_with_mode(
 
     // Run initial non-blocking environment check, auto-sync GitHub relays.json + ping, & silent update check
     // ONLY AFTER TcpListener::bind & token publication succeed so failed launches never spawn orphan tasks.
-    let init_state = state.clone();
-    tokio::spawn(async move {
-        init_state.refresh_diagnostics().await;
-        if let Err(e) = init_state.sync_public_relays().await {
-            tracing::warn!("initial relay sync skipped: {e}");
-            init_state.ping_all_relays().await;
-        }
-        let _ = init_state.check_update().await;
-    });
+    // Respect `LANLINK_OFFLINE_TEST=1` so offline verification scripts & CI smoke tests perform zero outbound network calls.
+    let offline_test = std::env::var("LANLINK_OFFLINE_TEST")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !offline_test {
+        let init_state = state.clone();
+        tokio::spawn(async move {
+            init_state.refresh_diagnostics().await;
+            if let Err(e) = init_state.sync_public_relays().await {
+                tracing::warn!("initial relay sync skipped: {e}");
+                init_state.ping_all_relays().await;
+            }
+            let _ = init_state.check_update().await;
+        });
+    }
 
     if let Some(tx) = ready_tx {
         let _ = tx.send(Ok(state.clone()));

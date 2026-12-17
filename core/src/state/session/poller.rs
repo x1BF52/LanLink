@@ -410,10 +410,27 @@ impl AppState {
     ) -> bool {
         let (total_rx, total_tx) = slot.traffic_tracker.write().await.update(&peers);
 
+        let (my_vip, is_tun_mode) = {
+            let s = slot.info.read().await;
+            (s.virtual_ip.clone(), s.mode == NetworkMode::Tun)
+        };
+        let my_v4 = my_vip.parse::<Ipv4Addr>().ok();
+        let my_subnet = my_v4.map(|ip| {
+            let o = ip.octets();
+            (o[0], o[1], o[2])
+        });
+
         let remote_vips: Vec<Ipv4Addr> = peers
             .iter()
             .filter(|p| !p.is_self && !p.is_public_server)
             .filter_map(|p| p.virtual_ip.parse::<Ipv4Addr>().ok())
+            .filter(|ip| {
+                let o = ip.octets();
+                if o[3] == 0 || o[3] == 255 || my_v4 == Some(*ip) {
+                    return false;
+                }
+                my_subnet.is_none_or(|(a, b, c)| (o[0], o[1], o[2]) == (a, b, c))
+            })
             .collect();
         *slot.peer_vips_shared.write().await = remote_vips;
 
@@ -426,11 +443,6 @@ impl AppState {
                     .partial_cmp(&b.latency_ms.unwrap_or(9999.0))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-
-        let (my_vip, is_tun_mode) = {
-            let s = slot.info.read().await;
-            (s.virtual_ip.clone(), s.mode == NetworkMode::Tun)
-        };
 
         let mut conflict_warning: Option<String> = peers
             .iter()
@@ -797,7 +809,9 @@ impl AppState {
                             crate::network::validate_private_cidr_or_host_ip(cidr, 12, 32)
                         {
                             if local_vip.is_some_and(|vip| {
-                                crate::network::cidr_contains_ipv4(net, prefix, vip)
+                                let o = vip.octets();
+                                let vnet_addr = Ipv4Addr::new(o[0], o[1], o[2], 0);
+                                crate::network::cidrs_overlap(net, prefix, vnet_addr, 24)
                             }) {
                                 continue;
                             }

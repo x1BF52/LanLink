@@ -37,6 +37,7 @@ const DEFAULT_GH_DOWNLOAD_MIRRORS: &[(&str, &str)] = &[
 const RACE_PROBE_BYTES: u64 = 64 * 1024;
 const PARALLEL_WORKERS: usize = 4;
 const MIN_PARALLEL_SIZE: u64 = 2 * 1024 * 1024;
+const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
 const TARGET_CHUNK_SIZE: u64 = 3 * 1024 * 1024;
 const SLOW_CIRCUIT_MIN_BPS: u64 = 45 * 1024;
 
@@ -363,7 +364,11 @@ fn validate_update_release_urls(
 fn parse_content_range_total(header: &str) -> Option<u64> {
     // e.g. "bytes 0-262143/29850123"
     let (_, total_part) = header.trim().rsplit_once('/')?;
-    total_part.trim().parse::<u64>().ok().filter(|&n| n >= 1024 * 1024)
+    total_part
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| (1024 * 1024..=MAX_UPDATE_BYTES).contains(&n))
 }
 
 /// Remove stale `.part`, `.chunk.*`, old `apply-update*.ps1`, and outdated `LanLink-v*.exe` files
@@ -568,11 +573,11 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
     drop(tx);
 
     // Concurrently race official GitHub API + domestic mirrors:
-    // return immediately on official response; if a mirror wins first, give official a tiny
-    // 250ms grace window before returning the fast mirror so domestic users finish in ~1s.
+    // return immediately on official response; if mirrors respond first, keep the HIGHEST
+    // valid semver within a 350ms grace window so a stale cached mirror cannot mask a newer release.
     let race_start = Instant::now();
     let max_budget = Duration::from_secs(6);
-    let mut first_mirror_ok: Option<(Instant, UpdateInfo)> = None;
+    let mut best_mirror_ok: Option<(Instant, UpdateInfo)> = None;
     let mut last_err = String::from("所有更新源均连接超时");
     let mut received = 0usize;
 
@@ -581,8 +586,8 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
         if hard_rem.is_zero() {
             break;
         }
-        let wait = if let Some((won_at, _)) = &first_mirror_ok {
-            let grace = Duration::from_millis(250).saturating_sub(won_at.elapsed());
+        let wait = if let Some((won_at, _)) = &best_mirror_ok {
+            let grace = Duration::from_millis(350).saturating_sub(won_at.elapsed());
             if grace.is_zero() {
                 break;
             }
@@ -596,8 +601,15 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
                 if is_official {
                     return Ok(info);
                 }
-                if first_mirror_ok.is_none() {
-                    first_mirror_ok = Some((Instant::now(), info));
+                match &mut best_mirror_ok {
+                    None => {
+                        best_mirror_ok = Some((Instant::now(), info));
+                    }
+                    Some((_, best)) => {
+                        if is_newer_version(&best.latest_version, &info.latest_version) {
+                            *best = info;
+                        }
+                    }
                 }
             }
             Ok((_, Err(e))) => {
@@ -608,7 +620,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
         }
     }
 
-    if let Some((_, info)) = first_mirror_ok {
+    if let Some((_, info)) = best_mirror_ok {
         return Ok(info);
     }
     Err(format!("检查更新失败（{last_err}）"))
@@ -1499,34 +1511,47 @@ fn download_and_apply_blocking(
     let commit_part_to_final =
         |part: &Path, dst: &Path, expected_sha: &str, label: &str| -> Result<(), String> {
             if fs::rename(part, dst).is_err() {
-                if let Err(e) = fs::copy(part, dst) {
-                    let _ = fs::remove_file(dst);
+                // Copy fallback stages to a sibling temp file, re-hashes it, and atomically replaces
+                // `dst` so a failed copy or hash mismatch NEVER clobbers an existing valid installer.
+                let staged = dst.with_extension(format!(
+                    "commit.{}.tmp",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                if let Err(e) = fs::copy(part, &staged) {
+                    let _ = fs::remove_file(&staged);
                     let _ = fs::remove_file(part);
                     return Err(format!("{label}: 落盘失败 ({e})"));
                 }
                 let _ = fs::remove_file(part);
-                // Re-hash destination after copy fallback to guard against disk corruption or TOCTOU.
-                let mut f = fs::File::open(dst)
-                    .map_err(|e| format!("{label}: 落盘后复核打开失败 ({e})"))?;
+                let mut f = fs::File::open(&staged).map_err(|e| {
+                    let _ = fs::remove_file(&staged);
+                    format!("{label}: 落盘后复核打开失败 ({e})")
+                })?;
                 let mut hasher = Sha256::new();
                 let mut buf = [0u8; 64 * 1024];
                 loop {
-                    let n = f
-                        .read(&mut buf)
-                        .map_err(|e| format!("{label}: 落盘后复核读取失败 ({e})"))?;
+                    let n = f.read(&mut buf).map_err(|e| {
+                        let _ = fs::remove_file(&staged);
+                        format!("{label}: 落盘后复核读取失败 ({e})")
+                    })?;
                     if n == 0 {
                         break;
                     }
                     hasher.update(&buf[..n]);
                 }
+                drop(f);
                 let copied_sha = hex::encode(hasher.finalize());
                 if copied_sha != expected_sha {
-                    let _ = fs::remove_file(dst);
+                    let _ = fs::remove_file(&staged);
                     return Err(format!(
                         "{label}: 落盘后 SHA-256 复核不一致（预期 {}，实际 {}），已拒绝",
                         &expected_sha[..12.min(expected_sha.len())],
                         &copied_sha[..12.min(copied_sha.len())]
                     ));
+                }
+                if let Err(e) = fs::rename(&staged, dst) {
+                    let _ = fs::remove_file(&staged);
+                    return Err(format!("{label}: 替换最终安装包失败 ({e})"));
                 }
             }
             Ok(())
@@ -1651,6 +1676,12 @@ fn download_and_apply_blocking(
                     hasher.update(&buf[..n]);
                     let n64 = n as u64;
                     total = total.saturating_add(n64);
+                    if total > MAX_UPDATE_BYTES {
+                        return Err(format!(
+                            "安装包体积超过安全上限 ({} MB)，已中止下载",
+                            MAX_UPDATE_BYTES / (1024 * 1024)
+                        ));
+                    }
                     slow_win_b = slow_win_b.saturating_add(n64);
 
                     if last_emit.elapsed() >= Duration::from_millis(120) {

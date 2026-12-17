@@ -520,7 +520,7 @@ impl AppState {
             for (net, _) in &other_tun_subnets {
                 occupied.push(*net);
             }
-            if req.host_virtual_ip_override.is_some() {
+            let (chosen_vip, avoided) = if req.host_virtual_ip_override.is_some() {
                 pick_non_conflicting_host_vip_cidr(
                     req.host_virtual_ip_override.as_deref(),
                     &occupied,
@@ -531,7 +531,23 @@ impl AppState {
                 (suggested, true)
             } else {
                 pick_non_conflicting_host_vip_cidr(None, &occupied)
+            };
+            // If every RFC1918 fallback subnet was exhausted and the returned IP still collides with
+            // an occupied local/sibling network in TUN mode, refuse to start TUN instead of hijacking
+            // the host network or opening a conflicting firewall rule.
+            #[cfg(not(test))]
+            if req.mode == NetworkMode::Tun {
+                let (a, b, c) = parse_subnet_prefix(&chosen_vip);
+                let cand_net = Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24);
+                if let Some(phys) = occupied.iter().find(|net| net.overlaps(&cand_net)) {
+                    return Err(format!(
+                        "无法为房间分配无冲突的虚拟网段（候选 {a}.{b}.{c}.0/24 与现有网段 {}/{} 冲突），已拒绝开启 TUN 以保护本机网络。请改用免权限模式，或先断开冲突网络",
+                        phys.network_addr(),
+                        phys.prefix_len()
+                    ));
+                }
             }
+            (chosen_vip, avoided)
         } else {
             let h = req
                 .host_virtual_ip_override
@@ -559,12 +575,16 @@ impl AppState {
                 }
                 // Guard against colliding with a local physical LAN or third-party VPN subnet
                 // (prevents routing hijack and overly broad Windows firewall localip/remoteip allow rules).
+                // Only exclude active sibling LanLink TUN subnets (already checked above) and the
+                // replaced session's own IPs — NEVER blindly exempt all 10.144.* physical LANs/VPNs!
                 #[cfg(not(test))]
                 {
                     let occupied = detect_occupied_ipv4_networks_excluding(&replaced_self_ips);
                     if let Some(phys) = occupied.iter().find(|net| {
-                        !crate::network::is_lanlink_virtual_ipv4(net.network_addr())
-                            && net.overlaps(&cand_net)
+                        let is_known_live_lanlink = other_tun_subnets
+                            .iter()
+                            .any(|(live_net, _)| live_net.network_addr() == net.network_addr() && net.prefix_len() == 24);
+                        !is_known_live_lanlink && net.overlaps(&cand_net)
                     }) {
                         return Err(format!(
                             "该房间虚拟网段 {a}.{b}.{c}.0/24 与本机局域网网段 {}/{} 冲突，已拒绝开启 TUN 以保护本机网络。请改用免权限模式加入，或请房主更换房间虚拟网段",
@@ -1811,7 +1831,15 @@ impl AppState {
         session_id: Option<&str>,
     ) -> Result<bool, String> {
         let _op_guard = self.session_op_lock.lock().await;
+        if let Some(raw_sid) = session_id {
+            if raw_sid.trim().is_empty() {
+                return Err("指定的会话 ID 不能为空".to_string());
+            }
+        }
         let target_slot = self.find_slot(session_id).await;
+        if session_id.is_some() && target_slot.is_none() {
+            return Err("目标联机会话已结束或不存在，已取消模式切换以防误改其他房间".to_string());
+        }
 
         let mode_label = match mode {
             NetworkMode::Tun => "虚拟局域网 (TUN)",

@@ -762,7 +762,7 @@ class _LanLinkShellState extends State<LanLinkShell>
     final isSwitchingNow = c.busyAction == BusyAction.switching;
     final playerCount = c.snapshot.playerPeers.length;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final isCompactWidth = screenWidth < 620;
+    final isCompactWidth = AppBreakpoints.isMobileWidth(screenWidth);
     final showActionLabels = screenWidth >= 820;
 
     final keepLiveTab =
@@ -952,9 +952,12 @@ class _LanLinkShellState extends State<LanLinkShell>
               ? () => showNicknameDialog(context, c)
               : null,
           icon: const Icon(Icons.badge_outlined, size: 18),
-          label: Text(
-            c.settings.nickname,
-            overflow: TextOverflow.ellipsis,
+          label: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 140),
+            child: Text(
+              c.settings.nickname,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         )
       else
@@ -967,10 +970,7 @@ class _LanLinkShellState extends State<LanLinkShell>
           onPressed: c.coreConnected
               ? () => showNicknameDialog(context, c)
               : null,
-          icon: Transform.translate(
-            offset: const Offset(0, -1.5),
-            child: const Icon(Icons.badge_outlined, size: 19),
-          ),
+          icon: const Icon(Icons.badge_outlined, size: 19),
         ),
     ];
 

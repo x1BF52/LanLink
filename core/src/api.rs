@@ -987,18 +987,27 @@ async fn check_update_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
 }
 
 async fn apply_update_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.apply_update().await {
-        Ok(res) => {
-            if res.will_restart {
-                let st = state.clone();
+    // Run the entire update + lock + post-update shutdown scheduling inside an independent
+    // spawned task so an HTTP client disconnect can NEVER prematurely release `update_op_lock`
+    // or drop the restart shutdown trigger while `spawn_blocking` is still writing/committing.
+    let st = state.clone();
+    let handle = tokio::spawn(async move {
+        let res = st.apply_update().await;
+        if let Ok(ref ok_res) = res {
+            if ok_res.will_restart {
+                let st_shut = st.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                    st.request_shutdown();
+                    st_shut.request_shutdown();
                 });
             }
-            (StatusCode::OK, Json(res)).into_response()
         }
-        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e).into_response(),
+        res
+    });
+    match handle.await {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::BAD_GATEWAY, e).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("更新任务异常: {e}")).into_response(),
     }
 }
 

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-click local Windows release builder for LanLink:
     Produces BOTH portable ZIP (dist\LanLink-windows-x64.zip) and single-file SFX exe (dist\LanLink.exe).
@@ -87,6 +87,12 @@ $FlutterRelease = Join-Path $AppDir "build\windows\x64\runner\Release"
 Copy-Item -Path "$FlutterRelease\*" -Destination $DistDir -Recurse -Force
 Copy-Item -Path (Join-Path $CoreDir "target\release\lanlink-core.exe") -Destination $DistDir -Force
 Copy-Item -Path (Join-Path $BinDir "*") -Destination (Join-Path $DistDir "bin") -Force
+foreach ($noticeFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    $srcNotice = Join-Path $Root $noticeFile
+    if (Test-Path $srcNotice -PathType Leaf) {
+        Copy-Item -Path $srcNotice -Destination $DistDir -Force
+    }
+}
 
 $ZipPath = Join-Path $Root "dist\LanLink-windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

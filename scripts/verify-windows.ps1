@@ -295,6 +295,8 @@ $procNoTok = $null
 $procMain = $null
 $authToken = ([Guid]::NewGuid().ToString("N") + [Guid]::NewGuid().ToString("N"))
 
+$prevOfflineEnv = $env:LANLINK_OFFLINE_TEST
+$env:LANLINK_OFFLINE_TEST = "1"
 try {
     # ==================== 1. Default Random Token Guard ====================
     Write-Section "1. 默认随机 Token 保护 (无 --auth-token 启动)"
@@ -580,6 +582,11 @@ try {
     Stop-CoreProcess -Proc $procNoTok -TargetPort ($Port + 1) -Token ""
     Stop-CoreProcess -Proc $procMain -TargetPort $Port -Token $authToken
     Start-Sleep -Milliseconds 300
+    if ($null -eq $prevOfflineEnv) {
+        Remove-Item Env:LANLINK_OFFLINE_TEST -ErrorAction SilentlyContinue
+    } else {
+        $env:LANLINK_OFFLINE_TEST = $prevOfflineEnv
+    }
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }

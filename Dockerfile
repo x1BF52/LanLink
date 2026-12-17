@@ -50,10 +50,11 @@ RUN set -eux; \
 FROM alpine:3.21 AS prebuilt
 ARG PREBUILT_DIR
 RUN apk add --no-cache ca-certificates iproute2 tzdata && \
-    mkdir -p /usr/local/lib/lanlink/bin /data
+    mkdir -p /usr/local/lib/lanlink/bin /usr/local/share/doc/lanlink /data
 COPY ${PREBUILT_DIR}/lanlink /usr/local/bin/lanlink
 COPY ${PREBUILT_DIR}/bin/easytier-core /usr/local/lib/lanlink/bin/easytier-core
 COPY ${PREBUILT_DIR}/bin/easytier-cli /usr/local/lib/lanlink/bin/easytier-cli
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/local/share/doc/lanlink/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN ln -sf /usr/local/bin/lanlink /usr/local/bin/lanlink-cli && \
     chmod 755 /usr/local/bin/lanlink /usr/local/lib/lanlink/bin/easytier-core \
@@ -68,10 +69,11 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # ---------------------------------------------------------------------------
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates iproute2 tzdata && \
-    mkdir -p /usr/local/lib/lanlink/bin /data
+    mkdir -p /usr/local/lib/lanlink/bin /usr/local/share/doc/lanlink /data
 COPY --from=rust-builder /src/core/target/release/lanlink-cli /usr/local/bin/lanlink
 COPY --from=easytier-fetcher /out/easytier-core /usr/local/lib/lanlink/bin/easytier-core
 COPY --from=easytier-fetcher /out/easytier-cli /usr/local/lib/lanlink/bin/easytier-cli
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/local/share/doc/lanlink/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN ln -sf /usr/local/bin/lanlink /usr/local/bin/lanlink-cli && \
     chmod 755 /usr/local/bin/lanlink /usr/local/lib/lanlink/bin/easytier-core \

@@ -249,11 +249,25 @@ impl ConfigStore {
                     );
                 }
                 Err(re) => {
-                    let _ = fs::copy(&self.key_path, &backup);
-                    let _ = fs::remove_file(&self.key_path);
+                    if let Err(ce) = fs::copy(&self.key_path, &backup) {
+                        return Err(ConfigError::Io(std::io::Error::new(
+                            ce.kind(),
+                            format!(
+                                "密钥文件 `.secret.key` 长度异常 ({} 字节) 且备份失败 ({re} / {ce})，已拒绝覆盖原密钥",
+                                raw.len()
+                            ),
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+                    }
+                    fs::remove_file(&self.key_path)?;
                     tracing::error!(
-                        "密钥文件 `.secret.key` 长度异常 ({} 字节)，移动备份回退处理 ({re})，将重新生成",
-                        raw.len()
+                        "密钥文件 `.secret.key` 长度异常 ({} 字节)，已复制备份至 {} 后重新生成",
+                        raw.len(),
+                        backup.display()
                     );
                 }
             }
@@ -347,14 +361,8 @@ impl ConfigStore {
     pub fn load_with_warning(&self) -> Result<(PersistedConfig, Option<String>), ConfigError> {
         let mut warning: Option<String> = None;
         let mut is_fresh_config = false;
-        let mut cfg = if !self.config_path.exists() {
-            is_fresh_config = true;
-            PersistedConfig::default()
-        } else {
-            let parsed_res = fs::read_to_string(&self.config_path)
-                .map_err(|e| e.to_string())
-                .and_then(|raw| serde_json::from_str::<PersistedConfig>(&raw).map_err(|e| e.to_string()));
-            match parsed_res {
+        let mut cfg = match fs::read_to_string(&self.config_path) {
+            Ok(raw) => match serde_json::from_str::<PersistedConfig>(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     is_fresh_config = true;
@@ -363,15 +371,32 @@ impl ConfigStore {
                         "config.json.corrupt.{}-{suffix}",
                         Utc::now().timestamp()
                     ));
-                    let backup_note = match fs::copy(&self.config_path, &backup) {
-                        Ok(_) => format!("已备份至 {}", backup.display()),
-                        Err(be) => format!("备份失败 ({be})"),
-                    };
+                    // Refuse to overwrite/reset a corrupted config unless the original file is safely backed up.
+                    fs::copy(&self.config_path, &backup).map_err(|be| {
+                        ConfigError::Io(std::io::Error::new(
+                            be.kind(),
+                            format!(
+                                "本地配置文件损坏 ({err}) 且备份原文件失败 ({be})，已中止重置以防数据丢失"
+                            ),
+                        ))
+                    })?;
                     warning = Some(format!(
-                        "本地配置文件损坏 ({err})，{backup_note}，已重置为默认配置"
+                        "本地配置文件损坏 ({err})，已备份至 {}，已重置为默认配置",
+                        backup.display()
                     ));
                     PersistedConfig::default()
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                is_fresh_config = true;
+                PersistedConfig::default()
+            }
+            // Never reset/clobber an existing config on transient I/O errors (file lock, permission denied, disk error).
+            Err(e) => {
+                return Err(ConfigError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("读取本地配置文件失败（未覆盖原文件）: {e}"),
+                )));
             }
         };
 

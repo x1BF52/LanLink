@@ -642,12 +642,31 @@ impl AppState {
         self.broadcast_snapshot().await;
 
         let reload_sid = if let Some(ref rid) = affected_room_id {
-            self.sessions
+            let live_slot = self
+                .sessions
                 .read()
                 .await
                 .iter()
                 .find(|s| s.room_id.as_deref() == Some(rid.as_str()))
-                .map(|s| s.session_id.clone())
+                .cloned();
+            if let Some(slot) = live_slot {
+                // Keep `last_req.game_presets` aligned with persisted room presets so hot-reload
+                // never regenerates the preset whose last forward rule was just removed.
+                let latest_presets = self
+                    .persisted
+                    .read()
+                    .await
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == *rid)
+                    .map(|r| r.game_presets.clone());
+                if let Some(presets) = latest_presets {
+                    slot.last_req.write().await.game_presets = presets;
+                }
+                Some(slot.session_id.clone())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -816,29 +835,66 @@ impl AppState {
             ) {
                 Ok(r) => r,
                 Err(e) => {
+                    let mut restored_same_slot = false;
+                    let mut restored_ports_vec: Option<Vec<u16>> = None;
                     if let (Some(old_ports), Some((old_peers, old_vip, old_prefix))) = (
                         prev_ports.filter(|p| !p.is_empty()),
                         prev_owner_restore,
                     ) {
-                        if let Ok(restored) =
-                            LanBroadcastRelay::start(old_ports, old_peers, old_vip, old_prefix)
-                        {
+                        if let Ok(restored) = LanBroadcastRelay::start(
+                            old_ports.clone(),
+                            old_peers,
+                            old_vip,
+                            old_prefix,
+                        ) {
                             *guard = Some(restored);
+                            restored_same_slot =
+                                prev_owner_id.as_deref() == Some(slot.session_id.as_str());
+                            restored_ports_vec = Some(old_ports);
                         }
                     }
                     drop(guard);
-                    // Roll back persisted & runtime intent so UI never diverges from failed startup
-                    slot.last_req.write().await.broadcast_relay = false;
-                    slot.info.write().await.broadcast_relay = false;
-                    if let Some(ref rid) = target_room_id {
-                        let _ = self
-                            .mutate_persisted(|cfg| {
-                                if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                                    room.broadcast_relay = false;
-                                }
-                                Ok(())
-                            })
-                            .await;
+                    if restored_same_slot {
+                        // Restore previous running broadcast state & ports on this same slot.
+                        if let Some(ref old_p) = restored_ports_vec {
+                            slot.last_req.write().await.broadcast_ports = old_p.clone();
+                        }
+                        slot.last_req.write().await.broadcast_relay = true;
+                        slot.info.write().await.broadcast_relay = true;
+                        if let Some(ref rid) = target_room_id {
+                            let _ = self
+                                .mutate_persisted(|cfg| {
+                                    if let Some(room) =
+                                        cfg.rooms.iter_mut().find(|r| &r.id == rid)
+                                    {
+                                        room.broadcast_relay = true;
+                                        if let Some(ref old_p) = restored_ports_vec {
+                                            room.broadcast_ports = old_p.clone();
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                                .await;
+                        }
+                    } else {
+                        // Clear stale owner if restoration failed completely
+                        if restored_ports_vec.is_none() {
+                            *self.broadcast_owner_session_id.write().await = None;
+                        }
+                        slot.last_req.write().await.broadcast_relay = false;
+                        slot.info.write().await.broadcast_relay = false;
+                        if let Some(ref rid) = target_room_id {
+                            let _ = self
+                                .mutate_persisted(|cfg| {
+                                    if let Some(room) =
+                                        cfg.rooms.iter_mut().find(|r| &r.id == rid)
+                                    {
+                                        room.broadcast_relay = false;
+                                    }
+                                    Ok(())
+                                })
+                                .await;
+                        }
                     }
                     self.broadcast_snapshot().await;
                     return Err(e);

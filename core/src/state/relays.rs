@@ -465,42 +465,37 @@ pub(crate) fn is_safe_feed_url(raw: &str) -> bool {
     true
 }
 
-/// Pre-flight DNS SSRF check for user-configured custom feed URLs: reject if DNS resolves
-/// to any loopback, RFC1918 private, or link-local address (allow router Fake-IP 198.18.0.0/15
-/// when transparent proxies are enabled so legitimate public feeds still work behind Clash).
-fn custom_feed_dns_resolves_safely(url: &str) -> bool {
-    use std::net::ToSocketAddrs;
-    let Some(after) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = after.split('/').next().unwrap_or("");
-    let host_port = if authority.starts_with('[') {
-        if authority.contains("]:") {
-            authority.to_string()
-        } else {
-            format!("{authority}:443")
+/// Connect-time DNS SSRF resolver for user-configured custom feed URLs: resolves once inside
+/// `ureq` itself and rejects any loopback, RFC1918 private, or link-local address (eliminating
+/// DNS rebinding TOCTOU between a pre-flight check and the actual TCP connect), while permitting
+/// router Fake-IP `198.18.0.0/15` so legitimate public feeds work behind transparent proxies.
+struct SafeCustomFeedResolver;
+
+impl ureq::Resolver for SafeCustomFeedResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "custom relay feed DNS returned no addresses",
+            ));
         }
-    } else if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:443")
-    };
-    let Ok(addrs) = host_port.to_socket_addrs() else {
-        return false;
-    };
-    let mut saw_any = false;
-    for sa in addrs {
-        saw_any = true;
-        match sa.ip() {
-            std::net::IpAddr::V4(v4) if crate::network::is_proxy_fake_ipv4(v4) => continue,
-            other => {
-                if !is_public_feed_ip(other) {
-                    return false;
+        for sa in &addrs {
+            match sa.ip() {
+                std::net::IpAddr::V4(v4) if crate::network::is_proxy_fake_ipv4(v4) => continue,
+                other => {
+                    if !is_public_feed_ip(other) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "custom relay feed resolved to a non-public address",
+                        ));
+                    }
                 }
             }
         }
+        Ok(addrs)
     }
-    saw_any
 }
 
 /// Race candidate feed URLs in parallel and return the first valid non-empty parsed relay list.
@@ -524,13 +519,11 @@ async fn fetch_relay_feed_racing(
         let tx = tx.clone();
         let sig_rejections = Arc::clone(&sig_rejections);
         handles.push(tokio::task::spawn_blocking(move || {
-            if strict_custom_ssrf && !custom_feed_dns_resolves_safely(&url) {
-                return;
-            }
             let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(6));
             if strict_custom_ssrf {
-                // Prevent open-redirect SSRF pivots from a public domain to a loopback/LAN target
-                builder = builder.redirects(0);
+                // Prevent open-redirect SSRF pivots and DNS-rebinding TOCTOU by validating the
+                // resolved SocketAddrs directly inside ureq's connect resolver.
+                builder = builder.redirects(0).resolver(SafeCustomFeedResolver);
             }
             let agent = builder.build();
             let ua = format!("LanLink/{}", env!("CARGO_PKG_VERSION"));

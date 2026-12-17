@@ -398,6 +398,8 @@ impl AppState {
 
         // Immediately propagate WoL relay toggle / MAC whitelist changes (both start and revoke)
         // to any live session backed by this room (serialized with `session_op_lock`).
+        // SECURITY: if room_name, room_secret, or role changed, NEVER apply the new room's WoL
+        // allowlist to the old room's live session — immediately revoke any old WoL listener instead.
         if is_existing_room {
             let _op_guard = self.session_op_lock.lock().await;
             let pro_mode = self.persisted.read().await.settings.pro_mode;
@@ -416,13 +418,18 @@ impl AppState {
                 } else {
                     None
                 };
-                let (live_room_name, live_room_secret) = {
+                let (identity_changed, live_room_name, live_room_secret) = {
                     let mut lr = slot.last_req.write().await;
-                    lr.allow_wol_relay = input.allow_wol_relay;
-                    lr.wol_allowed_macs = next_mac_vec.clone();
-                    (lr.room_name.clone(), lr.room_secret.clone())
+                    let changed = lr.room_name != room_name
+                        || lr.room_secret != room_secret
+                        || lr.role != input.role;
+                    if !changed {
+                        lr.allow_wol_relay = input.allow_wol_relay;
+                        lr.wol_allowed_macs = next_mac_vec.clone();
+                    }
+                    (changed, lr.room_name.clone(), lr.room_secret.clone())
                 };
-                if !input.allow_wol_relay {
+                if identity_changed || !input.allow_wol_relay {
                     if let Some(wol) = slot.wol_listener.lock().await.take() {
                         wol.stop();
                     }

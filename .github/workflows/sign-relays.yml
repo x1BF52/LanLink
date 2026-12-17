@@ -25,18 +25,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: core
-
-      - name: Build lanlink-sign (without signing secret)
-        run: cargo build --manifest-path core/Cargo.toml --bin lanlink-sign
-
-      - name: Sign relays.json with Ed25519
+      - name: Sign relays.json with Ed25519 (system OpenSSL, zero repo-built binaries)
         env:
           LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |
@@ -45,13 +34,76 @@ jobs:
             echo "::error::Missing LANLINK_SIGNING_KEY secret"
             exit 1
           fi
-          SIGN_BIN="./core/target/debug/lanlink-sign"
-          if [ -f relays.json.sig ] && "$SIGN_BIN" verify-relays relays.json relays.json.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="; then
-            echo "relays.json.sig is already valid and up to date."
-            exit 0
-          fi
-          "$SIGN_BIN" sign-relays relays.json relays.json.sig
-          "$SIGN_BIN" verify-relays relays.json relays.json.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          python3 - <<'PY'
+          import base64, hashlib, os, subprocess, sys, tempfile
+
+          PUB_SPKI_B64 = "MCowBQYDK2VwAyEAWqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          DOMAIN = b"LanLink-Relays-v1\n"
+
+          with open("relays.json", "rb") as f:
+              sha_hex = hashlib.sha256(f.read()).hexdigest().lower()
+          payload = DOMAIN + sha_hex.encode("ascii")
+
+          with tempfile.TemporaryDirectory() as td:
+              pub_pem = os.path.join(td, "pub.pem")
+              msg_path = os.path.join(td, "msg.bin")
+              sig_bin = os.path.join(td, "sig.bin")
+              with open(pub_pem, "w", encoding="ascii") as f:
+                  f.write(f"-----BEGIN PUBLIC KEY-----\n{PUB_SPKI_B64}\n-----END PUBLIC KEY-----\n")
+              with open(msg_path, "wb") as f:
+                  f.write(payload)
+
+              # Skip re-signing if relays.json.sig is already valid for the current relays.json
+              if os.path.isfile("relays.json.sig"):
+                  raw = open("relays.json.sig", "r", encoding="utf-8").read().strip()
+                  b64 = raw[3:] if raw.startswith("v1:") else raw
+                  try:
+                      decoded = base64.b64decode(b64, validate=True)
+                      if len(decoded) == 64:
+                          with open(sig_bin, "wb") as f:
+                              f.write(decoded)
+                          rc = subprocess.run(
+                              ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_pem,
+                               "-rawin", "-in", msg_path, "-sigfile", sig_bin],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          ).returncode
+                          if rc == 0:
+                              print("relays.json.sig is already valid and up to date.")
+                              sys.exit(0)
+                  except Exception:
+                      pass
+
+              key_raw = os.environ["LANLINK_SIGNING_KEY"].strip()
+              if len(key_raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in key_raw):
+                  seed = bytes.fromhex(key_raw)
+              else:
+                  seed = base64.b64decode(key_raw, validate=True)
+              if len(seed) != 32:
+                  raise SystemExit("LANLINK_SIGNING_KEY must decode to 32 bytes")
+
+              priv_der = os.path.join(td, "priv.der")
+              os.chmod(td, 0o700)
+              with open(priv_der, "wb") as f:
+                  f.write(bytes.fromhex("302e020100300506032b657004220420") + seed)
+              os.chmod(priv_der, 0o600)
+
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", priv_der,
+                   "-rawin", "-in", msg_path, "-out", sig_bin],
+                  check=True,
+              )
+              sig_bytes = open(sig_bin, "rb").read()
+              if len(sig_bytes) != 64:
+                  raise SystemExit("Unexpected Ed25519 signature length")
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_pem,
+                   "-rawin", "-in", msg_path, "-sigfile", sig_bin],
+                  check=True,
+              )
+              with open("relays.json.sig", "w", encoding="ascii", newline="\n") as f:
+                  f.write(f"v1:{base64.b64encode(sig_bytes).decode('ascii')}\n")
+              print(f"Signed and verified relays.json (sha256={sha_hex}) with system OpenSSL.")
+          PY
 
       - name: Commit updated relays.json.sig
         env:

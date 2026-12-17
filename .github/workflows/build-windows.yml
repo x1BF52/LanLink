@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -181,6 +183,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Java 21
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
@@ -299,41 +303,24 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test
 
-      - name: Derive Stable Android Release Keystore (from LANLINK_ANDROID_KEYSTORE_SEED)
+      - name: Verify release tag matches Cargo/pubspec/expectedCoreVersion (before signing)
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          LANLINK_ANDROID_KEYSTORE_SEED: ${{ secrets.LANLINK_ANDROID_KEYSTORE_SEED }}
         run: |
           set -euo pipefail
-          PINNED_CERT_SHA="a36e0c68712ebbfdb6ef89dcc124414b5b6eb40eae77434c845db5110f95622d"
-          if [ -n "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
-            KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
-            echo "::add-mask::$KS_PASS"
-            DERIVE_OUT="$(python3 scripts/derive-android-keystore.py \
-              --out /tmp/lanlink-release.p12 \
-              --alias lanlink \
-              --password "$KS_PASS" \
-              --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
-            echo "$DERIVE_OUT"
-            DERIVED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
-            if [ "${#DERIVED_CERT_SHA}" -ne 64 ]; then
-              echo "::error::Failed to parse derived Android release certificate SHA-256 fingerprint!"
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_BASE="${TAG_VER%%-*}"
+          CORE_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' core/Cargo.toml)"
+          PUBSPEC_VER="$(awk '/^version:/{sub(/\+.*/,"",$2); print $2; exit}' app/pubspec.yaml)"
+          CLIENT_VER="$(sed -n "s/.*expectedCoreVersion = '\([^']*\)'.*/\1/p" app/lib/services/core_client.dart | head -n1)"
+          echo "Tag=${GITHUB_REF_NAME} (base=${TAG_BASE}) | core=${CORE_VER} | pubspec=${PUBSPEC_VER} | client=${CLIENT_VER}"
+          for v in "$CORE_VER" "$PUBSPEC_VER" "$CLIENT_VER"; do
+            if [ "$v" != "$TAG_BASE" ]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} does not match source version (${v} != ${TAG_BASE})!"
               exit 1
             fi
-            if [ "$DERIVED_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
-              echo "::error::Derived Android release certificate SHA-256 (${DERIVED_CERT_SHA}) drifted from pinned official fingerprint (${PINNED_CERT_SHA})! Refusing to publish an incompatible APK."
-              exit 1
-            fi
-            echo "LANLINK_ANDROID_KEYSTORE=/tmp/lanlink-release.p12" >> "$GITHUB_ENV"
-            echo "LANLINK_ANDROID_KEY_ALIAS=lanlink" >> "$GITHUB_ENV"
-            echo "LANLINK_ANDROID_KEY_PASS=$KS_PASS" >> "$GITHUB_ENV"
-            echo "LANLINK_ANDROID_EXPECTED_CERT_SHA256=$PINNED_CERT_SHA" >> "$GITHUB_ENV"
-          else
-            echo "::error::Missing LANLINK_ANDROID_KEYSTORE_SEED secret on release tag (${GITHUB_REF}); refusing to publish a debug-signed APK!"
-            exit 1
-          fi
+          done
 
-      - name: Build Flutter Android Release APK (arm64-v8a)
+      - name: Build Flutter Android Release APK (arm64-v8a, without release keystore in build env)
         working-directory: app
         run: |
           set -euo pipefail
@@ -341,26 +328,80 @@ jobs:
           echo "Using strictly increasing Android versionCode (--build-number): $BUILD_NUM"
           flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUM"
 
-      - name: Clean up temporary Android keystore
-        if: always()
-        run: rm -f /tmp/lanlink-release.p12
-
-      - name: Package Android Release APK
+      - name: Sign & Verify Android Release APK (isolated apksigner, never exposed to Gradle/GITHUB_ENV)
+        env:
+          LANLINK_ANDROID_KEYSTORE_SEED: ${{ secrets.LANLINK_ANDROID_KEYSTORE_SEED }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp app/build/app/outputs/flutter-apk/app-release.apk dist/LanLink-android-arm64.apk
-          sha256sum dist/LanLink-android-arm64.apk
+          RAW_APK="app/build/app/outputs/flutter-apk/app-release.apk"
+          OUT_APK="dist/LanLink-android-arm64.apk"
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-            CERT_INFO="$("$APKSIGNER" verify --print-certs dist/LanLink-android-arm64.apk)"
+          ZIPALIGN="$(find "$SDK_DIR/build-tools" -maxdepth 2 -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            PINNED_CERT_SHA="a36e0c68712ebbfdb6ef89dcc124414b5b6eb40eae77434c845db5110f95622d"
+            if [ -z "${LANLINK_ANDROID_KEYSTORE_SEED:-}" ]; then
+              echo "::error::Missing LANLINK_ANDROID_KEYSTORE_SEED secret on release tag (${GITHUB_REF}); refusing to publish a debug-signed APK!"
+              exit 1
+            fi
+            if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ] || [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ]; then
+              echo "::error::Android build-tools apksigner/zipalign not found under ${SDK_DIR}/build-tools"
+              exit 1
+            fi
+            SIGN_TMP="$(mktemp -d)"
+            chmod 700 "$SIGN_TMP"
+            trap 'rm -rf "${SIGN_TMP:-}"' EXIT
+
+            KS_PATH="${SIGN_TMP}/lanlink-release.p12"
+            KS_PASS="$(printf '%s' "lanlink-ks:${LANLINK_ANDROID_KEYSTORE_SEED}" | sha256sum | cut -c1-32)"
+            echo "::add-mask::$KS_PASS"
+            DERIVE_OUT="$(python3 scripts/derive-android-keystore.py \
+              --out "$KS_PATH" \
+              --alias lanlink \
+              --password "$KS_PASS" \
+              --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
+            echo "$DERIVE_OUT"
+            DERIVED_CERT_SHA="$(printf '%s\n' "$DERIVE_OUT" | awk -F'Certificate SHA-256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
+            if [ "${#DERIVED_CERT_SHA}" -ne 64 ] || [ "$DERIVED_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
+              echo "::error::Derived Android release certificate SHA-256 (${DERIVED_CERT_SHA:-empty}) drifted from pinned official fingerprint (${PINNED_CERT_SHA})!"
+              exit 1
+            fi
+
+            # Strip debug META-INF signature entries, re-align 4-byte/page boundaries, and sign with release key
+            STRIPPED_APK="${SIGN_TMP}/unsigned.apk"
+            ALIGNED_APK="${SIGN_TMP}/aligned.apk"
+            python3 - "$RAW_APK" "$STRIPPED_APK" <<'PY'
+          import sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+              for info in zin.infolist():
+                  name = info.filename
+                  if name.startswith("META-INF/") and (
+                      name == "META-INF/MANIFEST.MF"
+                      or name.endswith((".SF", ".RSA", ".DSA", ".EC"))
+                  ):
+                      continue
+                  data = zin.read(name)
+                  zout.writestr(info, data, compress_type=info.compress_type)
+          PY
+            "$ZIPALIGN" -f -p 4 "$STRIPPED_APK" "$ALIGNED_APK"
+            KS_PASS="$KS_PASS" "$APKSIGNER" sign \
+              --ks "$KS_PATH" \
+              --ks-type PKCS12 \
+              --ks-key-alias lanlink \
+              --ks-pass env:KS_PASS \
+              --key-pass env:KS_PASS \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            rm -f "$KS_PATH"
+
+            CERT_INFO="$("$APKSIGNER" verify --print-certs "$OUT_APK")"
             echo "$CERT_INFO"
-          else
-            CERT_INFO="$(keytool -printcert -jarfile dist/LanLink-android-arm64.apk 2>&1 || true)"
-            echo "$CERT_INFO" | grep -E "Owner:|SHA256:" || echo "$CERT_INFO"
-          fi
-          if [ -n "${LANLINK_ANDROID_KEYSTORE:-}" ]; then
             if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
               echo "::error::APK was unexpectedly signed with Android Debug keystore instead of release key!"
               exit 1
@@ -370,16 +411,19 @@ jobs:
               exit 1
             fi
             ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA-256 digest:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
-            if [ -z "$ACTUAL_CERT_SHA" ]; then
-              ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA256:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
-            fi
-            if [ -n "${LANLINK_ANDROID_EXPECTED_CERT_SHA256:-}" ] && [ "$ACTUAL_CERT_SHA" != "$LANLINK_ANDROID_EXPECTED_CERT_SHA256" ]; then
-              echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match expected derived release key (${LANLINK_ANDROID_EXPECTED_CERT_SHA256})!"
+            if [ "$ACTUAL_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
+              echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match pinned release key (${PINNED_CERT_SHA})!"
               exit 1
             fi
             echo "Verified Android APK release cert SHA-256: $ACTUAL_CERT_SHA"
+          else
+            cp "$RAW_APK" "$OUT_APK"
+            if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "$OUT_APK" || true
+            fi
           fi
-          ls -lh dist/LanLink-android-arm64.apk
+          sha256sum "$OUT_APK"
+          ls -lh "$OUT_APK"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -408,6 +452,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install musl static toolchain
         run: |
@@ -431,11 +477,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            cargo build --release --bin lanlink-cli --bin lanlink-sign --target ${{ matrix.rust_target }}
-          else
-            cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
-          fi
+          cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
           FILE_OUT=$(file target/${{ matrix.rust_target }}/release/lanlink-cli)
           echo "$FILE_OUT"
           echo "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"
@@ -543,8 +585,6 @@ jobs:
           sha256sum "dist/$TAR_NAME"
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
             cp scripts/install-linux.sh dist/install-linux.sh
-            cp "core/target/${{ matrix.rust_target }}/release/lanlink-sign" dist/lanlink-sign
-            chmod +x dist/lanlink-sign
           fi
 
       - name: Smoke test minimal Docker image (x86_64)
@@ -572,9 +612,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: LanLink-release-helpers
-          path: |
-            dist/install-linux.sh
-            dist/lanlink-sign
+          path: dist/install-linux.sh
           if-no-files-found: error
 
   build-linux-gui:
@@ -584,6 +622,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Install Linux Desktop GTK3, musl & Packaging Dependencies
         run: |
@@ -834,7 +874,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify release assets, generate SHA256SUMS & sign with Ed25519
+      - name: Verify release assets, generate SHA256SUMS & sign with Ed25519 (system OpenSSL)
         env:
           LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |
@@ -847,8 +887,7 @@ jobs:
             dist/LanLink-linux-x64.deb \
             dist/LanLink-cli-linux-x86_64.tar.gz \
             dist/LanLink-cli-linux-arm64.tar.gz \
-            dist/install-linux.sh \
-            dist/lanlink-sign; do
+            dist/install-linux.sh; do
             test -f "$f" || { echo "Missing release asset: $f"; exit 1; }
           done
           if [ -z "${LANLINK_SIGNING_KEY:-}" ]; then
@@ -870,9 +909,48 @@ jobs:
           )
           echo "=== Unified SHA256SUMS ==="
           cat dist/SHA256SUMS
-          chmod +x dist/lanlink-sign
-          ./dist/lanlink-sign sign dist/SHA256SUMS dist/SHA256SUMS.sig
-          ./dist/lanlink-sign verify dist/SHA256SUMS dist/SHA256SUMS.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          python3 - <<'PY'
+          import base64, hashlib, os, subprocess, tempfile
+
+          PUB_SPKI_B64 = "MCowBQYDK2VwAyEAWqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          sha_hex = hashlib.sha256(open("dist/SHA256SUMS", "rb").read()).hexdigest().lower()
+          payload = b"LanLink-Release-v1\n" + sha_hex.encode("ascii")
+
+          key_raw = os.environ["LANLINK_SIGNING_KEY"].strip()
+          seed = bytes.fromhex(key_raw) if (len(key_raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in key_raw)) else base64.b64decode(key_raw, validate=True)
+          if len(seed) != 32:
+              raise SystemExit("LANLINK_SIGNING_KEY must decode to 32 bytes")
+
+          with tempfile.TemporaryDirectory() as td:
+              os.chmod(td, 0o700)
+              priv_der = os.path.join(td, "priv.der")
+              pub_pem = os.path.join(td, "pub.pem")
+              msg_path = os.path.join(td, "msg.bin")
+              sig_bin = os.path.join(td, "sig.bin")
+              with open(priv_der, "wb") as f:
+                  f.write(bytes.fromhex("302e020100300506032b657004220420") + seed)
+              os.chmod(priv_der, 0o600)
+              with open(pub_pem, "w", encoding="ascii") as f:
+                  f.write(f"-----BEGIN PUBLIC KEY-----\n{PUB_SPKI_B64}\n-----END PUBLIC KEY-----\n")
+              with open(msg_path, "wb") as f:
+                  f.write(payload)
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", priv_der,
+                   "-rawin", "-in", msg_path, "-out", sig_bin],
+                  check=True,
+              )
+              sig_bytes = open(sig_bin, "rb").read()
+              if len(sig_bytes) != 64:
+                  raise SystemExit("Unexpected Ed25519 signature length")
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_pem,
+                   "-rawin", "-in", msg_path, "-sigfile", sig_bin],
+                  check=True,
+              )
+              with open("dist/SHA256SUMS.sig", "w", encoding="ascii", newline="\n") as f:
+                  f.write(f"v1:{base64.b64encode(sig_bytes).decode('ascii')}\n")
+              print(f"Signed and verified dist/SHA256SUMS (sha256={sha_hex}) with system OpenSSL.")
+          PY
 
       - name: Publish GitHub Release (on tag push)
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -926,13 +1004,7 @@ jobs:
           name: LanLink-android-arm64-apk
           path: dist
 
-      - name: Setup Rust toolchain (for lanlink-sign)
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Build lanlink-sign (without signing secret)
-        run: cargo build --release --manifest-path core/Cargo.toml --bin lanlink-sign
-
-      - name: Generate signed SHA256SUMS
+      - name: Generate signed SHA256SUMS (system OpenSSL)
         env:
           LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
         run: |
@@ -947,8 +1019,48 @@ jobs:
             sha256sum LanLink-android-arm64.apk >> SHA256SUMS
           )
           cat dist/SHA256SUMS
-          ./core/target/release/lanlink-sign sign dist/SHA256SUMS dist/SHA256SUMS.sig
-          ./core/target/release/lanlink-sign verify dist/SHA256SUMS dist/SHA256SUMS.sig "WqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          python3 - <<'PY'
+          import base64, hashlib, os, subprocess, tempfile
+
+          PUB_SPKI_B64 = "MCowBQYDK2VwAyEAWqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
+          sha_hex = hashlib.sha256(open("dist/SHA256SUMS", "rb").read()).hexdigest().lower()
+          payload = b"LanLink-Release-v1\n" + sha_hex.encode("ascii")
+
+          key_raw = os.environ["LANLINK_SIGNING_KEY"].strip()
+          seed = bytes.fromhex(key_raw) if (len(key_raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in key_raw)) else base64.b64decode(key_raw, validate=True)
+          if len(seed) != 32:
+              raise SystemExit("LANLINK_SIGNING_KEY must decode to 32 bytes")
+
+          with tempfile.TemporaryDirectory() as td:
+              os.chmod(td, 0o700)
+              priv_der = os.path.join(td, "priv.der")
+              pub_pem = os.path.join(td, "pub.pem")
+              msg_path = os.path.join(td, "msg.bin")
+              sig_bin = os.path.join(td, "sig.bin")
+              with open(priv_der, "wb") as f:
+                  f.write(bytes.fromhex("302e020100300506032b657004220420") + seed)
+              os.chmod(priv_der, 0o600)
+              with open(pub_pem, "w", encoding="ascii") as f:
+                  f.write(f"-----BEGIN PUBLIC KEY-----\n{PUB_SPKI_B64}\n-----END PUBLIC KEY-----\n")
+              with open(msg_path, "wb") as f:
+                  f.write(payload)
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", priv_der,
+                   "-rawin", "-in", msg_path, "-out", sig_bin],
+                  check=True,
+              )
+              sig_bytes = open(sig_bin, "rb").read()
+              if len(sig_bytes) != 64:
+                  raise SystemExit("Unexpected Ed25519 signature length")
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub_pem,
+                   "-rawin", "-in", msg_path, "-sigfile", sig_bin],
+                  check=True,
+              )
+              with open("dist/SHA256SUMS.sig", "w", encoding="ascii", newline="\n") as f:
+                  f.write(f"v1:{base64.b64encode(sig_bytes).decode('ascii')}\n")
+              print(f"Signed and verified dist/SHA256SUMS (sha256={sha_hex}) with system OpenSSL.")
+          PY
 
       - name: Publish Android Fix Pre-release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

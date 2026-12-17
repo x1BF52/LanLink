@@ -662,6 +662,16 @@ impl LanBroadcastRelay {
                                 // Local game broadcast/query -> forward to all connected virtual LAN peers
                                 let targets = peers_ref.read().await.clone();
                                 for peer_ip in targets {
+                                    let po = peer_ip.octets();
+                                    if peer_ip == local_vip
+                                        || po[0] != subnet_prefix.0
+                                        || po[1] != subnet_prefix.1
+                                        || po[2] != subnet_prefix.2
+                                        || po[3] == 0
+                                        || po[3] == 255
+                                    {
+                                        continue;
+                                    }
                                     let dst = SocketAddrV4::new(peer_ip, port);
                                     if use_stateful_query_proxy && src_v4_addr.port() != port {
                                         let sess_key = (src_v4_addr, peer_ip);

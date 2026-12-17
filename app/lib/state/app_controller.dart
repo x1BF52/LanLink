@@ -292,8 +292,12 @@ class AppController extends ChangeNotifier {
     try {
       final ok = await _client.ensureDaemonRunning();
       if (ok) {
-        await _syncInitialData();
-        unawaited(_connectWsLoop());
+        final synced = await _syncInitialData();
+        if (synced) {
+          unawaited(_connectWsLoop());
+        } else {
+          _scheduleReconnect();
+        }
       } else {
         _coreConnected = false;
         _clearOptimisticSwitchState();
@@ -327,8 +331,13 @@ class AppController extends ChangeNotifier {
         addLocalClientLog('warn', '忽略格式异常的 Android 事件: $trimmed');
         return;
       }
+      final parsedGen = int.tryParse(m.group(2)!);
+      if (parsedGen == null || parsedGen <= 0) {
+        addLocalClientLog('warn', '忽略代次无效或溢出的 Android 事件: $trimmed');
+        return;
+      }
       event = m.group(1)!;
-      eventGen = int.tryParse(m.group(2)!) ?? 0;
+      eventGen = parsedGen;
     } else {
       event = trimmed;
       eventGen = 0;
@@ -424,6 +433,7 @@ class AppController extends ChangeNotifier {
       final mtuKey = session.effectiveMtu ?? 1380;
       final vpnKey =
           '$vip|$roomCode|$isTun|$routesKey|${session.engineGeneration}|$mtuKey';
+      final targetSid = session.sessionId;
       final notifKey = '$displayTitle|$subtitle|$isTun';
       if (_androidVpnFailedKey == vpnKey) {
         return;
@@ -455,7 +465,9 @@ class AppController extends ChangeNotifier {
               );
               if (isTun) {
                 try {
-                  await stopSession();
+                  await stopSession(
+                    sessionId: targetSid.isNotEmpty ? targetSid : null,
+                  );
                 } catch (e) {
                   addLocalClientLog('warn', '启动失败后停止会话异常: $e');
                 }
@@ -469,7 +481,9 @@ class AppController extends ChangeNotifier {
               _androidVpnFailedKey = vpnKey;
               if (isTun) {
                 try {
-                  await stopSession();
+                  await stopSession(
+                    sessionId: targetSid.isNotEmpty ? targetSid : null,
+                  );
                 } catch (stopErr) {
                   addLocalClientLog('warn', '启动异常后停止会话失败: $stopErr');
                 }
@@ -656,6 +670,11 @@ class AppController extends ChangeNotifier {
               DateTime.now().add(_optimisticConfirmWindow);
         }
       } catch (e) {
+        // Keep the server-merged pending settings so a later retry never reverts to unmerged defaults.
+        if (_settingsRevision == replayRev && serverBase != null) {
+          _pendingOfflineSettings = pending;
+          _offlineSettingsBaseline = null;
+        }
         addLocalClientLog('warn', '重连回放离线设置失败: $e');
         break;
       } finally {
@@ -665,7 +684,7 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> _syncInitialData() async {
+  Future<bool> _syncInitialData() async {
     try {
       // Fetch authoritative server snapshot FIRST so pre-connect offline UI edits (e.g. theme/locale)
       // can merge only changed fields onto real persisted settings instead of clobbering them with defaults.
@@ -685,12 +704,14 @@ class AppController extends ChangeNotifier {
         _pendingRunAutoStart = false;
         unawaited(_client.runAutoStartRooms().catchError((_) => 0));
       }
+      return true;
     } catch (e) {
       _coreConnected = false;
       _clearOptimisticSwitchState();
       _connectionBannerError = '连接核心引擎失败: $e';
       addLocalClientLog('error', '连接核心引擎失败: $e');
       notifyListeners();
+      return false;
     }
   }
 
@@ -1024,6 +1045,11 @@ class AppController extends ChangeNotifier {
             focusedSessionId: e.sessionId,
             session: e.session,
             peers: e.peers,
+            activeRoomId: (_pendingSelectRoomId == null &&
+                    e.roomId != null &&
+                    e.roomId!.isNotEmpty)
+                ? e.roomId
+                : null,
           );
           break;
         }
@@ -1313,20 +1339,11 @@ class AppController extends ChangeNotifier {
   void _scheduleReconnect() {
     if (_disposed) return;
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 3), () async {
+    _reconnectTimer = Timer(const Duration(seconds: 3), () {
       if (_disposed) return;
-      final healthy = await _client.ensureDaemonRunning();
-      if (_disposed) return;
-      if (healthy) {
-        await _syncInitialData();
-        if (_coreConnected) {
-          unawaited(_connectWsLoop());
-        } else {
-          _scheduleReconnect();
-        }
-      } else {
-        _scheduleReconnect();
-      }
+      // Always route auto-reconnect through guarded `init()` so manual retries and timer
+      // callbacks can never race two concurrent `_syncInitialData()` pipelines.
+      unawaited(init());
     });
   }
 
@@ -1334,7 +1351,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> toggleConnection() async {
     if (_snapshot.session.isActive) {
-      await stopSession();
+      final sid = _snapshot.session.sessionId;
+      await stopSession(sessionId: sid.isNotEmpty ? sid : null);
     } else if (_snapshot.activeRoom != null) {
       await startActiveRoom();
     } else {
@@ -1599,7 +1617,7 @@ class AppController extends ChangeNotifier {
 
   /// Downgrades a room profile to driver-free `no_tun` mode (used when Windows UAC is unavailable/cancelled).
   Future<void> downgradeRoomToNoTun({String? roomId}) async {
-    RoomProfile? target = activeRoom;
+    RoomProfile? target;
     if (roomId != null) {
       for (final r in _snapshot.rooms) {
         if (r.id == roomId) {
@@ -1607,6 +1625,24 @@ class AppController extends ChangeNotifier {
           break;
         }
       }
+      if (target == null) {
+        // Newly created room may not have arrived over WS yet; refresh snapshot once before giving up.
+        try {
+          final fresh = await _client.fetchSnapshot();
+          for (final r in fresh.rooms) {
+            if (r.id == roomId) {
+              target = r;
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+      // Never silently fall back to an unrelated `activeRoom` when an explicit `roomId` was requested.
+      if (target == null) {
+        throw Exception('未找到目标房间配置，已取消降级以防误改其他房间');
+      }
+    } else {
+      target = activeRoom;
     }
     if (target == null) {
       await switchNetworkMode('no_tun');
@@ -2025,6 +2061,7 @@ class AppController extends ChangeNotifier {
     required int remotePort,
     String? presetId,
     String? remoteIp,
+    String? roomId,
   }) =>
       _client.addPortForward(
         name: name,
@@ -2033,6 +2070,7 @@ class AppController extends ChangeNotifier {
         remotePort: remotePort,
         presetId: presetId,
         remoteIp: remoteIp,
+        roomId: roomId,
       );
 
   Future<void> removePortForward(String id) => _client.removePortForward(id);

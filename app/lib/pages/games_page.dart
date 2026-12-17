@@ -32,6 +32,7 @@ class _GamesPageState extends State<GamesPage> {
   bool _probingCiv6 = false;
   bool _showNoTunSectionInTun = false;
   bool _showCiv6CustomIp = false;
+  String? _lastCiv6ScopeKey;
 
   @override
   void dispose() {
@@ -94,6 +95,9 @@ class _GamesPageState extends State<GamesPage> {
   Future<void> _showAddPortDialog() async {
     final c = widget.controller;
     final s = c.strings;
+    final initialSnap = c.snapshot;
+    final pinnedRoomId = _focusedRoomProfile(initialSnap)?.id;
+    final pinnedSessionId = initialSnap.session.sessionId;
     final nameCtrl = TextEditingController();
     final localPortCtrl = TextEditingController();
     final remotePortCtrl = TextEditingController();
@@ -113,10 +117,11 @@ class _GamesPageState extends State<GamesPage> {
             title: Text(s.t('添加自定义端口转发', 'Add Custom Port Forward')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 500),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                   TextField(
                     controller: nameCtrl,
                     decoration: InputDecoration(
@@ -215,6 +220,7 @@ class _GamesPageState extends State<GamesPage> {
                   ],
                 ],
               ),
+              ),
             ),
             actions: [
               TextButton(
@@ -225,6 +231,20 @@ class _GamesPageState extends State<GamesPage> {
                 onPressed: submitting
                     ? null
                     : () async {
+                        final curSnap = c.snapshot;
+                        final curRoomId = _focusedRoomProfile(curSnap)?.id;
+                        final curSid = curSnap.session.sessionId;
+                        if (curRoomId != pinnedRoomId ||
+                            (pinnedSessionId.isNotEmpty &&
+                                curSid != pinnedSessionId)) {
+                          setDialogState(
+                            () => errorMsg = s.t(
+                              '当前焦点房间已切换或断开，请重新打开弹窗再添加',
+                              'Focused room changed or disconnected — please reopen this dialog',
+                            ),
+                          );
+                          return;
+                        }
                         final lp = int.tryParse(localPortCtrl.text.trim()) ?? 0;
                         final rawRemotePort = remotePortCtrl.text.trim();
                         final rp = rawRemotePort.isEmpty
@@ -253,6 +273,7 @@ class _GamesPageState extends State<GamesPage> {
                                     remoteIpCtrl.text.trim().isNotEmpty
                                 ? remoteIpCtrl.text.trim()
                                 : null,
+                            roomId: pinnedRoomId,
                           );
                           if (ctx.mounted) Navigator.pop(ctx, true);
                         } catch (e) {
@@ -283,6 +304,21 @@ class _GamesPageState extends State<GamesPage> {
   Widget build(BuildContext context) {
     final c = widget.controller;
     final snap = c.snapshot;
+    final civ6ScopeKey = snap.session.isActive
+        ? 'sess:${snap.session.sessionId}'
+        : 'room:${snap.activeRoomId ?? ''}';
+    if (_lastCiv6ScopeKey != null && _lastCiv6ScopeKey != civ6ScopeKey) {
+      _lastCiv6ScopeKey = civ6ScopeKey;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _civ6HostIpCtrl.clear();
+        if (_showCiv6CustomIp) {
+          setState(() => _showCiv6CustomIp = false);
+        }
+      });
+    } else {
+      _lastCiv6ScopeKey ??= civ6ScopeKey;
+    }
     final genericPresets =
         c.presets.where((p) => !p.requiresSpecialAdapter).toList();
     final tunOn = c.isTunEnabled;
@@ -920,6 +956,9 @@ class _GamesPageState extends State<GamesPage> {
   Future<void> _showAddBroadcastPortDialog(List<int> currentPorts) async {
     final c = widget.controller;
     final s = c.strings;
+    final initialSnap = c.snapshot;
+    final pinnedRoomId = _focusedRoomProfile(initialSnap)?.id;
+    final pinnedSessionId = initialSnap.session.sessionId;
     final portCtrl = TextEditingController();
     var submitting = false;
     String? errorMsg;
@@ -934,10 +973,11 @@ class _GamesPageState extends State<GamesPage> {
             title: Text(s.t('添加当前房间广播端口（UDP）', 'Add Room Broadcast Port')),
             content: SizedBox(
               width: responsiveDialogWidth(ctx, 480),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                   Text(
                     s.t(
                       '仅对当前房间生效，可点选常见游戏端口或输入自定义 UDP 端口：',
@@ -990,6 +1030,7 @@ class _GamesPageState extends State<GamesPage> {
                   ),
                 ],
               ),
+              ),
             ),
             actions: [
               TextButton(
@@ -1000,6 +1041,20 @@ class _GamesPageState extends State<GamesPage> {
                 onPressed: submitting
                     ? null
                     : () async {
+                        final curSnap = c.snapshot;
+                        final curRoomId = _focusedRoomProfile(curSnap)?.id;
+                        final curSid = curSnap.session.sessionId;
+                        if (curRoomId != pinnedRoomId ||
+                            (pinnedSessionId.isNotEmpty &&
+                                curSid != pinnedSessionId)) {
+                          setDialogState(
+                            () => errorMsg = s.t(
+                              '当前焦点房间已切换或断开，已阻止跨房间写入广播端口，请重新打开弹窗',
+                              'Focused room changed or disconnected — please reopen this dialog',
+                            ),
+                          );
+                          return;
+                        }
                         final p = int.tryParse(portCtrl.text.trim()) ?? 0;
                         if (p < 1024 ||
                             p > 65535 ||
@@ -1022,12 +1077,12 @@ class _GamesPageState extends State<GamesPage> {
                         try {
                           final nextPorts = <int>{...currentPorts, p}.toList()
                             ..sort();
-                          final activeSid = c.snapshot.session.sessionId;
                           await c.toggleBroadcastRelay(
                             true,
                             ports: nextPorts,
-                            sessionId:
-                                activeSid.isNotEmpty ? activeSid : null,
+                            sessionId: pinnedSessionId.isNotEmpty
+                                ? pinnedSessionId
+                                : null,
                           );
                           if (ctx.mounted) Navigator.pop(ctx, p);
                         } catch (e) {

@@ -55,8 +55,20 @@ fi
 # ============================================================================
 # Mode B: NAS / Home Server / Subnet Gateway / WoL Relay Daemon
 # ============================================================================
-echo "[LanLink Docker] Starting daemon (data_dir=$DATA_DIR)..."
-lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" daemon --auto-reconnect &
+# Only pass `--auto-reconnect` when the container is NOT declaratively managed by env vars;
+# otherwise an older persisted room with stale subnet/WoL grants could briefly reconnect before
+# this entrypoint reconciles and revokes them.
+ENV_MANAGED_ROOM=0
+if [ -n "${LANLINK_INVITE:-}" ] || [ -n "${LANLINK_ROOM_NAME:-}" ]; then
+  ENV_MANAGED_ROOM=1
+fi
+
+echo "[LanLink Docker] Starting daemon (data_dir=$DATA_DIR, env_managed=$ENV_MANAGED_ROOM)..."
+if [ "$ENV_MANAGED_ROOM" -eq 1 ]; then
+  lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" daemon &
+else
+  lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" daemon --auto-reconnect &
+fi
 DAEMON_PID=$!
 
 cleanup() {

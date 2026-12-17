@@ -96,16 +96,15 @@ pub fn read_trimmed_token(path: &Path) -> Option<String> {
         .then_some(trimmed)
 }
 
-/// Parse `sc.exe query LanLinkService` output (language-agnostic via numeric STATE code `4` = RUNNING).
-pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
+/// Parse `sc.exe query` output into `(installed, running, strictly_stopped)` across localized Windows.
+pub fn parse_sc_query_state_full(output: &str) -> (bool, bool, bool) {
     let upper = output.to_ascii_uppercase();
-    // Error 1060 ("The specified service does not exist")
-    if upper.contains("1060") || upper.trim().is_empty() {
-        return (false, false);
+    if upper.contains("1060") || upper.contains("DOES NOT EXIST") || upper.trim().is_empty() {
+        return (false, false, true);
     }
-    // `STATE : 4  RUNNING` / `状态 : 4  RUNNING` (numeric state code 1..4 & state token are identical across locales!)
     let mut installed = false;
     let mut running = false;
+    let mut stopped = false;
     for line in upper.lines() {
         let trimmed = line.trim();
         if trimmed.contains("SERVICE_NAME")
@@ -131,13 +130,25 @@ pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
                 installed = true;
                 if first_tok == "4" || second_tok == "RUNNING" {
                     running = true;
+                } else if first_tok == "1" || second_tok == "STOPPED" {
+                    stopped = true;
                 }
-            } else if is_state_label && (first_tok == "4" || right.contains("RUNNING")) {
+            } else if is_state_label {
                 installed = true;
-                running = true;
+                if first_tok == "4" || right.contains("RUNNING") {
+                    running = true;
+                } else if first_tok == "1" || right.contains("STOPPED") {
+                    stopped = true;
+                }
             }
         }
     }
+    (installed, running, stopped)
+}
+
+/// Parse `sc.exe query` output into `(installed, running)` across localized Windows.
+pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
+    let (installed, running, _) = parse_sc_query_state_full(output);
     (installed, running)
 }
 
@@ -528,9 +539,9 @@ mod win_impl {
             .map_err(|e| format!("执行 {program} 失败: {e}"))
     }
 
-    pub fn query_sc_status() -> (bool, bool) {
+    pub fn query_sc_status_full() -> (bool, bool, bool) {
         let Ok(out) = run_hidden("sc.exe", &["query", SERVICE_NAME]) else {
-            return (false, false);
+            return (false, false, true);
         };
         let combined = format!(
             "{}\n{}",
@@ -538,9 +549,14 @@ mod win_impl {
             String::from_utf8_lossy(&out.stderr)
         );
         if !out.status.success() && combined.contains("1060") {
-            return (false, false);
+            return (false, false, true);
         }
-        parse_sc_query_state(&combined)
+        parse_sc_query_state_full(&combined)
+    }
+
+    pub fn query_sc_status() -> (bool, bool) {
+        let (installed, running, _) = query_sc_status_full();
+        (installed, running)
     }
 
     /// Query the current Windows user's SID (used to grant read/access permissions on token/data files).
@@ -563,6 +579,8 @@ mod win_impl {
         grant_sid_full: bool,
     ) -> Result<(), String> {
         let path_str = path.to_string_lossy().into_owned();
+        // Reset first to strip any pre-existing explicit ACEs before applying a protected DACL.
+        let _ = run_hidden("icacls.exe", &[&path_str, "/reset"]);
         let perm = if grant_sid_full { "(F)" } else { "(R)" };
         let mut args: Vec<String> = vec![
             path_str,
@@ -646,6 +664,8 @@ mod win_impl {
         reject_reparse_point(dir)?;
         set_dir_owner_administrators(dir)?;
         let dir_str = dir.to_string_lossy().into_owned();
+        // `/reset` clears any pre-planted explicit ACEs before `/inheritance:r` + `/grant:r` builds a clean DACL.
+        let _ = run_hidden("icacls.exe", &[&dir_str, "/reset"]);
         let out = run_hidden(
             "icacls.exe",
             &[
@@ -675,6 +695,7 @@ mod win_impl {
         reject_reparse_point(dir)?;
         set_dir_owner_administrators(dir)?;
         let dir_str = dir.to_string_lossy().into_owned();
+        let _ = run_hidden("icacls.exe", &[&dir_str, "/reset"]);
         let mut args: Vec<String> = vec![
             dir_str,
             "/inheritance:r".to_string(),
@@ -788,18 +809,26 @@ mod win_impl {
         let svc_dir = service_bin_dir();
         let svc_et_dir = svc_dir.join("bin");
         let svc_data = service_data_dir();
-        let prev_meta = read_service_meta();
+
+        // Check SCM registration FIRST: on a fresh install (`!already_installed`), NEVER inherit
+        // pre-existing `service_meta.json` or `service_token.txt` that an unprivileged local user
+        // could have pre-planted under `C:\ProgramData\LanLink`!
+        let (already_installed, already_running, already_stopped) = query_sc_status_full();
+        let prev_meta = if already_installed {
+            read_service_meta()
+        } else {
+            None
+        };
         let installer_sid = current_user_sid()
             .filter(|s| s != "S-1-5-18")
             .or_else(|| prev_meta.as_ref().and_then(|m| m.installer_sid.clone()));
 
-        // If service is already running from another instance, stop it before overwriting binaries.
-        let (already_installed, already_running) = query_sc_status();
-        if already_running && active_run_mode != "service" {
+        // If service is already running or stopping from another instance, wait for true SERVICE_STOPPED.
+        if (already_running || (already_installed && !already_stopped)) && active_run_mode != "service" {
             let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
             for _ in 0..120 {
-                let (_, r) = query_sc_status();
-                if !r {
+                let (inst, _, stopped) = query_sc_status_full();
+                if !inst || stopped {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(150));
@@ -817,10 +846,11 @@ mod win_impl {
         fs::create_dir_all(&svc_data)
             .map_err(|e| format!("创建服务数据目录 {} 失败: {e}", svc_data.display()))?;
 
-        // Lock root, binary AND data directory owners/ACLs BEFORE copying executables or `.secret.key`
+        // Lock root, binary, EasyTier bin AND data directory owners/ACLs BEFORE copying executables or `.secret.key`
         // so secrets/binaries are never exposed under inherited Users permissions or pre-created owner hijacks.
         restrict_service_bin_dir_acl(&svc_root)?;
         restrict_service_bin_dir_acl(&svc_dir)?;
+        restrict_service_bin_dir_acl(&svc_et_dir)?;
         restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref())?;
 
         // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
@@ -881,8 +911,13 @@ mod win_impl {
         // Harden data directory ACL before writing token & registering SYSTEM service (fail closed on error).
         restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref())?;
 
-        // Preserve existing valid token if upgrading in place, otherwise mint a fresh 256-bit token
-        let token = read_trimmed_token(&service_token_path()).unwrap_or_else(generate_runtime_token);
+        // Preserve existing valid token ONLY when upgrading an already-installed SCM service;
+        // on fresh install ALWAYS mint a brand-new 256-bit token so pre-planted files are never trusted.
+        let token = if already_installed {
+            read_trimmed_token(&service_token_path()).unwrap_or_else(generate_runtime_token)
+        } else {
+            generate_runtime_token()
+        };
         write_runtime_token_file(&service_token_path(), &token, installer_sid.as_deref(), false)?;
         cleanup_stale_uninstall_helpers();
 
@@ -1046,9 +1081,9 @@ mod win_impl {
         }
 
         let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
-        for _ in 0..25 {
-            let (_, r) = query_sc_status();
-            if !r {
+        for _ in 0..40 {
+            let (inst, _, stopped) = query_sc_status_full();
+            if !inst || stopped {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -1148,14 +1183,25 @@ mod win_impl {
     pub fn helper_uninstall_service(wait_pid: u32) -> Result<(), String> {
         let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
         wait_pid_exit(wait_pid, 12_000);
-        for _ in 0..25 {
-            let (_, r) = query_sc_status();
-            if !r {
+        for _ in 0..40 {
+            let (inst, _, stopped) = query_sc_status_full();
+            if !inst || stopped {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let _ = run_hidden("sc.exe", &["delete", SERVICE_NAME]);
+        let del_out = run_hidden("sc.exe", &["delete", SERVICE_NAME]);
+        let (still_installed, _) = query_sc_status();
+        if still_installed {
+            if let Ok(out) = del_out {
+                tracing::warn!(
+                    "helper_uninstall_service sc delete exit {:?}: {} {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
         std::thread::sleep(Duration::from_millis(350));
         let _ = fs::remove_dir_all(service_bin_dir());
         cleanup_stale_uninstall_helpers();
@@ -1286,14 +1332,29 @@ mod win_impl {
         let easytier_dir = cfg.easytier_dir.clone();
         let handle_raw = handle as usize;
 
+        let shutdown_for_ready = shutdown.clone();
         rt.block_on(async move {
             tokio::spawn(async move {
-                match tokio::task::spawn_blocking(move || {
-                    ready_rx.recv_timeout(Duration::from_secs(12))
+                let wait_res = tokio::task::spawn_blocking(move || {
+                    for _ in 0..10 {
+                        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                            Ok(res) => return Some(res),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                // Keep bumping SCM START_PENDING checkpoint during slow boot / AV scan.
+                                report_status(
+                                    handle_raw as SERVICE_STATUS_HANDLE,
+                                    SERVICE_START_PENDING,
+                                    15_000,
+                                );
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                        }
+                    }
+                    None
                 })
-                .await
-                {
-                    Ok(Ok(Ok(state))) => {
+                .await;
+                match wait_res {
+                    Ok(Some(Ok(state))) => {
                         // Only report SERVICE_RUNNING once HTTP listener & AppState actually bound cleanly.
                         report_status(handle_raw as SERVICE_STATUS_HANDLE, SERVICE_RUNNING, 0);
                         // Brief pre-logon NIC settle before connecting auto-start rooms
@@ -1301,8 +1362,10 @@ mod win_impl {
                         let _ = state.run_autostart_rooms().await;
                     }
                     _ => {
-                        // Startup failed or timed out; main server future will exit and report SERVICE_STOPPED.
+                        // Startup failed or timed out: signal shutdown so the server future exits
+                        // cleanly instead of running forever while SCM stays stuck in START_PENDING.
                         tracing::error!("LanLinkService failed to reach ready state before reporting RUNNING");
+                        shutdown_for_ready.notify_one();
                     }
                 }
             });

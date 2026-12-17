@@ -362,7 +362,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
             style: TextButton.styleFrom(
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               minimumSize: const Size(0, 34),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+              padding: lanLinkButtonPadding(horizontal: 10),
               foregroundColor: cs.error,
             ),
             onPressed: c.busy
@@ -477,7 +477,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
           final actionBtn = FilledButton.tonal(
             style: FilledButton.styleFrom(
               visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
+              padding: lanLinkButtonPadding(horizontal: 12),
             ),
             onPressed: c.busy
                 ? null
@@ -615,8 +615,7 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                           return FilledButton.tonal(
                             style: FilledButton.styleFrom(
                               visualDensity: VisualDensity.compact,
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 10),
+                              padding: lanLinkButtonPadding(horizontal: 10),
                             ),
                             onPressed: _runningActionKey != null
                                 ? null
