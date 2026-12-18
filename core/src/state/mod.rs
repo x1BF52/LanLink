@@ -1392,11 +1392,26 @@ impl AppState {
                 {
                     reason = Some("专业网络传输参数已变更");
                 }
-                // Preserve OS-managed autostart state when generic settings (nickname/theme/scale) are saved
+                // Preserve OS-managed autostart toggle flags when generic settings (nickname/theme/scale)
+                // are saved, while honoring validated `auto_start_room_ids` pre-selection even when OS
+                // autostart is currently disabled.
                 new_settings.auto_start_on_boot = cfg.settings.auto_start_on_boot;
                 new_settings.auto_start_silent = cfg.settings.auto_start_silent;
                 new_settings.auto_start_headless = cfg.settings.auto_start_headless;
-                new_settings.auto_start_room_ids = cfg.settings.auto_start_room_ids.clone();
+                let mut valid_auto_rooms: Vec<String> = Vec::new();
+                for rid in &new_settings.auto_start_room_ids {
+                    let trimmed = rid.trim();
+                    if !trimmed.is_empty()
+                        && cfg.rooms.iter().any(|r| r.id == trimmed)
+                        && !valid_auto_rooms.iter().any(|x| x == trimmed)
+                    {
+                        valid_auto_rooms.push(trimmed.to_string());
+                        if valid_auto_rooms.len() >= crate::state::MAX_CONCURRENT_SESSIONS {
+                            break;
+                        }
+                    }
+                }
+                new_settings.auto_start_room_ids = valid_auto_rooms;
                 cfg.settings = new_settings;
                 Ok(reason)
             })
@@ -1412,6 +1427,30 @@ impl AppState {
         }
         self.broadcast_snapshot().await;
         Ok(())
+    }
+
+    /// Collect active live LanLink TUN session `/24` networks so physical LAN conflict detection
+    /// excludes only genuine active LanLink virtual interfaces while protecting real physical `10.144.*` LANs.
+    pub(crate) async fn live_tun_subnets(&self) -> Vec<crate::network::Ipv4Network> {
+        let mut nets = Vec::new();
+        for s in self.sessions.read().await.iter() {
+            let info = s.info.read().await;
+            if info.mode == crate::models::NetworkMode::Tun {
+                let ip_src = if !info.host_virtual_ip.is_empty() {
+                    info.host_virtual_ip.as_str()
+                } else {
+                    info.virtual_ip.as_str()
+                };
+                if !ip_src.is_empty() {
+                    let (a, b, c) = crate::easytier::parse_subnet_prefix(ip_src);
+                    nets.push(crate::network::Ipv4Network::from_prefix(
+                        Ipv4Addr::new(a, b, c, 1),
+                        24,
+                    ));
+                }
+            }
+        }
+        nets
     }
 
     /// Export saved rooms, custom relay nodes, per-room port forwards, and portable preferences
@@ -1570,8 +1609,10 @@ impl AppState {
             let room_secret = raw_room.room_secret.trim().to_string();
             if room_name.is_empty()
                 || room_name.chars().count() > 64
+                || room_name.len() > 250
                 || room_secret.is_empty()
                 || room_secret.chars().count() > 128
+                || room_secret.len() > 250
                 || crate::models::has_forbidden_control_or_format_chars(&room_name)
                 || crate::models::has_forbidden_control_or_format_chars(&room_secret)
             {
@@ -1583,6 +1624,7 @@ impl AppState {
                 raw_room.label.trim().to_string()
             };
             if label.chars().count() > 64
+                || label.len() > 250
                 || crate::models::has_forbidden_control_or_format_chars(&label)
             {
                 return Err("备份中的房间名称格式无效".into());

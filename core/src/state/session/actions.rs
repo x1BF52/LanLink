@@ -92,6 +92,12 @@ impl AppState {
         custom_label: Option<String>,
         session_id: Option<&str>,
     ) -> Result<RoomProfile, String> {
+        static SAVE_CURRENT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _save_guard = SAVE_CURRENT_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let Some(slot) = self.find_slot(session_id).await else {
             return Err("当前没有正在运行的房间".into());
         };
@@ -233,6 +239,9 @@ impl AppState {
                         if duplicate {
                             continue;
                         }
+                        // Mint a distinct rule ID for the persisted copy so deleting the live
+                        // ephemeral rule never leaves an unremovable duplicate ID in persisted config.
+                        rule.id = uuid::Uuid::new_v4().to_string();
                         rule.room_id = Some(saved_id.clone());
                         cfg.port_forwards.push(rule);
                         changed = true;
@@ -521,7 +530,9 @@ impl AppState {
                     "远端网段 `{norm_cidr}` 与本房间虚拟网段冲突，无法放行"
                 ));
             }
-            if crate::network::cidr_overlaps_local_physical_lan(&norm_cidr) {
+            let live_tun_nets = self.live_tun_subnets().await;
+            if crate::network::cidr_overlaps_local_physical_lan_excluding(&norm_cidr, &live_tun_nets)
+            {
                 return Err(format!(
                     "远端网段 {norm_cidr} 与本机局域网冲突，已拒绝放行；请让分享端改用其他映射网段。"
                 ));

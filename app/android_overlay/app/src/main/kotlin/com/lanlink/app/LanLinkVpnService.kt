@@ -493,7 +493,11 @@ class LanLinkVpnService : VpnService() {
         val subnet = "${parsed[0]}.${parsed[1]}.${parsed[2]}.0"
         val localPhysicalCidrs = detectLocalPhysicalPrivateCidrs(parsed)
 
-        closeTunInterface()
+        // Do NOT close the previous `vpnInterface` BEFORE `builder.establish()` + `setTunFd(newFd)`!
+        // Closing it early while EasyTier's tun thread is still reading/writing the old fd risks
+        // reading a closed/reused fd. Swap in the new pfd first and close the old pfd only after
+        // EasyTier switches to the new fd (or queue it on deferredClosePfds for teardown).
+        var previousPfd: ParcelFileDescriptor? = null
 
         return try {
             val sessionLabel = if (roomName.isNotEmpty()) "LanLink · $roomName" else "LanLink"
@@ -542,6 +546,7 @@ class LanLinkVpnService : VpnService() {
                     }
                     return false
                 }
+                previousPfd = vpnInterface
                 vpnInterface = pfd
             }
             val fd = pfd.fd
@@ -551,6 +556,9 @@ class LanLinkVpnService : VpnService() {
             var rc = -1
             for (attempt in 0 until 10) {
                 if (sessionGen.get() != myGen) {
+                    previousPfd?.let { old ->
+                        synchronized(teardownMutex) { deferredClosePfds.add(old) }
+                    }
                     closeTunInterface()
                     return false
                 }
@@ -559,14 +567,24 @@ class LanLinkVpnService : VpnService() {
                 try {
                     Thread.sleep(150)
                 } catch (_: InterruptedException) {
+                    previousPfd?.let { old ->
+                        synchronized(teardownMutex) { deferredClosePfds.add(old) }
+                    }
                     closeTunInterface()
                     return false
                 }
             }
             if (rc != 0) {
                 Log.e(TAG, "LanLinkCoreJni.setTunFd($fd) failed with rc=$rc")
+                previousPfd?.let { old ->
+                    synchronized(teardownMutex) { deferredClosePfds.add(old) }
+                }
                 closeTunInterface()
                 return false
+            }
+            try {
+                previousPfd?.close()
+            } catch (_: Throwable) {
             }
             registerUnderlyingNetworkCallback(myGen)
             Log.i(TAG, "LanLink TUN established: ip=$cleanIp/24 route=$subnet/24 fd=$fd")

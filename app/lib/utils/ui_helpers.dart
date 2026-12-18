@@ -185,6 +185,19 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
   ToastTone _inferTone(String text) {
     final lower = text.toLowerCase();
     // Evaluate error hints BEFORE neutral info hints so messages like "取消失败" are never softened to info.
+    const zhImmediateOkPrefixes = [
+      '已复制',
+      '已导出',
+      '已保存',
+    ];
+    for (final p in zhImmediateOkPrefixes) {
+      if (lower.startsWith(p)) return ToastTone.ok;
+    }
+    if (RegExp(r'\b(copied|exported)\b').hasMatch(lower) &&
+        !lower.contains('fail') &&
+        !lower.contains('unable')) {
+      return ToastTone.ok;
+    }
     const zhErrorHints = [
       '失败',
       '错误',

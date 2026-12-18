@@ -115,7 +115,9 @@ pub(crate) fn do_host_command(
             if !peers.is_empty() {
                 input.peer_uris = peers;
             }
-            input.use_public_relays = !no_public_relays;
+            if no_public_relays {
+                input.use_public_relays = false;
+            }
             if let Some(vip) = local_vip {
                 input.host_virtual_ip = Some(vip.clone());
                 input.local_virtual_ip = Some(vip);

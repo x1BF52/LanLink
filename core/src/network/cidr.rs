@@ -438,11 +438,10 @@ pub fn cidr_overlaps_local_physical_lan_excluding(
 
 /// Returns true if the given private CIDR overlaps any active local physical private LAN adapter
 /// across all real interface mask lengths (`/8` through `/32`).
+/// Does NOT blindly exempt reserved `10.144.*` blocks; callers with active LanLink TUN sessions
+/// should prefer `cidr_overlaps_local_physical_lan_excluding` with live TUN subnets.
 pub fn cidr_overlaps_local_physical_lan(cidr: &str) -> bool {
-    let occupied: Vec<Ipv4Network> = detect_occupied_ipv4_networks()
-        .into_iter()
-        .filter(|n| !(n.prefix_len() == 24 && is_lanlink_virtual_ipv4(n.network_addr())))
-        .collect();
+    let occupied = detect_occupied_ipv4_networks();
     cidr_overlaps_occupied_networks(cidr, &occupied, &[])
 }
 

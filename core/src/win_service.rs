@@ -272,26 +272,10 @@ pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
             }
         }
 
-        // Verify staged config.json + .secret.key decrypt cleanly together before touching dst.
-        if staged_core_files.contains(&"config.json") && staged_core_files.contains(&".secret.key") {
-            let staged_store = crate::config::ConfigStore::new(stage_dir.clone())
-                .map_err(|e| format!("校验暂存数据目录失败: {e}"))?;
-            let (cfg, warning) = staged_store
-                .load_with_warning()
-                .map_err(|e| format!("校验暂存 config.json 失败: {e}"))?;
-            if let Some(w) = warning {
-                return Err(format!("暂存 config.json 校验异常，已取消迁移: {w}"));
-            }
-            for room in &cfg.rooms {
-                staged_store
-                    .decrypt_secret(&room.encrypted_secret)
-                    .map_err(|e| {
-                        format!(
-                            "暂存配置与密钥不匹配（无法解密房间「{}」），已取消迁移: {e}",
-                            room.label
-                        )
-                    })?;
-            }
+        // Read-only verify staged config.json + .secret.key decrypt cleanly together before touching dst.
+        // Never use ConfigStore::load_with_warning() here because it may mutate/rewrite config.json!
+        if !staged_core_files.is_empty() {
+            crate::config::ConfigStore::verify_dir_readonly(&stage_dir)?;
         }
 
         // Stage plugins strictly before committing
@@ -908,6 +892,22 @@ mod win_impl {
         let svc_et_dir = svc_dir.join("bin");
         let svc_data = service_data_dir();
 
+        // Pre-flight checks BEFORE stopping any running service so invalid inputs / missing DLLs /
+        // mismatched config+key never leave a previously healthy service permanently stopped.
+        if active_run_mode != "service" {
+            let src_missing = missing_required_service_files(et_dir);
+            if !src_missing.is_empty() {
+                return Err(format!(
+                    "源目录缺少必需组件 {}，已取消服务安装/升级",
+                    src_missing.join("、")
+                ));
+            }
+        }
+        if (sync_user_data || !svc_data.join("config.json").is_file()) && current_data_dir != svc_data
+        {
+            crate::config::ConfigStore::verify_dir_readonly(current_data_dir)?;
+        }
+
         // Check SCM registration FIRST: on a fresh install (`!already_installed`), NEVER inherit
         // pre-existing `service_meta.json` or `service_token.txt` that an unprivileged local user
         // could have pre-planted under `C:\ProgramData\LanLink`!
@@ -922,6 +922,7 @@ mod win_impl {
             .or_else(|| prev_meta.as_ref().and_then(|m| m.installer_sid.clone()));
 
         // If service is already running or stopping from another instance, wait for true SERVICE_STOPPED.
+        let mut stopped_running_service = false;
         if (already_running || (already_installed && !already_stopped)) && active_run_mode != "service" {
             let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
             for _ in 0..120 {
@@ -931,7 +932,12 @@ mod win_impl {
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
+            if already_running {
+                stopped_running_service = true;
+            }
         }
+
+        let deploy_res: Result<(bool, String), String> = (|| {
 
         let svc_root = service_root_dir();
         reject_reparse_point(&svc_root)?;
@@ -1140,6 +1146,12 @@ mod win_impl {
             true,
             "Windows 系统服务已安装，正在无缝切换至后台服务运行（开机锁屏前自动连网）".to_string(),
         ))
+        })();
+
+        if deploy_res.is_err() && stopped_running_service {
+            let _ = run_hidden("sc.exe", &["start", SERVICE_NAME]);
+        }
+        deploy_res
     }
 
     pub fn uninstall_service_blocking(
@@ -1377,6 +1389,9 @@ mod win_impl {
     }
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let shutdown = Arc::new(Notify::new());
+        let _ = SERVICE_SHUTDOWN.set(shutdown.clone());
+
         let wide_name = to_wide_null(SERVICE_NAME);
         let handle = RegisterServiceCtrlHandlerExW(
             wide_name.as_ptr(),
@@ -1390,9 +1405,6 @@ mod win_impl {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = handle as usize;
         report_status(handle, SERVICE_START_PENDING, 30_000);
-
-        let shutdown = Arc::new(Notify::new());
-        let _ = SERVICE_SHUTDOWN.set(shutdown.clone());
 
         let Some(cfg) = SERVICE_BOOT_CFG.get() else {
             report_status(handle, SERVICE_STOPPED, 0);

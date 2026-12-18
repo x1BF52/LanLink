@@ -497,6 +497,9 @@ pub fn build_easytier_toml(
             && p != 17890
             && p != crate::poke::POKE_UDP_PORT
             && p != crate::wol::WOL_UDP_PORT
+            && p != CIV6_TUNNEL_PORT
+            && p != crate::adapters::civ6::detector::CIV6_DISCOVERY_PORT
+            && p != crate::adapters::civ6::detector::CIV6_SESSION_PORT
     }) {
         if ipv6_bindable {
             vec![
@@ -545,8 +548,11 @@ pub fn build_easytier_toml(
             // Defense in depth: never accept routes overlapping this host's physical LAN.
             // Disabled under unit tests so test CIDRs are not affected by the CI host's NICs.
             #[cfg(not(test))]
-            if crate::network::cidr_overlaps_local_physical_lan(&norm) {
-                continue;
+            {
+                let exclude: Vec<crate::network::Ipv4Network> = virtual_net.into_iter().collect();
+                if crate::network::cidr_overlaps_local_physical_lan_excluding(&norm, &exclude) {
+                    continue;
+                }
             }
             if !safe_routes.contains(&norm) {
                 safe_routes.push(norm);

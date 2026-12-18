@@ -46,7 +46,7 @@
 | 平台 | 推荐文件 | 亮点说明 |
 |---|---|---|
 | **Windows x64** | `LanLink.exe` *(单文件便携)*<br>`LanLink-windows-x64.zip` *(绿色解压)* | 双击即用，发给朋友只需一个文件；支持 4 房并发、Windows 系统服务开机自连与国内镜像加速热更新 |
-| **Linux 桌面 (x64)** | `LanLink-linux-x64.deb` *(Debian / Ubuntu)*<br>`LanLink-linux-x64.tar.gz` *(通用便携)* | 原生 GTK3 + MD3 桌面端；内置静态 `musl` 核心，最低仅需 `glibc >= 2.34`（兼容 Ubuntu 22.04+ / Debian 12+ / SteamOS）；`.deb` 安装自动授权免密 TUN |
+| **Linux 桌面 (x64)** | `LanLink-linux-x64.deb` *(Debian / Ubuntu)*<br>`LanLink-linux-x64.tar.gz` *(通用便携)* | 原生 GTK3 + MD3 桌面端；内置静态 `musl` 核心，最低仅需 `glibc >= 2.35`（兼容 Ubuntu 22.04+ / Debian 12+ / SteamOS）；`.deb` 安装自动授权免密 TUN |
 | **Android arm64** | `LanLink-android-arm64.apk` | 原生内嵌 Rust 核心；支持标准系统 VPN 虚拟局域网（无需 Root），也可切换 **免 VPN 模式** 与外部代理共存 |
 | **Linux CLI / OpenWrt**<br>*(x86_64 & arm64)* | 一键脚本或 `LanLink-cli-linux-*.tar.gz` | 零依赖静态 `musl` 二进制，适配无头 Linux、群晖/飞牛 NAS、树莓派、VPS 与 OpenWrt 软路由 |
 

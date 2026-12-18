@@ -516,7 +516,8 @@ class AppController extends ChangeNotifier {
           }
         });
       }
-    } else if (!session.isActive) {
+    } else if (!snap.sessions.any((e) => e.session.isActive) &&
+        !session.isActive) {
       _androidVpnFailedKey = null;
       if (_activeAndroidVpnKey != null) {
         _activeAndroidVpnKey = null;
@@ -650,7 +651,19 @@ class AppController extends ChangeNotifier {
           edited.listenPort != baseline.listenPort && edited.listenPort == null,
       mtu: edited.mtu != baseline.mtu ? edited.mtu : null,
       clearMtu: edited.mtu != baseline.mtu && edited.mtu == null,
+      autoStartRoomIds:
+          !_listEquals(edited.autoStartRoomIds, baseline.autoStartRoomIds)
+              ? edited.autoStartRoomIds
+              : null,
     );
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   Future<void> _flushPendingOfflineSettings({UserSettings? serverBase}) async {
@@ -1059,15 +1072,14 @@ class AppController extends ChangeNotifier {
     if (_pendingFocusSessionId != null) {
       for (final e in result.sessions) {
         if (e.sessionId == _pendingFocusSessionId) {
+          final hasRoomId = e.roomId != null && e.roomId!.isNotEmpty;
           result = result.copyWith(
             focusedSessionId: e.sessionId,
             session: e.session,
             peers: e.peers,
-            activeRoomId: (_pendingSelectRoomId == null &&
-                    e.roomId != null &&
-                    e.roomId!.isNotEmpty)
-                ? e.roomId
-                : null,
+            activeRoomId:
+                (_pendingSelectRoomId == null && hasRoomId) ? e.roomId : null,
+            clearActiveRoomId: _pendingSelectRoomId == null && !hasRoomId,
           );
           break;
         }

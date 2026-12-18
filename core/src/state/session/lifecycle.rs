@@ -164,6 +164,16 @@ impl AppState {
         ) = if let Some(ref explicit_id) = req.room_id {
             let cfg = self.persisted.read().await;
             if let Some(r) = cfg.rooms.iter().find(|r| &r.id == explicit_id) {
+                // Security: verify that the supplied room credentials actually match the saved room
+                // so a caller cannot attach arbitrary credentials to an existing `room_id` and inherit
+                // its port forwards, presets, or WoL MAC whitelist authorization.
+                let stored_secret = self
+                    .store
+                    .decrypt_secret(&r.encrypted_secret)
+                    .map_err(|_| "无法解密目标已保存房间的密码，请重新编辑房间后再连接".to_string())?;
+                if r.room_name != req.room_name.trim() || stored_secret != req.room_secret.trim() {
+                    return Err("请求凭据与指定已保存房间不匹配，已拒绝启动".into());
+                }
                 (
                     Some(r.id.clone()),
                     Some(r.label.clone()),
@@ -328,17 +338,7 @@ impl AppState {
         // as well as automatic hot-reload after Wi-Fi / network changes).
         // Only exclude live LanLink TUN session subnets so enterprise /8 /12 /31 /32 and
         // real physical 10.144.* networks remain strictly protected.
-        let live_tun_nets: Vec<Ipv4Network> = {
-            let mut nets = Vec::new();
-            for s in self.sessions.read().await.iter() {
-                let info = s.info.read().await;
-                if info.mode == NetworkMode::Tun {
-                    let (a, b, c) = parse_subnet_prefix(&info.host_virtual_ip);
-                    nets.push(Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24));
-                }
-            }
-            nets
-        };
+        let live_tun_nets = self.live_tun_subnets().await;
         let mut conflicting_accept_routes: Vec<String> = Vec::new();
         req.accept_routes.retain(|r| {
             if crate::network::cidr_overlaps_local_physical_lan_excluding(r, &live_tun_nets) {
@@ -361,16 +361,30 @@ impl AppState {
         }
 
         let trimmed_room_name = req.room_name.trim().to_string();
+        let trimmed_room_secret = req.room_secret.trim().to_string();
         if trimmed_room_name.is_empty() {
             return Err("房间名称不能为空".into());
         }
-        if req.room_secret.trim().is_empty() {
+        if trimmed_room_name.chars().count() > 64 || trimmed_room_name.len() > 250 {
+            return Err("房间名称长度不能超过 64 个字符（且 UTF-8 不超过 250 字节）".into());
+        }
+        if trimmed_room_secret.is_empty() {
             return Err("房间密码不能为空（EasyTier 将使用密码进行端到端加密）".into());
         }
-        if trimmed_room_name.chars().any(char::is_control)
-            || req.room_secret.chars().any(char::is_control)
+        if trimmed_room_secret.chars().count() > 128 || trimmed_room_secret.len() > 250 {
+            return Err("房间密码长度不能超过 128 个字符（且 UTF-8 不超过 250 字节）".into());
+        }
+        if crate::models::has_forbidden_control_or_format_chars(&trimmed_room_name)
+            || crate::models::has_forbidden_control_or_format_chars(&trimmed_room_secret)
         {
-            return Err("房间名称或密码不能包含控制字符或换行符".into());
+            return Err("房间名称或密码不能包含控制字符、双向格式字符或换行符".into());
+        }
+        let trimmed_nick = req.nickname.trim();
+        if !trimmed_nick.is_empty()
+            && (trimmed_nick.chars().count() > 32
+                || crate::models::has_forbidden_control_or_format_chars(trimmed_nick))
+        {
+            return Err("联机昵称长度不能超过 32 个字符，且不能包含控制字符或双向格式字符".into());
         }
 
         // Android strictly allows 1 active session (single VpnService).
@@ -1707,9 +1721,39 @@ impl AppState {
         expected_generation: Option<u64>,
     ) {
         let _op_guard = self.session_op_lock.lock().await;
-        *self.last_error_session.write().await = None;
         if stop_all {
-            self.stop_all_sessions_locked(true).await;
+            if let Some(exp_gen) = expected_generation.filter(|&g| g > 0) {
+                let matching_ids: Vec<String> = self
+                    .sessions
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|s| s.gen <= exp_gen)
+                    .map(|s| s.session_id.clone())
+                    .collect();
+                if matching_ids.is_empty() {
+                    return;
+                }
+                *self.last_error_session.write().await = None;
+                for id in matching_ids {
+                    self.stop_single_slot_locked(&id, false, false, true).await;
+                }
+                if self.sessions.read().await.is_empty() {
+                    self.failover_cooldowns.lock().await.clear();
+                    if let Ok(_fw_guard) =
+                        tokio::time::timeout(Duration::from_secs(2), self.firewall_op_lock.lock())
+                            .await
+                    {
+                        cleanup_windows_virtual_lan_firewall_rule_for(None).await;
+                    }
+                }
+                self.append_log("info", "session", "已断开匹配代次的联机并清理后台进程")
+                    .await;
+                self.broadcast_snapshot().await;
+            } else {
+                *self.last_error_session.write().await = None;
+                self.stop_all_sessions_locked(true).await;
+            }
         } else if let Some(slot) = self.find_slot(session_id).await {
             if let Some(exp_gen) = expected_generation {
                 if exp_gen > 0 && slot.gen != exp_gen {
@@ -1722,9 +1766,13 @@ impl AppState {
                     return;
                 }
             }
+            *self.last_error_session.write().await = None;
             self.stop_single_slot_locked(&slot.session_id, true, true, true)
                 .await;
         } else {
+            if expected_generation.unwrap_or(0) == 0 {
+                *self.last_error_session.write().await = None;
+            }
             self.broadcast_snapshot().await;
         }
     }

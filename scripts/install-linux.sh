@@ -624,7 +624,32 @@ do_install() {
           # Same major.minor.patch: prerelease < stable
           if (apre != "" && bpre == "") exit 0;
           if (apre == "" && bpre != "") exit 1;
-          if (apre != "" && bpre != "" && apre < bpre) exit 0;
+          if (apre != "" && bpre != "") {
+            # Compare dot-separated or alpha+numeric prerelease identifiers numerically (e.g. rc9 < rc10)
+            na = split(apre, ap, "."); nb = split(bpre, bp, ".");
+            nmax = (na > nb) ? na : nb;
+            for (i = 1; i <= nmax; i++) {
+              if (i > na) exit 0;
+              if (i > nb) exit 1;
+              xa = ap[i]; xb = bp[i];
+              if (xa == xb) continue;
+              if (xa ~ /^[0-9]+$/ && xb ~ /^[0-9]+$/) {
+                if ((xa + 0) < (xb + 0)) exit 0;
+                if ((xa + 0) > (xb + 0)) exit 1;
+              } else {
+                # Split optional alpha prefix + numeric suffix (e.g. rc10 vs rc9)
+                pa = xa; sub(/[0-9]+$/, "", pa); sa = substr(xa, length(pa) + 1);
+                pb = xb; sub(/[0-9]+$/, "", pb); sb = substr(xb, length(pb) + 1);
+                if (pa == pb && sa != "" && sb != "") {
+                  if ((sa + 0) < (sb + 0)) exit 0;
+                  if ((sa + 0) > (sb + 0)) exit 1;
+                } else {
+                  if (xa < xb) exit 0;
+                  if (xa > xb) exit 1;
+                }
+              }
+            }
+          }
           exit 1;
         }'; then
         err "检测到目标版本 (${tag}) 低于当前已安装版本 (v${cur_ver})，疑似镜像缓存过期，已拒绝降级！如确需回退请显式传 --version ${tag}"
@@ -639,10 +664,25 @@ do_install() {
   lock_dir="${DATA_DIR}/.install.lock"
   mkdir -p "$DATA_DIR"
   if ! mkdir "$lock_dir" 2>/dev/null; then
-    rm -rf "$tmp_dir"
-    err "检测到另一个 LanLink 安装/升级进程正在运行（锁目录：${lock_dir}），请稍候重试"
-    exit 1
+    stale_pid=""
+    if [ -f "${lock_dir}/pid" ]; then
+      stale_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
+    fi
+    if [ -n "$stale_pid" ] && ! kill -0 "$stale_pid" 2>/dev/null; then
+      warn "检测到残留的安装锁（PID ${stale_pid} 已退出），正在自动清理并重试..."
+      rm -rf "$lock_dir"
+      if ! mkdir "$lock_dir" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        err "检测到另一个 LanLink 安装/升级进程正在运行（锁目录：${lock_dir}），请稍候重试"
+        exit 1
+      fi
+    else
+      rm -rf "$tmp_dir"
+      err "检测到另一个 LanLink 安装/升级进程正在运行（锁目录：${lock_dir}），请稍候重试"
+      exit 1
+    fi
   fi
+  printf '%s\n' "$$" > "${lock_dir}/pid" 2>/dev/null || true
   trap 'rm -rf "${tmp_dir:-}" "${lock_dir:-}"' EXIT
 
   info "正在下载 ${tar_name}（自动支持国内加速镜像回退）..."

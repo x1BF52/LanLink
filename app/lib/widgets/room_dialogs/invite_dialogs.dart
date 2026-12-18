@@ -389,8 +389,17 @@ Future<void> _executeImportAction(
           controller,
           roomId: room.id,
           expectedMode: room.mode,
+          preserveRunningSessions: concurrent,
         );
-        if (!ready) return;
+        if (!ready) {
+          if (context.mounted) {
+            context.showToast(
+              s.t('已保存到常用房间（未启动连接）', 'Saved to rooms (not connected)'),
+              tone: ToastTone.info,
+            );
+          }
+          return;
+        }
         await controller.startActiveRoom(
           roomId: room.id,
           concurrent: concurrent,
@@ -413,6 +422,7 @@ Future<void> _executeImportAction(
       context,
       controller,
       desiredMode: payload.recommendedMode,
+      preserveRunningSessions: concurrent,
     );
     if (resolvedMode == null) return;
     await controller.joinInviteTemporary(

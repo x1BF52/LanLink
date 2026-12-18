@@ -289,6 +289,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                     ),
                                   );
                                   if (!ok || !context.mounted) return;
+                                  _syncedListenPort = null;
                                   context.showToast(
                                     s.t(
                                       '已恢复自动随机监听端口',
@@ -313,6 +314,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                   controller.settings.copyWith(listenPort: p),
                                 );
                                 if (!ok || !context.mounted) return;
+                                _syncedListenPort = p;
                                 context.showToast(
                                   s.t(
                                     '已保存固定监听端口 $p',

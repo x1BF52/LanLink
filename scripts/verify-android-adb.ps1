@@ -238,11 +238,10 @@ function Test-WsUnauthRejected([int]$TargetPort) {
             $errMsg = "$errMsg | $($inner.Message)"
         }
         $isTimeout = ($ex -is [System.OperationCanceledException]) -or ($null -ne $inner -and $inner -is [System.OperationCanceledException])
-        $isWsReject = ($ex -is [System.Net.WebSockets.WebSocketException]) -or ($null -ne $inner -and $inner -is [System.Net.WebSockets.WebSocketException])
-        if ((-not $isTimeout) -and ($isWsReject -or $errMsg -match "401|403|Unauthorized|Forbidden")) {
-            return [PSCustomObject]@{ Ok = $true; Detail = "Handshake rejected as expected ($errMsg)" }
+        if ((-not $isTimeout) -and ($errMsg -match "401|403|Unauthorized|Forbidden")) {
+            return [PSCustomObject]@{ Ok = $true; Detail = "Handshake rejected with auth error ($errMsg)" }
         }
-        return [PSCustomObject]@{ Ok = $false; Detail = "Unexpected WS failure: $errMsg" }
+        return [PSCustomObject]@{ Ok = $false; Detail = "Expected 401/403 auth rejection, got: $errMsg" }
     } finally {
         if ($null -ne $ws) { try { $ws.Dispose() } catch {} }
         if ($null -ne $cts) { try { $cts.Dispose() } catch {} }

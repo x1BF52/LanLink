@@ -261,10 +261,10 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                 ? snap.session.hostVirtualIp
                 : '10.144.144.1'));
 
-    if (!onlySelf && _searchQuery.isNotEmpty) {
+    if (!onlySelf && (_searchQuery.isNotEmpty || _routeFilter != 'all')) {
       return Center(
         child: Text(
-          s.t('没有匹配的成员', 'No matching members'),
+          s.t('当前筛选没有匹配的成员', 'No members match the current filter'),
           style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
         ),
       );
@@ -476,7 +476,8 @@ extension _LiveRoomMembers on _LiveRoomPageState {
     final isHostIp = p.virtualIp == hostVirtualIp;
     final lat = p.latencyMs;
     final loss = p.lossRate ?? 0.0;
-    final isPoor = !p.isSelf && (lat == null || lat >= 150.0 || loss >= 8.0);
+    final isPoor =
+        !p.isSelf && ((lat != null && lat >= 150.0) || loss >= 8.0);
     final isFair =
         !p.isSelf && !isPoor && ((lat != null && lat >= 60.0) || loss >= 2.0);
 

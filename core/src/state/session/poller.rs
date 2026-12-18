@@ -796,6 +796,7 @@ impl AppState {
             // Recompute remote advertised private subnets / `/32` single devices for 1-click acceptance in Pro mode.
             let pro_mode = self.persisted.read().await.settings.pro_mode;
             let next_discovered = if pro_mode {
+                let live_tun_nets = self.live_tun_subnets().await;
                 let (accepted_list, local_vip) = {
                     let s = slot.info.read().await;
                     (s.accept_routes.clone(), s.virtual_ip.parse::<Ipv4Addr>().ok())
@@ -817,7 +818,10 @@ impl AppState {
                             }
                             if seen_cidrs.insert(norm.clone()) {
                                 let conflicts_local =
-                                    crate::network::cidr_overlaps_local_physical_lan(&norm);
+                                    crate::network::cidr_overlaps_local_physical_lan_excluding(
+                                        &norm,
+                                        &live_tun_nets,
+                                    );
                                 let accepted = accepted_list.contains(&norm);
                                 found.push(DiscoveredRoute {
                                     cidr: norm,

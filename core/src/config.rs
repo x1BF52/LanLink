@@ -514,6 +514,53 @@ impl ConfigStore {
             .collect()
     }
 
+    /// Read-only integrity verification of `config.json` + `.secret.key` in `dir`.
+    /// Never creates, migrates, or rewrites any files on disk.
+    pub fn verify_dir_readonly(dir: &Path) -> Result<(), String> {
+        let cfg_path = dir.join("config.json");
+        let key_path = dir.join(".secret.key");
+        let has_cfg = cfg_path.is_file();
+        let has_key = key_path.is_file();
+        if !has_cfg && !has_key {
+            return Ok(());
+        }
+        if has_cfg != has_key {
+            return Err("源数据目录缺少 config.json 或 .secret.key，文件不完整，已取消迁移".into());
+        }
+        let raw_key = fs::read(&key_path)
+            .map_err(|e| format!("读取暂存 .secret.key 失败: {e}"))?;
+        if raw_key.len() != 32 {
+            return Err(format!(
+                "暂存 .secret.key 长度无效（{} 字节，期望 32 字节），已取消迁移",
+                raw_key.len()
+            ));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&raw_key);
+        let raw_cfg = fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("读取暂存 config.json 失败: {e}"))?;
+        let cfg: PersistedConfig = serde_json::from_str(&raw_cfg)
+            .map_err(|e| format!("解析暂存 config.json 失败，已取消迁移: {e}"))?;
+        let verifier = Self {
+            data_dir: dir.to_path_buf(),
+            config_path: cfg_path,
+            key_path,
+            key_cache: Mutex::new(Some(key)),
+            write_lock: Mutex::new(()),
+        };
+        for room in &cfg.rooms {
+            verifier
+                .decrypt_secret(&room.encrypted_secret)
+                .map_err(|e| {
+                    format!(
+                        "暂存配置与密钥不匹配（无法解密房间「{}」），已取消迁移: {e}",
+                        room.label
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     pub fn save(&self, cfg: &PersistedConfig) -> Result<(), ConfigError> {
         let _guard = self
             .write_lock
@@ -523,13 +570,27 @@ impl ConfigStore {
         let tmp_path = self
             .data_dir
             .join(format!("config.{}.tmp", uuid::Uuid::new_v4()));
-        {
+        let write_res: Result<(), std::io::Error> = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
-            f.sync_all()?;
+            if let Err(e) = f.sync_all() {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                ) {
+                    tracing::warn!("config.json sync_all not supported on filesystem: {e}");
+                } else {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
         }
         if let Err(e) = fs::rename(&tmp_path, &self.config_path) {
             let _ = fs::remove_file(&tmp_path);

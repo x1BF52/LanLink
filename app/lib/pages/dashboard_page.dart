@@ -1261,6 +1261,7 @@ class DashboardPage extends StatelessWidget {
                   context,
                   c,
                   desiredMode: c.isTunEnabled ? 'tun' : 'no_tun',
+                  preserveRunningSessions: concurrent,
                 );
                 if (resolved == null) return;
                 await c.startQuickTemporaryHost(
@@ -1528,7 +1529,7 @@ class DashboardPage extends StatelessWidget {
     final isLocked = isRunning || isStarting;
 
     Future<void> triggerConnectOrSwitch() async {
-      if (!c.coreConnected || c.busy) return;
+      if (!c.coreConnected || c.busy || isStarting) return;
       if (isRunning) {
         if (runningSessionId != null &&
             runningSessionId.isNotEmpty &&
@@ -1606,6 +1607,7 @@ class DashboardPage extends StatelessWidget {
           c,
           roomId: r.id,
           expectedMode: r.mode,
+          preserveRunningSessions: concurrent,
         );
         if (!ready) return;
         await c.startActiveRoom(
@@ -1925,7 +1927,7 @@ class DashboardPage extends StatelessWidget {
                           vertical: 0,
                         ),
                       ),
-                      onPressed: (!c.coreConnected || c.busy)
+                      onPressed: (!c.coreConnected || c.busy || isStarting)
                           ? null
                           : triggerConnectOrSwitch,
                       child: Text(

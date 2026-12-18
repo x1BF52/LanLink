@@ -471,12 +471,122 @@ Future<bool> _showNoTunFallbackDialog(
   return choice == true;
 }
 
+class _PreElevationSessionBackup {
+  final List<String> savedRoomIds;
+  final List<({String role, bool civ6, InvitePayload payload})> tempSessions;
+
+  const _PreElevationSessionBackup({
+    required this.savedRoomIds,
+    required this.tempSessions,
+  });
+
+  bool get isEmpty => savedRoomIds.isEmpty && tempSessions.isEmpty;
+}
+
+Future<_PreElevationSessionBackup> _snapshotRunningSessionsForElevation(
+  AppController controller,
+) async {
+  final snap = controller.snapshot;
+  final savedIds = <String>[];
+  final temps = <({String role, bool civ6, InvitePayload payload})>[];
+  final entries = snap.sessions.where((e) => e.session.isActive).toList();
+  final origFocus = snap.focusedSessionId;
+  try {
+    for (final e in entries) {
+      final rid = e.roomId;
+      if (rid != null && rid.isNotEmpty) {
+        if (!savedIds.contains(rid)) savedIds.add(rid);
+      } else if (e.isEphemeral) {
+        try {
+          if (e.sessionId.isNotEmpty &&
+              controller.snapshot.focusedSessionId != e.sessionId) {
+            await controller.focusSession(e.sessionId);
+          }
+          final code = await controller.generateInvite(
+            includeSecret: true,
+            includeRelays: true,
+          );
+          final payload = await controller.parseInvite(code);
+          if (payload.roomSecret?.isNotEmpty ?? false) {
+            final isCiv6Owner = snap.civ6.enabled &&
+                (snap.civ6.ownerSessionId == null ||
+                    snap.civ6.ownerSessionId == e.sessionId);
+            temps.add((
+              role: e.session.role,
+              civ6: isCiv6Owner,
+              payload: payload,
+            ));
+          }
+        } catch (_) {}
+      }
+    }
+  } finally {
+    if (origFocus != null &&
+        origFocus.isNotEmpty &&
+        controller.snapshot.focusedSessionId != origFocus) {
+      try {
+        await controller.focusSession(origFocus);
+      } catch (_) {}
+    }
+  }
+  return _PreElevationSessionBackup(
+    savedRoomIds: savedIds,
+    tempSessions: temps,
+  );
+}
+
+Future<int> _restoreRunningSessionsAfterElevation(
+  AppController controller,
+  _PreElevationSessionBackup backup, {
+  String? skipSavedRoomId,
+}) async {
+  var startedCount = 0;
+  var failedCount = 0;
+  for (final t in backup.tempSessions) {
+    try {
+      await controller.startTemporarySession(
+        role: t.role,
+        roomName: t.payload.roomName,
+        roomSecret: t.payload.roomSecret!,
+        mode: t.payload.recommendedMode == 'tun' ? 'tun' : 'no_tun',
+        peerUris: t.payload.peerUris,
+        hostVirtualIp: t.payload.hostVirtualIp,
+        broadcastRelay: t.payload.broadcastRelay,
+        broadcastPorts: t.payload.broadcastPorts,
+        civ6Addon: t.civ6,
+        gamePresets: t.payload.gamePresets,
+        label: t.payload.label,
+        usePublicRelays: t.payload.usePublicRelays,
+        customPortForwards: t.payload.customPortForwards,
+        concurrent: startedCount > 0,
+      );
+      startedCount++;
+    } catch (_) {
+      failedCount++;
+    }
+  }
+  for (final rid in backup.savedRoomIds) {
+    if (skipSavedRoomId != null && rid == skipSavedRoomId) continue;
+    try {
+      await controller.startActiveRoom(
+        roomId: rid,
+        concurrent: startedCount > 0,
+      );
+      startedCount++;
+    } catch (_) {
+      failedCount++;
+    }
+  }
+  return failedCount;
+}
+
 /// Requests Windows in-place UAC elevation for a desired mode (`tun` / `no_tun`) without mutating
 /// any saved room. Returns the resolved mode (`'tun'` or `'no_tun'`) to start with, or `null` if cancelled.
 Future<String?> resolveElevatedModeForTemporarySession(
   BuildContext context,
   AppController controller, {
   required String desiredMode,
+  bool preserveRunningSessions = false,
 }) async {
   if (desiredMode != 'tun') {
     return desiredMode;
@@ -516,6 +626,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
     return desiredMode;
   }
 
+  final backup = await _snapshotRunningSessionsForElevation(controller);
   var elevated = false;
   try {
     elevated = await controller.elevateCoreInPlaceWindows();
@@ -523,7 +634,25 @@ Future<String?> resolveElevatedModeForTemporarySession(
     elevated = false;
   }
   if (elevated) {
+    if (preserveRunningSessions && !backup.isEmpty) {
+      final failed = await _restoreRunningSessionsAfterElevation(
+        controller,
+        backup,
+      );
+      if (failed > 0 && context.mounted) {
+        context.showToast(
+          s.t(
+            '提权成功，但有 $failed 个原在线房间未能自动恢复，请手动重连',
+            'Elevated, but $failed previous room(s) failed to restore',
+          ),
+          tone: ToastTone.warning,
+        );
+      }
+    }
     return 'tun';
+  }
+  if (!backup.isEmpty && !controller.snapshot.session.isActive) {
+    await _restoreRunningSessionsAfterElevation(controller, backup);
   }
   if (!context.mounted) return null;
 
@@ -559,6 +688,7 @@ Future<bool> ensureCoreElevatedForRoom(
   AppController controller, {
   String? roomId,
   String? expectedMode,
+  bool preserveRunningSessions = false,
 }) async {
   String? effectiveMode = expectedMode;
   if (effectiveMode == null) {
@@ -619,6 +749,7 @@ Future<bool> ensureCoreElevatedForRoom(
     return true;
   }
 
+  final backup = await _snapshotRunningSessionsForElevation(controller);
   var elevated = false;
   try {
     elevated = await controller.elevateCoreInPlaceWindows();
@@ -626,7 +757,26 @@ Future<bool> ensureCoreElevatedForRoom(
     elevated = false;
   }
   if (elevated) {
+    if (preserveRunningSessions && !backup.isEmpty) {
+      final failed = await _restoreRunningSessionsAfterElevation(
+        controller,
+        backup,
+        skipSavedRoomId: roomId,
+      );
+      if (failed > 0 && context.mounted) {
+        context.showToast(
+          s.t(
+            '提权成功，但有 $failed 个原在线房间未能自动恢复，请手动重连',
+            'Elevated, but $failed previous room(s) failed to restore',
+          ),
+          tone: ToastTone.warning,
+        );
+      }
+    }
     return true;
+  }
+  if (!backup.isEmpty && !controller.snapshot.session.isActive) {
+    await _restoreRunningSessionsAfterElevation(controller, backup);
   }
   if (!context.mounted) return false;
 
