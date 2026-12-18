@@ -476,6 +476,9 @@ class AppController extends ChangeNotifier {
                 try {
                   await stopSession(
                     sessionId: targetSid.isNotEmpty ? targetSid : null,
+                    expectedGeneration: session.engineGeneration > 0
+                        ? session.engineGeneration
+                        : null,
                   );
                 } catch (e) {
                   addLocalClientLog('warn', '启动失败后停止会话异常: $e');
@@ -492,6 +495,9 @@ class AppController extends ChangeNotifier {
                 try {
                   await stopSession(
                     sessionId: targetSid.isNotEmpty ? targetSid : null,
+                    expectedGeneration: session.engineGeneration > 0
+                        ? session.engineGeneration
+                        : null,
                   );
                 } catch (stopErr) {
                   addLocalClientLog('warn', '启动异常后停止会话失败: $stopErr');
@@ -2234,26 +2240,32 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> openExternalUrl(String url) async {
+  Future<bool> openExternalUrl(String url) async {
     final trimmed = url.trim();
     if (!trimmed.startsWith('https://')) {
-      return;
+      return false;
     }
     try {
       if (Platform.isAndroid) {
-        await AndroidBridge.instance.openUrl(trimmed);
+        return await AndroidBridge.instance.openUrl(trimmed);
       } else if (Platform.isWindows) {
         await Process.start(
           'rundll32',
           ['url.dll,FileProtocolHandler', trimmed],
           runInShell: false,
         );
+        return true;
       } else if (Platform.isMacOS) {
         await Process.start('open', [trimmed], runInShell: false);
+        return true;
       } else if (Platform.isLinux) {
         await Process.start('xdg-open', [trimmed], runInShell: false);
+        return true;
       }
-    } catch (_) {}
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> reloadGamePresets() async {

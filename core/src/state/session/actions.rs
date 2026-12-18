@@ -225,7 +225,7 @@ impl AppState {
             slot.ephemeral_port_forwards.read().await.clone();
         if !ephemeral_forwards.is_empty() {
             let saved_id = saved.id.clone();
-            if let Ok(true) = self
+            let migrated = self
                 .mutate_persisted_opt(|cfg| {
                     let mut changed = false;
                     for mut rule in ephemeral_forwards {
@@ -249,7 +249,8 @@ impl AppState {
                     Ok((changed, changed))
                 })
                 .await
-            {
+                .map_err(|e| format!("房间已保存，但迁移端口转发规则失败: {e}"))?;
+            if migrated {
                 self.broadcast_snapshot().await;
             }
         }

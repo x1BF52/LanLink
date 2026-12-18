@@ -1075,7 +1075,25 @@ class _GamesPageState extends State<GamesPage> {
                           errorMsg = null;
                         });
                         try {
-                          final nextPorts = <int>{...currentPorts, p}.toList()
+                          // Re-read the latest ports for this focused room so concurrent updates
+                          // made while the dialog was open are never overwritten by a stale copy.
+                          final latestRelay = curSnap.broadcastRelay;
+                          final latestActive = curSnap.session.isActive;
+                          final latestOwned = latestRelay.enabled &&
+                              (latestRelay.ownerSessionId == null ||
+                                  latestRelay.ownerSessionId ==
+                                      curSnap.session.sessionId);
+                          final latestSaved =
+                              _focusedRoomProfile(curSnap)?.broadcastPorts ??
+                                  const <int>[];
+                          final latestPorts = latestOwned &&
+                                  latestActive &&
+                                  latestRelay.ports.isNotEmpty
+                              ? latestRelay.ports
+                              : (latestSaved.isEmpty
+                                  ? currentPorts
+                                  : latestSaved);
+                          final nextPorts = <int>{...latestPorts, p}.toList()
                             ..sort();
                           await c.toggleBroadcastRelay(
                             true,

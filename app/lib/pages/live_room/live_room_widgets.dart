@@ -262,6 +262,7 @@ Future<void> showAddConcurrentRoomDialog(
                                 c,
                                 roomId: r.id,
                                 expectedMode: r.mode,
+                                preserveRunningSessions: true,
                               );
                               if (!ready) return;
                               await c.startActiveRoom(
@@ -360,6 +361,7 @@ Future<void> showAddConcurrentRoomDialog(
                             context,
                             c,
                             desiredMode: c.isTunEnabled ? 'tun' : 'no_tun',
+                            preserveRunningSessions: true,
                           );
                           if (resolved == null) return;
                           await c.startQuickTemporaryHost(

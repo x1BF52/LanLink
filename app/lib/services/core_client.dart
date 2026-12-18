@@ -669,10 +669,23 @@ class CoreClient {
 
   Future<WebSocket> connectWebSocket() async {
     await closeWebSocket();
-    final ws = await WebSocket.connect(
+    var abandoned = false;
+    final connectFuture = WebSocket.connect(
       wsUrl,
       headers: {'X-LanLink-Token': _authToken},
-    ).timeout(const Duration(seconds: 5));
+    );
+    connectFuture.then((lateWs) {
+      if (abandoned) {
+        lateWs.close().catchError((_) {});
+      }
+    }).catchError((_) {});
+    final WebSocket ws;
+    try {
+      ws = await connectFuture.timeout(const Duration(seconds: 5));
+    } catch (_) {
+      abandoned = true;
+      rethrow;
+    }
     _ws = ws;
     return ws;
   }

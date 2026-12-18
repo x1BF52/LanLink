@@ -566,8 +566,9 @@ Future<void> showBackupImportDialog(
                               controller: filePathCtrl,
                               onChanged: (v) {
                                 final clean = v.trim().replaceAll('"', '');
-                                if (loadedFromPath != null &&
-                                    loadedFromPath != clean) {
+                                if (loadingFile ||
+                                    (loadedFromPath != null &&
+                                        loadedFromPath != clean)) {
                                   loadSeq++;
                                   setDialogState(() {
                                     loadingFile = false;

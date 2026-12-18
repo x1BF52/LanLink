@@ -159,8 +159,14 @@ if [ "${1:-}" = "--grant-tun" ]; then
     echo "未找到 setcap（Debian/Ubuntu 请先安装: sudo apt install libcap2-bin）" >&2
     exit 1
   fi
-  sudo "$SETCAP_BIN" cap_net_admin=ep "${SELF_DIR}/bin/easytier-core"
-  echo "已为 ${SELF_DIR}/bin/easytier-core 授予 TUN 权限，今后可直接开启 TUN 无需 root。"
+  TARGET_BIN="${SELF_DIR}/bin/easytier-core"
+  if [ -L "$TARGET_BIN" ] || [ ! -f "$TARGET_BIN" ]; then
+    echo "目标文件不存在或为符号链接，已拒绝授予权限: ${TARGET_BIN}" >&2
+    exit 1
+  fi
+  sudo chmod go-w "$TARGET_BIN"
+  sudo "$SETCAP_BIN" cap_net_admin=ep "$TARGET_BIN"
+  echo "已为 ${TARGET_BIN} 授予 TUN 权限，今后可直接开启 TUN 无需 root。"
 fi
 EOF
 chmod 755 "${PORTABLE_DIR}/install-desktop.sh"

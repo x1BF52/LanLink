@@ -498,6 +498,7 @@ class LanLinkVpnService : VpnService() {
         // reading a closed/reused fd. Swap in the new pfd first and close the old pfd only after
         // EasyTier switches to the new fd (or queue it on deferredClosePfds for teardown).
         var previousPfd: ParcelFileDescriptor? = null
+        var pendingPfd: ParcelFileDescriptor? = null
 
         return try {
             val sessionLabel = if (roomName.isNotEmpty()) "LanLink · $roomName" else "LanLink"
@@ -538,48 +539,56 @@ class LanLinkVpnService : VpnService() {
                 Log.e(TAG, "VpnService.Builder.establish() returned null (VPN permission missing?)")
                 return false
             }
-            synchronized(teardownMutex) {
-                if (sessionGen.get() != myGen || destroyed) {
-                    try {
-                        pfd.close()
-                    } catch (_: Throwable) {
-                    }
-                    return false
-                }
-                previousPfd = vpnInterface
-                vpnInterface = pfd
-            }
+            pendingPfd = pfd
             val fd = pfd.fd
 
             LanLinkCoreJni.ensureLoaded()
             // Retry briefly in case EasyTier's virtual NIC task is still spinning up.
+            // Keep `pfd` unpublished until `setTunFd(fd)` succeeds inside `teardownMutex` so
+            // `onDestroy()` / `closeTunInterface()` can NEVER close `fd` out from under JNI,
+            // and never touch the previous live `vpnInterface` if establishing/binding fails.
             var rc = -1
             for (attempt in 0 until 10) {
-                if (sessionGen.get() != myGen) {
-                    previousPfd?.let { old ->
-                        synchronized(teardownMutex) { deferredClosePfds.add(old) }
+                var aborted = false
+                synchronized(teardownMutex) {
+                    if (sessionGen.get() != myGen || destroyed) {
+                        aborted = true
+                    } else {
+                        rc = LanLinkCoreJni.setTunFd(fd)
+                        if (rc == 0) {
+                            previousPfd = vpnInterface
+                            vpnInterface = pfd
+                            pendingPfd = null
+                        }
                     }
-                    closeTunInterface()
+                }
+                if (aborted) {
+                    try {
+                        pendingPfd?.close()
+                    } catch (_: Throwable) {
+                    }
+                    pendingPfd = null
                     return false
                 }
-                rc = LanLinkCoreJni.setTunFd(fd)
                 if (rc == 0) break
                 try {
                     Thread.sleep(150)
                 } catch (_: InterruptedException) {
-                    previousPfd?.let { old ->
-                        synchronized(teardownMutex) { deferredClosePfds.add(old) }
+                    try {
+                        pendingPfd?.close()
+                    } catch (_: Throwable) {
                     }
-                    closeTunInterface()
+                    pendingPfd = null
                     return false
                 }
             }
             if (rc != 0) {
                 Log.e(TAG, "LanLinkCoreJni.setTunFd($fd) failed with rc=$rc")
-                previousPfd?.let { old ->
-                    synchronized(teardownMutex) { deferredClosePfds.add(old) }
+                try {
+                    pendingPfd?.close()
+                } catch (_: Throwable) {
                 }
-                closeTunInterface()
+                pendingPfd = null
                 return false
             }
             try {
@@ -591,7 +600,10 @@ class LanLinkVpnService : VpnService() {
             true
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to establish LanLink TUN interface", t)
-            closeTunInterface()
+            try {
+                pendingPfd?.close()
+            } catch (_: Throwable) {
+            }
             false
         }
     }

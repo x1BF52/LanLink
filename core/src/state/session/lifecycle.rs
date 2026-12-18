@@ -34,6 +34,23 @@ use crate::state::{AppState, SessionSlot, SessionTrafficTracker, MAX_CONCURRENT_
 use super::{collect_default_relay_uris, expand_protocols, pick_free_dev_name};
 
 impl AppState {
+    /// Verify that a persisted saved room still holds the same identity (name, decrypted secret,
+    /// and role) as a running/reloading session before inheriting its Pro config, port forwards,
+    /// or WoL MAC whitelist authorization across hot-reload or async `Starting` transitions.
+    fn saved_room_matches_identity(
+        &self,
+        room: &crate::models::StoredRoomProfile,
+        room_name: &str,
+        room_secret: &str,
+        role: RoomRole,
+    ) -> bool {
+        if room.role != role || room.room_name != room_name.trim() {
+            return false;
+        }
+        self.store
+            .decrypt_secret(&room.encrypted_secret)
+            .is_ok_and(|stored| stored == room_secret.trim())
+    }
     pub async fn start_active_room(
         self: &Arc<Self>,
         room_id: Option<&str>,
@@ -283,22 +300,32 @@ impl AppState {
                 if let Some(ref rid) = req.room_id {
                     let cfg = self.persisted.read().await;
                     if let Some(room) = cfg.rooms.iter().find(|r| &r.id == rid) {
-                        if req.virtual_ip_override.is_none() {
-                            req.virtual_ip_override = room.local_virtual_ip.clone();
-                        }
-                        if req.proxy_networks.is_empty() && !room.proxy_networks.is_empty() {
-                            req.proxy_networks = room.proxy_networks.clone();
-                        }
-                        if req.accept_routes.is_empty() && !room.accept_routes.is_empty() {
-                            req.accept_routes = room.accept_routes.clone();
-                        }
-                        if !req.allow_wol_relay && room.allow_wol_relay {
-                            req.allow_wol_relay = true;
-                        }
-                        if req.allow_wol_relay && room.wol_whitelist_only && req.wol_allowed_macs.is_none() {
-                            req.wol_allowed_macs = Some(
-                                room.wol_devices.iter().map(|d| d.mac.clone()).collect(),
-                            );
+                        if self.saved_room_matches_identity(
+                            room,
+                            &req.room_name,
+                            &req.room_secret,
+                            req.role,
+                        ) {
+                            if req.virtual_ip_override.is_none() {
+                                req.virtual_ip_override = room.local_virtual_ip.clone();
+                            }
+                            if req.proxy_networks.is_empty() && !room.proxy_networks.is_empty() {
+                                req.proxy_networks = room.proxy_networks.clone();
+                            }
+                            if req.accept_routes.is_empty() && !room.accept_routes.is_empty() {
+                                req.accept_routes = room.accept_routes.clone();
+                            }
+                            if !req.allow_wol_relay && room.allow_wol_relay {
+                                req.allow_wol_relay = true;
+                            }
+                            if req.allow_wol_relay
+                                && room.wol_whitelist_only
+                                && req.wol_allowed_macs.is_none()
+                            {
+                                req.wol_allowed_macs = Some(
+                                    room.wol_devices.iter().map(|d| d.mac.clone()).collect(),
+                                );
+                            }
                         }
                     }
                 }
@@ -724,15 +751,26 @@ impl AppState {
             && (req.role == RoomRole::Client || pro_mode);
         let (effective_port_forwards, mut bound_notun_pairs) = if enable_notun_forwards {
             let mut room_rules: Vec<PortForwardRule> = if let Some(ref rid) = req.room_id {
-                let mut rules: Vec<PortForwardRule> = self
-                    .persisted
-                    .read()
-                    .await
-                    .port_forwards
-                    .iter()
-                    .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
-                    .cloned()
-                    .collect();
+                let mut rules: Vec<PortForwardRule> = {
+                    let cfg = self.persisted.read().await;
+                    let identity_ok = cfg.rooms.iter().find(|r| &r.id == rid).is_some_and(|room| {
+                        self.saved_room_matches_identity(
+                            room,
+                            &req.room_name,
+                            &req.room_secret,
+                            req.role,
+                        )
+                    });
+                    if identity_ok {
+                        cfg.port_forwards
+                            .iter()
+                            .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 // Ensure any presets requested on the room are materialized even if not yet stored
                 for extra in super::super::build_preset_port_forwards(
                     &req.game_presets,
@@ -1288,12 +1326,21 @@ impl AppState {
                     if !cfg.settings.pro_mode {
                         (false, None)
                     } else if let Some(room) = cfg.rooms.iter().find(|r| &r.id == rid) {
-                        let macs = if room.allow_wol_relay && room.wol_whitelist_only {
-                            Some(room.wol_devices.iter().map(|d| d.mac.clone()).collect())
+                        if self.saved_room_matches_identity(
+                            room,
+                            &normalized_req.room_name,
+                            &normalized_req.room_secret,
+                            normalized_req.role,
+                        ) {
+                            let macs = if room.allow_wol_relay && room.wol_whitelist_only {
+                                Some(room.wol_devices.iter().map(|d| d.mac.clone()).collect())
+                            } else {
+                                None
+                            };
+                            (room.allow_wol_relay, macs)
                         } else {
-                            None
-                        };
-                        (room.allow_wol_relay, macs)
+                            (false, None)
+                        }
                     } else {
                         (false, None)
                     }

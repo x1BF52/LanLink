@@ -474,10 +474,12 @@ Future<bool> _showNoTunFallbackDialog(
 class _PreElevationSessionBackup {
   final List<String> savedRoomIds;
   final List<({String role, bool civ6, InvitePayload payload})> tempSessions;
+  final int failedSnapshotCount;
 
   const _PreElevationSessionBackup({
     required this.savedRoomIds,
     required this.tempSessions,
+    this.failedSnapshotCount = 0,
   });
 
   bool get isEmpty => savedRoomIds.isEmpty && tempSessions.isEmpty;
@@ -489,6 +491,7 @@ Future<_PreElevationSessionBackup> _snapshotRunningSessionsForElevation(
   final snap = controller.snapshot;
   final savedIds = <String>[];
   final temps = <({String role, bool civ6, InvitePayload payload})>[];
+  var failedSnapshotCount = 0;
   final entries = snap.sessions.where((e) => e.session.isActive).toList();
   final origFocus = snap.focusedSessionId;
   try {
@@ -516,8 +519,12 @@ Future<_PreElevationSessionBackup> _snapshotRunningSessionsForElevation(
               civ6: isCiv6Owner,
               payload: payload,
             ));
+          } else {
+            failedSnapshotCount++;
           }
-        } catch (_) {}
+        } catch (_) {
+          failedSnapshotCount++;
+        }
       }
     }
   } finally {
@@ -532,6 +539,7 @@ Future<_PreElevationSessionBackup> _snapshotRunningSessionsForElevation(
   return _PreElevationSessionBackup(
     savedRoomIds: savedIds,
     tempSessions: temps,
+    failedSnapshotCount: failedSnapshotCount,
   );
 }
 
@@ -627,6 +635,18 @@ Future<String?> resolveElevatedModeForTemporarySession(
   }
 
   final backup = await _snapshotRunningSessionsForElevation(controller);
+  if (preserveRunningSessions && backup.failedSnapshotCount > 0) {
+    if (context.mounted) {
+      context.showToast(
+        s.t(
+          '无法备份 ${backup.failedSnapshotCount} 个在线临时房间，已取消提权以避免断线',
+          'Could not snapshot ${backup.failedSnapshotCount} temporary room(s); elevation cancelled',
+        ),
+        tone: ToastTone.error,
+      );
+    }
+    return null;
+  }
   var elevated = false;
   try {
     elevated = await controller.elevateCoreInPlaceWindows();
@@ -652,7 +672,16 @@ Future<String?> resolveElevatedModeForTemporarySession(
     return 'tun';
   }
   if (!backup.isEmpty && !controller.snapshot.session.isActive) {
-    await _restoreRunningSessionsAfterElevation(controller, backup);
+    final failed = await _restoreRunningSessionsAfterElevation(controller, backup);
+    if (failed > 0 && context.mounted) {
+      context.showToast(
+        s.t(
+          '已取消提权，但有 $failed 个原在线房间未能自动恢复，请手动重连',
+          'Elevation cancelled, but $failed previous room(s) failed to restore',
+        ),
+        tone: ToastTone.warning,
+      );
+    }
   }
   if (!context.mounted) return null;
 
@@ -750,6 +779,18 @@ Future<bool> ensureCoreElevatedForRoom(
   }
 
   final backup = await _snapshotRunningSessionsForElevation(controller);
+  if (preserveRunningSessions && backup.failedSnapshotCount > 0) {
+    if (context.mounted) {
+      context.showToast(
+        s.t(
+          '无法备份 ${backup.failedSnapshotCount} 个在线临时房间，已取消提权以避免断线',
+          'Could not snapshot ${backup.failedSnapshotCount} temporary room(s); elevation cancelled',
+        ),
+        tone: ToastTone.error,
+      );
+    }
+    return false;
+  }
   var elevated = false;
   try {
     elevated = await controller.elevateCoreInPlaceWindows();
@@ -776,7 +817,16 @@ Future<bool> ensureCoreElevatedForRoom(
     return true;
   }
   if (!backup.isEmpty && !controller.snapshot.session.isActive) {
-    await _restoreRunningSessionsAfterElevation(controller, backup);
+    final failed = await _restoreRunningSessionsAfterElevation(controller, backup);
+    if (failed > 0 && context.mounted) {
+      context.showToast(
+        s.t(
+          '已取消提权，但有 $failed 个原在线房间未能自动恢复，请手动重连',
+          'Elevation cancelled, but $failed previous room(s) failed to restore',
+        ),
+        tone: ToastTone.warning,
+      );
+    }
   }
   if (!context.mounted) return false;
 

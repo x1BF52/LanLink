@@ -229,6 +229,8 @@ impl SessionTrafficTracker {
 
 static GLOBAL_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
+type DecryptedRoomsCache = Arc<RwLock<Option<(u64, Vec<crate::models::RoomProfile>)>>>;
+
 pub struct AppState {
     pub store: Arc<ConfigStore>,
     pub easytier_dir: Option<PathBuf>,
@@ -240,10 +242,10 @@ pub struct AppState {
     pub run_mode: String,
     pub log_file_path: PathBuf,
     log_file_tx: mpsc::Sender<String>,
-    pub persisted: RwLock<PersistedConfig>,
-    persisted_rev: AtomicU64,
-    decrypted_rooms_cache: RwLock<Option<(u64, Vec<crate::models::RoomProfile>)>>,
-    save_mutex: Mutex<()>,
+    pub persisted: Arc<RwLock<PersistedConfig>>,
+    persisted_rev: Arc<AtomicU64>,
+    decrypted_rooms_cache: DecryptedRoomsCache,
+    save_mutex: Arc<Mutex<()>>,
     pub(crate) session_op_lock: Mutex<()>,
     pub(crate) firewall_op_lock: Mutex<()>,
     pub(crate) update_op_lock: Mutex<()>,
@@ -449,10 +451,10 @@ impl AppState {
             run_mode: run_mode.clone(),
             log_file_path,
             log_file_tx,
-            persisted: RwLock::new(persisted),
-            persisted_rev: AtomicU64::new(0),
-            decrypted_rooms_cache: RwLock::new(None),
-            save_mutex: Mutex::new(()),
+            persisted: Arc::new(RwLock::new(persisted)),
+            persisted_rev: Arc::new(AtomicU64::new(0)),
+            decrypted_rooms_cache: Arc::new(RwLock::new(None)),
+            save_mutex: Arc::new(Mutex::new(())),
             session_op_lock: Mutex::new(()),
             firewall_op_lock: Mutex::new(()),
             update_op_lock: Mutex::new(()),
@@ -544,24 +546,37 @@ impl AppState {
     where
         F: FnOnce(&mut PersistedConfig) -> Result<(T, bool), String>,
     {
-        let _write_guard = self.save_mutex.lock().await;
+        let write_guard = Arc::clone(&self.save_mutex).lock_owned().await;
         let mut draft = self.persisted.read().await.clone();
         let (value, changed) = f(&mut draft)?;
         if !changed {
             return Ok(value);
         }
+        // Run the disk save + in-memory publish inside a spawned task that owns `write_guard` so
+        // cancelling the outer HTTP request future can NEVER release `save_mutex` early or leave
+        // disk and in-memory state diverged while `store.save()` finishes.
         let store = Arc::clone(&self.store);
+        let persisted = Arc::clone(&self.persisted);
+        let persisted_rev = Arc::clone(&self.persisted_rev);
+        let decrypted_rooms_cache = Arc::clone(&self.decrypted_rooms_cache);
         let to_save = draft.clone();
-        tokio::task::spawn_blocking(move || store.save(&to_save))
-            .await
-            .map_err(|e| format!("后台写盘任务异常: {e}"))
-            .and_then(|res| res.map_err(|e| e.to_string()))?;
-        {
-            let mut cfg = self.persisted.write().await;
-            *cfg = draft;
-            self.persisted_rev.fetch_add(1, Ordering::AcqRel);
-            *self.decrypted_rooms_cache.write().await = None;
-        }
+        let commit_res = tokio::spawn(async move {
+            let _guard = write_guard;
+            tokio::task::spawn_blocking(move || store.save(&to_save))
+                .await
+                .map_err(|e| format!("后台写盘任务异常: {e}"))
+                .and_then(|res| res.map_err(|e| e.to_string()))?;
+            {
+                let mut cfg = persisted.write().await;
+                *cfg = draft;
+                persisted_rev.fetch_add(1, Ordering::AcqRel);
+                *decrypted_rooms_cache.write().await = None;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("持久化提交任务异常: {e}"))?;
+        commit_res?;
         Ok(value)
     }
 
@@ -1969,7 +1984,14 @@ impl AppState {
                 for mut pf in sanitized_forwards {
                     let mapped_rid = match pf.room_id {
                         Some(ref orig) => room_id_map.get(orig).cloned(),
-                        None => cfg.active_room_id.clone(),
+                        None => {
+                            // Never attach unowned legacy rules to an unrelated local active room.
+                            if room_id_map.len() == 1 {
+                                room_id_map.values().next().cloned()
+                            } else {
+                                None
+                            }
+                        }
                     };
                     let Some(rid) = mapped_rid else {
                         continue;

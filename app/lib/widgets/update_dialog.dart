@@ -111,8 +111,19 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
         }
         return;
       }
-      await widget.controller.openExternalUrl(url);
-      if (mounted) Navigator.pop(context);
+      final opened = await widget.controller.openExternalUrl(url);
+      if (!mounted) return;
+      if (!opened) {
+        context.showToast(
+          t(
+            '无法打开浏览器或下载链接，请手动访问 GitHub Releases',
+            'Failed to open browser; please download from GitHub Releases manually',
+          ),
+          tone: ToastTone.error,
+        );
+        return;
+      }
+      Navigator.pop(context);
       return;
     }
     setState(() {

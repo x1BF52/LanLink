@@ -667,10 +667,29 @@ do_install() {
     stale_pid=""
     if [ -f "${lock_dir}/pid" ]; then
       stale_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
+    else
+      # Give a concurrent installer that just created the lock directory a moment to write its PID.
+      sleep 1
+      if [ -f "${lock_dir}/pid" ]; then
+        stale_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
+      fi
     fi
-    if [ -n "$stale_pid" ] && ! kill -0 "$stale_pid" 2>/dev/null; then
-      warn "检测到残留的安装锁（PID ${stale_pid} 已退出），正在自动清理并重试..."
-      rm -rf "$lock_dir"
+    is_stale=0
+    case "$stale_pid" in
+      ''|*[!0-9]*) is_stale=1 ;;
+      *)
+        if ! kill -0 "$stale_pid" 2>/dev/null; then
+          is_stale=1
+        fi
+        ;;
+    esac
+    if [ "$is_stale" -eq 1 ]; then
+      # Atomically claim the stale lock via mv so two concurrent callers can never delete each other's new lock.
+      stale_claimed="${lock_dir}.stale.$$"
+      if mv "$lock_dir" "$stale_claimed" 2>/dev/null; then
+        warn "检测到残留的安装锁（PID ${stale_pid:-空}），正在自动清理并重试..."
+        rm -rf "$stale_claimed"
+      fi
       if ! mkdir "$lock_dir" 2>/dev/null; then
         rm -rf "$tmp_dir"
         err "检测到另一个 LanLink 安装/升级进程正在运行（锁目录：${lock_dir}），请稍候重试"
@@ -682,8 +701,11 @@ do_install() {
       exit 1
     fi
   fi
-  printf '%s\n' "$$" > "${lock_dir}/pid" 2>/dev/null || true
   trap 'rm -rf "${tmp_dir:-}" "${lock_dir:-}"' EXIT
+  if ! printf '%s\n' "$$" > "${lock_dir}/pid" 2>/dev/null; then
+    err "无法写入安装锁 PID 文件：${lock_dir}/pid"
+    exit 1
+  fi
 
   info "正在下载 ${tar_name}（自动支持国内加速镜像回退）..."
   if ! download_with_mirrors "${base_url}/${tar_name}" "${tmp_dir}/${tar_name}"; then

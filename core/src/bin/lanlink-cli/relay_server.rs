@@ -511,13 +511,21 @@ pub(crate) fn do_relay_server_command(
                 {
                     // Replace current process with `easytier-core` via exec() so PID 1 in
                     // Docker / systemd / procd receives SIGTERM/SIGINT directly with zero orphans.
+                    // Pass `--rpc-portal` explicitly on CLI: EasyTier v2.6+ ignores `rpc_portal` inside `-c` TOML.
                     use std::os::unix::process::CommandExt;
-                    let err = Command::new(&core_bin).arg("-c").arg(&toml_path).exec();
+                    let err = Command::new(&core_bin)
+                        .arg("--rpc-portal")
+                        .arg(format!("127.0.0.1:{rpc_port}"))
+                        .arg("-c")
+                        .arg(&toml_path)
+                        .exec();
                     return Err(format!("exec easytier-core 失败: {err}"));
                 }
                 #[cfg(not(unix))]
                 {
                     let status = Command::new(&core_bin)
+                        .arg("--rpc-portal")
+                        .arg(format!("127.0.0.1:{rpc_port}"))
                         .arg("-c")
                         .arg(&toml_path)
                         .status()
@@ -603,7 +611,9 @@ pub(crate) fn do_relay_server_command(
                 .try_clone()
                 .map_err(|e| format!("复制日志句柄失败: {e}"))?;
             let mut cmd = Command::new(&core_bin);
-            cmd.arg("-c")
+            cmd.arg("--rpc-portal")
+                .arg(format!("127.0.0.1:{rpc_port}"))
+                .arg("-c")
                 .arg(&toml_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log_out))

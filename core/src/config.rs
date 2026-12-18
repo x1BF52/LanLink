@@ -209,6 +209,20 @@ impl ConfigStore {
         }
 
         if self.key_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::symlink_metadata(&self.key_path)?;
+                if meta.file_type().is_symlink() {
+                    return Err(ConfigError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to read .secret.key symlink",
+                    )));
+                }
+                if meta.permissions().mode() & 0o077 != 0 {
+                    let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
+                }
+            }
             // Retry briefly in case a peer process just created `.secret.key` and is still flushing 32 bytes.
             let mut raw = fs::read(&self.key_path)?;
             if raw.len() != 32 {

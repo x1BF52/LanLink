@@ -817,6 +817,7 @@ class DashboardPage extends StatelessWidget {
                             await c.focusSession(entry.sessionId);
                           } catch (_) {}
                         }
+                        if (!context.mounted) return;
                         onOpenLiveRoom();
                       },
                       child: Padding(
@@ -1538,6 +1539,7 @@ class DashboardPage extends StatelessWidget {
             await c.focusSession(runningSessionId);
           } catch (_) {}
         }
+        if (!context.mounted) return;
         onOpenLiveRoom();
         return;
       }

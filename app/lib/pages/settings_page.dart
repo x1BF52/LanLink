@@ -77,17 +77,23 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
+  void _onInputFocusChanged() {
+    if (mounted && (!_nickFocus.hasFocus || !_listenPortFocus.hasFocus)) {
+      setState(() {});
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _syncedNickname = widget.controller.settings.nickname;
     _syncedListenPort = widget.controller.settings.listenPort;
     _nicknameCtrl = TextEditingController(text: _syncedNickname);
-    _nickFocus = FocusNode();
+    _nickFocus = FocusNode()..addListener(_onInputFocusChanged);
     _listenPortCtrl = TextEditingController(
       text: _syncedListenPort?.toString() ?? '',
     );
-    _listenPortFocus = FocusNode();
+    _listenPortFocus = FocusNode()..addListener(_onInputFocusChanged);
     _refreshLocalSvcCheck();
     _lastSvcInstalledFlag = widget.controller.snapshot.serviceStatus.installed;
   }
@@ -294,6 +300,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    _nickFocus.removeListener(_onInputFocusChanged);
+    _listenPortFocus.removeListener(_onInputFocusChanged);
     _nicknameCtrl.dispose();
     _nickFocus.dispose();
     _listenPortCtrl.dispose();
