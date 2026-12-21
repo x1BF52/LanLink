@@ -1326,10 +1326,7 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
         let is_link_local = (seg0 & 0xffc0) == 0xfe80;
         return !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_link_local;
     }
-    if is_bracketed_v6 {
-        return false;
-    }
-    true
+    !is_bracketed_v6
 }
 
 #[cfg(test)]
