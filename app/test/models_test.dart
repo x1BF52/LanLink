@@ -1,7 +1,11 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lanlink_app/l10n/strings.dart';
 import 'package:lanlink_app/models/app_models.dart';
+import 'package:lanlink_app/services/core_client.dart';
 import 'package:lanlink_app/state/app_controller.dart';
 import 'package:lanlink_app/theme/md3_theme.dart';
 import 'package:lanlink_app/utils/crypto_util.dart';
@@ -447,20 +451,86 @@ void main() {
     expect(diag.proxyTunDetected, isFalse);
   });
 
-  test('LanLinkCrypto HMAC-SHA256 matches RFC 4231 test vector', () {
+  test('LanLinkCrypto SHA-256 & HMAC-SHA256 match RFC 6234 / RFC 4231 vectors', () {
+    String shaHex(String s) => LanLinkCrypto.sha256Bytes(
+          Uint8List.fromList(utf8.encode(s)),
+        ).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+    // RFC 6234 / FIPS 180-4 empty, short, and 55/56/64-byte padding boundary vectors
+    expect(
+      shaHex(''),
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    );
+    expect(
+      shaHex('abc'),
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+    expect(
+      shaHex('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'),
+      '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1',
+    );
+
     expect(
       LanLinkCrypto.hmacSha256Hex('Jefe', 'what do ya want for nothing?'),
       '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843',
     );
-    expect(
-      LanLinkCrypto.hmacSha256Hex(
-        '0123456789abcdef0123456789abcdef',
-        'LanLink-Core-Identity-v1\nboot1\nchal1',
-      ).length,
-      64,
-    );
     expect(LanLinkCrypto.constantTimeEquals('abcd', 'abcd'), isTrue);
     expect(LanLinkCrypto.constantTimeEquals('abcd', 'abce'), isFalse);
     expect(LanLinkCrypto.constantTimeEquals('abcd', 'abc'), isFalse);
+  });
+
+  test('CoreClient.verifyCoreIdentityProof and quoteWindowsArg edge cases', () {
+    const token = '0123456789abcdef0123456789abcdef';
+    const bootNonce = 'boot-nonce-42';
+    const challenge = 'fedcba9876543210fedcba9876543210';
+    final proof = LanLinkCrypto.hmacSha256Hex(
+      token,
+      'LanLink-Core-Identity-v1\n$bootNonce\n$challenge',
+    );
+    final validInfo = CoreHealthInfo(
+      version: CoreClient.expectedCoreVersion,
+      isElevatedAdmin: false,
+      bootNonce: bootNonce,
+      challenge: challenge,
+      authProof: proof.toUpperCase(),
+    );
+    expect(CoreClient.verifyCoreIdentityProof(validInfo, token), isTrue);
+    expect(
+      CoreClient.verifyCoreIdentityProof(validInfo, 'ffffffffffffffffffffffffffffffff'),
+      isFalse,
+    );
+    expect(
+      CoreClient.verifyCoreIdentityProof(
+        CoreHealthInfo(
+          version: CoreClient.expectedCoreVersion,
+          isElevatedAdmin: false,
+          bootNonce: '',
+          challenge: challenge,
+          authProof: proof,
+        ),
+        token,
+      ),
+      isFalse,
+    );
+
+    expect(CoreClient.quoteWindowsArg(''), '""');
+    expect(CoreClient.quoteWindowsArg('plain'), 'plain');
+    expect(CoreClient.quoteWindowsArg('C:\\Program Files\\LanLink\\'),
+        '"C:\\Program Files\\LanLink\\\\"');
+    expect(CoreClient.quoteWindowsArg('a"b'), '"a\\"b"');
+  });
+
+  test('AppController offline settings diff preserves untouched server fields', () {
+    const baseline = UserSettings(nickname: 'Old', listenPort: 11010);
+    const server = UserSettings(nickname: 'ServerNick', proMode: true, listenPort: 11010);
+    const edited = UserSettings(nickname: 'Old');
+    final merged = AppController.mergeOfflineSettingsDiffForTest(
+      server,
+      baseline,
+      edited,
+    );
+    expect(merged.nickname, 'ServerNick');
+    expect(merged.proMode, isTrue);
+    expect(merged.listenPort, isNull);
   });
 }

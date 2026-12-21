@@ -450,7 +450,7 @@ class LanLinkVpnService : VpnService() {
                 for (ia in iface.interfaceAddresses) {
                     val addr = ia.address as? Inet4Address ?: continue
                     val p = ia.networkPrefixLength.toInt()
-                    if (p !in 16..30) continue
+                    if (p !in 8..30) continue
                     val bytes = addr.address
                     val octets = listOf(
                         bytes[0].toInt() and 0xFF,
@@ -508,10 +508,18 @@ class LanLinkVpnService : VpnService() {
                 .addRoute(subnet, 24)
                 .setMtu(effectiveMtu)
 
+            val virtualNetInt =
+                ((parsed[0] and 0xFF) shl 24) or
+                    ((parsed[1] and 0xFF) shl 16) or
+                    ((parsed[2] and 0xFF) shl 8)
             val addedRoutes = hashSetOf("$subnet/24")
             for (rawRoute in acceptRoutes.take(16)) {
                 val validated = parseAllowedPrivateCidr(rawRoute) ?: continue
                 val (routeNetStr, routePrefix, routeNetInt) = validated
+                if (cidrsOverlap(routeNetInt, routePrefix, virtualNetInt, 24)) {
+                    Log.w(TAG, "Skipping acceptRoute $routeNetStr/$routePrefix overlapping virtual subnet $subnet/24")
+                    continue
+                }
                 if (localPhysicalCidrs.any { (lNet, lP) -> cidrsOverlap(routeNetInt, routePrefix, lNet, lP) }) {
                     Log.w(TAG, "Skipping acceptRoute $routeNetStr/$routePrefix overlapping local Wi-Fi/LAN subnet")
                     continue

@@ -670,8 +670,8 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         Some(idx) => (&host_port[..idx], &host_port[idx..]),
         None => (host_port, ""),
     };
-    if authority.is_empty() {
-        return Err(ConfigError::InvalidRelayUri("主机地址不能为空".into()));
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ConfigError::InvalidRelayUri("主机地址无效".into()));
     }
 
     // Bare IPv6 address without brackets (e.g. "2001:db8::1")
@@ -679,9 +679,15 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         return Ok(format!("{scheme}://[{authority}]:11010{path_suffix}"));
     }
 
-    // Ensure a valid non-zero port is attached (default EasyTier port is 11010)
+    // Ensure a valid non-empty host and non-zero port are attached (default EasyTier port is 11010)
     let has_port = if authority.starts_with('[') {
-        if let Some((_, p)) = authority.rsplit_once("]:") {
+        if let Some((bracket_host, p)) = authority.rsplit_once("]:") {
+            let v6_inner = bracket_host.trim_start_matches('[');
+            if v6_inner.is_empty() || v6_inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(ConfigError::InvalidRelayUri(format!(
+                    "IPv6 地址无效: `{bracket_host}]`"
+                )));
+            }
             let port = p.parse::<u16>().map_err(|_| {
                 ConfigError::InvalidRelayUri(format!("IPv6 端口无效: `{p}`"))
             })?;
@@ -689,10 +695,23 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
                 return Err(ConfigError::InvalidRelayUri("端口号不能为 0".into()));
             }
             true
-        } else {
+        } else if authority.ends_with(']') {
+            let v6_inner = &authority[1..authority.len() - 1];
+            if v6_inner.is_empty() || v6_inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(ConfigError::InvalidRelayUri(format!(
+                    "IPv6 地址无效: `{authority}`"
+                )));
+            }
             false
+        } else {
+            return Err(ConfigError::InvalidRelayUri(format!(
+                "IPv6 地址缺少右括号: `{authority}`"
+            )));
         }
-    } else if let Some((_, p)) = authority.rsplit_once(':') {
+    } else if let Some((host_part, p)) = authority.rsplit_once(':') {
+        if host_part.trim().is_empty() {
+            return Err(ConfigError::InvalidRelayUri("主机名不能为空".into()));
+        }
         if let Ok(port) = p.parse::<u16>() {
             if port == 0 {
                 return Err(ConfigError::InvalidRelayUri("端口号不能为 0".into()));
@@ -1183,14 +1202,7 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
                 if crate::models::has_forbidden_control_or_format_chars(&raw_name) {
                     return Err(ConfigError::InvalidInvite("邀请码端口名称包含非法字符".into()));
                 }
-                let blocked_local = local_port == 0
-                    || remote_port == 0
-                    || local_port == 1900
-                    || local_port == 5353
-                    || local_port == 17890
-                    || local_port == crate::poke::POKE_UDP_PORT
-                    || local_port == crate::wol::WOL_UDP_PORT
-                    || local_port == crate::easytier::CIV6_TUNNEL_PORT;
+                let blocked_local = remote_port == 0 || is_reserved_local_port(local_port, 17890);
                 if blocked_local || custom_port_forwards.len() >= 16 {
                     continue;
                 }
@@ -1248,21 +1260,26 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
 pub(crate) const SAFE_INVITE_BROADCAST_PORTS: &[u16] =
     &[4445, 6112, 19132, 19133, 27015, 27036, 25565, 7777, 62900];
 
+/// Single source of truth for local ports reserved by the OS or LanLink internal services
+/// (HTTP/WS core API, Poke, WoL, Civ6 No-TUN tunnel, SSDP, mDNS).
+pub fn is_reserved_local_port(port: u16, core_listen_port: u16) -> bool {
+    port == 0
+        || port == core_listen_port
+        || port == 1900
+        || port == 5353
+        || port == crate::poke::POKE_UDP_PORT
+        || port == crate::wol::WOL_UDP_PORT
+        || port == crate::easytier::CIV6_TUNNEL_PORT
+}
+
 /// Sanitizes user-configured UDP broadcast relay ports:
 /// - Rejects privileged ports (<1024), reserved LAN discovery/system ports (1900 SSDP, 5353 mDNS),
-///   LanLink's own core API port, and the authenticated poke port (17892).
+///   LanLink's own core API port, and internal Poke/WoL/Civ6 tunnel ports.
 /// - Deduplicates and caps at 16 ports.
 pub(crate) fn sanitize_broadcast_ports(ports: &[u16], core_listen_port: u16) -> Vec<u16> {
     let mut out = Vec::new();
     for &p in ports {
-        if p < 1024
-            || p == 1900
-            || p == 5353
-            || p == core_listen_port
-            || p == crate::poke::POKE_UDP_PORT
-            || p == crate::wol::WOL_UDP_PORT
-            || p == crate::easytier::CIV6_TUNNEL_PORT
-        {
+        if p < 1024 || is_reserved_local_port(p, core_listen_port) {
             continue;
         }
         if !out.contains(&p) {
@@ -1578,5 +1595,16 @@ mod tests {
         assert!(!is_safe_invite_relay_uri("tcp://127.0.0.1:11010"));
         assert!(is_safe_invite_relay_uri("tcp://[2400:da00::6666]:11010"));
         assert!(is_safe_invite_relay_uri("tcp://et1.fuis.top:11010"));
+
+        assert!(normalize_easytier_uri("tcp://:11010").is_err());
+        assert!(normalize_easytier_uri("tcp://[]:11010").is_err());
+        assert!(normalize_easytier_uri("tcp://[bad-v6]:11010").is_err());
+        assert!(normalize_easytier_uri("tcp://user@example.com:11010").is_err());
+        assert!(normalize_easytier_uri("tcp://[2400:da00::6666]:11010").is_ok());
+
+        assert!(is_reserved_local_port(0, 17890));
+        assert!(is_reserved_local_port(17890, 17890));
+        assert!(is_reserved_local_port(crate::easytier::CIV6_TUNNEL_PORT, 17890));
+        assert!(!is_reserved_local_port(25565, 17890));
     }
 }

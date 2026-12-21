@@ -246,9 +246,65 @@ impl AppState {
 
     /// Internal locked entry point for starting or replacing a session slot.
     /// - When `replace_slot_id` is `Some(id)`: replaces ONLY that slot (used by mode switch / hot-reload).
+    ///   If the new engine fails to start AFTER tearing down the old slot, automatically restores the
+    ///   previous session configuration so transient hot-reload errors never silently drop a live room.
     /// - When `req.concurrent` is `true` (Desktop only): keeps existing active slots running and adds a new slot.
     /// - Otherwise: tears down existing active slots first (single-room behavior).
     pub(crate) async fn start_session_locked(
+        self: &Arc<Self>,
+        req: StartSessionRequest,
+        is_ephemeral: bool,
+        force_civ6_addon: bool,
+        replace_slot_id: Option<String>,
+    ) -> Result<(), String> {
+        let rollback_snapshot = if let Some(ref repl_id) = replace_slot_id {
+            if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
+                let prev_req = old_slot.last_req.read().await.clone();
+                let prev_civ6 = old_slot.info.read().await.civ6_addon;
+                let prev_ephemeral = old_slot.is_ephemeral;
+                Some((repl_id.clone(), prev_req, prev_ephemeral, prev_civ6))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let res = self
+            .start_session_locked_inner(req, is_ephemeral, force_civ6_addon, replace_slot_id)
+            .await;
+
+        if let Err(ref err_msg) = res {
+            if let Some((repl_id, mut prev_req, prev_ephemeral, prev_civ6)) = rollback_snapshot {
+                let old_slot_gone = self.find_slot(Some(repl_id.as_str())).await.is_none();
+                if old_slot_gone && !self.is_shutting_down() {
+                    // Restore previous room concurrently with any surviving sibling rooms so
+                    // sibling rooms are never touched during single-slot hot-reload recovery.
+                    prev_req.concurrent = !self.sessions.read().await.is_empty();
+                    self.append_log(
+                        "warn",
+                        "session",
+                        format!("热重载启动失败（{err_msg}），正在自动恢复原联机会话..."),
+                    )
+                    .await;
+                    if let Err(rec_err) = self
+                        .start_session_locked_inner(prev_req, prev_ephemeral, prev_civ6, None)
+                        .await
+                    {
+                        self.append_log(
+                            "error",
+                            "session",
+                            format!("自动恢复原联机会话失败: {rec_err}"),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    async fn start_session_locked_inner(
         self: &Arc<Self>,
         mut req: StartSessionRequest,
         is_ephemeral: bool,
@@ -365,20 +421,26 @@ impl AppState {
             }
         }
 
-        // Never accept routes that overlap this host's physical LAN (covers direct API start
-        // as well as automatic hot-reload after Wi-Fi / network changes).
-        // Only exclude live LanLink TUN session subnets so enterprise /8 /12 /31 /32 and
-        // real physical 10.144.* networks remain strictly protected.
+        // Canonicalize & validate `accept_routes` (strict RFC1918 /12../32) and reject any
+        // route overlapping this host's physical LAN (covers direct API start, hot-reload,
+        // and keeps Android VpnService's `slot.info.accept_routes` 100% consistent with TOML).
         let live_tun_nets = self.live_tun_subnets().await;
         let mut conflicting_accept_routes: Vec<String> = Vec::new();
-        req.accept_routes.retain(|r| {
-            if crate::network::cidr_overlaps_local_physical_lan_excluding(r, &live_tun_nets) {
-                conflicting_accept_routes.push(r.clone());
-                false
-            } else {
-                true
+        let mut clean_accept_routes: Vec<String> = Vec::new();
+        for raw_r in &req.accept_routes {
+            let Ok((_, _, norm_r)) = crate::network::validate_private_cidr_or_host_ip(raw_r, 12, 32)
+            else {
+                continue;
+            };
+            if crate::network::cidr_overlaps_local_physical_lan_excluding(&norm_r, &live_tun_nets) {
+                conflicting_accept_routes.push(norm_r);
+                continue;
             }
-        });
+            if !clean_accept_routes.contains(&norm_r) && clean_accept_routes.len() < 16 {
+                clean_accept_routes.push(norm_r);
+            }
+        }
+        req.accept_routes = clean_accept_routes;
         if !conflicting_accept_routes.is_empty() {
             self.append_log(
                 "warn",
@@ -668,6 +730,13 @@ impl AppState {
         };
 
         let subnet_prefix = parse_subnet_prefix(&host_virtual_ip);
+        // Strip any accept_route overlapping this session's own virtual `/24` so Android
+        // VpnService and EasyTier TOML never receive conflicting self-overlapping routes.
+        let virtual_net_addr = Ipv4Addr::new(subnet_prefix.0, subnet_prefix.1, subnet_prefix.2, 0);
+        req.accept_routes.retain(|r| {
+            crate::network::validate_private_cidr_or_host_ip(r, 12, 32)
+                .is_ok_and(|(net, p, _)| !crate::network::cidrs_overlap(net, p, virtual_net_addr, 24))
+        });
         // Only retain internal auto-avoided client IP when still Client on the same /24 subnet.
         if req.role != RoomRole::Client
             || req
@@ -719,14 +788,8 @@ impl AppState {
                 let mut rules =
                     super::super::build_preset_port_forwards(&req.game_presets, &all_presets, None);
                 for cf in &req.custom_port_forwards {
-                    if cf.local_port == 0
-                        || cf.remote_port == 0
-                        || cf.local_port == self.listen_port
-                        || cf.local_port == crate::poke::POKE_UDP_PORT
-                        || cf.local_port == crate::wol::WOL_UDP_PORT
-                        || cf.local_port == crate::easytier::CIV6_TUNNEL_PORT
-                        || cf.local_port == 1900
-                        || cf.local_port == 5353
+                    if cf.remote_port == 0
+                        || crate::config::is_reserved_local_port(cf.local_port, self.listen_port)
                     {
                         continue;
                     }

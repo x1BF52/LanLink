@@ -289,7 +289,7 @@ struct HealthQuery {
     challenge: Option<String>,
 }
 
-fn compute_core_identity_proof(token: &str, boot_nonce: &str, challenge: &str) -> String {
+pub fn compute_core_identity_proof(token: &str, boot_nonce: &str, challenge: &str) -> String {
     let msg = format!("LanLink-Core-Identity-v1\n{boot_nonce}\n{challenge}");
     hex::encode(crate::crypto::hmac_sha256(token.as_bytes(), msg.as_bytes()))
 }

@@ -1863,13 +1863,8 @@ impl AppState {
 
         let mut sanitized_forwards: Vec<crate::models::PortForwardRule> = Vec::new();
         for pf in &payload.port_forwards {
-            if pf.local_port == 0
-                || pf.remote_port == 0
-                || pf.local_port == self.listen_port
-                || pf.local_port == crate::poke::POKE_UDP_PORT
-                || pf.local_port == crate::wol::WOL_UDP_PORT
-                || pf.local_port == 1900
-                || pf.local_port == 5353
+            if pf.remote_port == 0
+                || crate::config::is_reserved_local_port(pf.local_port, self.listen_port)
             {
                 continue;
             }

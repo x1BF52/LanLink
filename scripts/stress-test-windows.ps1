@@ -252,7 +252,7 @@ try {
     $verOut = (& $resolvedCore --version 2>&1 | Out-String).Trim()
     if ($verOut -match "(\d+\.\d+\.\d+)") { $detectedVer = $Matches[1] }
 } catch {}
-$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.9.9" }
+$keepCurVer = if ($detectedVer) { $detectedVer } else { "0.10.0" }
 $keepCurExe = Join-Path $updatesDir "LanLink-v$keepCurVer.exe"
 foreach ($f in @($staleExe, $stalePart, $stalePs1, $keepCurExe)) {
     [System.IO.File]::WriteAllText($f, "dummy")

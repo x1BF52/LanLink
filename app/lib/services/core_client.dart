@@ -63,12 +63,14 @@ class CoreClient {
   String get baseUrl => 'http://$host:$port';
   String get attachedCoreMode => _attachedCoreMode;
   bool get isAttachedToExternalCore =>
-      _attachedCoreMode == 'service' || _attachedCoreMode == 'headless';
+      _attachedCoreMode == 'service' ||
+      _attachedCoreMode == 'headless' ||
+      _attachedCoreMode == 'cli-daemon';
   // Auth token is sent strictly via the `X-LanLink-Token` WebSocket upgrade header
   // (never embedded in the URL query string so error logs/diagnostics can never leak it).
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.9.9';
+  static const String expectedCoreVersion = '0.10.0';
 
   static final RegExp _externalTokenFormatRe =
       RegExp(r'^[0-9a-fA-F]{32,128}$');
@@ -167,7 +169,7 @@ class CoreClient {
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
-  static bool _verifyCoreIdentityProof(
+  static bool verifyCoreIdentityProof(
     CoreHealthInfo info,
     String candidateToken,
   ) {
@@ -347,8 +349,46 @@ class CoreClient {
   }
 
   String? _readExternalCoreToken(String runMode) {
-    if (!Platform.isWindows) return null;
     try {
+      if (runMode == 'cli-daemon') {
+        final candidates = <String>[];
+        final envDir = Platform.environment['LANLINK_DATA_DIR']?.trim();
+        if (envDir != null && envDir.isNotEmpty) {
+          candidates.add('$envDir${Platform.pathSeparator}daemon.json');
+        }
+        if (Platform.isWindows) {
+          final appdata = Platform.environment['APPDATA']?.trim();
+          if (appdata != null && appdata.isNotEmpty) {
+            candidates.add('$appdata\\LanLink\\daemon.json');
+          }
+        } else {
+          final xdg = Platform.environment['XDG_CONFIG_HOME']?.trim();
+          if (xdg != null && xdg.isNotEmpty) {
+            candidates.add('$xdg/lanlink/daemon.json');
+          }
+          final home = Platform.environment['HOME']?.trim();
+          if (home != null && home.isNotEmpty) {
+            candidates.add('$home/.config/lanlink/daemon.json');
+          }
+          candidates.add('/etc/lanlink/daemon.json');
+        }
+        for (final path in candidates) {
+          final f = File(path);
+          if (!f.existsSync()) continue;
+          try {
+            final decoded = jsonDecode(f.readAsStringSync());
+            if (decoded is Map<String, dynamic>) {
+              final raw = (decoded['token'] as String?)?.trim() ?? '';
+              final metaPort = (decoded['port'] as num?)?.toInt();
+              if (metaPort == port && _externalTokenFormatRe.hasMatch(raw)) {
+                return raw;
+              }
+            }
+          } catch (_) {}
+        }
+        return null;
+      }
+      if (!Platform.isWindows) return null;
       final File file;
       if (runMode == 'service') {
         final pd = Platform.environment['PROGRAMDATA'] ?? r'C:\ProgramData';
@@ -371,14 +411,16 @@ class CoreClient {
   Future<bool> _ensureDaemonRunningInternal() async {
     final running = await fetchHealthInfo();
     if (running != null) {
-      // 1. Hot-attach to a running Windows Service or Headless background core!
-      if (Platform.isWindows &&
-          (running.runMode == 'service' || running.runMode == 'headless')) {
+      // 1. Hot-attach to a running Windows Service, Headless background core, or CLI daemon!
+      final isAttachableExternal = running.runMode == 'cli-daemon' ||
+          (Platform.isWindows &&
+              (running.runMode == 'service' || running.runMode == 'headless'));
+      if (isAttachableExternal) {
         final extToken = _readExternalCoreToken(running.runMode);
         if (extToken != null) {
           // Security: cryptographically verify the listening process proves possession of
           // `extToken` via HMAC-SHA256(token, boot_nonce, challenge) BEFORE transmitting it.
-          final proofValid = _verifyCoreIdentityProof(running, extToken);
+          final proofValid = verifyCoreIdentityProof(running, extToken);
           if (!proofValid) {
             _logClient(
               'warn',
@@ -395,21 +437,23 @@ class CoreClient {
               'info',
               running.runMode == 'service'
                   ? '已热挂载到后台 Windows 系统服务 (PID=${running.pid}, v${running.version})'
-                  : '已热挂载到后台无头引擎 (PID=${running.pid}, v${running.version})',
+                  : running.runMode == 'cli-daemon'
+                      ? '已热挂载到后台 CLI 守护进程 (PID=${running.pid}, v${running.version})'
+                      : '已热挂载到后台无头引擎 (PID=${running.pid}, v${running.version})',
             );
             return true;
           }
           _authToken = prevToken;
         }
-        if (running.runMode == 'service' || running.runMode == 'headless') {
-          _logClient(
-            'warn',
-            running.runMode == 'service'
-                ? '检测到 LanLink 系统服务正在运行，但当前账号无权读取服务令牌（请以安装服务的账号或管理员运行）'
-                : '检测到后台无头引擎正在运行，但无法读取或校验其鉴权令牌，已避免强制终止后台联机',
-          );
-          return false;
-        }
+        _logClient(
+          'warn',
+          running.runMode == 'service'
+              ? '检测到 LanLink 系统服务正在运行，但当前账号无权读取服务令牌（请以安装服务的账号或管理员运行）'
+              : running.runMode == 'cli-daemon'
+                  ? '检测到 LanLink CLI 守护进程正在占用端口 $port，但无法读取或校验其 daemon.json 令牌（请使用相同账号或先运行 `lanlink stop --daemon`）'
+                  : '检测到后台无头引擎正在运行，但无法读取或校验其鉴权令牌，已避免强制终止后台联机',
+        );
+        return false;
       }
 
       if (running.version == expectedCoreVersion && running.authRequired) {

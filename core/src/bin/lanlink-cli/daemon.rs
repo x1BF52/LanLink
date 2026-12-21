@@ -36,6 +36,13 @@ pub(crate) fn default_cli_data_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("LanLink");
+        }
+    }
     #[cfg(all(unix, not(target_os = "android")))]
     if is_unix_root() {
         return PathBuf::from("/etc/lanlink");
@@ -253,6 +260,44 @@ impl DaemonClient {
             .timeout_connect(Duration::from_millis(800))
             .timeout_read(Duration::from_millis(1500))
             .build();
+        // Cryptographically verify the listener proves possession of `meta.token` via
+        // HMAC-SHA256 challenge-response BEFORE transmitting `X-LanLink-Token`.
+        let challenge = generate_random_token();
+        let challenge_hex = &challenge[..32.min(challenge.len())];
+        let health_url = format!(
+            "http://127.0.0.1:{}/api/v1/health?challenge={}",
+            meta.port, challenge_hex
+        );
+        let health_val: serde_json::Value = quick_agent
+            .get(&health_url)
+            .call()
+            .ok()?
+            .into_string()
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())?;
+        if health_val.get("service").and_then(|v| v.as_str()) != Some("lanlink-core") {
+            return None;
+        }
+        let boot_nonce = health_val
+            .get("boot_nonce")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let auth_proof = health_val
+            .get("auth_proof")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if boot_nonce.is_empty() || auth_proof.len() != 64 {
+            return None;
+        }
+        let expected_proof =
+            lanlink_core::api::compute_core_identity_proof(&meta.token, boot_nonce, challenge_hex);
+        if !lanlink_core::crypto::constant_time_eq(
+            auth_proof.to_ascii_lowercase().as_bytes(),
+            expected_proof.as_bytes(),
+        ) {
+            return None;
+        }
+
         let url = format!("http://127.0.0.1:{}/api/v1/snapshot", meta.port);
         let ok = quick_agent
             .get(&url)
@@ -815,6 +860,26 @@ pub(crate) async fn run_daemon_mode(
 
     #[cfg(unix)]
     let _daemon_lock = acquire_daemon_lock(&data_dir)?;
+    #[cfg(windows)]
+    let _daemon_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Exclusive non-shared handle (`share_mode(0)`) prevents two Windows CLI daemons
+        // from concurrently racing on the same `data_dir` and clobbering `daemon.json`.
+        let lock_path = data_dir.join("daemon.lock");
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+            .map_err(|_| {
+                format!(
+                    "数据目录 {} 已有另一个 lanlink daemon 正在运行",
+                    data_dir.display()
+                )
+            })?
+    };
 
     let port = pick_available_port(preferred_port)?;
     let token = generate_random_token();
@@ -962,13 +1027,14 @@ pub(crate) async fn run_daemon_mode(
         }
     });
 
-    let res = lanlink_core::run_core_server(
+    let res = lanlink_core::run_core_server_with_mode(
         port,
         data_dir.clone(),
         easytier_dir,
         None,
         Some(token),
         None,
+        "cli-daemon".to_string(),
         shutdown_notify,
         Some(ready_tx),
         false,

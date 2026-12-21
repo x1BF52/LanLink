@@ -13,6 +13,8 @@ import '../widgets/md3_motion.dart';
 import '../widgets/room_dialogs.dart';
 import '../widgets/tun_helper.dart';
 
+bool _dashboardConnectDialogOpen = false;
+
 /// MD3 Connect Lobby:
 /// - Pairs with the persistent bottom-right Start/Stop capsule FAB
 /// - Top slim status strip: node readiness + active game presets + TUN/No-VPN switch
@@ -334,7 +336,7 @@ class DashboardPage extends StatelessWidget {
                                 )
                               : (partialUnreachable
                                   ? s.t(
-                                      '已测 $probedNodes/$enabledNodes 不可达',
+                                      '0/$probedNodes 已测节点可用',
                                       '0/$probedNodes tested ok',
                                     )
                                   : s.t('节点待测速', 'Nodes unprobed')))),
@@ -1530,7 +1532,9 @@ class DashboardPage extends StatelessWidget {
     final isLocked = isRunning || isStarting;
 
     Future<void> triggerConnectOrSwitch() async {
-      if (!c.coreConnected || c.busy || isStarting) return;
+      if (!c.coreConnected || c.busy || isStarting || _dashboardConnectDialogOpen) {
+        return;
+      }
       if (isRunning) {
         if (runningSessionId != null &&
             runningSessionId.isNotEmpty &&
@@ -1545,7 +1549,10 @@ class DashboardPage extends StatelessWidget {
       }
       var concurrent = false;
       if (anySessionActive) {
-        final choice = await showMd3Dialog<String>(
+        _dashboardConnectDialogOpen = true;
+        final String? choice;
+        try {
+          choice = await showMd3Dialog<String>(
           context: context,
           builder: (ctx) => AlertDialog(
             icon: Icon(
@@ -1596,9 +1603,13 @@ class DashboardPage extends StatelessWidget {
             ],
           ),
         );
+        } finally {
+          _dashboardConnectDialogOpen = false;
+        }
         if (choice == null || choice == 'cancel' || !context.mounted) {
           return;
         }
+        if (!c.coreConnected || c.busy) return;
         concurrent = choice == 'concurrent';
       }
       try {

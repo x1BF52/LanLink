@@ -1113,7 +1113,6 @@ Future<void> showShareInviteDialog(
                   ? null
                   : () async {
                       final codeToCopy = generated!;
-                      controller.markInviteCopied(codeToCopy);
                       final msg = buildFriendlyInviteMessage(
                         codeToCopy,
                         isZh: s.isZh,
@@ -1125,6 +1124,7 @@ Future<void> showShareInviteDialog(
                         if (context.mounted) context.showToast(e.toString());
                         return;
                       }
+                      controller.markInviteCopied(codeToCopy);
                       if (ctx.mounted) {
                         Navigator.pop(ctx);
                       }

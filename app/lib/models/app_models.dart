@@ -933,8 +933,8 @@ class UpdateProgress {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.9.9',
-    this.latestVersion = '0.9.9',
+    this.currentVersion = '0.10.0',
+    this.latestVersion = '0.10.0',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -962,10 +962,10 @@ class UpdateInfo {
     return UpdateInfo(
       currentVersion: json['current_version'] is String
           ? json['current_version'] as String
-          : '0.9.9',
+          : '0.10.0',
       latestVersion: json['latest_version'] is String
           ? json['latest_version'] as String
-          : '0.9.9',
+          : '0.10.0',
       hasUpdate: (json['has_update'] as bool?) ?? false,
       releaseNotes:
           json['release_notes'] is String ? json['release_notes'] as String : '',
@@ -1549,7 +1549,7 @@ class PokeEvent {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.9.9',
+    this.coreVersion = '0.10.0',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.sessions = const [],
@@ -1733,7 +1733,7 @@ class AppSnapshot {
     return AppSnapshot(
       coreVersion: json['core_version'] is String
           ? json['core_version'] as String
-          : '0.9.9',
+          : '0.10.0',
       session: json['session'] is Map<String, dynamic>
           ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
           : const ActiveSessionInfo(),

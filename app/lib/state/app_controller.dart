@@ -613,7 +613,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  @visibleForTesting
+  static UserSettings mergeOfflineSettingsDiffForTest(
+    UserSettings server,
+    UserSettings baseline,
+    UserSettings edited,
+  ) =>
+      _mergeOfflineSettingsDiffStatic(server, baseline, edited);
+
   UserSettings _mergeOfflineSettingsDiff(
+    UserSettings server,
+    UserSettings baseline,
+    UserSettings edited,
+  ) =>
+      _mergeOfflineSettingsDiffStatic(server, baseline, edited);
+
+  static UserSettings _mergeOfflineSettingsDiffStatic(
     UserSettings server,
     UserSettings baseline,
     UserSettings edited,
@@ -2508,9 +2523,9 @@ class AppController extends ChangeNotifier {
         if (_disposed || _settingsRevision != myRev) return;
         if (_coreConnected) {
           final merged = _mergeOfflineSettingsDiff(
+            _lastServerSnapshot.settings,
             offlineBase,
             next,
-            _lastServerSnapshot.settings,
           );
           await _client.updateSettings(merged);
           _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: merged);

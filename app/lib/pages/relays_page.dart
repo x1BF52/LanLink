@@ -64,7 +64,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
 
   static const String _dockerWhitelistCmd =
       'docker run -d --name easytier --restart always --network host '
-      'easytier/easytier:latest --no-tun -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010 '
+      'easytier/easytier:v2.6.4 --no-tun -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010 '
       '--relay-network-whitelist "myteam-*"';
 
   Future<void> _showAddRelayDialog({RelayNode? existing}) async {
@@ -819,6 +819,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
       }
 
       Future<void> onPing() async {
+        if (_pingingAll || _pingingIds.contains(node.id)) return;
         setState(() => _pingingIds.add(node.id));
         try {
           final res = await c.pingRelay(node.id);

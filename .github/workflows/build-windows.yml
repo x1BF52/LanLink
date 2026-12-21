@@ -162,6 +162,12 @@ jobs:
             Pop-Location
           }
           Copy-Item -Path "launcher/target/release/lanlink-launcher.exe" -Destination "dist/LanLink.exe" -Force
+
+      - name: Run Offline Windows Core Verification Gate
+        shell: pwsh
+        run: |
+          & ./scripts/verify-windows.ps1 -CoreExe "core/target/release/lanlink-core.exe" -SkipEasyTier
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sha = (Get-FileHash "dist/LanLink.exe" -Algorithm SHA256).Hash.ToLower()
           Write-Host "LanLink.exe SHA-256: $sha"
           Get-Item "dist/LanLink.exe", "dist/LanLink-windows-x64.zip" | Select-Object Name, Length
@@ -354,6 +360,10 @@ jobs:
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "$OUT_APK" || true
           fi
+          if ! unzip -l "$OUT_APK" | grep -q 'assets/licenses/LGPL-3.0.txt'; then
+            echo "::error::Android APK is missing bundled assets/licenses/LGPL-3.0.txt!"
+            exit 1
+          fi
           sha256sum "$OUT_APK"
           ls -lh "$OUT_APK"
 
@@ -442,6 +452,10 @@ jobs:
           ACTUAL_CERT_SHA="$(printf '%s\n' "$CERT_INFO" | awk -F'SHA-256 digest:' 'NF>1 { gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit }')"
           if [ "$ACTUAL_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
             echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match pinned release key (${PINNED_CERT_SHA})!"
+            exit 1
+          fi
+          if ! unzip -l "$OUT_APK" | grep -q 'assets/licenses/LGPL-3.0.txt'; then
+            echo "::error::Signed Android Release APK is missing bundled assets/licenses/LGPL-3.0.txt!"
             exit 1
           fi
           echo "Verified Android APK release cert SHA-256: $ACTUAL_CERT_SHA"
@@ -863,6 +877,10 @@ jobs:
             pkill -TERM -x lanlink-core || true
           fi
           echo "=== Xvfb GUI Render + Core Smoke Test PASSED ==="
+          if ! dpkg-deb -c dist/LanLink-linux-x64.deb | grep -q 'licenses/LGPL-3.0.txt'; then
+            echo "::error::Linux GUI .deb package is missing bundled licenses/LGPL-3.0.txt!"
+            exit 1
+          fi
 
       - name: Upload Linux GUI Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

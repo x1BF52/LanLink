@@ -394,12 +394,7 @@ impl AppState {
                 self.listen_port
             ));
         }
-        if req.local_port == crate::poke::POKE_UDP_PORT
-            || req.local_port == crate::wol::WOL_UDP_PORT
-            || req.local_port == crate::easytier::CIV6_TUNNEL_PORT
-            || req.local_port == 1900
-            || req.local_port == 5353
-        {
+        if crate::config::is_reserved_local_port(req.local_port, self.listen_port) {
             return Err(format!(
                 "本地端口 {} 为系统/内部保留端口，请更换其他本地端口",
                 req.local_port

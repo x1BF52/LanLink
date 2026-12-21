@@ -19,12 +19,15 @@ struct ParsedFeedNode {
 
 impl AppState {
     pub async fn add_relay(&self, input: RelayNodeInput) -> Result<RelayNode, String> {
-        if input.uri.len() > 256
+        if input.uri.len() > 200
             || crate::models::has_forbidden_control_or_format_chars(&input.uri)
         {
-            return Err("节点地址过长或包含非法字符".into());
+            return Err("节点地址过长（最多 200 字节）或包含非法字符".into());
         }
         let normalized_uri = normalize_easytier_uri(&input.uri).map_err(|e| e.to_string())?;
+        if normalized_uri.len() > 200 {
+            return Err("规范化后的节点地址超过 200 字节上限".into());
+        }
         let name = if input.name.trim().is_empty() {
             normalized_uri.clone()
         } else {
@@ -74,12 +77,15 @@ impl AppState {
         id: &str,
         input: RelayNodeInput,
     ) -> Result<RelayNode, String> {
-        if input.uri.len() > 256
+        if input.uri.len() > 200
             || crate::models::has_forbidden_control_or_format_chars(&input.uri)
         {
-            return Err("节点地址过长或包含非法字符".into());
+            return Err("节点地址过长（最多 200 字节）或包含非法字符".into());
         }
         let normalized_uri = normalize_easytier_uri(&input.uri).map_err(|e| e.to_string())?;
+        if normalized_uri.len() > 200 {
+            return Err("规范化后的节点地址超过 200 字节上限".into());
+        }
         let name = if input.name.trim().is_empty() {
             normalized_uri.clone()
         } else {
