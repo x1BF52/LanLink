@@ -786,8 +786,9 @@ pub struct UserSettings {
     /// Pro-mode transport: enable EasyTier QUIC proxy (lower jitter on 5G/lossy networks).
     #[serde(default)]
     pub enable_quic_proxy: bool,
-    /// Pro-mode transport: prefer lowest-latency route (allows relay to beat slow/throttled cross-ISP P2P).
-    #[serde(default)]
+    /// Pro-mode transport: prefer lowest-latency route (allows faster relays to beat slow/throttled
+    /// cross-ISP P2P and prevents OSPF arbitrary tie-breaking across multiple equal-hop relays).
+    #[serde(default = "default_true")]
     pub latency_first: bool,
     /// Pro-mode transport: force user-space TCP/IP stack (`use_smoltcp`); also auto-enabled when sharing `proxy_networks`.
     #[serde(default)]
@@ -869,7 +870,7 @@ impl Default for UserSettings {
         Self {
             nickname: default_hostname(),
             preferred_mode: NetworkMode::Tun,
-            enable_kcp: true,
+            enable_kcp: false,
             theme_mode: "system".to_string(),
             seed_color_hex: "#1A73E8".to_string(),
             language: "zh".to_string(),
@@ -884,7 +885,7 @@ impl Default for UserSettings {
             auto_start_room_ids: Vec::new(),
             pro_mode: false,
             enable_quic_proxy: false,
-            latency_first: false,
+            latency_first: true,
             use_smoltcp: false,
             listen_port: None,
             mtu: None,

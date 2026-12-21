@@ -489,7 +489,26 @@ pub fn build_easytier_toml(
         format!("{}-{rpc_port}", effective_dev.to_ascii_lowercase())
     };
 
-    let ipv6_bindable = std::net::UdpSocket::bind("[::]:0").is_ok();
+    let has_ipv6_peer = req.peer_uris.iter().any(|u| u.contains('['));
+    // On IPv4-only hosts (no routable global IPv6 and no explicit IPv6 peer URI), avoid binding
+    // `[::]` and disable EasyTier IPv6 punching/STUN chatter that adds jitter on IPv4-only routers.
+    let enable_ipv6 = if cfg!(test) {
+        std::net::UdpSocket::bind("[::]:0").is_ok()
+    } else {
+        has_ipv6_peer || {
+            std::net::UdpSocket::bind("[::]:0")
+                .and_then(|s| {
+                    s.connect("[2400:3200::1]:53")?;
+                    s.local_addr()
+                })
+                .ok()
+                .is_some_and(|addr| match addr.ip() {
+                    std::net::IpAddr::V6(v6) => crate::network::is_public_global_ipv6(v6),
+                    _ => false,
+                })
+        }
+    };
+    let ipv6_bindable = enable_ipv6;
     let listeners = if let Some(lp) = req.listen_port.filter(|&p| {
         p >= 1024
             && p != 1900
@@ -681,7 +700,9 @@ pub fn build_easytier_toml(
     let flags = TomlFlags {
         dev_name: sanitize(effective_dev),
         no_tun: req.mode == NetworkMode::NoTun,
-        enable_kcp_proxy: req.enable_kcp,
+        // Never layer KCP proxy on top of forced pure-TCP relay tunnels (KCP-over-TCP causes
+        // double-retransmission bufferbloat and severe latency spikes).
+        enable_kcp_proxy: req.enable_kcp && !req.force_relay,
         enable_quic_proxy: req.enable_quic_proxy,
         latency_first: req.latency_first,
         // Disable both P2P and UDP hole punching so traffic immediately falls back to stable
@@ -694,7 +715,7 @@ pub fn build_easytier_toml(
         use_smoltcp: !seen_proxy_cidrs.is_empty() || req.use_smoltcp,
         mtu: req.mtu.filter(|&v| (1200..=1420).contains(&v)),
         enable_encryption: true,
-        enable_ipv6: true,
+        enable_ipv6,
         enable_exit_node: false,
         accept_dns: false,
         // Disable bind_device so EasyTier v2.6.4 on Windows does not synchronously attempt to
@@ -1005,7 +1026,7 @@ impl EasyTierRunner {
 
     /// Query structured peer info from `easytier-cli -p 127.0.0.1:<rpc_port> -o json peer`.
     pub async fn query_peers_json(&self) -> Option<Vec<PeerInfo>> {
-        query_peers_json_from(&self.rpc_target()).await
+        query_peers_json_from(&self.rpc_target(), false).await
     }
 }
 
@@ -1111,15 +1132,20 @@ impl EasyTierRunner {
     }
 
     pub async fn query_peers_json(&self) -> Option<Vec<PeerInfo>> {
-        query_peers_json_from(&self.rpc_target()).await
+        query_peers_json_from(&self.rpc_target(), true).await
     }
 }
 
 /// Lock-free peer query helper so callers never hold a Mutex across child process / FFI I/O.
-pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<PeerInfo>> {
+/// Set `include_routes = true` only when Pro-mode subnet discovery needs `easytier-cli route`,
+/// cutting Windows child-process spawn overhead in half during normal multiplayer polling.
+pub async fn query_peers_json_from(
+    target: &EasyTierRpcTarget,
+    include_routes: bool,
+) -> Option<Vec<PeerInfo>> {
     #[cfg(target_os = "android")]
     {
-        let _ = target;
+        let _ = (target, include_routes);
         return tokio::task::spawn_blocking(|| {
             let raw = android_ffi::collect_running_info(EASYTIER_INSTANCE_NAME)?;
             Some(parse_easytier_ffi_running_info(&raw)?.peers)
@@ -1159,28 +1185,30 @@ pub async fn query_peers_json_from(target: &EasyTierRpcTarget) -> Option<Vec<Pee
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut peers = parse_easytier_cli_peers(&stdout)?;
 
-    // Also query `easytier-cli -o json route` to enrich peers with remote advertised `proxy_cidrs`.
-    let mut route_cmd = Command::new(cli_path);
-    route_cmd
-        .arg("-p")
-        .arg(format!("127.0.0.1:{}", target.rpc_port))
-        .arg("-o")
-        .arg("json")
-        .arg("route")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        route_cmd.creation_flags(0x0800_0000);
-    }
-    if let Ok(Ok(route_out)) =
-        tokio::time::timeout(Duration::from_millis(1200), route_cmd.output()).await
-    {
-        if route_out.status.success() {
-            let r_stdout = String::from_utf8_lossy(&route_out.stdout);
-            merge_cli_route_proxy_cidrs(&mut peers, &r_stdout);
+    if include_routes {
+        // Query `easytier-cli -o json route` only when Pro-mode subnet discovery needs `proxy_cidrs`.
+        let mut route_cmd = Command::new(cli_path);
+        route_cmd
+            .arg("-p")
+            .arg(format!("127.0.0.1:{}", target.rpc_port))
+            .arg("-o")
+            .arg("json")
+            .arg("route")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            route_cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(Ok(route_out)) =
+            tokio::time::timeout(Duration::from_millis(1200), route_cmd.output()).await
+        {
+            if route_out.status.success() {
+                let r_stdout = String::from_utf8_lossy(&route_out.stdout);
+                merge_cli_route_proxy_cidrs(&mut peers, &r_stdout);
+            }
         }
     }
 
@@ -2210,6 +2238,8 @@ mod tests {
         assert_eq!(pn[1]["mapped_cidr"].as_str(), Some("10.200.2.50/32"));
         // Auto-enables use_smoltcp when sharing proxy_networks + Pro transport flags
         assert_eq!(parsed["flags"]["use_smoltcp"].as_bool(), Some(true));
+        // Forced pure-TCP relay disables KCP-over-TCP to prevent double-retransmission jitter
+        assert_eq!(parsed["flags"]["enable_kcp_proxy"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["enable_quic_proxy"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["latency_first"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["disable_p2p"].as_bool(), Some(true));

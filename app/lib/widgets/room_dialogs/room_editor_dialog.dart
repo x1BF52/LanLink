@@ -83,6 +83,10 @@ Future<void> showRoomEditorDialog(
         builder: (ctx, setState) {
           final customRelays =
               controller.snapshot.relays.where((r) => !r.isPublic).toList();
+          final customRelayUris = customRelays.map((r) => r.uri).toSet();
+          final orphanCustomPeers = selectedCustomPeers
+              .where((u) => !customRelayUris.contains(u))
+              .toList();
           final isCompactSheet =
               AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
           return AlertDialog(
@@ -552,7 +556,8 @@ Future<void> showRoomEditorDialog(
                               'Recommended; connects to fastest enabled public nodes',
                             ),
                           ),
-                          if (customRelays.isNotEmpty) ...[
+                          if (customRelays.isNotEmpty ||
+                              orphanCustomPeers.isNotEmpty) ...[
                             const SizedBox(height: 10),
                             Align(
                               alignment: Alignment.centerLeft,
@@ -573,23 +578,40 @@ Future<void> showRoomEditorDialog(
                             Wrap(
                               spacing: 6,
                               runSpacing: 6,
-                              children: customRelays.map((node) {
-                                final on =
-                                    selectedCustomPeers.contains(node.uri);
-                                return FilterChip(
-                                  selected: on,
-                                  label: Text(node.name),
-                                  onSelected: (v) {
-                                    setState(() {
-                                      if (v) {
-                                        selectedCustomPeers.add(node.uri);
-                                      } else {
-                                        selectedCustomPeers.remove(node.uri);
-                                      }
-                                    });
-                                  },
-                                );
-                              }).toList(),
+                              children: [
+                                ...customRelays.map((node) {
+                                  final on =
+                                      selectedCustomPeers.contains(node.uri);
+                                  return FilterChip(
+                                    selected: on,
+                                    label: Text(node.name),
+                                    onSelected: (v) {
+                                      setState(() {
+                                        if (v) {
+                                          selectedCustomPeers.add(node.uri);
+                                        } else {
+                                          selectedCustomPeers.remove(node.uri);
+                                        }
+                                      });
+                                    },
+                                  );
+                                }),
+                                ...orphanCustomPeers.map((uri) {
+                                  return InputChip(
+                                    selected: true,
+                                    label: Text(
+                                      uri,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    onDeleted: () {
+                                      setState(() {
+                                        selectedCustomPeers.remove(uri);
+                                      });
+                                    },
+                                  );
+                                }),
+                              ],
                             ),
                           ],
                           const SizedBox(height: 10),

@@ -26,16 +26,25 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Sign relays.json with Ed25519 (system OpenSSL, zero repo-built binaries)
+      - name: Sign relays.json and push (conflict-free retry on latest main)
         env:
           LANLINK_SIGNING_KEY: ${{ secrets.LANLINK_SIGNING_KEY }}
+          GH_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${LANLINK_SIGNING_KEY:-}" ]; then
             echo "::error::Missing LANLINK_SIGNING_KEY secret"
             exit 1
           fi
-          python3 - <<'PY'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+
+          sign_current_relays() {
+            python3 - <<'PY'
           import base64, hashlib, os, subprocess, sys, tempfile
 
           PUB_SPKI_B64 = "MCowBQYDK2VwAyEAWqFhBkXfu11ct/wBtbbsUWn8yqPq74J2SrhkSvtOCuQ="
@@ -105,24 +114,23 @@ jobs:
                   f.write(f"v1:{base64.b64encode(sig_bytes).decode('ascii')}\n")
               print(f"Signed and verified relays.json (sha256={sha_hex}) with system OpenSSL.")
           PY
+          }
 
-      - name: Commit updated relays.json.sig
-        env:
-          GH_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "$(git status --porcelain -- relays.json.sig)" ]; then
-            echo "No signature changes to commit."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add relays.json.sig
-          git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
-          AUTH_B64="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
-          export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
-          git fetch origin main --depth=1
-          git rebase origin/main
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          for attempt in 1 2 3; do
+            git fetch origin main --depth=1
+            git checkout -B sign-relays-tmp origin/main
+            sign_current_relays
+            if [ -z "$(git status --porcelain -- relays.json.sig)" ]; then
+              echo "No signature changes to commit."
+              exit 0
+            fi
+            git add relays.json.sig
+            git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            echo "Push conflicted on attempt ${attempt}/3; resetting to latest origin/main and re-signing..."
+            sleep 2
+          done
+          echo "::error::Failed to push updated relays.json.sig after 3 attempts"
+          exit 1

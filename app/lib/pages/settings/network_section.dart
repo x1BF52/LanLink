@@ -108,8 +108,8 @@ extension _SettingsNetworkSection on _SettingsPageState {
                 context,
                 label: s.t('弱网加速', 'TCP Acceleration'),
                 subtitle: s.t(
-                  '优化弱网 TCP 联机与串流，KCP 偏低延迟、QUIC 偏高带宽',
-                  'Accelerates TCP gaming and streaming on lossy links. KCP favors low latency; QUIC favors higher throughput',
+                  '仅 UDP 直连高丢包时建议开启；走中继或正常网络推荐关闭（防延迟跳动）',
+                  'Only recommended for lossy UDP P2P links; keep Off on relays or clean networks',
                 ),
                 minInlineWidth: 420,
                 control: SingleChildScrollView(

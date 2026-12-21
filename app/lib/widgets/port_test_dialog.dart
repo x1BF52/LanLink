@@ -240,11 +240,12 @@ Future<void> showPortTestDialog(
                             child: TextField(
                               controller: portCtrl,
                               keyboardType: TextInputType.number,
-                              onChanged: (_) {
-                                if (portError != null) {
-                                  setDialogState(() => portError = null);
-                                }
-                              },
+                              onChanged: (_) => setDialogState(() {
+                                reqSeq++;
+                                testing = false;
+                                portError = null;
+                                result = null;
+                              }),
                               decoration: InputDecoration(
                                 labelText: s.t('目标端口', 'Port'),
                                 errorText: portError,
@@ -338,6 +339,12 @@ Future<void> showPortTestDialog(
                             flex: 3,
                             child: TextField(
                               controller: ipCtrl,
+                              onChanged: (_) => setDialogState(() {
+                                reqSeq++;
+                                testing = false;
+                                result = null;
+                                pingReport = null;
+                              }),
                               decoration: InputDecoration(
                                 labelText: s.t('目标虚拟/内网 IP', 'Target IP'),
                               ),
@@ -349,6 +356,11 @@ Future<void> showPortTestDialog(
                             child: TextField(
                               controller: pingPortCtrl,
                               keyboardType: TextInputType.number,
+                              onChanged: (_) => setDialogState(() {
+                                reqSeq++;
+                                testing = false;
+                                pingReport = null;
+                              }),
                               decoration: InputDecoration(
                                 labelText: s.t('TCP 端口', 'TCP Port'),
                                 hintText: s.t('留空 ICMP', 'ICMP'),

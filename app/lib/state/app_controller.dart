@@ -701,11 +701,10 @@ class AppController extends ChangeNotifier {
             notifyListeners();
           }
         } catch (e) {
-          // Keep the server-merged pending settings AND sync UI snapshot to the merged value
-          // so a later retry or online edit never reverts to unmerged defaults.
+          // Keep the original `_offlineSettingsBaseline` intact on failure so a subsequent retry
+          // still merges ONLY the user's edited fields onto the latest server snapshot instead of
+          // overwriting concurrent server-side changes (such as `autoStartRoomIds`).
           if (_settingsRevision == replayRev) {
-            _pendingOfflineSettings = pending;
-            _offlineSettingsBaseline = null;
             _snapshot = _snapshot.copyWith(settings: pending, recentLogs: _logs);
             notifyListeners();
           }
@@ -2290,31 +2289,44 @@ class AppController extends ChangeNotifier {
     required List<String> roomIds,
     bool preferElevated = false,
   }) async {
-    final status = await _client.configureAutoStart(
-      enabled: enabled,
-      silent: silent,
-      headless: headless,
-      roomIds: roomIds,
-      preferElevated: preferElevated,
-    );
-    final updatedSettings = _snapshot.settings.copyWith(
-      autoStartOnBoot: status.enabled,
-      autoStartSilent: silent,
-      autoStartHeadless: headless,
-      autoStartRoomIds: roomIds,
-    );
-    _lastServerSnapshot = _lastServerSnapshot.copyWith(
-      autoStart: status,
-      settings: updatedSettings,
-    );
-    _confirmedSettingsUntil = DateTime.now().add(_optimisticConfirmWindow);
-    _snapshot = _snapshot.copyWith(
-      autoStart: status,
-      settings: updatedSettings,
-      recentLogs: _logs,
-    );
-    notifyListeners();
-    return status;
+    // Serialize with `_settingsWriteChain` so an in-flight `updateSettings()` PUT or offline
+    // replay can never race and overwrite `auto_start_room_ids`.
+    final op = _settingsWriteChain.then((_) async {
+      _settingsWritesInFlight++;
+      try {
+        final status = await _client.configureAutoStart(
+          enabled: enabled,
+          silent: silent,
+          headless: headless,
+          roomIds: roomIds,
+          preferElevated: preferElevated,
+        );
+        final updatedSettings = _snapshot.settings.copyWith(
+          autoStartOnBoot: status.enabled,
+          autoStartSilent: silent,
+          autoStartHeadless: headless,
+          autoStartRoomIds: roomIds,
+        );
+        _lastServerSnapshot = _lastServerSnapshot.copyWith(
+          autoStart: status,
+          settings: updatedSettings,
+        );
+        _confirmedSettingsUntil =
+            DateTime.now().add(_optimisticConfirmWindow);
+        _snapshot = _snapshot.copyWith(
+          autoStart: status,
+          settings: updatedSettings,
+          recentLogs: _logs,
+        );
+        notifyListeners();
+        return status;
+      } finally {
+        _settingsWritesInFlight =
+            _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
+      }
+    });
+    _settingsWriteChain = op.then<void>((_) {}).catchError((_) {});
+    return await op;
   }
 
   /// Local disk inspection of `C:\ProgramData\LanLink\service\` so missing DLLs (e.g. Packet.dll)

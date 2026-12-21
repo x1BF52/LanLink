@@ -58,6 +58,9 @@ pub struct PersistedConfig {
     /// True once legacy unscoped port forwards (`room_id == None`) have been migrated once.
     #[serde(default)]
     pub port_forwards_migrated: bool,
+    /// True once legacy v0.9.x transport defaults (`enable_kcp=true, latency_first=false`) have been migrated once.
+    #[serde(default)]
+    pub transport_defaults_v2_migrated: bool,
     /// Per-machine random salt to prevent client virtual IP collisions across identical nicknames.
     #[serde(default)]
     pub machine_salt: String,
@@ -482,6 +485,22 @@ impl ConfigStore {
                 }
             }
             cfg.port_forwards_migrated = true;
+            dirty = true;
+        }
+
+        // One-time v0.9.8 transport stability migration:
+        // Legacy defaults (`enable_kcp=true, latency_first=false`) caused KCP-over-TCP jitter on
+        // relayed connections and arbitrary OSPF tie-breaking across multiple equal-hop public relays.
+        // Upgrade untouched legacy configs once while preserving explicit user customizations.
+        if !cfg.transport_defaults_v2_migrated {
+            if cfg.settings.enable_kcp
+                && !cfg.settings.enable_quic_proxy
+                && !cfg.settings.latency_first
+            {
+                cfg.settings.enable_kcp = false;
+                cfg.settings.latency_first = true;
+            }
+            cfg.transport_defaults_v2_migrated = true;
             dirty = true;
         }
 
@@ -1506,6 +1525,33 @@ mod tests {
             "deleting all rooms must not resurrect a default room on restart"
         );
         assert!(reloaded.active_room_id.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_transport_defaults_v2_migration_runs_once_and_preserves_custom_choice() {
+        let dir = std::env::temp_dir().join(format!("lanlink_mig_v2_{}", uuid::Uuid::new_v4()));
+        let store = ConfigStore::new(dir.clone()).unwrap();
+        let mut legacy = PersistedConfig::default();
+        legacy.settings.enable_kcp = true;
+        legacy.settings.enable_quic_proxy = false;
+        legacy.settings.latency_first = false;
+        legacy.transport_defaults_v2_migrated = false;
+        store.save(&legacy).unwrap();
+
+        let mut migrated = store.load().unwrap();
+        assert!(!migrated.settings.enable_kcp);
+        assert!(migrated.settings.latency_first);
+        assert!(migrated.transport_defaults_v2_migrated);
+
+        // User explicitly re-enables KCP and disables latency_first afterwards: must NOT be reverted.
+        migrated.settings.enable_kcp = true;
+        migrated.settings.latency_first = false;
+        store.save(&migrated).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.settings.enable_kcp);
+        assert!(!reloaded.settings.latency_first);
         let _ = fs::remove_dir_all(dir);
     }
 }

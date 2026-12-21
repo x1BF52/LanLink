@@ -1118,11 +1118,39 @@ pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> 
             resolve_ipv4_direct_dns(domain, phys_if).await
         }
     } else {
-        let direct = resolve_ipv4_direct_dns(domain, phys_if).await;
-        if !direct.is_empty() {
-            direct
-        } else {
-            resolve_ipv4_via_doh(domain).await
+        // Race direct UDP:53 (150ms headstart) against HTTPS DoH so routers that silently drop
+        // external UDP:53 never stall for 1200ms and blow the pre-resolution budget!
+        let direct_fut = resolve_ipv4_direct_dns(domain, phys_if);
+        tokio::pin!(direct_fut);
+        match timeout(Duration::from_millis(150), &mut direct_fut).await {
+            Ok(direct) if !direct.is_empty() => direct,
+            Ok(_) => resolve_ipv4_via_doh(domain).await,
+            Err(_) => {
+                let doh_fut = resolve_ipv4_via_doh(domain);
+                tokio::pin!(doh_fut);
+                let mut direct_done = false;
+                let mut doh_done = false;
+                let mut winner = Vec::new();
+                while !(direct_done && doh_done) {
+                    tokio::select! {
+                        ips = &mut direct_fut, if !direct_done => {
+                            direct_done = true;
+                            if !ips.is_empty() {
+                                winner = ips;
+                                break;
+                            }
+                        }
+                        ips = &mut doh_fut, if !doh_done => {
+                            doh_done = true;
+                            if !ips.is_empty() {
+                                winner = ips;
+                                break;
+                            }
+                        }
+                    }
+                }
+                winner
+            }
         }
     };
 
@@ -1140,9 +1168,35 @@ pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> 
     resolved
 }
 
+fn is_forbidden_resolved_relay_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast();
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+    }
+}
+
 /// Inspect EasyTier peer URIs before launching `easytier-core`:
-/// For `tcp://` or `udp://` domain URIs, if system DNS returns a Clash/Mihomo Fake-IP (`198.18.0.0/15`)
-/// or fails to resolve, pre-resolve the real IPv4 via direct DNS / DoH and substitute `<scheme>://<ip>:<port>`.
+/// - Rejects non-literal relay domains whose DNS resolves strictly to loopback (`127.0.0.0/8`, `::1`),
+///   link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), or unspecified addresses (blocks DNS rebinding SSRF).
+/// - For `tcp://` or `udp://` domain URIs, if system DNS returns a Clash/Mihomo Fake-IP (`198.18.0.0/15`)
+///   or fails to resolve, pre-resolves the real IPv4 via concurrent direct DNS / DoH and substitutes `<scheme>://<ip>:<port>`.
+///
 /// This allows domestic EasyTier relays (whose `.top`/`.net`/`.xyz` domains are missing from `geosite:cn`)
 /// to bypass router Fake-IP hijacking and match `GEOIP,CN,DIRECT` automatically without manual router edits!
 /// Returns `(effective_uris, Vec<(original_uri, resolved_uri)>)`.
@@ -1156,19 +1210,15 @@ pub async fn pre_resolve_fake_ip_peer_uris(
         let uri = raw_uri.trim().to_string();
         set.spawn(async move {
             let Some((scheme, rest)) = uri.split_once("://") else {
-                return (idx, uri, None);
+                return (idx, Some(uri), None);
             };
             let scheme_lower = scheme.to_ascii_lowercase();
-            // Only substitute IP for raw TCP/UDP (preserve hostname for WSS/WS TLS SNI & HTTP Host)
-            if !matches!(scheme_lower.as_str(), "tcp" | "udp") {
-                return (idx, uri, None);
-            }
             let host_port = rest.split('/').next().unwrap_or(rest);
             let Some((host, port)) = split_host_and_port(host_port) else {
-                return (idx, uri, None);
+                return (idx, Some(uri), None);
             };
             if host.parse::<IpAddr>().is_ok() || !is_safe_dns_hostname(host) {
-                return (idx, uri, None);
+                return (idx, Some(uri), None);
             }
 
             let sys_addrs: Vec<SocketAddr> =
@@ -1177,6 +1227,24 @@ pub async fn pre_resolve_fake_ip_peer_uris(
                     Ok(Ok(iter)) => iter.collect(),
                     _ => Vec::new(),
                 };
+            // Block DNS-rebinding attempts where an untrusted invite/relay domain resolves to
+            // loopback, link-local (169.254.169.254), or unspecified host addresses.
+            if !sys_addrs.is_empty()
+                && sys_addrs
+                    .iter()
+                    .all(|a| is_forbidden_resolved_relay_ip(a.ip()))
+            {
+                tracing::warn!(
+                    "Blocked unsafe relay domain `{uri}` resolving to loopback/link-local address"
+                );
+                return (idx, None, None);
+            }
+
+            // Only substitute IP for raw TCP/UDP (preserve hostname for WSS/WS TLS SNI & HTTP Host)
+            if !matches!(scheme_lower.as_str(), "tcp" | "udp") {
+                return (idx, Some(uri), None);
+            }
+
             let has_fake_ip = sys_addrs
                 .iter()
                 .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
@@ -1185,28 +1253,28 @@ pub async fn pre_resolve_fake_ip_peer_uris(
             let needs_bypass = has_fake_ip || sys_addrs.is_empty();
 
             if !needs_bypass {
-                return (idx, uri, None);
+                return (idx, Some(uri), None);
             }
 
             let real_ips = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
             if let Some(real_ip) = real_ips.into_iter().next() {
                 let suffix = rest.find('/').map(|p| &rest[p..]).unwrap_or("");
                 let rewritten = format!("{scheme_lower}://{real_ip}:{port}{suffix}");
-                return (idx, rewritten.clone(), Some((uri, rewritten)));
+                return (idx, Some(rewritten.clone()), Some((uri, rewritten)));
             }
-            (idx, uri, None)
+            (idx, Some(uri), None)
         });
     }
 
     struct ResolvedPeerItem {
         idx: usize,
-        effective_uri: String,
+        effective_uri: Option<String>,
         rewritten: Option<(String, String)>,
     }
 
     let mut ordered: Vec<ResolvedPeerItem> = Vec::with_capacity(uris.len());
-    // Hard overall budget so pre-resolution can never stall session_op_lock
-    let _ = timeout(Duration::from_millis(3200), async {
+    // Overall budget covers concurrent UDP:53 + DoH without stalling session_op_lock
+    let _ = timeout(Duration::from_millis(4500), async {
         while let Some(res) = set.join_next().await {
             if let Ok((idx, effective_uri, rewritten)) = res {
                 ordered.push(ResolvedPeerItem {
@@ -1225,7 +1293,7 @@ pub async fn pre_resolve_fake_ip_peer_uris(
         if !ordered.iter().any(|item| item.idx == idx) {
             ordered.push(ResolvedPeerItem {
                 idx,
-                effective_uri: raw_uri.trim().to_string(),
+                effective_uri: Some(raw_uri.trim().to_string()),
                 rewritten: None,
             });
         }
@@ -1235,8 +1303,10 @@ pub async fn pre_resolve_fake_ip_peer_uris(
     let mut effective = Vec::with_capacity(ordered.len());
     let mut rewritten_pairs = Vec::new();
     for item in ordered {
-        if !effective.contains(&item.effective_uri) {
-            effective.push(item.effective_uri);
+        if let Some(uri) = item.effective_uri {
+            if !effective.contains(&uri) {
+                effective.push(uri);
+            }
         }
         if let Some(p) = item.rewritten {
             rewritten_pairs.push(p);

@@ -60,11 +60,20 @@ class _GamesPageState extends State<GamesPage> {
     return snap.activeRoom;
   }
 
+  String _currentBusyScope(AppSnapshot snap) {
+    if (snap.session.isActive && snap.session.sessionId.isNotEmpty) {
+      return 'sess:${snap.session.sessionId}';
+    }
+    return 'room:${_focusedRoomProfile(snap)?.id ?? 'none'}';
+  }
+
   Future<void> _onTogglePreset(GamePreset preset, bool enable) async {
     final c = widget.controller;
     final s = c.strings;
-    final targetRoomId = _focusedRoomProfile(c.snapshot)?.id;
-    setState(() => _togglingPresets.add(preset.id));
+    final snap = c.snapshot;
+    final targetRoomId = _focusedRoomProfile(snap)?.id;
+    final busyKey = '${_currentBusyScope(snap)}|${preset.id}';
+    setState(() => _togglingPresets.add(busyKey));
     try {
       await c.toggleGamePreset(preset, enable, roomId: targetRoomId);
       if (mounted) {
@@ -87,7 +96,7 @@ class _GamesPageState extends State<GamesPage> {
       if (mounted) context.showToast(e.toString());
     } finally {
       if (mounted) {
-        setState(() => _togglingPresets.remove(preset.id));
+        setState(() => _togglingPresets.remove(busyKey));
       }
     }
   }
@@ -794,7 +803,8 @@ class _GamesPageState extends State<GamesPage> {
 
                 Widget buildPresetCard(GamePreset p) {
                   final active = c.isPresetEnabled(p);
-                  final busyThis = _togglingPresets.contains(p.id);
+                  final busyThis = _togglingPresets
+                      .contains('${_currentBusyScope(c.snapshot)}|${p.id}');
                   final fullPortsSummary = p.ports
                       .map((pp) => '${pp.protocol.toUpperCase()} ${pp.port}')
                       .join(' / ');
@@ -1757,7 +1767,8 @@ class _GamesPageState extends State<GamesPage> {
               final isCiv6 = adapter.id == 'civ6';
               final enabledForRoom = isAdapterEnabledForCurrentRoom(adapter);
               final runningForRoom = isSessionActive && enabledForRoom;
-              final busyThis = _togglingAdapters.contains(adapter.id);
+              final adapterBusyKey = '${_currentBusyScope(snap)}|${adapter.id}';
+              final busyThis = _togglingAdapters.contains(adapterBusyKey);
               final effectiveHostIp = snap.session.hostVirtualIp.isNotEmpty
                   ? snap.session.hostVirtualIp
                   : civ6.targetHostIp;
@@ -1848,7 +1859,7 @@ class _GamesPageState extends State<GamesPage> {
                               ? null
                               : (v) async {
                                   setState(
-                                    () => _togglingAdapters.add(adapter.id),
+                                    () => _togglingAdapters.add(adapterBusyKey),
                                   );
                                   try {
                                     await c.toggleAdapter(
@@ -1894,7 +1905,7 @@ class _GamesPageState extends State<GamesPage> {
                                     if (mounted) {
                                       setState(
                                         () => _togglingAdapters
-                                            .remove(adapter.id),
+                                            .remove(adapterBusyKey),
                                       );
                                     }
                                   }
@@ -2032,7 +2043,8 @@ class _GamesPageState extends State<GamesPage> {
                                   : () async {
                                       final ip = _civ6HostIpCtrl.text.trim();
                                       setState(
-                                        () => _togglingAdapters.add(adapter.id),
+                                        () => _togglingAdapters
+                                            .add(adapterBusyKey),
                                       );
                                       try {
                                         await c.toggleAdapter(
@@ -2066,7 +2078,7 @@ class _GamesPageState extends State<GamesPage> {
                                         if (mounted) {
                                           setState(
                                             () => _togglingAdapters
-                                                .remove(adapter.id),
+                                                .remove(adapterBusyKey),
                                           );
                                         }
                                       }

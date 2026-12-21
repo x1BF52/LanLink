@@ -229,7 +229,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: .cache/easytier-android
-          key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-${{ hashFiles('patches/easytier-v2.6.4-android.patch') }}
+          key: easytier-ffi-v2.6.4-arm64-v8a-ndk26d-16k-${{ hashFiles('patches/easytier-v2.6.4-android.patch') }}
 
       - name: Setup protoc (for EasyTier FFI build)
         if: steps.cache-easytier-android.outputs.cache-hit != 'true'
@@ -254,17 +254,21 @@ jobs:
           git -C /tmp/easytier-src apply --verbose "${{ github.workspace }}/patches/easytier-v2.6.4-android.patch"
           cd /tmp/easytier-src/easytier-contrib/easytier-ffi
           rustup target add aarch64-linux-android
-          cargo ndk -t arm64-v8a -p 24 build --release
+          RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
+            cargo ndk -t arm64-v8a -p 24 build --release
           mkdir -p "${{ github.workspace }}/.cache/easytier-android/arm64-v8a"
           cp /tmp/easytier-src/target/aarch64-linux-android/release/libeasytier_ffi.so \
              "${{ github.workspace }}/.cache/easytier-android/arm64-v8a/libeasytier_ffi.so"
+          readelf -lW "${{ github.workspace }}/.cache/easytier-android/arm64-v8a/libeasytier_ffi.so" | grep LOAD
           rm -rf /tmp/easytier-src
 
       - name: Build liblanlink_core.so (arm64-v8a)
         working-directory: core
         run: |
           set -euo pipefail
-          cargo ndk -t arm64-v8a -p 24 build --release --lib
+          RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
+            cargo ndk -t arm64-v8a -p 24 build --release --lib
+          readelf -lW target/aarch64-linux-android/release/liblanlink_core.so | grep LOAD
           ls -lh target/aarch64-linux-android/release/liblanlink_core.so
 
       - name: Setup Flutter (Stable)
@@ -408,7 +412,7 @@ jobs:
                   data = zin.read(name)
                   zout.writestr(info, data, compress_type=info.compress_type)
           PY
-          "$ZIPALIGN" -f -p 4 "$STRIPPED_APK" "$ALIGNED_APK"
+          "$ZIPALIGN" -P 16 -f 4 "$STRIPPED_APK" "$ALIGNED_APK"
           KS_PASS="$KS_PASS" "$APKSIGNER" sign \
             --ks "$KS_PATH" \
             --ks-type PKCS12 \

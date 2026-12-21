@@ -187,8 +187,11 @@ impl AppState {
                 break;
             }
 
+            let include_routes = cfg!(target_os = "android")
+                || (state_poll.persisted.read().await.settings.pro_mode
+                    && (ticks == 0 || ticks.is_multiple_of(4)));
             let queried_peers = if let Some(target) = rpc_target {
-                query_peers_json_from(&target).await
+                query_peers_json_from(&target, include_routes).await
             } else {
                 None
             };
@@ -204,7 +207,21 @@ impl AppState {
             }
 
             let query_succeeded = queried_peers.is_some();
-            let changed = if let Some(peers) = queried_peers {
+            let changed = if let Some(mut peers) = queried_peers {
+                // When we skipped the extra `easytier-cli route` spawn this tick, preserve each
+                // peer's previously discovered `proxy_cidrs` so Pro-mode routes never flicker.
+                if !include_routes {
+                    let prev = slot_poll.peers.read().await;
+                    for p in &mut peers {
+                        if p.proxy_cidrs.is_empty() && !p.virtual_ip.is_empty() {
+                            if let Some(old) =
+                                prev.iter().find(|o| o.virtual_ip == p.virtual_ip)
+                            {
+                                p.proxy_cidrs = old.proxy_cidrs.clone();
+                            }
+                        }
+                    }
+                }
                 state_poll
                     .apply_peers_update_for(&slot_poll, peers, true)
                     .await
