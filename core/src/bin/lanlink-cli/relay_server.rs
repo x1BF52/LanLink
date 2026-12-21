@@ -216,16 +216,29 @@ fn read_relay_server_pid(data_dir: &Path) -> Option<u32> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let out = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        // Verify BOTH image name (`easytier-core`) AND command line (`relay-server.toml`) on
+        // Windows so a stale PID reused by a normal user VPN `easytier-core.exe` is NEVER killed.
+        let ps = lanlink_core::win_util::system32_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+        let cmd_script = format!(
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue).CommandLine"
+        );
+        let out = Command::new(&ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &cmd_script,
+            ])
             .creation_flags(lanlink_core::win_util::CREATE_NO_WINDOW)
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
-        let line = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        if !line.contains("easytier-core") {
+        let cmdline = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if !cmdline.contains("easytier-core") || !cmdline.contains("relay-server.toml") {
             return None;
         }
         Some(pid)

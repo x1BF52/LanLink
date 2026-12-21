@@ -473,7 +473,8 @@ Future<bool> _showNoTunFallbackDialog(
 
 class _PreElevationSessionBackup {
   final List<String> savedRoomIds;
-  final List<({String role, bool civ6, InvitePayload payload})> tempSessions;
+  final List<({String role, String mode, bool civ6, InvitePayload payload})>
+      tempSessions;
   final int failedSnapshotCount;
 
   const _PreElevationSessionBackup({
@@ -490,7 +491,8 @@ Future<_PreElevationSessionBackup> _snapshotRunningSessionsForElevation(
 ) async {
   final snap = controller.snapshot;
   final savedIds = <String>[];
-  final temps = <({String role, bool civ6, InvitePayload payload})>[];
+  final temps =
+      <({String role, String mode, bool civ6, InvitePayload payload})>[];
   var failedSnapshotCount = 0;
   final entries = snap.sessions.where((e) => e.session.isActive).toList();
   final origFocus = snap.focusedSessionId;
@@ -516,6 +518,7 @@ Future<_PreElevationSessionBackup> _snapshotRunningSessionsForElevation(
                     snap.civ6.ownerSessionId == e.sessionId);
             temps.add((
               role: e.session.role,
+              mode: e.session.mode,
               civ6: isCiv6Owner,
               payload: payload,
             ));
@@ -556,7 +559,7 @@ Future<int> _restoreRunningSessionsAfterElevation(
         role: t.role,
         roomName: t.payload.roomName,
         roomSecret: t.payload.roomSecret!,
-        mode: t.payload.recommendedMode == 'tun' ? 'tun' : 'no_tun',
+        mode: t.mode == 'tun' ? 'tun' : 'no_tun',
         peerUris: t.payload.peerUris,
         hostVirtualIp: t.payload.hostVirtualIp,
         broadcastRelay: t.payload.broadcastRelay,

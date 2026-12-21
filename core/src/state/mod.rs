@@ -208,13 +208,15 @@ impl SessionTrafficTracker {
             self.accum_rx = self.accum_rx.saturating_add(delta_rx);
             self.accum_tx = self.accum_tx.saturating_add(delta_tx);
             if !self.peer_last.contains_key(&key) && self.peer_last.len() >= 512 {
-                // Evict departed peers first so active peers are ALWAYS tracked and never double-counted.
+                // Evict departed peers first so currently-online peers are NEVER evicted & double-counted.
                 self.peer_last.retain(|k, _| active_keys.contains(k));
-                if self.peer_last.len() >= 512 {
+                // Hard upper bound only against pathological >4096 simultaneous peers.
+                if self.peer_last.len() >= 4096 {
                     if let Some(evict_key) = self
                         .peer_last
                         .keys()
-                        .find(|k| *k != &key)
+                        .find(|k| !active_keys.contains(*k) && *k != &key)
+                        .or_else(|| self.peer_last.keys().find(|k| *k != &key))
                         .cloned()
                     {
                         self.peer_last.remove(&evict_key);
@@ -1432,9 +1434,22 @@ impl AppState {
             })
             .await?;
         if switched_to_simple {
+            let _op_guard = self.session_op_lock.lock().await;
             let slots = self.sessions.read().await.clone();
             for slot in slots {
-                slot.info.write().await.discovered_routes.clear();
+                if let Some(wol) = slot.wol_listener.lock().await.take() {
+                    wol.stop();
+                }
+                {
+                    let mut lr = slot.last_req.write().await;
+                    lr.allow_wol_relay = false;
+                    lr.wol_allowed_macs = None;
+                }
+                {
+                    let mut info = slot.info.write().await;
+                    info.discovered_routes.clear();
+                    info.allow_wol_relay = false;
+                }
             }
         }
         if let Some(r) = dirty_reason {

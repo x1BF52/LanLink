@@ -1227,12 +1227,11 @@ pub async fn pre_resolve_fake_ip_peer_uris(
                     Ok(Ok(iter)) => iter.collect(),
                     _ => Vec::new(),
                 };
-            // Block DNS-rebinding attempts where an untrusted invite/relay domain resolves to
-            // loopback, link-local (169.254.169.254), or unspecified host addresses.
-            if !sys_addrs.is_empty()
-                && sys_addrs
-                    .iter()
-                    .all(|a| is_forbidden_resolved_relay_ip(a.ip()))
+            // Block DNS-rebinding attempts where an untrusted invite/relay domain resolves to ANY
+            // loopback, link-local (169.254.169.254), or unspecified host address (including mixed records).
+            if sys_addrs
+                .iter()
+                .any(|a| is_forbidden_resolved_relay_ip(a.ip()))
             {
                 tracing::warn!(
                     "Blocked unsafe relay domain `{uri}` resolving to loopback/link-local address"

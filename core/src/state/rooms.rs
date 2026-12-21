@@ -397,87 +397,7 @@ impl AppState {
         })
         .await?;
 
-        // Immediately propagate WoL relay toggle / MAC whitelist changes (both start and revoke)
-        // to any live session backed by this room (serialized with `session_op_lock`).
-        // SECURITY: if room_name, room_secret, or role changed, NEVER apply the new room's WoL
-        // allowlist to the old room's live session — immediately revoke any old WoL listener instead.
-        if is_existing_room {
-            let _op_guard = self.session_op_lock.lock().await;
-            let pro_mode = self.persisted.read().await.settings.pro_mode;
-            let live_slots = self.sessions.read().await.clone();
-            for slot in live_slots {
-                if slot.room_id.as_deref() != Some(id.as_str()) {
-                    continue;
-                }
-                let next_mac_vec = if input.allow_wol_relay && input.wol_whitelist_only {
-                    Some(
-                        clean_wol_devices
-                            .iter()
-                            .map(|d| d.mac.clone())
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    None
-                };
-                let (identity_changed, live_room_name, live_room_secret) = {
-                    let mut lr = slot.last_req.write().await;
-                    let changed = lr.room_name != room_name
-                        || lr.room_secret != room_secret
-                        || lr.role != input.role;
-                    if !changed {
-                        lr.allow_wol_relay = input.allow_wol_relay;
-                        lr.wol_allowed_macs = next_mac_vec.clone();
-                    }
-                    (changed, lr.room_name.clone(), lr.room_secret.clone())
-                };
-                if identity_changed || !input.allow_wol_relay {
-                    if let Some(wol) = slot.wol_listener.lock().await.take() {
-                        wol.stop();
-                    }
-                    slot.info.write().await.allow_wol_relay = false;
-                } else {
-                    let allowed_set = next_mac_vec
-                        .map(|v| v.into_iter().collect::<std::collections::HashSet<String>>());
-                    let mut wol_guard = slot.wol_listener.lock().await;
-                    if let Some(ref wol) = *wol_guard {
-                        wol.set_allowed_macs(allowed_set);
-                    } else if pro_mode {
-                        let (is_ready_tun, local_v4) = {
-                            let s = slot.info.read().await;
-                            (
-                                s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
-                                s.virtual_ip.parse::<std::net::Ipv4Addr>().ok(),
-                            )
-                        };
-                        if is_ready_tun {
-                            if let Some(vip) = local_v4 {
-                                let (wol_log_tx, mut wol_log_rx) =
-                                    tokio::sync::mpsc::unbounded_channel::<(String, String)>();
-                                let state_wol = Arc::clone(self);
-                                tokio::spawn(async move {
-                                    while let Some((lvl, msg)) = wol_log_rx.recv().await {
-                                        state_wol.append_log(&lvl, "wol", msg).await;
-                                    }
-                                });
-                                let listener = crate::wol::WolRelayListener::start(
-                                    vip,
-                                    live_room_name,
-                                    live_room_secret,
-                                    allowed_set,
-                                    wol_log_tx,
-                                );
-                                *wol_guard = Some(listener);
-                                slot.info.write().await.allow_wol_relay = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        self.broadcast_snapshot().await;
-
-        Ok(RoomProfile {
+        let profile = RoomProfile {
             id,
             label,
             role: input.role,
@@ -498,7 +418,19 @@ impl AppState {
             wol_whitelist_only: input.wol_whitelist_only,
             wol_devices: clean_wol_devices,
             updated_at: now,
-        })
+        };
+
+        // Immediately propagate WoL relay toggle / MAC whitelist changes (both start and revoke)
+        // to any live session backed by this room (serialized with `session_op_lock`).
+        // SECURITY: if room_name, room_secret, or role changed, NEVER apply the new room's WoL
+        // allowlist to the old room's live session — immediately revoke any old WoL listener instead.
+        if is_existing_room {
+            self.sync_live_wol_for_room(&profile).await;
+        }
+
+        self.broadcast_snapshot().await;
+
+        Ok(profile)
     }
 
     pub async fn select_room(&self, id: &str) -> Result<(), String> {
@@ -561,10 +493,88 @@ impl AppState {
         Ok(())
     }
 
+    /// Synchronize WoL relay authorization & MAC whitelist onto any live session backed by `room`
+    /// (strictly gated on `pro_mode` and matching room identity so revoked MACs or Simple Mode
+    /// take effect immediately without waiting for reconnect).
+    async fn sync_live_wol_for_room(self: &Arc<Self>, room: &RoomProfile) {
+        let _op_guard = self.session_op_lock.lock().await;
+        let pro_mode = self.persisted.read().await.settings.pro_mode;
+        let live_slots = self.sessions.read().await.clone();
+        for slot in live_slots {
+            if slot.room_id.as_deref() != Some(room.id.as_str()) {
+                continue;
+            }
+            let effective_allow = pro_mode && room.allow_wol_relay;
+            let next_mac_vec = if effective_allow && room.wol_whitelist_only {
+                Some(
+                    room.wol_devices
+                        .iter()
+                        .map(|d| d.mac.clone())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            let (identity_changed, live_room_name, live_room_secret) = {
+                let mut lr = slot.last_req.write().await;
+                let changed = lr.room_name != room.room_name
+                    || lr.room_secret != room.room_secret
+                    || lr.role != room.role;
+                if !changed {
+                    lr.allow_wol_relay = effective_allow;
+                    lr.wol_allowed_macs = next_mac_vec.clone();
+                }
+                (changed, lr.room_name.clone(), lr.room_secret.clone())
+            };
+            if identity_changed || !effective_allow {
+                if let Some(wol) = slot.wol_listener.lock().await.take() {
+                    wol.stop();
+                }
+                slot.info.write().await.allow_wol_relay = false;
+            } else {
+                let allowed_set = next_mac_vec
+                    .map(|v| v.into_iter().collect::<std::collections::HashSet<String>>());
+                let mut wol_guard = slot.wol_listener.lock().await;
+                if let Some(ref wol) = *wol_guard {
+                    wol.set_allowed_macs(allowed_set);
+                } else {
+                    let (is_ready_tun, local_v4) = {
+                        let s = slot.info.read().await;
+                        (
+                            s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
+                            s.virtual_ip.parse::<std::net::Ipv4Addr>().ok(),
+                        )
+                    };
+                    if is_ready_tun {
+                        if let Some(vip) = local_v4 {
+                            let (wol_log_tx, mut wol_log_rx) =
+                                tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+                            let state_wol = Arc::clone(self);
+                            tokio::spawn(async move {
+                                while let Some((lvl, msg)) = wol_log_rx.recv().await {
+                                    state_wol.append_log(&lvl, "wol", msg).await;
+                                }
+                            });
+                            let listener = crate::wol::WolRelayListener::start(
+                                vip,
+                                live_room_name,
+                                live_room_secret,
+                                allowed_set,
+                                wol_log_tx,
+                            );
+                            *wol_guard = Some(listener);
+                            slot.info.write().await.allow_wol_relay = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Atomically replace ONLY `wol_devices` on a saved room without touching its secret,
     /// WoL relay authorization flag, whitelist policy, or any other concurrent room edits.
     pub async fn update_room_wol_devices(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         wol_devices: Vec<WolDevice>,
     ) -> Result<RoomProfile, String> {
@@ -648,6 +658,7 @@ impl AppState {
                 })
             })
             .await?;
+        self.sync_live_wol_for_room(&updated).await;
         self.broadcast_snapshot().await;
         Ok(updated)
     }

@@ -159,43 +159,78 @@ fn reject_reparse_point(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn harden_elevated_runtime_root(root: &Path) -> io::Result<()> {
+fn lock_elevated_dir_owner_and_acl(icacls: &Path, dir: &Path) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let run = |args: &[&str], label: &str| -> io::Result<()> {
+        let out = Command::new(icacls)
+            .arg(dir)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("failed to invoke icacls ({label}) for {}: {e}", dir.display()),
+                )
+            })?;
+        if !out.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "failed to {label} for {} (icacls exit {:?})",
+                    dir.display(),
+                    out.status.code()
+                ),
+            ));
+        }
+        Ok(())
+    };
+
+    // Take ownership BEFORE stripping/resetting DACLs so a pre-created standard-user directory
+    // under `C:\ProgramData` cannot retain implicit `WRITE_DAC` / `FILE_DELETE_CHILD` rights.
+    run(&["/setowner", "*S-1-5-32-544"], "set owner to Administrators")?;
+    run(&["/reset"], "reset inherited DACL")?;
+    run(
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ],
+        "lock elevated dir ACL",
+    )
+}
+
+#[cfg(windows)]
+fn harden_elevated_runtime_root(root: &Path) -> io::Result<()> {
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| {
+            let b = s.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+        })
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let icacls = PathBuf::from(&sys_root).join("System32").join("icacls.exe");
+    let icacls_bin = if icacls.is_file() {
+        icacls
+    } else {
+        PathBuf::from(r"C:\Windows\System32\icacls.exe")
+    };
 
     if let Some(parent) = root.parent() {
         reject_reparse_point(parent)?;
     }
     reject_reparse_point(root)?;
     fs::create_dir_all(root)?;
-    reject_reparse_point(root)?;
-
-    let out = Command::new("icacls")
-        .arg(root)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-32-545:(OI)(CI)RX",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("failed to invoke icacls for elevated runtime dir: {e}"),
-            )
-        })?;
-    if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "failed to lock elevated runtime dir ACL (icacls exit {:?})",
-                out.status.code()
-            ),
-        ));
+    if let Some(parent) = root.parent() {
+        reject_reparse_point(parent)?;
+        lock_elevated_dir_owner_and_acl(&icacls_bin, parent)?;
     }
+    reject_reparse_point(root)?;
+    lock_elevated_dir_owner_and_acl(&icacls_bin, root)?;
     Ok(())
 }
 
@@ -203,10 +238,19 @@ fn runtime_root() -> PathBuf {
     #[cfg(windows)]
     {
         // Security: when running elevated, NEVER execute extracted binaries/DLLs from the
-        // standard-user-writable `%LOCALAPPDATA%` directory (blocks TOCTOU privilege escalation).
+        // standard-user-writable `%LOCALAPPDATA%` directory (blocks TOCTOU privilege escalation),
+        // and derive ProgramData from the validated SystemDrive rather than an untrusted env path.
         if is_elevated_admin() {
-            let pd = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-            return PathBuf::from(pd).join("LanLink").join("runtime-admin");
+            let sys_drive = std::env::var("SystemDrive")
+                .ok()
+                .filter(|s| {
+                    let b = s.as_bytes();
+                    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+                })
+                .unwrap_or_else(|| "C:".to_string());
+            return PathBuf::from(format!(r"{sys_drive}\ProgramData"))
+                .join("LanLink")
+                .join("runtime-admin");
         }
         if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
             return PathBuf::from(appdata).join("LanLink").join("runtime");

@@ -127,11 +127,14 @@ class CoreClient {
     Duration timeout = const Duration(seconds: 2),
   }) async {
     try {
+      final deadline = DateTime.now().add(timeout);
       final challenge = _generateChallengeNonce();
       final req = await _http
-          .getUrl(Uri.parse('$baseUrl/api/v1/health?challenge=$challenge'));
-      final resp = await req.close().timeout(timeout);
-      final raw = await utf8.decodeStream(resp).timeout(timeout);
+          .getUrl(Uri.parse('$baseUrl/api/v1/health?challenge=$challenge'))
+          .timeout(_remainingTimeout(deadline));
+      final resp = await req.close().timeout(_remainingTimeout(deadline));
+      final raw =
+          await utf8.decodeStream(resp).timeout(_remainingTimeout(deadline));
       if (resp.statusCode != 200) return null;
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
@@ -602,9 +605,20 @@ class CoreClient {
   }) async {
     final deadline = DateTime.now().add(Duration(milliseconds: maxAttempts * 500));
     for (var i = 0; i < maxAttempts; i++) {
-      if (DateTime.now().isAfter(deadline)) break;
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      final info = await fetchHealthInfo();
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) break;
+      await Future<void>.delayed(
+        remaining < const Duration(milliseconds: 200)
+            ? remaining
+            : const Duration(milliseconds: 200),
+      );
+      final probeBudget = deadline.difference(DateTime.now());
+      if (probeBudget <= Duration.zero) break;
+      final info = await fetchHealthInfo(
+        timeout: probeBudget < const Duration(milliseconds: 1200)
+            ? probeBudget
+            : const Duration(milliseconds: 1200),
+      );
       if (info == null) continue;
       if (requireNonEmptyBootNonce && info.bootNonce.isEmpty) {
         continue;
@@ -1361,11 +1375,19 @@ class CoreClient {
   }
 
   Future<void> pingAllRelays() async {
-    await _request('POST', '/api/v1/relays/ping-all');
+    await _request(
+      'POST',
+      '/api/v1/relays/ping-all',
+      timeout: const Duration(seconds: 45),
+    );
   }
 
   Future<void> syncPublicRelays() async {
-    await _request('POST', '/api/v1/relays/sync-public');
+    await _request(
+      'POST',
+      '/api/v1/relays/sync-public',
+      timeout: const Duration(seconds: 45),
+    );
   }
 
   // ==================== Games & Add-ons ====================

@@ -396,6 +396,7 @@ impl AppState {
         }
         if req.local_port == crate::poke::POKE_UDP_PORT
             || req.local_port == crate::wol::WOL_UDP_PORT
+            || req.local_port == crate::easytier::CIV6_TUNNEL_PORT
             || req.local_port == 1900
             || req.local_port == 5353
         {
@@ -818,6 +819,7 @@ impl AppState {
                 slot.peer_vips_shared.clone(),
                 local_vip,
                 subnet_prefix,
+                self.listen_port,
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -832,6 +834,7 @@ impl AppState {
                             old_peers,
                             old_vip,
                             old_prefix,
+                            self.listen_port,
                         ) {
                             *guard = Some(restored);
                             restored_same_slot =

@@ -614,7 +614,11 @@ class LanLinkVpnService : VpnService() {
         expectedGen: Int,
         expectedEngineGen: Long,
     ) {
-        var timedOut = false
+        // Step 1: Under short lock, check whether a newer session has already superseded us
+        // without EVER holding `teardownMutex` across a blocking 2.5s JNI call (prevents
+        // main-thread ANR in `onStartCommand` / `enqueueStop`).
+        var callIfGen = false
+        var callLegacy = false
         synchronized(teardownMutex) {
             val latest = latestEngineGen.get()
             val supersededByNewerInstance =
@@ -630,26 +634,38 @@ class LanLinkVpnService : VpnService() {
                 drainDeferredPfdsLocked()
                 return
             }
-            try {
-                if (LanLinkCoreJni.ensureLoaded()) {
-                    if (expectedEngineGen > 0L) {
-                        val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
-                        if (rc != 0 && rc != -1) {
-                            Log.w(TAG, "stopSessionIfGen JNI returned $rc in $origin; deferring TUN fd close")
-                            timedOut = true
-                        }
-                    } else if (latest == 0L) {
-                        // Safe fallback only for unversioned sessions when no versioned session exists.
-                        val rc = LanLinkCoreJni.stopSession()
-                        if (rc != 0 && rc != -1) {
-                            Log.w(TAG, "stopSession JNI returned $rc in $origin; deferring TUN fd close")
-                            timedOut = true
-                        }
+            if (expectedEngineGen > 0L) {
+                callIfGen = true
+            } else if (latest == 0L) {
+                callLegacy = true
+            }
+        }
+
+        // Step 2: Execute blocking JNI teardown OUTSIDE `teardownMutex`.
+        var timedOut = false
+        try {
+            if (LanLinkCoreJni.ensureLoaded()) {
+                if (callIfGen) {
+                    val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
+                    if (rc != 0 && rc != -1) {
+                        Log.w(TAG, "stopSessionIfGen JNI returned $rc in $origin; deferring TUN fd close")
+                        timedOut = true
+                    }
+                } else if (callLegacy) {
+                    // Safe fallback only for unversioned sessions when no versioned session exists.
+                    val rc = LanLinkCoreJni.stopSession()
+                    if (rc != 0 && rc != -1) {
+                        Log.w(TAG, "stopSession JNI returned $rc in $origin; deferring TUN fd close")
+                        timedOut = true
                     }
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "stopSession JNI warning in $origin: ${t.message}")
             }
+        } catch (t: Throwable) {
+            Log.w(TAG, "stopSession JNI warning in $origin: ${t.message}")
+        }
+
+        // Step 3: Under short lock, close `pfd` or enqueue it for deferred reaping.
+        synchronized(teardownMutex) {
             if (!timedOut) {
                 try {
                     pfd?.close()

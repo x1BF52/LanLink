@@ -858,6 +858,8 @@ pub(crate) async fn run_daemon_mode(
         }
 
         // 1. Auto-reconnect saved rooms that were running before reboot/restart
+        let mut retained_failed_ids: Vec<String> = Vec::new();
+        let mut seen_any_active = auto_reconnect;
         if auto_reconnect {
             let saved_ids = read_autostart_rooms(&data_dir_watch);
             if !saved_ids.is_empty() {
@@ -866,6 +868,7 @@ pub(crate) async fn run_daemon_mode(
                     .into_iter()
                     .filter(|id| snap.rooms.iter().any(|r| &r.id == id))
                     .collect();
+                let mut connected_count = 0usize;
                 for (idx, room_id) in valid_ids.iter().enumerate() {
                     if flag_watch.load(Ordering::SeqCst) || state.is_shutting_down() {
                         break;
@@ -876,8 +879,23 @@ pub(crate) async fn run_daemon_mode(
                         idx + 1,
                         valid_ids.len()
                     );
-                    if let Err(e) = state.start_active_room(Some(room_id), idx > 0).await {
-                        tracing::warn!("Auto-reconnect room {} failed: {}", room_id, e);
+                    match state
+                        .start_active_room(Some(room_id), connected_count > 0)
+                        .await
+                    {
+                        Ok(()) => {
+                            connected_count += 1;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Auto-reconnect room {} failed (preserved for next retry): {}",
+                                room_id,
+                                e
+                            );
+                            if !retained_failed_ids.contains(room_id) {
+                                retained_failed_ids.push(room_id.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -909,6 +927,21 @@ pub(crate) async fn run_daemon_mode(
                                     active_saved.push(rid.clone());
                                 }
                             }
+                        }
+                    }
+                    if !active_saved.is_empty() {
+                        seen_any_active = true;
+                        retained_failed_ids.retain(|rid| !active_saved.contains(rid));
+                    } else if !seen_any_active {
+                        // When started with `--auto-reconnect=false`, do not wipe prior saved
+                        // autostart_rooms.json on the initial idle snapshot before any room runs.
+                        continue;
+                    }
+                    // Drop any retained failed room that was deleted from persisted rooms.
+                    retained_failed_ids.retain(|rid| data.rooms.iter().any(|r| &r.id == rid));
+                    for rid in &retained_failed_ids {
+                        if !active_saved.contains(rid) {
+                            active_saved.push(rid.clone());
                         }
                     }
                     if last_written.as_ref() != Some(&active_saved) {

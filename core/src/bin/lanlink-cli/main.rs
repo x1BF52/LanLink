@@ -609,12 +609,15 @@ fn main() {
             concurrent,
             no_invite,
         }) => {
-            let effective_secret = room_secret.or_else(|| {
-                std::env::var("LANLINK_ROOM_SECRET")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+            let effective_secret = room_secret
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("LANLINK_ROOM_SECRET")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
             DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
                 |client| {
                     do_host_command(
@@ -649,6 +652,8 @@ fn main() {
             no_public_relays,
         }) => {
             let raw_invite = invite
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .or_else(|| {
                     std::env::var("LANLINK_INVITE")
                         .ok()
@@ -659,12 +664,15 @@ fn main() {
                     "请传入邀请口令（`lanlink join <邀请口令>`）或设置环境变量 LANLINK_INVITE"
                         .to_string()
                 });
-            let effective_secret = secret.or_else(|| {
-                std::env::var("LANLINK_ROOM_SECRET")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+            let effective_secret = secret
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("LANLINK_ROOM_SECRET")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
             raw_invite.and_then(|inv| {
                 DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
                     |client| {

@@ -917,9 +917,14 @@ mod win_impl {
         } else {
             None
         };
-        let installer_sid = current_user_sid()
+        // On an existing service upgrade, preserve `prev_meta.installer_sid` first so a standard user
+        // who elevates via a separate Administrator UAC account does not lose read access to
+        // `C:\ProgramData\LanLink\data` and `service_token.txt`.
+        let installer_sid = prev_meta
+            .as_ref()
+            .and_then(|m| m.installer_sid.clone())
             .filter(|s| s != "S-1-5-18")
-            .or_else(|| prev_meta.as_ref().and_then(|m| m.installer_sid.clone()));
+            .or_else(|| current_user_sid().filter(|s| s != "S-1-5-18"));
 
         // If service is already running or stopping from another instance, wait for true SERVICE_STOPPED.
         let mut stopped_running_service = false;
@@ -1418,7 +1423,7 @@ mod win_impl {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let handle = raw as SERVICE_STATUS_HANDLE;
-                report_status(handle, SERVICE_STOP_PENDING, 10_000);
+                report_status(handle, SERVICE_STOP_PENDING, 20_000);
                 if let Some(notify) = SERVICE_SHUTDOWN.get() {
                     notify.notify_one();
                 }

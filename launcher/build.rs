@@ -13,6 +13,8 @@ fn should_verify_bundle_entry(rel_path: &str) -> bool {
         || lower == "lanlink_app"
         || lower == "lanlink-core"
         || lower == "data/icudtl.dat"
+        || lower == "data/app.so"
+        || lower.starts_with("data/flutter_assets/")
 }
 
 fn generate_bundle_manifest(payload_bytes: &[u8]) -> String {

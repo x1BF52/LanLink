@@ -273,11 +273,15 @@ impl AppState {
         // TCP acceleration (KCP / QUIC) and Latency-First routing benefit regular multiplayer too!
         // On hot-reload/mode-switch (`replace_slot_id.is_some()`), always re-sync from latest
         // global settings so disabling QUIC / latency_first / use_smoltcp takes effect cleanly.
+        let mut per_req_quic_override = false;
         if replace_slot_id.is_some() {
             req.enable_quic_proxy = cfg_quic;
             req.enable_kcp = cfg_kcp && !cfg_quic;
             req.latency_first = cfg_latency_first;
         } else {
+            if req.enable_quic_proxy && !cfg_quic {
+                per_req_quic_override = true;
+            }
             req.enable_quic_proxy = req.enable_quic_proxy || cfg_quic;
             if req.enable_quic_proxy {
                 req.enable_kcp = false;
@@ -549,8 +553,9 @@ impl AppState {
             }
         }
 
-        // Collect the replaced slot's own live TUN IP so Host hot-reload never treats its own
-        // active adapter as a conflicting network before tearing it down.
+        // Collect TUN IPs of slots that are about to be torn down (either the explicitly replaced
+        // slot OR all existing slots on a non-concurrent switch) so Host/Client subnet validation
+        // never treats our own soon-to-be-stopped LanLink TUN adapter as a physical LAN conflict.
         let mut replaced_self_ips: Vec<Ipv4Addr> = Vec::new();
         if let Some(ref repl_id) = replace_slot_id {
             if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
@@ -558,6 +563,17 @@ impl AppState {
                 if old_info.mode == NetworkMode::Tun {
                     if let Ok(ip) = old_info.virtual_ip.parse::<Ipv4Addr>() {
                         replaced_self_ips.push(ip);
+                    }
+                }
+            }
+        } else if !effective_concurrent {
+            for old_slot in self.sessions.read().await.iter() {
+                let old_info = old_slot.info.read().await;
+                if old_info.mode == NetworkMode::Tun {
+                    if let Ok(ip) = old_info.virtual_ip.parse::<Ipv4Addr>() {
+                        if !replaced_self_ips.contains(&ip) {
+                            replaced_self_ips.push(ip);
+                        }
                     }
                 }
             }
@@ -708,6 +724,7 @@ impl AppState {
                         || cf.local_port == self.listen_port
                         || cf.local_port == crate::poke::POKE_UDP_PORT
                         || cf.local_port == crate::wol::WOL_UDP_PORT
+                        || cf.local_port == crate::easytier::CIV6_TUNNEL_PORT
                         || cf.local_port == 1900
                         || cf.local_port == 5353
                     {
@@ -878,6 +895,7 @@ impl AppState {
         let normalized_req = StartSessionRequest {
             nickname: nickname.clone(),
             room_name: trimmed_room_name.clone(),
+            room_secret: trimmed_room_secret.clone(),
             peer_uris: normalized_peers.clone(),
             host_virtual_ip_override: Some(host_virtual_ip.clone()),
             ..req
@@ -961,13 +979,16 @@ impl AppState {
         let kcp_save = normalized_req.enable_kcp;
         if let Err(e) = self
             .mutate_persisted_opt(|cfg| {
+                let update_kcp = !per_req_quic_override && cfg.settings.enable_kcp != kcp_save;
                 let changed = cfg.settings.nickname != nick_save
                     || cfg.settings.preferred_mode != mode_save
-                    || cfg.settings.enable_kcp != kcp_save;
+                    || update_kcp;
                 if changed {
                     cfg.settings.nickname = nick_save;
                     cfg.settings.preferred_mode = mode_save;
-                    cfg.settings.enable_kcp = kcp_save;
+                    if update_kcp {
+                        cfg.settings.enable_kcp = kcp_save;
+                    }
                 }
                 Ok(((), changed))
             })
@@ -1434,6 +1455,7 @@ impl AppState {
                     slot.peer_vips_shared.clone(),
                     local_v4,
                     subnet_prefix,
+                    self.listen_port,
                 ) {
                     Ok(relay) => {
                         *guard = Some(relay);
@@ -1455,9 +1477,13 @@ impl AppState {
                             prev_ports.filter(|p| !p.is_empty()),
                             prev_owner_restore,
                         ) {
-                            if let Ok(restored) =
-                                LanBroadcastRelay::start(old_ports, old_peers, old_vip, old_pfx)
-                            {
+                            if let Ok(restored) = LanBroadcastRelay::start(
+                                old_ports,
+                                old_peers,
+                                old_vip,
+                                old_pfx,
+                                self.listen_port,
+                            ) {
                                 *guard = Some(restored);
                             } else {
                                 drop(guard);
@@ -1988,6 +2014,7 @@ impl AppState {
                             cand.peer_vips_shared.clone(),
                             local_v4,
                             pfx,
+                            self.listen_port,
                         ) {
                             *guard = Some(relay);
                             drop(guard);

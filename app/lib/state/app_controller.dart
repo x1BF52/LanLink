@@ -277,7 +277,7 @@ class AppController extends ChangeNotifier {
       .where((p) => !p.requiresSpecialAdapter && isPresetEnabled(p))
       .toList();
 
-  Future<void> init({bool runAutoStart = false}) async {
+  Future<void> init({bool runAutoStart = false, bool silent = false}) async {
     _reconnectTimer?.cancel();
     if (runAutoStart) {
       _pendingRunAutoStart = true;
@@ -287,8 +287,10 @@ class AppController extends ChangeNotifier {
     if (AndroidBridge.instance.isAndroid && _androidEventSub == null) {
       _androidEventSub = AndroidBridge.instance.events.listen(_onAndroidEvent);
     }
-    _enterBusy();
-    notifyListeners();
+    if (!silent) {
+      _enterBusy();
+      notifyListeners();
+    }
 
     try {
       final ok = await _client.ensureDaemonRunning();
@@ -309,7 +311,9 @@ class AppController extends ChangeNotifier {
       }
     } finally {
       _initInFlight = false;
-      _leaveBusy();
+      if (!silent) {
+        _leaveBusy();
+      }
       notifyListeners();
     }
     if (!_disposed && _coreConnected && _pendingRunAutoStart) {
@@ -1385,9 +1389,9 @@ class AppController extends ChangeNotifier {
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(const Duration(seconds: 3), () {
       if (_disposed) return;
-      // Always route auto-reconnect through guarded `init()` so manual retries and timer
-      // callbacks can never race two concurrent `_syncInitialData()` pipelines.
-      unawaited(init());
+      // Always route auto-reconnect through guarded `init(silent: true)` so manual retries and
+      // timer callbacks never race, without flashing the primary FAB busy every 3 seconds.
+      unawaited(init(silent: true));
     });
   }
 
@@ -2493,11 +2497,34 @@ class AppController extends ChangeNotifier {
     _confirmedSettingsUntil = null;
     final myRev = ++_settingsRevision;
     if (!_coreConnected) {
-      _offlineSettingsBaseline ??= _snapshot.settings;
+      final offlineBase = _offlineSettingsBaseline ?? _snapshot.settings;
+      _offlineSettingsBaseline = offlineBase;
       _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
-      notifyListeners();
-      // Preserve offline edits and merge/replay once core reconnects.
       _pendingOfflineSettings = next;
+      notifyListeners();
+      // Also enqueue onto `_settingsWriteChain` so an edit made right as reconnect begins
+      // cannot be silently dropped behind an in-flight replay.
+      final op = _settingsWriteChain.then((_) async {
+        if (_disposed || _settingsRevision != myRev) return;
+        if (_coreConnected) {
+          final merged = _mergeOfflineSettingsDiff(
+            offlineBase,
+            next,
+            _lastServerSnapshot.settings,
+          );
+          await _client.updateSettings(merged);
+          _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: merged);
+          if (_settingsRevision == myRev) {
+            _pendingOfflineSettings = null;
+            _offlineSettingsBaseline = null;
+            _confirmedSettingsUntil =
+                DateTime.now().add(_optimisticConfirmWindow);
+          }
+        } else {
+          _pendingOfflineSettings = next;
+        }
+      });
+      _settingsWriteChain = op.catchError((_) {});
       return;
     }
     _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);

@@ -915,10 +915,15 @@ async fn toggle_broadcast(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToggleBroadcastRequest>,
 ) -> impl IntoResponse {
-    match state
-        .toggle_broadcast_relay(req.enable, req.ports, req.session_id.as_deref())
-        .await
-    {
+    // Detach from HTTP request cancellation so persistence + relay owner transitions finish atomically.
+    let res = tokio::spawn(async move {
+        state
+            .toggle_broadcast_relay(req.enable, req.ports, req.session_id.as_deref())
+            .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("切换广播转发任务异常: {e}")));
+    match res {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -1067,7 +1072,11 @@ async fn configure_autostart_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateAutoStartRequest>,
 ) -> impl IntoResponse {
-    match state.configure_autostart(req).await {
+    // Detach from HTTP cancellation so OS autostart mutation and config.json stay consistent.
+    let res = tokio::spawn(async move { state.configure_autostart(req).await })
+        .await
+        .unwrap_or_else(|e| Err(format!("配置开机自启任务异常: {e}")));
+    match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -1092,49 +1101,59 @@ async fn install_service_handler(
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     };
-    match state.install_windows_service(req).await {
-        Ok((needs_handoff, message)) => {
-            if needs_handoff {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-                    st.request_shutdown();
-                });
-            }
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "needs_handoff": needs_handoff,
-                    "message": message,
-                })),
-            )
-                .into_response()
+    // Detach from HTTP cancellation AND schedule handoff shutdown inside the spawned task so
+    // an HTTP client timeout never leaves the old managed core squatting on port 17890!
+    let res = tokio::spawn(async move {
+        let out = state.install_windows_service(req).await;
+        if let Ok((true, _)) = &out {
+            let st = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                st.request_shutdown();
+            });
         }
+        out
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("安装后台服务任务异常: {e}")));
+    match res {
+        Ok((needs_handoff, message)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "needs_handoff": needs_handoff,
+                "message": message,
+            })),
+        )
+            .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
 
 async fn uninstall_service_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.uninstall_windows_service().await {
-        Ok((needs_handoff, message)) => {
-            if needs_handoff {
-                let st = state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-                    st.request_shutdown();
-                });
-            }
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "needs_handoff": needs_handoff,
-                    "message": message,
-                })),
-            )
-                .into_response()
+    let res = tokio::spawn(async move {
+        let out = state.uninstall_windows_service().await;
+        if let Ok((true, _)) = &out {
+            let st = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                st.request_shutdown();
+            });
         }
+        out
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("卸载后台服务任务异常: {e}")));
+    match res {
+        Ok((needs_handoff, message)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "needs_handoff": needs_handoff,
+                "message": message,
+            })),
+        )
+            .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }

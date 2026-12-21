@@ -1189,7 +1189,8 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, ConfigError> {
                     || local_port == 5353
                     || local_port == 17890
                     || local_port == crate::poke::POKE_UDP_PORT
-                    || local_port == crate::wol::WOL_UDP_PORT;
+                    || local_port == crate::wol::WOL_UDP_PORT
+                    || local_port == crate::easytier::CIV6_TUNNEL_PORT;
                 if blocked_local || custom_port_forwards.len() >= 16 {
                     continue;
                 }
@@ -1260,6 +1261,7 @@ pub(crate) fn sanitize_broadcast_ports(ports: &[u16], core_listen_port: u16) -> 
             || p == core_listen_port
             || p == crate::poke::POKE_UDP_PORT
             || p == crate::wol::WOL_UDP_PORT
+            || p == crate::easytier::CIV6_TUNNEL_PORT
         {
             continue;
         }
@@ -1284,13 +1286,25 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
         return false;
     }
     let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let is_bracketed_v6 = authority.starts_with('[');
     let host = if let Some(after) = authority.strip_prefix('[') {
-        after.split(']').next().unwrap_or("")
+        let Some((v6_raw, _)) = after.split_once(']') else {
+            return false;
+        };
+        v6_raw
     } else {
         authority.split(':').next().unwrap_or("")
     };
     let lower = host.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.contains('%')
+        || lower.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return false;
     }
     if let Ok(v4) = lower.parse::<std::net::Ipv4Addr>() {
@@ -1311,6 +1325,9 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
         let seg0 = v6.segments()[0];
         let is_link_local = (seg0 & 0xffc0) == 0xfe80;
         return !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_link_local;
+    }
+    if is_bracketed_v6 {
+        return false;
     }
     true
 }
@@ -1553,5 +1570,16 @@ mod tests {
         assert!(reloaded.settings.enable_kcp);
         assert!(!reloaded.settings.latency_first);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_invite_relay_uri_blocks_ipv6_zone_and_malformed_brackets() {
+        assert!(!is_safe_invite_relay_uri("tcp://[fe80::1%25eth0]:11010"));
+        assert!(!is_safe_invite_relay_uri("tcp://[::1]:11010"));
+        assert!(!is_safe_invite_relay_uri("tcp://[not-ipv6]:11010"));
+        assert!(!is_safe_invite_relay_uri("tcp://user@example.com:11010"));
+        assert!(!is_safe_invite_relay_uri("tcp://127.0.0.1:11010"));
+        assert!(is_safe_invite_relay_uri("tcp://[2400:da00::6666]:11010"));
+        assert!(is_safe_invite_relay_uri("tcp://et1.fuis.top:11010"));
     }
 }

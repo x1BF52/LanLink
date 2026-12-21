@@ -870,12 +870,16 @@ do_install() {
     exit 1
   fi
 
-  # Preserve bundled MIT license and third-party notices alongside installed binaries
+  # Preserve bundled MIT license, third-party notices, and full GNU license texts alongside installed binaries
   for _notice in LICENSE THIRD_PARTY_NOTICES.md; do
     if [ -f "${extracted}/${_notice}" ]; then
       cp -f "${extracted}/${_notice}" "${LIB_DIR}/${_notice}" 2>/dev/null || true
     fi
   done
+  if [ -d "${extracted}/licenses" ]; then
+    rm -rf "${LIB_DIR}/licenses" 2>/dev/null || true
+    cp -a "${extracted}/licenses" "${LIB_DIR}/licenses" 2>/dev/null || true
+  fi
 
   # Cache a local copy of this installer for instant offline uninstall
   if [ -f "${extracted}/install-linux.sh" ]; then

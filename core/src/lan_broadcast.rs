@@ -286,6 +286,7 @@ impl LanBroadcastRelay {
         peer_ips_rx: Arc<RwLock<Vec<Ipv4Addr>>>,
         local_vip: Ipv4Addr,
         subnet_prefix: (u8, u8, u8),
+        core_listen_port: u16,
     ) -> Result<Self, String> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let forwarded_packets = Arc::new(AtomicU64::new(0));
@@ -294,7 +295,7 @@ impl LanBroadcastRelay {
         let mut bound_ports = Vec::new();
         let mut failed_ports = Vec::new();
 
-        let clean_ports = crate::config::sanitize_broadcast_ports(&ports, 17890);
+        let clean_ports = crate::config::sanitize_broadcast_ports(&ports, core_listen_port);
         if clean_ports.is_empty() {
             return Err("广播转发端口列表为空或全部为系统保留端口".to_string());
         }

@@ -41,8 +41,8 @@ if (-not (Test-EasyTierReady $BinDir)) {
 Write-Host "=== [2/6] Building Rust Core (lanlink-core.exe) ===" -ForegroundColor Cyan
 Push-Location $CoreDir
 try {
-    Invoke-Checked "cargo test" { cargo test }
-    Invoke-Checked "cargo build --release" { cargo build --release }
+    Invoke-Checked "cargo test" { cargo test --locked }
+    Invoke-Checked "cargo build --release" { cargo build --release --locked }
 } finally {
     Pop-Location
 }
@@ -93,6 +93,10 @@ foreach ($noticeFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
         Copy-Item -Path $srcNotice -Destination $DistDir -Force
     }
 }
+$LicensesSrc = Join-Path $Root "licenses"
+if (Test-Path $LicensesSrc -PathType Container) {
+    Copy-Item -Path $LicensesSrc -Destination (Join-Path $DistDir "licenses") -Recurse -Force
+}
 
 $ZipPath = Join-Path $Root "dist\LanLink-windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
@@ -102,7 +106,7 @@ Write-Host "=== [6/6] Building Single-File Portable Launcher (dist\LanLink.exe) 
 Push-Location $LauncherDir
 try {
     $env:LANLINK_PAYLOAD_ZIP = $ZipPath
-    Invoke-Checked "launcher cargo build" { cargo build --release }
+    Invoke-Checked "launcher cargo build" { cargo build --release --locked }
     Copy-Item -Path (Join-Path $LauncherDir "target\release\lanlink-launcher.exe") -Destination (Join-Path $Root "dist\LanLink.exe") -Force
 } finally {
     Remove-Item Env:\LANLINK_PAYLOAD_ZIP -ErrorAction SilentlyContinue
