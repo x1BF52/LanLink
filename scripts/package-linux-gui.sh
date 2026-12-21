@@ -44,6 +44,9 @@ cp -f "${EASYTIER_DIR}/easytier-core" "${PORTABLE_DIR}/bin/easytier-core"
 cp -f "${EASYTIER_DIR}/easytier-cli" "${PORTABLE_DIR}/bin/easytier-cli"
 cp -f "$ICON_PNG" "${PORTABLE_DIR}/lanlink.png"
 cp -f "${ROOT_DIR}/LICENSE" "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${PORTABLE_DIR}/"
+if [ -d "${ROOT_DIR}/licenses" ]; then
+  cp -a "${ROOT_DIR}/licenses" "${PORTABLE_DIR}/licenses"
+fi
 chmod 755 "${PORTABLE_DIR}/lanlink_app" "${PORTABLE_DIR}/lanlink-core" \
   "${PORTABLE_DIR}/bin/easytier-core" "${PORTABLE_DIR}/bin/easytier-cli"
 
@@ -194,6 +197,9 @@ cp -f "$ICON_PNG" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/lanlink.png"
   printf '\n\n---\n\n'
   cat "${ROOT_DIR}/THIRD_PARTY_NOTICES.md"
 } > "${DEB_ROOT}/usr/share/doc/lanlink-gui/copyright"
+if [ -d "${ROOT_DIR}/licenses" ]; then
+  cp -a "${ROOT_DIR}/licenses" "${DEB_ROOT}/usr/share/doc/lanlink-gui/licenses"
+fi
 
 cat > "${DEB_ROOT}/usr/share/applications/lanlink.desktop" <<'EOF'
 [Desktop Entry]

@@ -474,12 +474,14 @@ impl LanBroadcastRelay {
                             let src_v4 = *src_v4_addr.ip();
 
                             let octets = src_v4.octets();
-                            // Treat packets sourced from `local_vip` as local (not remote virtual peers)
-                            // so MC Java announces sent via Wintun still forward while echoes are filtered.
+                            // Treat packets as arriving from the virtual LAN ONLY when the source IP
+                            // both belongs to this room's `/24` AND matches a currently online EasyTier
+                            // peer in `peers_ref`, preventing physical-LAN spoofed source-IP injection.
                             let from_virtual_subnet = src_v4 != local_vip
                                 && octets[0] == subnet_prefix.0
                                 && octets[1] == subnet_prefix.1
-                                && octets[2] == subnet_prefix.2;
+                                && octets[2] == subnet_prefix.2
+                                && peers_ref.read().await.contains(&src_v4);
 
                             let key = short_payload_hash(port, payload);
 

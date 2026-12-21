@@ -1,7 +1,6 @@
 # Rust
 /core/target/
 **/target/
-Cargo.lock
 
 # Flutter / Dart
 /app/.dart_tool/

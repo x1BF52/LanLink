@@ -959,10 +959,38 @@ mod win_impl {
 
         // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
         // skipping unchanged files via SHA-256 to avoid redundant Defender scans.
-        // Each file is deployed atomically via temp-file + rename inside the locked directory.
+        // Stage and back up every replaced file inside a rollback log so any mid-upgrade I/O
+        // failure restores the complete previous file set before restarting the old service!
         let target_core = svc_dir.join("lanlink-core.exe");
-        if active_run_mode != "service" {
-            if !files_identical_sha256(&cur_exe, &target_core) {
+        let backup_dir = svc_root.join(format!("upgrade-bak-{}", uuid::Uuid::new_v4()));
+        let mut replaced_files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        let mut copy_with_rollback = |src: &Path, dst: &Path, label: &str| -> Result<(), String> {
+            if files_identical_sha256(src, dst) {
+                return Ok(());
+            }
+            let prev_backup = if dst.is_file() {
+                fs::create_dir_all(&backup_dir)
+                    .map_err(|e| format!("创建升级回滚备份目录失败: {e}"))?;
+                let bak_name = format!(
+                    "{}-{}",
+                    replaced_files.len(),
+                    dst.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+                );
+                let bak_path = backup_dir.join(bak_name);
+                fs::copy(dst, &bak_path)
+                    .map_err(|e| format!("备份旧版 {label} 失败，已中止升级: {e}"))?;
+                Some(bak_path)
+            } else {
+                None
+            };
+            copy_file_atomically(src, dst)
+                .map_err(|e| format!("复制 {label} 到服务目录失败: {e}"))?;
+            replaced_files.push((dst.to_path_buf(), prev_backup));
+            Ok(())
+        };
+
+        let copy_res: Result<(), String> = (|| {
+            if active_run_mode != "service" {
                 // Wait briefly if Windows is still releasing the old service exe image mapping.
                 for _ in 0..25 {
                     if !target_core.is_file()
@@ -972,39 +1000,52 @@ mod win_impl {
                     }
                     std::thread::sleep(Duration::from_millis(120));
                 }
-                copy_file_atomically(&cur_exe, &target_core)
-                    .map_err(|e| format!("复制 lanlink-core.exe 到服务目录失败: {e}"))?;
-            }
-            let entries = fs::read_dir(et_dir)
-                .map_err(|e| format!("读取 EasyTier 目录 {} 失败: {e}", et_dir.display()))?;
-            for entry in entries.flatten() {
-                let src_f = entry.path();
-                if !src_f.is_file() {
-                    continue;
-                }
-                let Some(fname) = src_f.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let lower = fname.to_ascii_lowercase();
-                let should_copy = lower == "easytier-core.exe"
-                    || lower == "easytier-cli.exe"
-                    || lower.ends_with(".dll");
-                if should_copy {
-                    let dst_f = svc_et_dir.join(fname);
-                    if !files_identical_sha256(&src_f, &dst_f) {
-                        copy_file_atomically(&src_f, &dst_f)
-                            .map_err(|e| format!("复制 {fname} 到服务目录失败: {e}"))?;
+                copy_with_rollback(&cur_exe, &target_core, "lanlink-core.exe")?;
+                let entries = fs::read_dir(et_dir)
+                    .map_err(|e| format!("读取 EasyTier 目录 {} 失败: {e}", et_dir.display()))?;
+                for entry in entries.flatten() {
+                    let src_f = entry.path();
+                    if !src_f.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = src_f.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let lower = fname.to_ascii_lowercase();
+                    let should_copy = lower == "easytier-core.exe"
+                        || lower == "easytier-cli.exe"
+                        || lower.ends_with(".dll");
+                    if should_copy {
+                        let dst_f = svc_et_dir.join(fname);
+                        copy_with_rollback(&src_f, &dst_f, fname)?;
                     }
                 }
             }
+            let missing = missing_required_service_files(&svc_et_dir);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "服务目录缺少必需组件 {}（请使用新版程序点击修复/升级服务）",
+                    missing.join("、")
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = copy_res {
+            for (dst, prev_bak) in replaced_files.into_iter().rev() {
+                match prev_bak {
+                    Some(bak) => {
+                        let _ = copy_file_atomically(&bak, &dst);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&dst);
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&backup_dir);
+            return Err(err);
         }
-        let missing = missing_required_service_files(&svc_et_dir);
-        if !missing.is_empty() {
-            return Err(format!(
-                "服务目录缺少必需组件 {}（请使用新版程序点击修复/升级服务）",
-                missing.join("、")
-            ));
-        }
+        let _ = fs::remove_dir_all(&backup_dir);
 
         // Sync user's rooms/config/secret key into C:\ProgramData\LanLink\data
         // (in `--upgrade-service` mode, preserve existing service config.json if already populated)

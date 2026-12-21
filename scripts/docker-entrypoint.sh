@@ -162,12 +162,15 @@ fi
 # Mode selection (`tun` default, or `no-tun` for zero-capability containers)
 MODE_ARG="${LANLINK_MODE:-tun}"
 
-# Join via invite link OR deterministic host room
+# Join via invite link OR deterministic host room.
+# Pass secrets/invites via environment variables (not CLI argv) so host `ps` / `docker top`
+# never exposes plaintext room secrets or invite credentials.
 if [ -n "${LANLINK_INVITE:-}" ]; then
-  set -- --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" join "$LANLINK_INVITE" --mode "$MODE_ARG"
+  export LANLINK_INVITE
   if [ -n "${LANLINK_ROOM_SECRET:-}" ]; then
-    set -- "$@" --secret "$LANLINK_ROOM_SECRET"
+    export LANLINK_ROOM_SECRET
   fi
+  set -- --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" join --mode "$MODE_ARG"
   if [ -n "${LANLINK_ROOM_LABEL:-}" ]; then
     set -- "$@" --name "$LANLINK_ROOM_LABEL"
   fi
@@ -195,10 +198,10 @@ elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
     echo "[LanLink Docker] ERROR: LANLINK_ROOM_SECRET is required when LANLINK_ROOM_NAME is set." >&2
     cleanup 1
   fi
+  export LANLINK_ROOM_SECRET
   set -- --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" host \
     --mode "$MODE_ARG" \
     --room-name "$LANLINK_ROOM_NAME" \
-    --room-secret "$LANLINK_ROOM_SECRET" \
     --no-invite
   if [ -n "${LANLINK_ROOM_LABEL:-}" ]; then
     set -- "$@" --name "$LANLINK_ROOM_LABEL"

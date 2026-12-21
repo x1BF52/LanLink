@@ -115,9 +115,99 @@ impl Drop for NamedMutexGuard {
     }
 }
 
+#[cfg(windows)]
+fn is_elevated_admin() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(windows)]
+fn reject_reparse_point(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to use symlink/reparse directory: {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn harden_elevated_runtime_root(root: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Some(parent) = root.parent() {
+        reject_reparse_point(parent)?;
+    }
+    reject_reparse_point(root)?;
+    fs::create_dir_all(root)?;
+    reject_reparse_point(root)?;
+
+    let out = Command::new("icacls")
+        .arg(root)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("failed to invoke icacls for elevated runtime dir: {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to lock elevated runtime dir ACL (icacls exit {:?})",
+                out.status.code()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn runtime_root() -> PathBuf {
     #[cfg(windows)]
     {
+        // Security: when running elevated, NEVER execute extracted binaries/DLLs from the
+        // standard-user-writable `%LOCALAPPDATA%` directory (blocks TOCTOU privilege escalation).
+        if is_elevated_admin() {
+            let pd = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+            return PathBuf::from(pd).join("LanLink").join("runtime-admin");
+        }
         if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
             return PathBuf::from(appdata).join("LanLink").join("runtime");
         }
@@ -294,20 +384,38 @@ fn is_bundle_intact(target_dir: &Path) -> bool {
 fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
     // Global runtime mutex serializes extraction & version cleanup across different versions.
     #[cfg(windows)]
-    let _extract_lock = match NamedMutexGuard::acquire("Local\\LanLink_Runtime_Lock_v1", 30_000) {
-        MutexAcquireResult::Acquired(g) => g,
-        MutexAcquireResult::TimedOut => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for another LanLink instance to finish extracting runtime",
-            ));
-        }
-        MutexAcquireResult::Failed => {
-            return Err(io::Error::other(
-                "failed to create runtime synchronization mutex",
-            ));
+    let _extract_lock = {
+        let mutex_name = if is_elevated_admin() {
+            "Global\\LanLink_AdminRuntime_Lock_v1"
+        } else {
+            "Local\\LanLink_Runtime_Lock_v1"
+        };
+        let res = match NamedMutexGuard::acquire(mutex_name, 30_000) {
+            MutexAcquireResult::Failed if is_elevated_admin() => {
+                NamedMutexGuard::acquire("Local\\LanLink_AdminRuntime_Lock_v1", 30_000)
+            }
+            other => other,
+        };
+        match res {
+            MutexAcquireResult::Acquired(g) => g,
+            MutexAcquireResult::TimedOut => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for another LanLink instance to finish extracting runtime",
+                ));
+            }
+            MutexAcquireResult::Failed => {
+                return Err(io::Error::other(
+                    "failed to create runtime synchronization mutex",
+                ));
+            }
         }
     };
+
+    #[cfg(windows)]
+    if is_elevated_admin() {
+        harden_elevated_runtime_root(root)?;
+    }
 
     let target_dir = root.join(PAYLOAD_HASH);
     let app_exe = target_dir.join(if cfg!(windows) {
@@ -325,6 +433,8 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
             "runtime root must not be a symlink",
         ));
     }
+    #[cfg(windows)]
+    reject_reparse_point(&target_dir)?;
     if is_bundle_intact(&target_dir) {
         cleanup_old_versions(root, PAYLOAD_HASH);
         return Ok(app_exe);

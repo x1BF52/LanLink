@@ -100,7 +100,7 @@ enum Commands {
         /// 指定固定房间号（适合 NAS / Docker 幂等部署，需配合 --room-secret）
         #[arg(long)]
         room_name: Option<String>,
-        /// 指定固定房间密码（配合 --room-name 使用）
+        /// 指定固定房间密码（配合 --room-name 使用；亦可由环境变量 LANLINK_ROOM_SECRET 传入以防命令行泄露）
         #[arg(long)]
         room_secret: Option<String>,
         /// 指定本机固定虚拟 IP（例如 10.144.144.1，自动启用专业组网）
@@ -129,12 +129,12 @@ enum Commands {
     /// 解析并加入邀请口令（自动保存，支持开机自连）
     #[command(visible_alias = "j")]
     Join {
-        /// 邀请口令（lanlink://v1/...）或整条微信/QQ 聊天分享消息
-        invite: String,
+        /// 邀请口令（lanlink://v1/...）或整条微信/QQ 聊天分享消息（省略时读取环境变量 LANLINK_INVITE）
+        invite: Option<String>,
         /// 覆盖邀请推荐网络模式（tun / no-tun）
         #[arg(long, short = 'm', value_parser = ["tun", "no-tun", "no_tun"])]
         mode: Option<String>,
-        /// 加入不含密码的口令时，手动传入房间密码
+        /// 加入不含密码的口令时，手动传入房间密码（亦可由环境变量 LANLINK_ROOM_SECRET 传入）
         #[arg(long, short = 's')]
         secret: Option<String>,
         /// 自定义本地保存的房间名称
@@ -608,27 +608,35 @@ fn main() {
             temp,
             concurrent,
             no_invite,
-        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
-            |client| {
-                do_host_command(
-                    &client,
-                    HostCmdOpts {
-                        mode_arg: mode.as_deref(),
-                        name,
-                        room_name,
-                        room_secret,
-                        virtual_ip,
-                        peers,
-                        no_public_relays,
-                        force_new: new,
-                        ephemeral: temp,
-                        concurrent,
-                        no_invite,
-                    },
-                    pal,
-                )
-            },
-        ),
+        }) => {
+            let effective_secret = room_secret.or_else(|| {
+                std::env::var("LANLINK_ROOM_SECRET")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                |client| {
+                    do_host_command(
+                        &client,
+                        HostCmdOpts {
+                            mode_arg: mode.as_deref(),
+                            name,
+                            room_name,
+                            room_secret: effective_secret,
+                            virtual_ip,
+                            peers,
+                            no_public_relays,
+                            force_new: new,
+                            ephemeral: temp,
+                            concurrent,
+                            no_invite,
+                        },
+                        pal,
+                    )
+                },
+            )
+        }
         Some(Commands::Join {
             invite,
             mode,
@@ -639,25 +647,46 @@ fn main() {
             virtual_ip,
             peers,
             no_public_relays,
-        }) => DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
-            |client| {
-                do_join_command(
-                    &client,
-                    JoinCmdOpts {
-                        raw_invite: invite,
-                        mode_arg: mode,
-                        secret_override: secret,
-                        name_override: name,
-                        ephemeral: temp,
-                        concurrent,
-                        virtual_ip,
-                        peers,
-                        no_public_relays,
+        }) => {
+            let raw_invite = invite
+                .or_else(|| {
+                    std::env::var("LANLINK_INVITE")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    "请传入邀请口令（`lanlink join <邀请口令>`）或设置环境变量 LANLINK_INVITE"
+                        .to_string()
+                });
+            let effective_secret = secret.or_else(|| {
+                std::env::var("LANLINK_ROOM_SECRET")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            raw_invite.and_then(|inv| {
+                DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
+                    |client| {
+                        do_join_command(
+                            &client,
+                            JoinCmdOpts {
+                                raw_invite: inv,
+                                mode_arg: mode,
+                                secret_override: effective_secret,
+                                name_override: name,
+                                ephemeral: temp,
+                                concurrent,
+                                virtual_ip,
+                                peers,
+                                no_public_relays,
+                            },
+                            pal,
+                        )
                     },
-                    pal,
                 )
-            },
-        ),
+            })
+        }
         Some(Commands::Url { room_id, no_secret }) => {
             DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
                 |client| {

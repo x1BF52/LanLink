@@ -10,7 +10,7 @@ LanLink bundles or dynamically loads third-party open-source components governed
 
 - **Upstream Repository**: https://github.com/EasyTier/EasyTier
 - **Pinned Version / Tag**: `v2.6.4`
-- **License**: GNU Lesser General Public License v3.0 (LGPL-3.0)
+- **License**: GNU Lesser General Public License v3.0 (LGPL-3.0) — complete texts bundled at [`licenses/LGPL-3.0.txt`](./licenses/LGPL-3.0.txt) and [`licenses/GPL-3.0.txt`](./licenses/GPL-3.0.txt)
 - **Usage**:
   - **Windows / Linux Desktop / Linux CLI / Docker**: Invoked as unmodified upstream release binaries (`easytier-core` / `easytier-cli`) in separate processes.
   - **Android (`arm64-v8a`)**: Dynamically loaded as `libeasytier_ffi.so`, built from EasyTier `v2.6.4` with two minimal Android-compatibility patches maintained in this repository.
@@ -43,6 +43,6 @@ The resulting shared library (`target/aarch64-linux-android/release/libeasytier_
 
 ## Other Components
 
-- **Wintun** (`wintun.dll`, bundled inside upstream EasyTier Windows release): GPL-2.0-only with prebuilt driver redistribution from WireGuard / EasyTier.
+- **Wintun** (`wintun.dll`, bundled inside upstream EasyTier Windows release): GPL-2.0-only with prebuilt driver redistribution from WireGuard / EasyTier (complete text bundled at [`licenses/GPL-2.0.txt`](./licenses/GPL-2.0.txt)).
 - **Flutter & Dart packages**: BSD-3-Clause / MIT / Apache-2.0 (see `app/pubspec.yaml`).
 - **Rust crates**: MIT / Apache-2.0 / BSD (see `core/Cargo.toml` and `launcher/Cargo.toml`).

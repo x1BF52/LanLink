@@ -384,7 +384,7 @@ def main() -> int:
             shutil.copy2(so_path, dst)
             print(f"Bundled native lib: {dst} ({dst.stat().st_size} bytes)")
 
-    # Bundle LICENSE & THIRD_PARTY_NOTICES.md inside APK assets/licenses/ (LGPL-3.0 notice compliance)
+    # Bundle LICENSE, THIRD_PARTY_NOTICES.md & full GNU license texts inside APK assets/licenses/
     repo_root = app_dir.parent
     notices_dir = android_dir / "app" / "src" / "main" / "assets" / "licenses"
     notices_dir.mkdir(parents=True, exist_ok=True)
@@ -393,6 +393,11 @@ def main() -> int:
         if src_notice.is_file():
             shutil.copy2(src_notice, notices_dir / notice_name)
             print(f"Bundled license notice into APK assets: {notices_dir / notice_name}")
+    full_licenses_dir = repo_root / "licenses"
+    if full_licenses_dir.is_dir():
+        for lic_file in sorted(full_licenses_dir.glob("*.txt")):
+            shutil.copy2(lic_file, notices_dir / lic_file.name)
+            print(f"Bundled full license text into APK assets: {notices_dir / lic_file.name}")
 
     return 0
 

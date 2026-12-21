@@ -198,9 +198,40 @@ fn read_relay_server_pid(data_dir: &Path) -> Option<u32> {
         }
         Some(pid)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        // Without /proc cmdline verification, avoid blindly signaling potentially recycled PIDs.
+        let out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let cmdline = String::from_utf8_lossy(&out.stdout);
+        if !cmdline.contains("easytier-core") || !cmdline.contains("relay-server.toml") {
+            return None;
+        }
+        Some(pid)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(lanlink_core::win_util::CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if !line.contains("easytier-core") {
+            return None;
+        }
+        Some(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
         None
     }
 }
@@ -316,19 +347,32 @@ fn stop_relay_server(data_dir: &Path, pal: Palette) -> Result<(), String> {
         }
     }
     if let Some(pid) = read_relay_server_pid(data_dir) {
+        let mut stop_ok = true;
         #[cfg(unix)]
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    stop_ok = false;
+                }
+            }
         }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
+            let st = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .creation_flags(lanlink_core::win_util::CREATE_NO_WINDOW)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+            if !st.is_ok_and(|s| s.success()) && read_relay_server_pid(data_dir).is_some() {
+                stop_ok = false;
+            }
+        }
+        if !stop_ok {
+            return Err(format!("停止中继后台进程 (PID {pid}) 失败，请检查权限后重试"));
         }
         stopped_any = true;
     }

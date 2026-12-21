@@ -43,14 +43,14 @@ jobs:
         shell: pwsh
         working-directory: core
         run: |
-          cargo test --verbose
+          cargo test --locked --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Rust Core (Release)
         working-directory: core
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Download EasyTier Windows binaries (all DLLs + EXEs)
         shell: pwsh
@@ -142,6 +142,9 @@ jobs:
           Copy-Item -Path "core/target/release/lanlink-core.exe" -Destination $dist -Force
           Copy-Item -Path "bin/*" -Destination "$dist/bin" -Force
           Copy-Item -Path "LICENSE", "THIRD_PARTY_NOTICES.md" -Destination $dist -Force
+          if (Test-Path "licenses") {
+            Copy-Item -Path "licenses" -Destination "$dist/licenses" -Recurse -Force
+          }
           Compress-Archive -Path "$dist/*" -DestinationPath "dist/LanLink-windows-x64.zip" -Force
 
       - name: Build Single-File Portable Launcher (LanLink.exe)
@@ -151,9 +154,9 @@ jobs:
           $env:LANLINK_PAYLOAD_ZIP = $zipAbs
           Push-Location launcher
           try {
-            cargo clippy --all-targets -- -D warnings
+            cargo clippy --locked --all-targets -- -D warnings
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cargo build --release
+            cargo build --release --locked
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
@@ -267,7 +270,7 @@ jobs:
         run: |
           set -euo pipefail
           RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
-            cargo ndk -t arm64-v8a -p 24 build --release --lib
+            cargo ndk -t arm64-v8a -p 24 build --release --locked --lib
           readelf -lW target/aarch64-linux-android/release/liblanlink_core.so | grep LOAD
           ls -lh target/aarch64-linux-android/release/liblanlink_core.so
 
@@ -497,7 +500,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --bin lanlink-cli --target ${{ matrix.rust_target }}
+          cargo build --release --locked --bin lanlink-cli --target ${{ matrix.rust_target }}
           FILE_OUT=$(file target/${{ matrix.rust_target }}/release/lanlink-cli)
           echo "$FILE_OUT"
           echo "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"
@@ -577,6 +580,9 @@ jobs:
           cp linux-bin/easytier-core linux-bin/easytier-cli "$PKG_DIR/bin/"
           chmod +x "$PKG_DIR/bin/easytier-core" "$PKG_DIR/bin/easytier-cli"
           cp LICENSE THIRD_PARTY_NOTICES.md "$PKG_DIR/"
+          if [ -d licenses ]; then
+            cp -a licenses "$PKG_DIR/licenses"
+          fi
           cat > "$PKG_DIR/README-LINUX.txt" <<'EOF'
           LanLink Linux CLI (233boy-style manager + background daemon, static musl binary)
           ================================================================================
@@ -675,7 +681,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --bin lanlink-core --target x86_64-unknown-linux-musl
+          cargo build --release --locked --bin lanlink-core --target x86_64-unknown-linux-musl
           FILE_OUT=$(file target/x86_64-unknown-linux-musl/release/lanlink-core)
           echo "$FILE_OUT"
           echo "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"

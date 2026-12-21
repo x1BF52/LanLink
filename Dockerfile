@@ -17,10 +17,10 @@ ARG PREBUILT_DIR=dist/lanlink-cli-linux-x86_64
 FROM rust:1.88-alpine AS rust-builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
-COPY core/Cargo.toml core/Cargo.lock* ./core/
+COPY core/Cargo.toml core/Cargo.lock ./core/
 COPY core/src ./core/src
 WORKDIR /src/core
-RUN cargo build --release --bin lanlink-cli --no-default-features
+RUN cargo build --release --locked --bin lanlink-cli --no-default-features
 
 # ---------------------------------------------------------------------------
 # Stage 2: Fetch & cryptographically verify official EasyTier Linux binaries
@@ -55,6 +55,7 @@ COPY ${PREBUILT_DIR}/lanlink /usr/local/bin/lanlink
 COPY ${PREBUILT_DIR}/bin/easytier-core /usr/local/lib/lanlink/bin/easytier-core
 COPY ${PREBUILT_DIR}/bin/easytier-cli /usr/local/lib/lanlink/bin/easytier-cli
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/local/share/doc/lanlink/
+COPY licenses/ /usr/local/share/doc/lanlink/licenses/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN ln -sf /usr/local/bin/lanlink /usr/local/bin/lanlink-cli && \
     chmod 755 /usr/local/bin/lanlink /usr/local/lib/lanlink/bin/easytier-core \
@@ -74,6 +75,7 @@ COPY --from=rust-builder /src/core/target/release/lanlink-cli /usr/local/bin/lan
 COPY --from=easytier-fetcher /out/easytier-core /usr/local/lib/lanlink/bin/easytier-core
 COPY --from=easytier-fetcher /out/easytier-cli /usr/local/lib/lanlink/bin/easytier-cli
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/local/share/doc/lanlink/
+COPY licenses/ /usr/local/share/doc/lanlink/licenses/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN ln -sf /usr/local/bin/lanlink /usr/local/bin/lanlink-cli && \
     chmod 755 /usr/local/bin/lanlink /usr/local/lib/lanlink/bin/easytier-core \

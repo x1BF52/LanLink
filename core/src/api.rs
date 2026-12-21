@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -17,7 +17,7 @@ use crate::models::{
     AddPortForwardRequest, ContinuousPingRequest, GenerateInviteRequest, InstallServiceRequest,
     NetworkMode, ParseInviteRequest, PortTestRequest, RelayNodeInput, RestartSessionRequest,
     RoomProfileInput, StartSessionRequest, ToggleAcceptRouteRequest, UpdateAutoStartRequest,
-    UserSettings, WakeWolRequest, WsEvent,
+    UserSettings, WakeWolRequest, WolDevice, WsEvent,
 };
 use crate::network::test_remote_port;
 use crate::state::AppState;
@@ -217,6 +217,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/rooms/quick", post(create_quick_room))
         .route("/api/v1/rooms/start-active", post(start_active_room))
         .route("/api/v1/rooms/:id", put(update_room).delete(delete_room))
+        .route("/api/v1/rooms/:id/wol-devices", put(update_room_wol_devices))
         .route("/api/v1/rooms/:id/select", post(select_room))
         .route(
             "/api/v1/rooms/:id/rotate-secret",
@@ -283,11 +284,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let auth_required = state.current_auth_token().is_some();
+#[derive(Deserialize, Default)]
+struct HealthQuery {
+    challenge: Option<String>,
+}
+
+fn compute_core_identity_proof(token: &str, boot_nonce: &str, challenge: &str) -> String {
+    let msg = format!("LanLink-Core-Identity-v1\n{boot_nonce}\n{challenge}");
+    hex::encode(crate::crypto::hmac_sha256(token.as_bytes(), msg.as_bytes()))
+}
+
+async fn health(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HealthQuery>,
+) -> impl IntoResponse {
+    let current_token = state.current_auth_token();
+    let auth_required = current_token.is_some();
     // On Android loopback is shared across apps; omit process metadata from the unauthenticated health probe.
     #[cfg(target_os = "android")]
     {
+        let _ = query;
         Json(serde_json::json!({
             "status": "ok",
             "service": "lanlink-core",
@@ -298,7 +314,16 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
     #[cfg(not(target_os = "android"))]
     {
-        Json(serde_json::json!({
+        let auth_proof = match (current_token.as_deref(), query.challenge.as_deref()) {
+            (Some(tok), Some(ch))
+                if (16..=64).contains(&ch.len())
+                    && ch.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Some(compute_core_identity_proof(tok, &state.boot_nonce, ch))
+            }
+            _ => None,
+        };
+        let mut body = serde_json::json!({
             "status": "ok",
             "service": "lanlink-core",
             "version": env!("CARGO_PKG_VERSION"),
@@ -308,7 +333,13 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "parent_pid": state.parent_pid,
             "auth_required": auth_required,
             "run_mode": state.run_mode,
-        }))
+        });
+        if let Some(proof) = auth_proof {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("auth_proof".to_string(), serde_json::Value::String(proof));
+            }
+        }
+        Json(body)
     }
 }
 
@@ -363,6 +394,22 @@ async fn update_room(
     Json(input): Json<RoomProfileInput>,
 ) -> impl IntoResponse {
     match state.upsert_room(Some(id), input).await {
+        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateRoomWolDevicesRequest {
+    wol_devices: Vec<WolDevice>,
+}
+
+async fn update_room_wol_devices(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateRoomWolDevicesRequest>,
+) -> impl IntoResponse {
+    match state.update_room_wol_devices(&id, req.wol_devices).await {
         Ok(room) => (StatusCode::OK, Json(room)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e).into_response(),
     }
@@ -2206,6 +2253,63 @@ mod tests {
             "TOML must strip mapped_cidr overlapping virtual /24"
         );
         assert!(toml_out.contains("10.200.5.0/24"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_v099_core_identity_proof_and_atomic_wol_devices() {
+        let proof1 = compute_core_identity_proof("secret-tok", "boot-1", "0123456789abcdef");
+        let proof2 = compute_core_identity_proof("secret-tok", "boot-1", "0123456789abcdef");
+        let proof_bad = compute_core_identity_proof("wrong-tok", "boot-1", "0123456789abcdef");
+        assert_eq!(proof1.len(), 64);
+        assert_eq!(proof1, proof2);
+        assert_ne!(proof1, proof_bad);
+
+        let dir = std::env::temp_dir().join(format!("lanlink_wol_atomic_{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(dir.clone(), None, Arc::new(tokio::sync::Notify::new()))
+            .expect("init AppState");
+        let room_id = state
+            .persisted
+            .read()
+            .await
+            .rooms
+            .first()
+            .expect("default room")
+            .id
+            .clone();
+        // Set allow_wol_relay = true and wol_whitelist_only = true on persisted room
+        state
+            .mutate_persisted(|cfg| {
+                let r = cfg.rooms.iter_mut().find(|r| r.id == room_id).unwrap();
+                r.allow_wol_relay = true;
+                r.wol_whitelist_only = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let before_secret = state
+            .store
+            .decrypt_secret(&state.persisted.read().await.rooms[0].encrypted_secret)
+            .unwrap();
+
+        let updated = state
+            .update_room_wol_devices(
+                &room_id,
+                vec![WolDevice {
+                    id: String::new(),
+                    name: "NAS".into(),
+                    mac: "aa-bb-cc-dd-ee-ff".into(),
+                    relay_ip: Some("10.144.144.1".into()),
+                }],
+            )
+            .await
+            .expect("atomic update_room_wol_devices");
+        assert_eq!(updated.wol_devices.len(), 1);
+        assert_eq!(updated.wol_devices[0].mac, "AA:BB:CC:DD:EE:FF");
+        assert!(updated.allow_wol_relay);
+        assert!(updated.wol_whitelist_only);
+        assert_eq!(updated.room_secret, before_secret);
 
         let _ = std::fs::remove_dir_all(dir);
     }

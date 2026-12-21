@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import '../models/app_models.dart';
+import '../utils/crypto_util.dart';
 import '../utils/win_titlebar.dart';
 import 'android_bridge.dart';
 
@@ -25,6 +26,8 @@ class CoreHealthInfo {
     this.parentPid,
     this.authRequired = false,
     this.runMode = 'managed',
+    this.challenge = '',
+    this.authProof,
   });
 
   final String version;
@@ -34,6 +37,8 @@ class CoreHealthInfo {
   final int? parentPid;
   final bool authRequired;
   final String runMode;
+  final String challenge;
+  final String? authProof;
 }
 
 enum _AuthProbeResult { ok, unauthorized, transientError }
@@ -63,7 +68,7 @@ class CoreClient {
   // (never embedded in the URL query string so error logs/diagnostics can never leak it).
   String get wsUrl => 'ws://$host:$port/api/v1/ws';
 
-  static const String expectedCoreVersion = '0.9.8';
+  static const String expectedCoreVersion = '0.9.9';
 
   static final RegExp _externalTokenFormatRe =
       RegExp(r'^[0-9a-fA-F]{32,128}$');
@@ -116,11 +121,15 @@ class CoreClient {
   }
 
   /// Check if `lanlink-core` is listening on localhost and return its version + elevation state.
+  /// Sends a fresh random challenge nonce so callers can cryptographically verify the peer's
+  /// possession of the local auth token BEFORE ever transmitting `X-LanLink-Token`.
   Future<CoreHealthInfo?> fetchHealthInfo({
     Duration timeout = const Duration(seconds: 2),
   }) async {
     try {
-      final req = await _http.getUrl(Uri.parse('$baseUrl/api/v1/health'));
+      final challenge = _generateChallengeNonce();
+      final req = await _http
+          .getUrl(Uri.parse('$baseUrl/api/v1/health?challenge=$challenge'));
       final resp = await req.close().timeout(timeout);
       final raw = await utf8.decodeStream(resp).timeout(timeout);
       if (resp.statusCode != 200) return null;
@@ -139,12 +148,38 @@ class CoreClient {
           parentPid: (decoded['parent_pid'] as num?)?.toInt(),
           authRequired: (decoded['auth_required'] as bool?) ?? false,
           runMode: (decoded['run_mode'] as String?) ?? 'managed',
+          challenge: challenge,
+          authProof: decoded['auth_proof'] as String?,
         );
       }
       return null;
     } catch (_) {
       return null;
     }
+  }
+
+  static String _generateChallengeNonce() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  static bool _verifyCoreIdentityProof(
+    CoreHealthInfo info,
+    String candidateToken,
+  ) {
+    final proof = info.authProof;
+    if (proof == null ||
+        proof.length != 64 ||
+        info.bootNonce.isEmpty ||
+        info.challenge.isEmpty) {
+      return false;
+    }
+    final expected = LanLinkCrypto.hmacSha256Hex(
+      candidateToken,
+      'LanLink-Core-Identity-v1\n${info.bootNonce}\n${info.challenge}',
+    );
+    return LanLinkCrypto.constantTimeEquals(proof.toLowerCase(), expected);
   }
 
   /// Verify that the running daemon accepts our per-session auth token using a lightweight
@@ -338,6 +373,16 @@ class CoreClient {
           (running.runMode == 'service' || running.runMode == 'headless')) {
         final extToken = _readExternalCoreToken(running.runMode);
         if (extToken != null) {
+          // Security: cryptographically verify the listening process proves possession of
+          // `extToken` via HMAC-SHA256(token, boot_nonce, challenge) BEFORE transmitting it.
+          final proofValid = _verifyCoreIdentityProof(running, extToken);
+          if (!proofValid) {
+            _logClient(
+              'warn',
+              '端口 $port 响应的服务身份校验失败（HMAC 挑战未通过），已拒绝发送本地令牌以防端口冒充',
+            );
+            return false;
+          }
           final prevToken = _authToken;
           _authToken = extToken;
           if (await _verifyAuthenticatedAccess()) {
@@ -913,6 +958,20 @@ class CoreClient {
       'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
     });
     return RoomProfile.fromJson(_expectMap(data, 'updateRoom'));
+  }
+
+  Future<RoomProfile> updateRoomWolDevices({
+    required String id,
+    required List<WolDevice> wolDevices,
+  }) async {
+    final data = await _request(
+      'PUT',
+      '/api/v1/rooms/$id/wol-devices',
+      body: {
+        'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
+      },
+    );
+    return RoomProfile.fromJson(_expectMap(data, 'updateRoomWolDevices'));
   }
 
   Future<void> selectRoom(String id) async {

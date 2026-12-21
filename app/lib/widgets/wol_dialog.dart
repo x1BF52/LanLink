@@ -133,25 +133,8 @@ Future<void> showWolWakeDialog(
               }
               setState(() => savingDevice = true);
               try {
-                final updated = await controller.saveRoom(
+                final updated = await controller.updateRoomWolDevices(
                   id: curRoom.id,
-                  label: curRoom.label,
-                  role: curRoom.role,
-                  mode: curRoom.mode,
-                  roomName: curRoom.roomName,
-                  roomSecret: curRoom.roomSecret,
-                  peerUris: curRoom.peerUris,
-                  usePublicRelays: curRoom.usePublicRelays,
-                  civ6Addon: curRoom.civ6Addon,
-                  broadcastRelay: curRoom.broadcastRelay,
-                  broadcastPorts: curRoom.broadcastPorts,
-                  gamePresets: curRoom.gamePresets,
-                  hostVirtualIp: curRoom.hostVirtualIp,
-                  localVirtualIp: curRoom.localVirtualIp,
-                  proxyNetworks: curRoom.proxyNetworks,
-                  acceptRoutes: curRoom.acceptRoutes,
-                  allowWolRelay: curRoom.allowWolRelay,
-                  wolWhitelistOnly: curRoom.wolWhitelistOnly,
                   wolDevices: next,
                 );
                 if (ctx.mounted) {

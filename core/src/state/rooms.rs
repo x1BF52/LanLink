@@ -16,6 +16,27 @@ use crate::network::{
 
 use super::AppState;
 
+fn parse_private_host_ipv4(raw: &str) -> Result<std::net::Ipv4Addr, String> {
+    let ip = raw
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| format!("固定虚拟 IP 格式无效：`{raw}`（示例：10.144.144.10）"))?;
+    let octets = ip.octets();
+    if !ip.is_private()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || octets[3] == 0
+        || octets[3] == 255
+    {
+        return Err(format!(
+            "固定虚拟 IP 必须是私有内网单播地址（10.x.x.x / 172.16-31.x.x / 192.168.x.x，末位 1~254）：`{raw}`"
+        ));
+    }
+    Ok(ip)
+}
+
 impl AppState {
     pub async fn create_random_room(
         self: &Arc<Self>,
@@ -99,27 +120,6 @@ impl AppState {
         let is_editing = existing_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-
-        let parse_private_host_ipv4 = |raw: &str| -> Result<std::net::Ipv4Addr, String> {
-            let ip = raw
-                .trim()
-                .parse::<std::net::Ipv4Addr>()
-                .map_err(|_| format!("固定虚拟 IP 格式无效：`{raw}`（示例：10.144.144.10）"))?;
-            let octets = ip.octets();
-            if !ip.is_private()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || octets[3] == 0
-                || octets[3] == 255
-            {
-                return Err(format!(
-                    "固定虚拟 IP 必须是私有内网单播地址（10.x.x.x / 172.16-31.x.x / 192.168.x.x，末位 1~254）：`{raw}`"
-                ));
-            }
-            Ok(ip)
-        };
 
         let parsed_host_virtual_ip = match input
             .host_virtual_ip
@@ -559,6 +559,97 @@ impl AppState {
         .await?;
         self.broadcast_snapshot().await;
         Ok(())
+    }
+
+    /// Atomically replace ONLY `wol_devices` on a saved room without touching its secret,
+    /// WoL relay authorization flag, whitelist policy, or any other concurrent room edits.
+    pub async fn update_room_wol_devices(
+        &self,
+        id: &str,
+        wol_devices: Vec<WolDevice>,
+    ) -> Result<RoomProfile, String> {
+        let mut clean_wol_devices: Vec<WolDevice> = Vec::new();
+        for dev in &wol_devices {
+            if clean_wol_devices.len() >= 16 {
+                break;
+            }
+            let raw_mac = dev.mac.trim();
+            if raw_mac.is_empty() {
+                continue;
+            }
+            let (_, norm_mac) = crate::wol::parse_and_normalize_mac(raw_mac)?;
+            let clean_name = dev.name.trim();
+            let name = if clean_name.is_empty() {
+                format!("设备 {}", &norm_mac[norm_mac.len().saturating_sub(5)..])
+            } else {
+                if clean_name.chars().count() > 48
+                    || crate::models::has_forbidden_control_or_format_chars(clean_name)
+                {
+                    return Err("唤醒设备名称最多 48 个字符且不能包含控制或隐藏格式字符".into());
+                }
+                clean_name.to_string()
+            };
+            let clean_relay_ip = match dev
+                .relay_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(raw_ip) => Some(parse_private_host_ipv4(raw_ip)?.to_string()),
+            };
+            let dev_id = if dev.id.trim().is_empty() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                dev.id.trim().to_string()
+            };
+            if !clean_wol_devices.iter().any(|x| x.mac == norm_mac) {
+                clean_wol_devices.push(WolDevice {
+                    id: dev_id,
+                    name,
+                    mac: norm_mac,
+                    relay_ip: clean_relay_ip,
+                });
+            }
+        }
+
+        let updated = self
+            .mutate_persisted(|cfg| {
+                let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == id) else {
+                    return Err("未找到对应的房间".into());
+                };
+                room.wol_devices = clean_wol_devices.clone();
+                room.updated_at = Utc::now();
+                let room_secret = self
+                    .store
+                    .decrypt_secret(&room.encrypted_secret)
+                    .unwrap_or_default();
+                Ok(RoomProfile {
+                    id: room.id.clone(),
+                    label: room.label.clone(),
+                    role: room.role,
+                    mode: room.mode,
+                    room_name: room.room_name.clone(),
+                    room_secret,
+                    peer_uris: room.peer_uris.clone(),
+                    use_public_relays: room.use_public_relays,
+                    civ6_addon: room.civ6_addon,
+                    broadcast_relay: room.broadcast_relay,
+                    broadcast_ports: room.broadcast_ports.clone(),
+                    game_presets: room.game_presets.clone(),
+                    host_virtual_ip: room.host_virtual_ip.clone(),
+                    local_virtual_ip: room.local_virtual_ip.clone(),
+                    proxy_networks: room.proxy_networks.clone(),
+                    accept_routes: room.accept_routes.clone(),
+                    allow_wol_relay: room.allow_wol_relay,
+                    wol_whitelist_only: room.wol_whitelist_only,
+                    wol_devices: room.wol_devices.clone(),
+                    updated_at: room.updated_at,
+                })
+            })
+            .await?;
+        self.broadcast_snapshot().await;
+        Ok(updated)
     }
 
     /// Rotate a saved room's secret in one click, hot-reloading any live session backed by it.

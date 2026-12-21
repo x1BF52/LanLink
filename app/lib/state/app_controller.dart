@@ -1669,6 +1669,13 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  Future<RoomProfile> updateRoomWolDevices({
+    required String id,
+    required List<WolDevice> wolDevices,
+  }) async {
+    return _client.updateRoomWolDevices(id: id, wolDevices: wolDevices);
+  }
+
   /// Downgrades a room profile to driver-free `no_tun` mode (used when Windows UAC is unavailable/cancelled).
   Future<void> downgradeRoomToNoTun({String? roomId}) async {
     RoomProfile? target;
