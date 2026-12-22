@@ -136,7 +136,7 @@ impl Civ6BridgeHandle {
     /// so bound UDP ports (`38669`, `127.0.127.x`) are deterministically released before re-binding.
     pub async fn stop_async(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        let handles: Vec<JoinHandle<()>> = self.tasks.drain(..).collect();
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut self.tasks);
         for mut h in handles {
             if timeout(Duration::from_millis(1500), &mut h).await.is_err() {
                 h.abort();

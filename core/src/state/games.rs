@@ -1053,6 +1053,7 @@ impl AppState {
             Err(e) => {
                 drop(guard);
                 *self.broadcast_owner_session_id.write().await = None;
+                *self.suspended_broadcast_owner_session_id.write().await = Some(owner_sid);
                 owner_slot.info.write().await.broadcast_relay = false;
                 self.append_log(
                     "warn",
@@ -1072,6 +1073,8 @@ impl AppState {
         }
         let current_owner_sid = self.broadcast_owner_session_id.read().await.clone();
         if let Some(owner_sid) = current_owner_sid {
+            // Active broadcast owner exists; discard any stale suspended-owner hint.
+            *self.suspended_broadcast_owner_session_id.write().await = None;
             let Some(owner_slot) = self.find_slot(Some(owner_sid.as_str())).await else {
                 return;
             };
@@ -1216,16 +1219,21 @@ impl AppState {
                 subnet_prefix,
                 self.listen_port,
             ) {
+                let bound = relay.bound_ports.clone();
+                let failed = relay.failed_ports.clone();
                 *guard = Some(relay);
                 drop(guard);
                 *self.broadcast_owner_session_id.write().await = Some(cand.session_id.clone());
                 cand.info.write().await.broadcast_relay = true;
-                self.append_log(
-                    "info",
-                    "broadcast",
-                    format!("文明 6 插件已关闭，已自动恢复通用广播转发: {:?}", desired_ports),
-                )
-                .await;
+                let msg = if failed.is_empty() {
+                    format!("文明 6 插件已关闭，已自动恢复通用广播转发: {:?}", bound)
+                } else {
+                    format!(
+                        "文明 6 插件已关闭，已恢复通用广播转发: {:?}（部分端口被占用未绑定: {:?}）",
+                        bound, failed
+                    )
+                };
+                self.append_log("info", "broadcast", msg).await;
                 break;
             }
         }
@@ -1337,9 +1345,13 @@ impl AppState {
                     {
                         // Reconcile persisted `room.civ6_addon` with the REAL surviving live state
                         // after rollback so UI, persisted config, EasyTier tunnel, and bridge never diverge!
+                        let live_slot = self.find_slot(Some(&reload_sid)).await;
                         let ctx = self.civ6.lock().await.probe_context();
-                        let still_active_here = ctx.enabled
-                            && ctx.owner_session_id.as_deref() == Some(reload_sid.as_str());
+                        let still_active_here = live_slot.as_ref().is_some_and(|s| {
+                            ctx.enabled
+                                && ctx.owner_session_id.as_deref() == Some(reload_sid.as_str())
+                                && ctx.owner_session_gen == Some(s.gen)
+                        });
                         if let Some(ref rid) = target_room_id {
                             let desired_persisted = if still_active_here {
                                 prev_room_civ6
@@ -1615,6 +1627,16 @@ impl AppState {
                         }
                         Err(rb_err) => {
                             tracing::warn!("回滚文明 6 免权限重载失败: {rb_err}");
+                            // Ensure no surviving Civ6 bridge owned by this slot stays bound while
+                            // UI & persisted state report `civ6_addon = false`.
+                            let rb_ctx = self.civ6.lock().await.probe_context();
+                            if rb_ctx.enabled
+                                && rb_ctx.owner_session_id.as_deref() == Some(reload_sid.as_str())
+                            {
+                                self.civ6.lock().await.disable_async().await;
+                                *self.civ6_owner_session_id.write().await = None;
+                                self.restore_broadcast_relay_after_civ6().await;
+                            }
                             if let Some(cur_slot) = self.find_slot(Some(&reload_sid)).await {
                                 {
                                     let mut lr = cur_slot.last_req.write().await;
