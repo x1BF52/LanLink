@@ -957,13 +957,18 @@ async fn toggle_civ6(
 #[derive(Deserialize)]
 struct ProbeCiv6Request {
     target_host_ip: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn probe_civ6(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ProbeCiv6Request>,
 ) -> impl IntoResponse {
-    match state.probe_civ6(req.target_host_ip).await {
+    match state
+        .probe_civ6(req.target_host_ip, req.session_id.as_deref())
+        .await
+    {
         Ok(msg) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "message": msg})),
@@ -995,6 +1000,8 @@ async fn toggle_generic_adapter(
 struct AdapterActionRequest {
     action: String,
     target_host_ip: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn run_generic_adapter_action(
@@ -1003,7 +1010,7 @@ async fn run_generic_adapter_action(
     Json(req): Json<AdapterActionRequest>,
 ) -> impl IntoResponse {
     match state
-        .run_adapter_action(&id, &req.action, req.target_host_ip)
+        .run_adapter_action(&id, &req.action, req.target_host_ip, req.session_id.as_deref())
         .await
     {
         Ok(msg) => (
@@ -1767,6 +1774,7 @@ mod tests {
                 force_relay: false,
                 disable_auto_relay_fallback: false,
                 auto_virtual_ip: None,
+                civ6_host_ip_override: None,
             };
             Arc::new(crate::state::SessionSlot {
                 session_id: sid.into(),
@@ -1801,6 +1809,7 @@ mod tests {
                 poke_listener: tokio::sync::Mutex::new(None),
                 wol_listener: tokio::sync::Mutex::new(None),
                 civ6_notun_tunnel_port: tokio::sync::RwLock::new(None),
+                civ6_notun_applied_target: tokio::sync::RwLock::new(None),
                 bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
                 ephemeral_port_forwards: tokio::sync::RwLock::new(Vec::new()),
             })
@@ -1847,6 +1856,7 @@ mod tests {
                 force_relay: false,
                 disable_auto_relay_fallback: false,
                 auto_virtual_ip: None,
+                civ6_host_ip_override: None,
             })
             .await
             .unwrap_err();
@@ -1885,6 +1895,7 @@ mod tests {
                 force_relay: false,
                 disable_auto_relay_fallback: false,
                 auto_virtual_ip: None,
+                civ6_host_ip_override: None,
             })
             .await
             .unwrap_err();
@@ -2255,6 +2266,7 @@ mod tests {
                 force_relay: false,
                 disable_auto_relay_fallback: false,
                 auto_virtual_ip: None,
+                civ6_host_ip_override: None,
             },
             "10.144.144.1",
             "10.144.144.1",
@@ -2329,6 +2341,265 @@ mod tests {
         assert!(updated.allow_wol_relay);
         assert!(updated.wol_whitelist_only);
         assert_eq!(updated.room_secret, before_secret);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_civ6_invalid_target_rejected_and_probe_owner_isolated() {
+        let dir = std::env::temp_dir().join(format!("lanlink_civ6_guard_{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(dir.clone(), None, Arc::new(tokio::sync::Notify::new())).unwrap();
+
+        // 1. Invalid / non-RFC1918 target_host_ip must fail fast without mutating persisted state
+        let err_bad = state
+            .toggle_civ6_addon(true, Some("not-an-ip".into()), None)
+            .await
+            .unwrap_err();
+        assert!(err_bad.contains("格式无效"), "got: {err_bad}");
+        let err_pub = state
+            .toggle_civ6_addon(true, Some("8.8.8.8".into()), None)
+            .await
+            .unwrap_err();
+        assert!(err_pub.contains("RFC1918"), "got: {err_pub}");
+        assert!(
+            !state.persisted.read().await.rooms[0].civ6_addon,
+            "invalid target must not persist civ6_addon=true"
+        );
+
+        // 2. Effective broadcast ports must strip Civ6 service ports when Civ6 is active
+        let filtered = crate::state::effective_broadcast_ports_for_room(
+            &[4445, 62900, 62901, 62902, 62903, 62056, 27015],
+            17890,
+            true,
+        );
+        assert_eq!(filtered, vec![4445, 27015]);
+        let unfiltered = crate::state::effective_broadcast_ports_for_room(
+            &[4445, 62900, 27015],
+            17890,
+            false,
+        );
+        assert_eq!(unfiltered, vec![4445, 62900, 27015]);
+
+        // 3. No-TUN Client room that does NOT own Civ6 bridge (or has stale generation) must reject probe
+        let ctx = crate::adapters::civ6::Civ6ProbeContext {
+            enabled: true,
+            owner_session_id: Some("sess-other".into()),
+            owner_session_gen: Some(2),
+            active_mode: Some(NetworkMode::NoTun),
+            active_role: Some(crate::models::RoomRole::Client),
+            active_local_vip: Some("10.144.144.2".parse().unwrap()),
+            active_notun_tunnel_port: Some(41234),
+            target_host_ip: "10.144.144.1".into(),
+        };
+        let err_owner = crate::adapters::civ6::Civ6AddonManager::probe_with_context(
+            &ctx,
+            None,
+            Some("10.144.145.2".parse().unwrap()),
+            Some(NetworkMode::NoTun),
+            Some(crate::models::RoomRole::Client),
+            Some("sess-mine"),
+            Some(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_owner.contains("尚未接管"),
+            "must reject cross-session No-TUN probe, got: {err_owner}"
+        );
+        // Same session_id but mismatched generation (in-place hot reload race) must also be rejected
+        let err_gen = crate::adapters::civ6::Civ6AddonManager::probe_with_context(
+            &ctx,
+            None,
+            Some("10.144.144.2".parse().unwrap()),
+            Some(NetworkMode::NoTun),
+            Some(crate::models::RoomRole::Client),
+            Some("sess-other"),
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_gen.contains("尚未接管"),
+            "must reject cross-generation No-TUN probe, got: {err_gen}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_civ6_b1_b3_b4_state_consistency_guards() {
+        let dir = std::env::temp_dir().join(format!("lanlink_civ6_b134_{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(dir.clone(), None, Arc::new(tokio::sync::Notify::new())).unwrap();
+        let room_id = state.persisted.read().await.rooms[0].id.clone();
+
+        // B4: Poller minimal delta adjustments MUST preserve concurrent Civ6/broadcast toggles.
+        let mut req = StartSessionRequest {
+            role: crate::models::RoomRole::Client,
+            nickname: "Player1".into(),
+            room_name: "civ6-room".into(),
+            room_secret: "secret123".into(),
+            mode: NetworkMode::Tun,
+            peer_uris: Vec::new(),
+            enable_kcp: false,
+            virtual_ip_override: None,
+            host_virtual_ip_override: Some("10.144.144.1".into()),
+            broadcast_relay: true,
+            broadcast_ports: vec![4445],
+            civ6_addon: true,
+            concurrent: false,
+            room_id: Some(room_id.clone()),
+            label: Some("civ6-room".into()),
+            game_presets: Vec::new(),
+            use_public_relays: Some(false),
+            custom_port_forwards: Vec::new(),
+            proxy_networks: Vec::new(),
+            accept_routes: Vec::new(),
+            allow_wol_relay: false,
+            wol_allowed_macs: None,
+            enable_quic_proxy: false,
+            latency_first: true,
+            use_smoltcp: false,
+            listen_port: None,
+            mtu: None,
+            force_relay: false,
+            disable_auto_relay_fallback: false,
+            auto_virtual_ip: Some("10.144.144.8".into()),
+            civ6_host_ip_override: Some("10.144.144.9".into()),
+        };
+        crate::state::session::lifecycle::apply_session_auto_adjustment(
+            &mut req,
+            crate::state::session::lifecycle::SessionAutoAdjustment::SyncHostVip(
+                "10.144.200.1".into(),
+            ),
+        );
+        assert_eq!(req.host_virtual_ip_override.as_deref(), Some("10.144.200.1"));
+        assert_eq!(req.auto_virtual_ip, None);
+        assert!(req.civ6_addon);
+        assert_eq!(req.civ6_host_ip_override.as_deref(), Some("10.144.144.9"));
+        assert!(req.broadcast_relay);
+
+        crate::state::session::lifecycle::apply_session_auto_adjustment(
+            &mut req,
+            crate::state::session::lifecycle::SessionAutoAdjustment::AvoidClientVipConflict(
+                "10.144.200.7".into(),
+            ),
+        );
+        assert_eq!(req.auto_virtual_ip.as_deref(), Some("10.144.200.7"));
+        assert!(req.civ6_addon);
+        assert_eq!(req.civ6_host_ip_override.as_deref(), Some("10.144.144.9"));
+
+        // B3: When all requested broadcast ports are filtered out by active Civ6,
+        // `toggle_broadcast_relay` MUST return Err without mutating `persisted` or `slot.last_req`.
+        let mut tun_req = req.clone();
+        tun_req.broadcast_relay = false;
+        tun_req.broadcast_ports = Vec::new();
+        let tun_slot = Arc::new(crate::state::SessionSlot {
+            session_id: "sess-tun-b3".into(),
+            room_id: Some(room_id.clone()),
+            label: "room-b3".into(),
+            dev_name: "LanLink".into(),
+            gen: 1,
+            is_ephemeral: false,
+            seen_expected_host: std::sync::atomic::AtomicBool::new(true),
+            udp_p2p_loss_streak: std::sync::atomic::AtomicU8::new(0),
+            auto_relay_fallback_triggered: std::sync::atomic::AtomicBool::new(false),
+            fw_subnet_cidr: tokio::sync::RwLock::new(None),
+            traffic_tracker: tokio::sync::RwLock::new(Default::default()),
+            info: tokio::sync::RwLock::new(crate::models::ActiveSessionInfo {
+                session_id: "sess-tun-b3".into(),
+                room_id: Some(room_id.clone()),
+                label: "room-b3".into(),
+                dev_name: "LanLink".into(),
+                status: crate::models::SessionStatus::Connected,
+                mode: NetworkMode::Tun,
+                role: crate::models::RoomRole::Host,
+                room_name: "civ6-room".into(),
+                virtual_ip: "10.144.144.1".into(),
+                host_virtual_ip: "10.144.144.1".into(),
+                civ6_addon: true,
+                ..Default::default()
+            }),
+            room_secret: tokio::sync::RwLock::new(Some("secret123".into())),
+            last_req: tokio::sync::RwLock::new(tun_req),
+            peers: tokio::sync::RwLock::new(Vec::new()),
+            peer_vips_shared: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            runner: tokio::sync::Mutex::new(None),
+            poller_task: tokio::sync::Mutex::new(None),
+            poke_listener: tokio::sync::Mutex::new(None),
+            wol_listener: tokio::sync::Mutex::new(None),
+            civ6_notun_tunnel_port: tokio::sync::RwLock::new(None),
+            civ6_notun_applied_target: tokio::sync::RwLock::new(None),
+            bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
+            ephemeral_port_forwards: tokio::sync::RwLock::new(Vec::new()),
+        });
+        state.sessions.write().await.push(Arc::clone(&tun_slot));
+        let b3_err = state
+            .toggle_broadcast_relay(true, Some(vec![62900, 62901]), Some("sess-tun-b3"))
+            .await
+            .unwrap_err();
+        assert!(b3_err.contains("62900-62903"), "got: {b3_err}");
+        assert!(
+            !state.persisted.read().await.rooms[0].broadcast_relay,
+            "B3: failed broadcast toggle must not persist broadcast_relay=true"
+        );
+        assert!(
+            !tun_slot.last_req.read().await.broadcast_relay,
+            "B3: failed broadcast toggle must not mutate slot.last_req.broadcast_relay"
+        );
+
+        // B1: Disabling No-TUN Client Civ6 when tunnel-cleanup hot-reload fails MUST return Err
+        // rather than swallowing the error and falsely reporting success.
+        let mut notun_req = req.clone();
+        notun_req.mode = NetworkMode::NoTun;
+        notun_req.role = crate::models::RoomRole::Client;
+        let notun_slot = Arc::new(crate::state::SessionSlot {
+            session_id: "sess-notun-b1".into(),
+            room_id: Some(room_id.clone()),
+            label: "room-b1".into(),
+            dev_name: "LanLink".into(),
+            gen: 2,
+            is_ephemeral: false,
+            seen_expected_host: std::sync::atomic::AtomicBool::new(true),
+            udp_p2p_loss_streak: std::sync::atomic::AtomicU8::new(0),
+            auto_relay_fallback_triggered: std::sync::atomic::AtomicBool::new(false),
+            fw_subnet_cidr: tokio::sync::RwLock::new(None),
+            traffic_tracker: tokio::sync::RwLock::new(Default::default()),
+            info: tokio::sync::RwLock::new(crate::models::ActiveSessionInfo {
+                session_id: "sess-notun-b1".into(),
+                room_id: Some(room_id.clone()),
+                label: "room-b1".into(),
+                dev_name: "LanLink".into(),
+                status: crate::models::SessionStatus::Connected,
+                mode: NetworkMode::NoTun,
+                role: crate::models::RoomRole::Client,
+                room_name: "civ6-room".into(),
+                virtual_ip: "10.144.144.2".into(),
+                host_virtual_ip: "10.144.144.1".into(),
+                civ6_addon: true,
+                ..Default::default()
+            }),
+            room_secret: tokio::sync::RwLock::new(Some("secret123".into())),
+            last_req: tokio::sync::RwLock::new(notun_req),
+            peers: tokio::sync::RwLock::new(Vec::new()),
+            peer_vips_shared: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            runner: tokio::sync::Mutex::new(None),
+            poller_task: tokio::sync::Mutex::new(None),
+            poke_listener: tokio::sync::Mutex::new(None),
+            wol_listener: tokio::sync::Mutex::new(None),
+            civ6_notun_tunnel_port: tokio::sync::RwLock::new(Some(41234)),
+            civ6_notun_applied_target: tokio::sync::RwLock::new(Some("10.144.144.1".into())),
+            bound_notun_ports: tokio::sync::RwLock::new(Vec::new()),
+            ephemeral_port_forwards: tokio::sync::RwLock::new(Vec::new()),
+        });
+        state.sessions.write().await.push(Arc::clone(&notun_slot));
+        let b1_err = state
+            .toggle_civ6_addon(false, None, Some("sess-notun-b1"))
+            .await
+            .unwrap_err();
+        assert!(
+            b1_err.contains("回收免权限隧道映射失败"),
+            "B1: failed disable reload must surface error, got: {b1_err}"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

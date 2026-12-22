@@ -1,5 +1,5 @@
 mod actions;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod poller;
 
 use std::net::Ipv4Addr;

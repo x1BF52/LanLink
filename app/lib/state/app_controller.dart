@@ -1586,11 +1586,13 @@ class AppController extends ChangeNotifier {
     String adapterId,
     String action, {
     String? targetHostIp,
+    String? sessionId,
   }) =>
       _client.runAdapterAction(
         adapterId: adapterId,
         action: action,
         targetHostIp: targetHostIp,
+        sessionId: sessionId,
       );
 
   /// Opens `<data_dir>/plugins` in the OS file manager so users can drop JSON game preset plugins.
@@ -2204,8 +2206,8 @@ class AppController extends ChangeNotifier {
         sessionId: sessionId,
       );
 
-  Future<String> probeCiv6({String? targetHostIp}) =>
-      _client.probeCiv6(targetHostIp: targetHostIp);
+  Future<String> probeCiv6({String? targetHostIp, String? sessionId}) =>
+      _client.probeCiv6(targetHostIp: targetHostIp, sessionId: sessionId);
 
   Future<void> runDiagnostics() async {
     _enterBusy();

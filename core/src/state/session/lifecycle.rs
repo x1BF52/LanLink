@@ -33,6 +33,29 @@ use crate::state::{AppState, SessionSlot, SessionTrafficTracker, MAX_CONCURRENT_
 
 use super::{collect_default_relay_uris, expand_protocols, pick_free_dev_name};
 
+/// Minimal delta mutations applied by background poller tasks inside `session_op_lock`
+/// onto the latest `slot.last_req` so concurrent same-generation user toggles are never lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionAutoAdjustment {
+    SyncHostVip(String),
+    AvoidClientVipConflict(String),
+}
+
+pub(crate) fn apply_session_auto_adjustment(
+    req: &mut StartSessionRequest,
+    adjustment: SessionAutoAdjustment,
+) {
+    match adjustment {
+        SessionAutoAdjustment::SyncHostVip(next_vip) => {
+            req.host_virtual_ip_override = Some(next_vip);
+            req.auto_virtual_ip = None;
+        }
+        SessionAutoAdjustment::AvoidClientVipConflict(new_vip) => {
+            req.auto_virtual_ip = Some(new_vip);
+        }
+    }
+}
+
 impl AppState {
     /// Verify that a persisted saved room still holds the same identity (name, decrypted secret,
     /// and role) as a running/reloading session before inheriting its Pro config, port forwards,
@@ -158,6 +181,7 @@ impl AppState {
                 force_relay: false,
                 disable_auto_relay_fallback: false,
                 auto_virtual_ip: None,
+                civ6_host_ip_override: None,
             },
             false,
             profile.civ6_addon,
@@ -278,9 +302,9 @@ impl AppState {
             if let Some((repl_id, mut prev_req, prev_ephemeral, prev_civ6)) = rollback_snapshot {
                 let old_slot_gone = self.find_slot(Some(repl_id.as_str())).await.is_none();
                 if old_slot_gone && !self.is_shutting_down() {
-                    // Restore previous room concurrently with any surviving sibling rooms so
-                    // sibling rooms are never touched during single-slot hot-reload recovery.
-                    prev_req.concurrent = !self.sessions.read().await.is_empty();
+                    // Pass `Some(repl_id)` so the restored slot preserves the EXACT original
+                    // `session_id` and `other_slots` leaves any surviving sibling rooms untouched.
+                    prev_req.concurrent = false;
                     self.append_log(
                         "warn",
                         "session",
@@ -288,7 +312,7 @@ impl AppState {
                     )
                     .await;
                     if let Err(rec_err) = self
-                        .start_session_locked_inner(prev_req, prev_ephemeral, prev_civ6, None)
+                        .start_session_locked_inner(prev_req, prev_ephemeral, prev_civ6, Some(repl_id))
                         .await
                     {
                         self.append_log(
@@ -1002,6 +1026,20 @@ impl AppState {
             effective_mtu: normalized_req.mtu,
         };
 
+        let civ6_applied_target = if civ6_tunnel_port.is_some() {
+            Some(
+                normalized_req
+                    .civ6_host_ip_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&host_virtual_ip)
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
         let slot = Arc::new(SessionSlot {
             session_id: session_id.clone(),
             room_id: normalized_req.room_id.clone(),
@@ -1026,6 +1064,7 @@ impl AppState {
             poke_listener: Mutex::new(None),
             wol_listener: Mutex::new(None),
             civ6_notun_tunnel_port: RwLock::new(civ6_tunnel_port),
+            civ6_notun_applied_target: RwLock::new(civ6_applied_target),
             bound_notun_ports: RwLock::new(bound_notun_pairs),
             ephemeral_port_forwards: RwLock::new(ephemeral_rules),
         });
@@ -1295,18 +1334,33 @@ impl AppState {
             let prev_civ6_owner = self.civ6_owner_session_id.read().await.clone();
             let prev_owner_restore = if let Some(ref prev_oid) = prev_civ6_owner {
                 if prev_oid != &slot.session_id {
-                    let prev_enabled = self.civ6.lock().await.snapshot().await.enabled;
+                    let prev_enabled = self.civ6.lock().await.is_enabled();
                     if prev_enabled {
                         if let Some(ps) = self.find_slot(Some(prev_oid)).await {
-                            let info = ps.info.read().await;
+                            // Never nest `info` and `last_req` locks across `.await`!
+                            let (prev_mode, prev_role, prev_local, prev_default_host) = {
+                                let info = ps.info.read().await;
+                                (
+                                    info.mode,
+                                    info.role,
+                                    info.virtual_ip.clone(),
+                                    info.host_virtual_ip.clone(),
+                                )
+                            };
+                            let prev_override = ps.last_req.read().await.civ6_host_ip_override.clone();
                             let port = *ps.civ6_notun_tunnel_port.read().await;
+                            let prev_target = prev_override
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(prev_default_host);
                             Some((
                                 prev_oid.clone(),
-                                info.mode,
-                                info.role,
-                                info.virtual_ip.clone(),
-                                info.host_virtual_ip.clone(),
+                                ps.gen,
+                                prev_mode,
+                                prev_role,
+                                prev_local,
+                                prev_target,
                                 port,
+                                ps.peer_vips_shared.clone(),
                             ))
                         } else {
                             None
@@ -1320,14 +1374,23 @@ impl AppState {
             } else {
                 None
             };
+            let civ6_target_host = normalized_req
+                .civ6_host_ip_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&host_virtual_ip);
             let enable_res = {
                 let mut civ6 = self.civ6.lock().await;
                 civ6.enable(
+                    Some(slot.session_id.clone()),
+                    Some(slot.gen),
                     normalized_req.mode,
                     normalized_req.role,
                     &virtual_ip,
-                    &host_virtual_ip,
+                    civ6_target_host,
                     civ6_tunnel_port,
+                    Some(slot.peer_vips_shared.clone()),
                 )
                 .await
             };
@@ -1342,6 +1405,7 @@ impl AppState {
                     }
                     *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
                     slot.info.write().await.civ6_addon = true;
+                    self.reconcile_broadcast_relay_for_civ6().await;
                 }
                 Err(e) => {
                     self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
@@ -1349,22 +1413,33 @@ impl AppState {
                     // Restore previous owner's Civ6 bridge if auto-enable tore it down before failing
                     let restored_prev = if let Some((
                         ref prev_oid,
+                        prev_gen,
                         prev_mode,
                         prev_role,
                         ref prev_local,
                         ref prev_host,
                         prev_port,
+                        prev_peers,
                     )) = prev_owner_restore
                     {
                         let mut civ6 = self.civ6.lock().await;
                         civ6.set_target_host_ip(prev_host.clone());
                         match civ6
-                            .enable(prev_mode, prev_role, prev_local, prev_host, prev_port)
+                            .enable(
+                                Some(prev_oid.clone()),
+                                Some(prev_gen),
+                                prev_mode,
+                                prev_role,
+                                prev_local,
+                                prev_host,
+                                prev_port,
+                                Some(prev_peers),
+                            )
                             .await
                         {
                             Ok(()) => Some(prev_oid.clone()),
                             Err(_) => {
-                                civ6.disable();
+                                civ6.disable_async().await;
                                 None
                             }
                         }
@@ -1471,15 +1546,20 @@ impl AppState {
         if normalized_req.mode == NetworkMode::Tun {
             // Strictly per-room opt-in: ONLY enable broadcast relay when THIS room enabled it,
             // and use THIS room's explicitly configured ports (falling back to 4445 when empty).
+            let civ6_running_on_host =
+                slot.info.read().await.civ6_addon || self.civ6.lock().await.is_enabled();
             let desired_ports = if normalized_req.broadcast_relay {
-                let custom = crate::config::sanitize_broadcast_ports(
+                let custom = super::super::effective_broadcast_ports_for_room(
                     &normalized_req.broadcast_ports,
                     self.listen_port,
+                    civ6_running_on_host,
                 );
                 if !custom.is_empty() {
                     Some(custom)
-                } else {
+                } else if normalized_req.broadcast_ports.is_empty() || !civ6_running_on_host {
                     Some(crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec())
+                } else {
+                    None
                 }
             } else {
                 None
@@ -1995,7 +2075,7 @@ impl AppState {
 
         let is_civ6_owner = self.civ6_owner_session_id.read().await.as_deref() == Some(session_id);
         if is_civ6_owner {
-            self.civ6.lock().await.disable();
+            self.civ6.lock().await.disable_async().await;
             *self.civ6_owner_session_id.write().await = None;
             // Hand off Civ VI adapter cleanly to another connected room that enabled it (skip during in-place slot reload)
             let remaining = if allow_handoff {
@@ -2003,34 +2083,64 @@ impl AppState {
             } else {
                 Vec::new()
             };
+            let mut handed_off = false;
             for cand in remaining {
-                let wants_civ6 = cand.last_req.read().await.civ6_addon;
-                let (is_conn, mode, role, vip, host_vip, notun_port) = {
+                let (wants_civ6, civ6_override) = {
+                    let lr = cand.last_req.read().await;
+                    (lr.civ6_addon, lr.civ6_host_ip_override.clone())
+                };
+                // Separate lock scopes: never hold `info` while awaiting `civ6_notun_tunnel_port`!
+                let (is_conn, mode, role, vip, host_vip) = {
                     let s = cand.info.read().await;
                     (
                         s.status == SessionStatus::Connected,
                         s.mode,
                         s.role,
                         s.virtual_ip.clone(),
-                        s.host_virtual_ip.clone(),
-                        *cand.civ6_notun_tunnel_port.read().await,
+                        civ6_override
+                            .filter(|o| !o.trim().is_empty())
+                            .unwrap_or_else(|| s.host_virtual_ip.clone()),
                     )
                 };
+                let notun_port = *cand.civ6_notun_tunnel_port.read().await;
                 if wants_civ6 && is_conn {
                     let ok = {
                         let mut civ6 = self.civ6.lock().await;
                         civ6.set_target_host_ip(host_vip.clone());
-                        civ6.enable(mode, role, &vip, &host_vip, notun_port)
-                            .await
-                            .is_ok()
+                        civ6.enable(
+                            Some(cand.session_id.clone()),
+                            Some(cand.gen),
+                            mode,
+                            role,
+                            &vip,
+                            &host_vip,
+                            notun_port,
+                            Some(cand.peer_vips_shared.clone()),
+                        )
+                        .await
+                        .is_ok()
                     };
                     if ok {
                         *self.civ6_owner_session_id.write().await = Some(cand.session_id.clone());
                         cand.info.write().await.civ6_addon = true;
+                        handed_off = true;
                         break;
                     }
                 }
             }
+            if !handed_off && allow_handoff {
+                self.restore_broadcast_relay_after_civ6().await;
+            }
+        }
+
+        if self
+            .suspended_broadcast_owner_session_id
+            .read()
+            .await
+            .as_deref()
+            == Some(session_id)
+        {
+            *self.suspended_broadcast_owner_session_id.write().await = None;
         }
 
         if self.broadcast_owner_session_id.read().await.as_deref() == Some(session_id) {
@@ -2047,12 +2157,13 @@ impl AppState {
                         let lr = cand.last_req.read().await;
                         (lr.broadcast_relay, lr.broadcast_ports.clone())
                     };
-                    let (is_conn_tun, vip_str, host_vip_str) = {
+                    let (is_conn_tun, vip_str, host_vip_str, cand_civ6) = {
                         let s = cand.info.read().await;
                         (
                             s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
                             s.virtual_ip.clone(),
                             s.host_virtual_ip.clone(),
+                            s.civ6_addon,
                         )
                     };
                     if wants && is_conn_tun {
@@ -2064,12 +2175,19 @@ impl AppState {
                         let local_v4 = vip_str
                             .parse::<Ipv4Addr>()
                             .unwrap_or(Ipv4Addr::new(pfx.0, pfx.1, pfx.2, 1));
-                        let mut handoff_ports = crate::config::sanitize_broadcast_ports(
+                        let host_civ6_active =
+                            cand_civ6 || self.civ6.lock().await.is_enabled();
+                        let mut handoff_ports = super::super::effective_broadcast_ports_for_room(
                             &custom_ports,
                             self.listen_port,
+                            host_civ6_active,
                         );
                         if handoff_ports.is_empty() {
-                            handoff_ports = crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
+                            if custom_ports.is_empty() || !host_civ6_active {
+                                handoff_ports = crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
+                            } else {
+                                continue;
+                            }
                         }
                         let mut guard = self.broadcast_relay.lock().await;
                         if let Ok(relay) = LanBroadcastRelay::start(
@@ -2309,17 +2427,26 @@ impl AppState {
         self.hot_reload_session_slot_for_gen(session_id, None, reason, only_if_notun)
     }
 
-    pub(crate) fn hot_reload_session_slot_result<'a>(
+    /// Hot-reload a specific session slot with a pre-built candidate `StartSessionRequest`
+    /// while the caller ALREADY holds `self.session_op_lock`.
+    /// Because `slot.last_req` is never mutated beforehand, `start_session_locked`'s automatic
+    /// rollback snapshot always captures the exact previous working configuration.
+    pub(crate) fn hot_reload_session_slot_with_req_locked<'a>(
         self: &'a Arc<Self>,
         session_id: &'a str,
+        expected_gen: u64,
+        next_req: StartSessionRequest,
+        force_civ6_addon: bool,
         reason: &'a str,
         only_if_notun: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let _op_guard = self.session_op_lock.lock().await;
             let Some(slot) = self.find_slot(Some(session_id)).await else {
                 return Err("目标会话已断开，无法热重载".to_string());
             };
+            if slot.gen != expected_gen {
+                return Err("目标会话已变更，请重试".to_string());
+            }
             let pro_mode = self.persisted.read().await.settings.pro_mode;
             let should_reload = {
                 let s = slot.info.read().await;
@@ -2331,7 +2458,6 @@ impl AppState {
             if !should_reload {
                 return Ok(());
             }
-            let req = slot.last_req.read().await.clone();
             self.append_log(
                 "info",
                 "session",
@@ -2339,7 +2465,12 @@ impl AppState {
             )
             .await;
             if let Err(e) = self
-                .start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
+                .start_session_locked(
+                    next_req,
+                    slot.is_ephemeral,
+                    force_civ6_addon,
+                    Some(slot.session_id.clone()),
+                )
                 .await
             {
                 self.append_log("warn", "session", format!("热重载失败: {e}"))
@@ -2347,6 +2478,64 @@ impl AppState {
                 return Err(e);
             }
             Ok(())
+        })
+    }
+
+    /// Minimal delta adjustments applied by background poller tasks INSIDE `session_op_lock`
+    /// onto the LATEST `slot.last_req`, preventing stale pre-lock snapshots from clobbering
+    /// concurrent same-generation user toggles (e.g. enabling TUN Civ6 or broadcast relay).
+    pub(crate) fn hot_reload_session_slot_with_adjustment<'a>(
+        self: &'a Arc<Self>,
+        session_id: &'a str,
+        expected_gen: u64,
+        adjustment: SessionAutoAdjustment,
+        reason: &'a str,
+        only_if_notun: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let _op_guard = self.session_op_lock.lock().await;
+            let Some(slot) = self.find_slot(Some(session_id)).await else {
+                return Err("目标会话已断开，无法热重载".to_string());
+            };
+            if slot.gen != expected_gen {
+                return Err("目标会话已变更，已跳过过期的自动调整".to_string());
+            }
+            let mut next_req = slot.last_req.read().await.clone();
+            apply_session_auto_adjustment(&mut next_req, adjustment);
+            self.hot_reload_session_slot_with_req_locked(
+                session_id,
+                expected_gen,
+                next_req,
+                false,
+                reason,
+                only_if_notun,
+            )
+            .await
+        })
+    }
+
+    /// Acquires `self.session_op_lock` and delegates to `hot_reload_session_slot_with_req_locked`.
+    #[allow(dead_code)]
+    pub(crate) fn hot_reload_session_slot_with_req<'a>(
+        self: &'a Arc<Self>,
+        session_id: &'a str,
+        expected_gen: u64,
+        next_req: StartSessionRequest,
+        force_civ6_addon: bool,
+        reason: &'a str,
+        only_if_notun: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let _op_guard = self.session_op_lock.lock().await;
+            self.hot_reload_session_slot_with_req_locked(
+                session_id,
+                expected_gen,
+                next_req,
+                force_civ6_addon,
+                reason,
+                only_if_notun,
+            )
+            .await
         })
     }
 

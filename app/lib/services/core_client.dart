@@ -1323,6 +1323,7 @@ class CoreClient {
     required String adapterId,
     required String action,
     String? targetHostIp,
+    String? sessionId,
   }) async {
     final data = _expectMap(
       await _request(
@@ -1332,6 +1333,8 @@ class CoreClient {
           'action': action,
           if (targetHostIp != null && targetHostIp.isNotEmpty)
             'target_host_ip': targetHostIp,
+          if (sessionId != null && sessionId.isNotEmpty)
+            'session_id': sessionId,
         },
       ),
       'runAdapterAction',
@@ -1498,11 +1501,12 @@ class CoreClient {
     });
   }
 
-  Future<String> probeCiv6({String? targetHostIp}) async {
+  Future<String> probeCiv6({String? targetHostIp, String? sessionId}) async {
     final data = _expectMap(
       await _request('POST', '/api/v1/adapters/civ6/probe', body: {
         if (targetHostIp != null && targetHostIp.isNotEmpty)
           'target_host_ip': targetHostIp,
+        if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
       }),
       'probeCiv6',
     );

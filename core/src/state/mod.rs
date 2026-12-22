@@ -1,7 +1,7 @@
 mod games;
 mod relays;
 mod rooms;
-mod session;
+pub(crate) mod session;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -67,9 +67,25 @@ pub(crate) struct SessionSlot {
     pub poke_listener: Mutex<Option<PokeListener>>,
     pub wol_listener: Mutex<Option<WolRelayListener>>,
     pub civ6_notun_tunnel_port: RwLock<Option<u16>>,
+    /// Actual EasyTier No-TUN Civ6 tunnel target IP currently mapped on `civ6_notun_tunnel_port`.
+    pub civ6_notun_applied_target: RwLock<Option<String>>,
     pub bound_notun_ports: RwLock<Vec<(PortProtocol, u16)>>,
     /// Per-session port forwarding rules when running an ephemeral (unsaved) room.
     pub ephemeral_port_forwards: RwLock<Vec<PortForwardRule>>,
+}
+
+/// Single source of truth for effective UDP broadcast relay ports for a room.
+/// Automatically excludes Civ VI service ports (`62900..=62903`, `62056`) when Civ VI add-on is active.
+pub(crate) fn effective_broadcast_ports_for_room(
+    raw_ports: &[u16],
+    listen_port: u16,
+    civ6_active: bool,
+) -> Vec<u16> {
+    let mut ports = crate::config::sanitize_broadcast_ports(raw_ports, listen_port);
+    if civ6_active {
+        ports.retain(|&p| !crate::adapters::civ6::detector::is_civ6_service_port(p));
+    }
+    ports
 }
 
 /// Build preset-managed `PortForwardRule` entries for a list of preset IDs.
@@ -81,6 +97,9 @@ pub(crate) fn build_preset_port_forwards(
     let mut rules = Vec::new();
     for pid in game_presets {
         if let Some(preset) = all_presets.iter().find(|p| &p.id == pid) {
+            if preset.requires_special_adapter {
+                continue;
+            }
             for port in &preset.ports {
                 let exists = rules.iter().any(|r: &PortForwardRule| {
                     r.preset_id.as_deref() == Some(pid.as_str())
@@ -130,6 +149,9 @@ pub(crate) fn sync_preset_port_forwards_for_room(
 
     for pid in game_presets {
         if let Some(preset) = all_presets.iter().find(|p| &p.id == pid) {
+            if preset.requires_special_adapter {
+                continue;
+            }
             for port in &preset.ports {
                 let exists = port_forwards.iter().any(|r| {
                     r.room_id.as_deref() == room_id
@@ -265,6 +287,8 @@ pub struct AppState {
     pub(crate) last_error_session: RwLock<Option<ActiveSessionInfo>>,
     /// Session ID currently owning the host-wide UDP broadcast relay (at most 1 room at a time).
     pub(crate) broadcast_owner_session_id: RwLock<Option<String>>,
+    /// Session ID whose broadcast relay was automatically paused due to Civ VI service port overlap.
+    pub(crate) suspended_broadcast_owner_session_id: RwLock<Option<String>>,
     /// Session ID currently owning the optional Civ VI adapter (at most 1 room at a time).
     pub(crate) civ6_owner_session_id: RwLock<Option<String>>,
     pub diagnostics: RwLock<DiagnosticReport>,
@@ -470,6 +494,7 @@ impl AppState {
             focused_session_id: RwLock::new(None),
             last_error_session: RwLock::new(None),
             broadcast_owner_session_id: RwLock::new(None),
+            suspended_broadcast_owner_session_id: RwLock::new(None),
             civ6_owner_session_id: RwLock::new(None),
             diagnostics: RwLock::new(init_diag),
             auto_start: RwLock::new(AutoStartStatus {
@@ -739,9 +764,9 @@ impl AppState {
 
         let diagnostics = self.diagnostics.read().await.clone();
         let recent_logs = self.logs.read().await.iter().cloned().collect();
-        let civ6_owner_id = self.civ6_owner_session_id.read().await.clone();
-        let mut civ6 = self.civ6.lock().await.snapshot().await;
-        civ6.owner_session_id = civ6_owner_id.clone();
+        // Read Civ6 state + owner atomically under the single `civ6` lock to prevent torn snapshots.
+        let civ6 = self.civ6.lock().await.snapshot().await;
+        let civ6_owner_id = civ6.owner_session_id.clone();
         let update_info = self.update_info.read().await.clone();
         let broadcast_owner_id = self.broadcast_owner_session_id.read().await.clone();
         let broadcast_relay = {

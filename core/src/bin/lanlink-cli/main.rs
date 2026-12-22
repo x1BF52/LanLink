@@ -516,6 +516,7 @@ async fn run_legacy_foreground(
                 force_relay: false,
                 disable_auto_relay_fallback: false,
                 auto_virtual_ip: None,
+                civ6_host_ip_override: None,
             })
             .await?;
         let after = state.snapshot().await;

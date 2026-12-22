@@ -489,7 +489,7 @@ impl AppState {
             }
         }
 
-        let mut synced_host_vip: Option<(String, String)> = None;
+        let mut detected_next_host_vip: Option<String> = None;
         let mut session_changed = false;
         {
             let mut s = slot.info.write().await;
@@ -533,83 +533,60 @@ impl AppState {
                 if dot1_remotes.len() == 1 {
                     let next_vip = dot1_remotes[0].virtual_ip.clone();
                     if next_vip != s.host_virtual_ip {
-                        let prev_vip = s.host_virtual_ip.clone();
-                        s.host_virtual_ip = next_vip.clone();
-                        synced_host_vip = Some((prev_vip, next_vip));
-                        session_changed = true;
+                        detected_next_host_vip = Some(next_vip);
                     }
                 }
             }
         }
 
-        if let Some((ref prev_vip, ref next_vip)) = synced_host_vip {
-            let (prev_override, prev_auto_vip) = {
-                let mut lr = slot.last_req.write().await;
-                let po = lr.host_virtual_ip_override.clone();
-                let pa = lr.auto_virtual_ip.clone();
-                lr.host_virtual_ip_override = Some(next_vip.clone());
-                lr.auto_virtual_ip = None;
-                (po, pa)
-            };
-            let is_civ6_owner =
-                self.civ6_owner_session_id.read().await.as_deref() == Some(slot.session_id.as_str());
-            if is_civ6_owner {
-                let mut civ6 = self.civ6.lock().await;
-                if civ6.is_enabled() {
-                    civ6.set_target_host_ip(next_vip.clone());
-                }
-            }
+        if let Some(ref next_vip) = detected_next_host_vip {
             let need_tun_subnet_align = is_tun_mode
                 && (my_vip.is_empty()
                     || parse_subnet_prefix(&my_vip) != parse_subnet_prefix(next_vip));
             if !is_tun_mode || need_tun_subnet_align {
+                // Pass ONLY the minimal delta (`SyncHostVip`) so the latest `slot.last_req`
+                // is read INSIDE `session_op_lock` and concurrent same-generation user toggles
+                // (e.g. TUN Civ6 / broadcast relay) are never overwritten!
                 let state_reload = Arc::clone(self);
                 let sid = slot.session_id.clone();
                 let expected_gen = slot.gen;
-                let prev_vip_owned = prev_vip.clone();
                 let next_vip_owned = next_vip.clone();
                 let only_notun = !need_tun_subnet_align;
                 tokio::spawn(async move {
-                    state_reload
-                        .hot_reload_session_slot_for_gen(
+                    let _ = state_reload
+                        .hot_reload_session_slot_with_adjustment(
                             &sid,
-                            Some(expected_gen),
+                            expected_gen,
+                            super::lifecycle::SessionAutoAdjustment::SyncHostVip(
+                                next_vip_owned.clone(),
+                            ),
                             &format!("自动同步房主避让网段 ({next_vip_owned})"),
                             only_notun,
                         )
                         .await;
-                    // If reload failed (e.g., new host subnet conflicted with local physical LAN),
-                    // the old slot with `gen == expected_gen` is still live: roll back optimistic VIP edits.
-                    if let Some(live_slot) = state_reload.find_slot(Some(&sid)).await {
-                        if live_slot.gen == expected_gen {
-                            {
-                                let mut s = live_slot.info.write().await;
-                                if s.host_virtual_ip == next_vip_owned {
-                                    s.host_virtual_ip = prev_vip_owned.clone();
-                                }
-                            }
-                            {
-                                let mut lr = live_slot.last_req.write().await;
-                                if lr.host_virtual_ip_override.as_deref()
-                                    == Some(next_vip_owned.as_str())
-                                {
-                                    lr.host_virtual_ip_override = prev_override;
-                                    lr.auto_virtual_ip = prev_auto_vip;
-                                }
-                            }
-                            if state_reload.civ6_owner_session_id.read().await.as_deref()
-                                == Some(sid.as_str())
-                                && !prev_vip_owned.is_empty()
-                            {
-                                let mut civ6 = state_reload.civ6.lock().await;
-                                if civ6.is_enabled() {
-                                    civ6.set_target_host_ip(prev_vip_owned);
-                                }
-                            }
-                            state_reload.broadcast_snapshot().await;
-                        }
-                    }
                 });
+            } else {
+                // Same-subnet TUN update: safe to apply in place without engine reload.
+                slot.info.write().await.host_virtual_ip = next_vip.clone();
+                let has_civ6_override = {
+                    let mut lr = slot.last_req.write().await;
+                    lr.host_virtual_ip_override = Some(next_vip.clone());
+                    lr.auto_virtual_ip = None;
+                    lr.civ6_host_ip_override
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                };
+                session_changed = true;
+                // Only update Civ6 target when no explicit independent `civ6_host_ip_override` is set.
+                if !has_civ6_override {
+                    let mut civ6 = self.civ6.lock().await;
+                    if civ6.is_enabled()
+                        && civ6.owner_session_id() == Some(slot.session_id.as_str())
+                    {
+                        civ6.set_target_host_ip(next_vip.clone());
+                    }
+                }
             }
         }
 
@@ -617,16 +594,14 @@ impl AppState {
         // If an unpinned Client happens to hash to the same `.2..=249` IP as another member,
         // pick a free octet in the same `/24` and smoothly hot-reload instead of stranding the user.
         if allow_auto_reload
-            && synced_host_vip.is_none()
+            && detected_next_host_vip.is_none()
             && !my_vip.is_empty()
             && !my_vip.ends_with(".1")
             && peers.iter().any(|p| !p.is_self && !p.is_public_server && p.virtual_ip == my_vip)
         {
-            let (is_client, has_override) = {
-                let info = slot.info.read().await;
-                let lr = slot.last_req.read().await;
-                (info.role == RoomRole::Client, lr.virtual_ip_override.is_some())
-            };
+            // Read `info` and `last_req` in separate scopes (never nest locks).
+            let is_client = slot.info.read().await.role == RoomRole::Client;
+            let has_override = slot.last_req.read().await.virtual_ip_override.is_some();
             if is_client && !has_override {
                 let (a, b, c) = parse_subnet_prefix(&my_vip);
                 let used: std::collections::HashSet<String> = peers
@@ -641,15 +616,17 @@ impl AppState {
                     (cand != my_vip && !used.contains(&cand)).then_some(cand)
                 });
                 if let Some(new_vip) = picked {
-                    slot.last_req.write().await.auto_virtual_ip = Some(new_vip.clone());
                     let state_reload = Arc::clone(self);
                     let sid = slot.session_id.clone();
                     let expected_gen = slot.gen;
                     tokio::spawn(async move {
-                        state_reload
-                            .hot_reload_session_slot_for_gen(
+                        let _ = state_reload
+                            .hot_reload_session_slot_with_adjustment(
                                 &sid,
-                                Some(expected_gen),
+                                expected_gen,
+                                super::lifecycle::SessionAutoAdjustment::AvoidClientVipConflict(
+                                    new_vip.clone(),
+                                ),
                                 &format!("客户端虚拟 IP 冲突，自动避让至 {new_vip}"),
                                 false,
                             )

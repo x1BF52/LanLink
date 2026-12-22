@@ -323,6 +323,10 @@ pub struct StartSessionRequest {
     /// preserved across Simple-mode hot-reloads unlike user-pinned `virtual_ip_override`).
     #[serde(skip)]
     pub auto_virtual_ip: Option<String>,
+    /// Internal runtime-only Civilization VI game host IP override (separate from the room's
+    /// network `host_virtual_ip_override` so redirecting Civ VI never alters unrelated No-TUN forwards).
+    #[serde(skip)]
+    pub civ6_host_ip_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

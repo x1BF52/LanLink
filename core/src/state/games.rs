@@ -694,6 +694,45 @@ impl AppState {
             );
         }
 
+        let connected_tun_slot = match target_slot {
+            Some(ref slot) => {
+                let s = slot.info.read().await;
+                (s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun)
+                    .then(|| Arc::clone(slot))
+            }
+            None => None,
+        };
+
+        // Pre-validate effective broadcast ports BEFORE mutating `persisted` or `slot.last_req`
+        // so returning `Err` when all requested ports overlap Civ VI service ports leaves zero side effects!
+        let prevalidated_live_ports = if enable {
+            if let Some(ref slot) = connected_tun_slot {
+                let room_saved_ports = slot.last_req.read().await.broadcast_ports.clone();
+                let source_ports = sanitized_custom
+                    .clone()
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| (!room_saved_ports.is_empty()).then_some(room_saved_ports))
+                    .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
+                let civ6_running_on_host =
+                    slot.info.read().await.civ6_addon || self.civ6.lock().await.is_enabled();
+                let ports = super::effective_broadcast_ports_for_room(
+                    &source_ports,
+                    self.listen_port,
+                    civ6_running_on_host,
+                );
+                if ports.is_empty() {
+                    return Err(
+                        "请至少提供一个有效的非保留 UDP 广播端口（1024~65535；启用文明 6 插件时将自动避让 62900-62903/62056）".into(),
+                    );
+                }
+                Some(ports)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Persist per-room broadcast relay flag on the target room profile (never as a global switch!)
         let target_room_id = if let Some(ref slot) = target_slot {
             slot.room_id.clone()
@@ -719,15 +758,6 @@ impl AppState {
                 lr.broadcast_ports = clean.clone();
             }
         }
-
-        let connected_tun_slot = match target_slot {
-            Some(ref slot) => {
-                let s = slot.info.read().await;
-                (s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun)
-                    .then(|| Arc::clone(slot))
-            }
-            None => None,
-        };
 
         if enable {
             let Some(slot) = connected_tun_slot else {
@@ -756,19 +786,7 @@ impl AppState {
                 self.broadcast_snapshot().await;
                 return Ok(());
             };
-            // Strictly respect THIS room's configured broadcast ports (never pull in unrelated global presets!).
-            let room_saved_ports = slot.last_req.read().await.broadcast_ports.clone();
-            let source_ports = sanitized_custom
-                .filter(|p| !p.is_empty())
-                .or_else(|| (!room_saved_ports.is_empty()).then_some(room_saved_ports))
-                .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
-            let ports =
-                crate::config::sanitize_broadcast_ports(&source_ports, self.listen_port);
-            if ports.is_empty() {
-                return Err(
-                    "请至少提供一个有效的非保留 UDP 广播端口（1024~65535）".into(),
-                );
-            }
+            let ports = prevalidated_live_ports.unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
             let (local_vip, subnet_prefix) = {
                 let s = slot.info.read().await;
                 let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
@@ -957,13 +975,294 @@ impl AppState {
         Ok(())
     }
 
+    /// Reconcile the live generic LAN broadcast relay whenever Civ VI add-on is enabled on
+    /// this host (even if a DIFFERENT concurrent room currently owns the broadcast relay),
+    /// because local wildcard UDP sockets share the host's `62900..=62903`/`62056` port space.
+    pub(crate) async fn reconcile_broadcast_relay_for_civ6(&self) {
+        let Some(owner_sid) = self.broadcast_owner_session_id.read().await.clone() else {
+            return;
+        };
+        let Some(owner_slot) = self.find_slot(Some(owner_sid.as_str())).await else {
+            return;
+        };
+        let (local_vip, subnet_prefix) = {
+            let s = owner_slot.info.read().await;
+            let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
+                HOST_DEFAULT_VIP
+            } else {
+                &s.host_virtual_ip
+            });
+            let vip = s
+                .virtual_ip
+                .parse::<Ipv4Addr>()
+                .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
+            (vip, prefix)
+        };
+        let mut guard = self.broadcast_relay.lock().await;
+        let has_conflict = guard.as_ref().is_some_and(|r| {
+            r.ports
+                .iter()
+                .chain(r.bound_ports.iter())
+                .any(|&p| crate::adapters::civ6::detector::is_civ6_service_port(p))
+        });
+        if !has_conflict {
+            return;
+        }
+        let prev_ports = guard
+            .as_ref()
+            .map(|r| r.ports.clone())
+            .unwrap_or_default();
+        if let Some(mut existing) = guard.take() {
+            existing.stop();
+        }
+        let filtered =
+            super::effective_broadcast_ports_for_room(&prev_ports, self.listen_port, true);
+        if filtered.is_empty() {
+            drop(guard);
+            *self.broadcast_owner_session_id.write().await = None;
+            *self.suspended_broadcast_owner_session_id.write().await = Some(owner_sid);
+            owner_slot.info.write().await.broadcast_relay = false;
+            self.append_log(
+                "info",
+                "broadcast",
+                "已为文明 6 专属插件自动暂停占用 62900-62903/62056 的通用广播转发",
+            )
+            .await;
+            return;
+        }
+        match LanBroadcastRelay::start(
+            filtered.clone(),
+            owner_slot.peer_vips_shared.clone(),
+            local_vip,
+            subnet_prefix,
+            self.listen_port,
+        ) {
+            Ok(relay) => {
+                *guard = Some(relay);
+                drop(guard);
+                self.append_log(
+                    "info",
+                    "broadcast",
+                    format!(
+                        "通用广播转发已自动避让文明 6 端口，继续监听端口: {:?}",
+                        filtered
+                    ),
+                )
+                .await;
+            }
+            Err(e) => {
+                drop(guard);
+                *self.broadcast_owner_session_id.write().await = None;
+                owner_slot.info.write().await.broadcast_relay = false;
+                self.append_log(
+                    "warn",
+                    "broadcast",
+                    format!("避让文明 6 端口后重启通用广播失败: {e}"),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Restore any generic LAN broadcast relay ports that were filtered or paused while
+    /// Civ VI add-on was active on this host.
+    pub(crate) async fn restore_broadcast_relay_after_civ6(&self) {
+        if self.civ6.lock().await.is_enabled() {
+            return;
+        }
+        let current_owner_sid = self.broadcast_owner_session_id.read().await.clone();
+        if let Some(owner_sid) = current_owner_sid {
+            let Some(owner_slot) = self.find_slot(Some(owner_sid.as_str())).await else {
+                return;
+            };
+            let (wants, raw_ports) = {
+                let lr = owner_slot.last_req.read().await;
+                (lr.broadcast_relay, lr.broadcast_ports.clone())
+            };
+            if !wants {
+                return;
+            }
+            let desired_ports = {
+                let mut p = super::effective_broadcast_ports_for_room(
+                    &raw_ports,
+                    self.listen_port,
+                    false,
+                );
+                if p.is_empty() {
+                    p = crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
+                }
+                p
+            };
+            let (is_conn_tun, local_vip, subnet_prefix) = {
+                let s = owner_slot.info.read().await;
+                let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
+                    HOST_DEFAULT_VIP
+                } else {
+                    &s.host_virtual_ip
+                });
+                let vip = s
+                    .virtual_ip
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
+                (
+                    s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
+                    vip,
+                    prefix,
+                )
+            };
+            if !is_conn_tun {
+                return;
+            }
+            let mut guard = self.broadcast_relay.lock().await;
+            let already_same = guard.as_ref().is_some_and(|r| {
+                r.ports == desired_ports
+                    && r.bound_ports == desired_ports
+                    && r.failed_ports.is_empty()
+            });
+            if already_same {
+                return;
+            }
+            let prev_ports = guard.as_ref().map(|r| r.ports.clone());
+            if let Some(mut existing) = guard.take() {
+                existing.stop();
+            }
+            match LanBroadcastRelay::start(
+                desired_ports.clone(),
+                owner_slot.peer_vips_shared.clone(),
+                local_vip,
+                subnet_prefix,
+                self.listen_port,
+            ) {
+                Ok(relay) => {
+                    *guard = Some(relay);
+                    drop(guard);
+                    self.append_log(
+                        "info",
+                        "broadcast",
+                        format!("文明 6 插件已关闭，已恢复通用广播端口监听: {:?}", desired_ports),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    if let Some(old_ports) = prev_ports.filter(|p| !p.is_empty()) {
+                        if let Ok(restored) = LanBroadcastRelay::start(
+                            old_ports,
+                            owner_slot.peer_vips_shared.clone(),
+                            local_vip,
+                            subnet_prefix,
+                            self.listen_port,
+                        ) {
+                            *guard = Some(restored);
+                        }
+                    }
+                    drop(guard);
+                    tracing::warn!("关闭文明 6 后恢复通用广播端口失败: {e}");
+                }
+            }
+            return;
+        }
+
+        // No current broadcast owner: prefer the EXACT room whose broadcast relay was suspended
+        // by Civ VI port overlap before falling back to any other eligible connected TUN room.
+        let preferred_sid = self.suspended_broadcast_owner_session_id.write().await.take();
+        let mut slots = self.sessions.read().await.clone();
+        if let Some(ref pref) = preferred_sid {
+            if let Some(pos) = slots.iter().position(|s| &s.session_id == pref) {
+                let first = slots.remove(pos);
+                slots.insert(0, first);
+            }
+        }
+        for cand in slots {
+            let (wants, raw_ports) = {
+                let lr = cand.last_req.read().await;
+                (lr.broadcast_relay, lr.broadcast_ports.clone())
+            };
+            if !wants {
+                continue;
+            }
+            let (is_conn_tun, local_vip, subnet_prefix) = {
+                let s = cand.info.read().await;
+                let prefix = parse_subnet_prefix(if s.host_virtual_ip.is_empty() {
+                    HOST_DEFAULT_VIP
+                } else {
+                    &s.host_virtual_ip
+                });
+                let vip = s
+                    .virtual_ip
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or(Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
+                (
+                    s.status == SessionStatus::Connected && s.mode == NetworkMode::Tun,
+                    vip,
+                    prefix,
+                )
+            };
+            if !is_conn_tun {
+                continue;
+            }
+            let mut desired_ports = super::effective_broadcast_ports_for_room(
+                &raw_ports,
+                self.listen_port,
+                false,
+            );
+            if desired_ports.is_empty() {
+                desired_ports = crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
+            }
+            let mut guard = self.broadcast_relay.lock().await;
+            if let Ok(relay) = LanBroadcastRelay::start(
+                desired_ports.clone(),
+                cand.peer_vips_shared.clone(),
+                local_vip,
+                subnet_prefix,
+                self.listen_port,
+            ) {
+                *guard = Some(relay);
+                drop(guard);
+                *self.broadcast_owner_session_id.write().await = Some(cand.session_id.clone());
+                cand.info.write().await.broadcast_relay = true;
+                self.append_log(
+                    "info",
+                    "broadcast",
+                    format!("文明 6 插件已关闭，已自动恢复通用广播转发: {:?}", desired_ports),
+                )
+                .await;
+                break;
+            }
+        }
+    }
+
     pub async fn toggle_civ6_addon(
         self: &Arc<Self>,
         enable: bool,
         target_host_ip: Option<String>,
         session_id: Option<&str>,
     ) -> Result<(), String> {
-        let op_guard = self.session_op_lock.lock().await;
+        // Validate explicit target_host_ip BEFORE mutating any persisted or runtime state!
+        let validated_explicit_target = match target_host_ip
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let parsed = raw.parse::<Ipv4Addr>().map_err(|_| {
+                    format!("目标文明 6 房主 IP 格式无效: {raw}（需为内网 IPv4，例如 10.144.144.1）")
+                })?;
+                if !parsed.is_private()
+                    || parsed.is_loopback()
+                    || parsed.is_multicast()
+                    || parsed.is_unspecified()
+                    || parsed.is_broadcast()
+                    || parsed.is_link_local()
+                {
+                    return Err(format!(
+                        "目标文明 6 房主 IP 必须为 RFC1918 内网单播地址（如 10.144.144.1），不支持: {raw}"
+                    ));
+                }
+                Some(raw)
+            }
+            None => None,
+        };
+
+        let _op_guard = self.session_op_lock.lock().await;
         let target_slot = self.find_slot(session_id).await;
         if session_id.is_some() && target_slot.is_none() {
             return Err("目标会话已结束，请刷新后重试".into());
@@ -993,10 +1292,7 @@ impl AppState {
             false
         };
         let prev_slot_civ6 = if let Some(ref slot) = target_slot {
-            let mut lr = slot.last_req.write().await;
-            let prev = lr.civ6_addon;
-            lr.civ6_addon = enable;
-            prev
+            slot.last_req.read().await.civ6_addon
         } else {
             false
         };
@@ -1010,12 +1306,93 @@ impl AppState {
                 || target_slot
                     .as_ref()
                     .is_some_and(|s| current_owner.as_deref() == Some(s.session_id.as_str()));
-            if should_stop {
-                self.civ6.lock().await.disable();
+
+            if let Some(ref slot) = target_slot {
+                // Separate lock scopes: never hold one lock while awaiting another!
+                let (is_connected, mode, role) = {
+                    let s = slot.info.read().await;
+                    (s.status == SessionStatus::Connected, s.mode, s.role)
+                };
+                let has_notun_tunnel = slot.civ6_notun_tunnel_port.read().await.is_some();
+                if is_connected
+                    && mode == NetworkMode::NoTun
+                    && role == RoomRole::Client
+                    && has_notun_tunnel
+                {
+                    let mut next_req = slot.last_req.read().await.clone();
+                    next_req.civ6_addon = false;
+                    next_req.civ6_host_ip_override = None;
+                    let reload_sid = slot.session_id.clone();
+                    let expected_gen = slot.gen;
+                    if let Err(e) = self
+                        .hot_reload_session_slot_with_req_locked(
+                            &reload_sid,
+                            expected_gen,
+                            next_req,
+                            false,
+                            "关闭文明 6 插件并回收免权限隧道映射",
+                            true,
+                        )
+                        .await
+                    {
+                        // Reconcile persisted `room.civ6_addon` with the REAL surviving live state
+                        // after rollback so UI, persisted config, EasyTier tunnel, and bridge never diverge!
+                        let ctx = self.civ6.lock().await.probe_context();
+                        let still_active_here = ctx.enabled
+                            && ctx.owner_session_id.as_deref() == Some(reload_sid.as_str());
+                        if let Some(ref rid) = target_room_id {
+                            let desired_persisted = if still_active_here {
+                                prev_room_civ6
+                            } else {
+                                false
+                            };
+                            let _ = self
+                                .mutate_persisted(|cfg| {
+                                    if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                                        room.civ6_addon = desired_persisted;
+                                    }
+                                    Ok(())
+                                })
+                                .await;
+                        }
+                        self.broadcast_snapshot().await;
+                        return Err(format!(
+                            "关闭文明 6 插件并回收免权限隧道映射失败: {e}（已保持当前实际状态，请稍后重试或重新连接房间）"
+                        ));
+                    }
+                    // Reload succeeded without Civ6 tunnel; ensure manager is disabled if still held by this slot.
+                    if self.civ6_owner_session_id.read().await.as_deref()
+                        == Some(reload_sid.as_str())
+                    {
+                        self.civ6.lock().await.disable_async().await;
+                        *self.civ6_owner_session_id.write().await = None;
+                    }
+                    if should_stop {
+                        self.restore_broadcast_relay_after_civ6().await;
+                    }
+                    self.append_log("info", "civ6", "已关闭当前房间的文明 6 可选适配插件")
+                        .await;
+                    self.broadcast_snapshot().await;
+                    return Ok(());
+                }
+
+                if should_stop {
+                    self.civ6.lock().await.disable_async().await;
+                    *self.civ6_owner_session_id.write().await = None;
+                }
+                {
+                    let mut lr = slot.last_req.write().await;
+                    lr.civ6_addon = false;
+                    lr.civ6_host_ip_override = None;
+                }
+                slot.info.write().await.civ6_addon = false;
+            } else if should_stop {
+                self.civ6.lock().await.disable_async().await;
                 *self.civ6_owner_session_id.write().await = None;
             }
-            if let Some(ref slot) = target_slot {
-                slot.info.write().await.civ6_addon = false;
+
+            if should_stop {
+                self.restore_broadcast_relay_after_civ6().await;
             }
             self.append_log("info", "civ6", "已关闭当前房间的文明 6 可选适配插件")
                 .await;
@@ -1023,13 +1400,14 @@ impl AppState {
             return Ok(());
         }
 
-        let (session, notun_port) = if let Some(ref slot) = target_slot {
-            (
-                slot.info.read().await.clone(),
-                *slot.civ6_notun_tunnel_port.read().await,
-            )
+        // Separate lock scopes (never hold `info` guard across `.await` of sibling locks!)
+        let (session, notun_port, applied_notun_target) = if let Some(ref slot) = target_slot {
+            let info = slot.info.read().await.clone();
+            let port = *slot.civ6_notun_tunnel_port.read().await;
+            let applied = slot.civ6_notun_applied_target.read().await.clone();
+            (info, port, applied)
         } else {
-            (crate::models::ActiveSessionInfo::default(), None)
+            (crate::models::ActiveSessionInfo::default(), None, None)
         };
 
         // When not connected, simply persist the room's `civ6_addon = true` preference (starts automatically on connect).
@@ -1044,24 +1422,13 @@ impl AppState {
             return Ok(());
         };
 
-        let host_ip = target_host_ip
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                s.parse::<Ipv4Addr>().is_ok_and(|ip| {
-                    ip.is_private()
-                        && !ip.is_loopback()
-                        && !ip.is_multicast()
-                        && !ip.is_unspecified()
-                        && !ip.is_broadcast()
-                })
-            })
-            .unwrap_or_else(|| {
-                if session.host_virtual_ip.is_empty() {
-                    HOST_DEFAULT_VIP.to_string()
-                } else {
-                    session.host_virtual_ip.clone()
-                }
-            });
+        let host_ip = validated_explicit_target.unwrap_or_else(|| {
+            if session.host_virtual_ip.is_empty() {
+                HOST_DEFAULT_VIP.to_string()
+            } else {
+                session.host_virtual_ip.clone()
+            }
+        });
 
         let local_ip = if session.virtual_ip.is_empty() {
             let prefix = parse_subnet_prefix(&host_ip);
@@ -1071,64 +1438,109 @@ impl AppState {
         };
 
         let prev_owner_id = self.civ6_owner_session_id.read().await.clone();
-        // Capture the previous owner's rebuild parameters before `enable()` calls `disable()`
+        // Capture the previous owner's rebuild parameters before `enable()` calls `disable_async()`
         // on the shared bridge, so a failed room switch can restore the live old-owner bridge.
         let prev_owner_restore = if let Some(ref oid) = prev_owner_id {
-                if let Some(prev_slot) = self.find_slot(Some(oid)).await {
-                    let (prev_mode, prev_role, prev_local, prev_host) = {
-                        let s = prev_slot.info.read().await;
-                        let prev_host_str = if s.host_virtual_ip.is_empty() {
+            if let Some(prev_slot) = self.find_slot(Some(oid)).await {
+                // Separate lock scopes: never hold `info` while reading `last_req`!
+                let (prev_mode, prev_role, prev_vip_str, prev_default_host) = {
+                    let s = prev_slot.info.read().await;
+                    (
+                        s.mode,
+                        s.role,
+                        s.virtual_ip.clone(),
+                        s.host_virtual_ip.clone(),
+                    )
+                };
+                let prev_override = prev_slot
+                    .last_req
+                    .read()
+                    .await
+                    .civ6_host_ip_override
+                    .clone();
+                let prev_host_str = prev_override
+                    .filter(|o| !o.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if prev_default_host.is_empty() {
                             HOST_DEFAULT_VIP.to_string()
                         } else {
-                            s.host_virtual_ip.clone()
-                        };
-                        let prefix = parse_subnet_prefix(&prev_host_str);
-                        let prev_host = prev_host_str
-                            .parse::<Ipv4Addr>()
-                            .unwrap_or_else(|_| Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
-                        let prev_local = if s.virtual_ip.is_empty() {
-                            Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 2)
-                        } else {
-                            s.virtual_ip
-                                .parse::<Ipv4Addr>()
-                                .unwrap_or_else(|_| Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 2))
-                        };
-                        (s.mode, s.role, prev_local, prev_host)
-                    };
-                    let prev_port = *prev_slot.civ6_notun_tunnel_port.read().await;
-                    Some((
-                        oid.clone(),
-                        prev_mode,
-                        prev_role,
-                        prev_local,
-                        prev_host,
-                        prev_port,
-                    ))
+                            prev_default_host
+                        }
+                    });
+                let prefix = parse_subnet_prefix(&prev_host_str);
+                let prev_host = prev_host_str
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or_else(|_| Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 1));
+                let prev_local = if prev_vip_str.is_empty() {
+                    Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 2)
                 } else {
-                    None
-                }
+                    prev_vip_str
+                        .parse::<Ipv4Addr>()
+                        .unwrap_or_else(|_| Ipv4Addr::new(prefix.0, prefix.1, prefix.2, 2))
+                };
+                let prev_port = *prev_slot.civ6_notun_tunnel_port.read().await;
+                Some((
+                    oid.clone(),
+                    prev_slot.gen,
+                    prev_mode,
+                    prev_role,
+                    prev_local,
+                    prev_host,
+                    prev_port,
+                    prev_slot.peer_vips_shared.clone(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Compare against the ACTUAL EasyTier applied tunnel target (`civ6_notun_applied_target`),
+        // never inferred from `last_req` (which may have been cleared on a prior disable).
+        let needs_notun_reload = session.mode == NetworkMode::NoTun
+            && session.role == RoomRole::Client
+            && (notun_port.is_none() || applied_notun_target.as_deref() != Some(host_ip.as_str()));
+
+        if needs_notun_reload {
+            // Keep `_op_guard` held across the entire candidate reload, verification, and rollback!
+            let prev_req = slot.last_req.read().await.clone();
+            let prev_expected_target = prev_req
+                .civ6_host_ip_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&session.host_virtual_ip)
+                .to_string();
+            let mut next_req = prev_req.clone();
+            next_req.civ6_addon = true;
+            next_req.civ6_host_ip_override = if host_ip != session.host_virtual_ip {
+                Some(host_ip.clone())
             } else {
                 None
             };
-
-        if session.mode == NetworkMode::NoTun
-            && session.role == RoomRole::Client
-            && notun_port.is_none()
-        {
-            let prev_host_override = slot.last_req.read().await.host_virtual_ip_override.clone();
-            slot.last_req.write().await.host_virtual_ip_override = Some(host_ip.clone());
-            // Persist target host IP and immediately hot-reload the No-TUN slot so EasyTier allocates
-            // the dedicated UDP tunnel port and starts Civ6 in the exact No-TUN Client role.
-            self.civ6.lock().await.set_target_host_ip(host_ip.clone());
             let reload_sid = slot.session_id.clone();
-            drop(op_guard);
-            if let Err(err) = self
-                .hot_reload_session_slot_result(&reload_sid, "启用文明 6 插件", true)
-                .await
-            {
-                slot.last_req.write().await.civ6_addon = prev_slot_civ6;
-                slot.last_req.write().await.host_virtual_ip_override = prev_host_override;
-                slot.info.write().await.civ6_addon = prev_slot_civ6;
+            let expected_gen = slot.gen;
+            let reload_res = self
+                .hot_reload_session_slot_with_req_locked(
+                    &reload_sid,
+                    expected_gen,
+                    next_req,
+                    true,
+                    "启用/更新文明 6 插件",
+                    true,
+                )
+                .await;
+            let live_after = self.find_slot(Some(&reload_sid)).await;
+            let civ6_ctx = self.civ6.lock().await.probe_context();
+            let civ6_actually_active = live_after.as_ref().is_some_and(|s| {
+                civ6_ctx.enabled
+                    && civ6_ctx.owner_session_id.as_deref() == Some(reload_sid.as_str())
+                    && civ6_ctx.owner_session_gen == Some(s.gen)
+                    && civ6_ctx.active_mode == Some(NetworkMode::NoTun)
+                    && civ6_ctx.target_host_ip == host_ip
+            });
+            if let Err(err) = reload_res {
                 if let Some(ref rid) = target_room_id {
                     let _ = self
                         .mutate_persisted(|cfg| {
@@ -1142,18 +1554,148 @@ impl AppState {
                 self.broadcast_snapshot().await;
                 return Err(format!("启用文明 6 插件后热重载失败: {err}"));
             }
+            if !civ6_actually_active {
+                // Roll back the reloaded EasyTier tunnel AND Civ6 runtime cleanly to `prev_req`,
+                // then verify the ACTUAL post-rollback state before reporting the outcome to the user.
+                enum Civ6RollbackOutcome {
+                    Restored,
+                    NetworkOnly,
+                    Failed(String),
+                }
+                let outcome = if let Some(live_slot) = live_after {
+                    let rollback_gen = live_slot.gen;
+                    match self
+                        .hot_reload_session_slot_with_req_locked(
+                            &reload_sid,
+                            rollback_gen,
+                            prev_req,
+                            prev_slot_civ6,
+                            "回滚文明 6 免权限重载",
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            let restored_slot = self.find_slot(Some(&reload_sid)).await;
+                            let rb_ctx = self.civ6.lock().await.probe_context();
+                            if let Some(ref rs) = restored_slot {
+                                let rs_connected =
+                                    rs.info.read().await.status == SessionStatus::Connected;
+                                let rs_port = *rs.civ6_notun_tunnel_port.read().await;
+                                let rs_applied = rs.civ6_notun_applied_target.read().await.clone();
+                                if !rs_connected {
+                                    Civ6RollbackOutcome::Failed("原房间未恢复连接".into())
+                                } else if prev_slot_civ6 {
+                                    let bridge_restored = rb_ctx.enabled
+                                        && rb_ctx.owner_session_id.as_deref()
+                                            == Some(reload_sid.as_str())
+                                        && rb_ctx.owner_session_gen == Some(rs.gen)
+                                        && rb_ctx.active_mode == Some(NetworkMode::NoTun)
+                                        && rb_ctx.target_host_ip == prev_expected_target
+                                        && rs_port.is_some()
+                                        && rs_applied.as_deref()
+                                            == Some(prev_expected_target.as_str());
+                                    if bridge_restored {
+                                        Civ6RollbackOutcome::Restored
+                                    } else {
+                                        Civ6RollbackOutcome::NetworkOnly
+                                    }
+                                } else if rs_port.is_none()
+                                    && (!rb_ctx.enabled
+                                        || rb_ctx.owner_session_id.as_deref()
+                                            != Some(reload_sid.as_str()))
+                                {
+                                    Civ6RollbackOutcome::Restored
+                                } else {
+                                    Civ6RollbackOutcome::NetworkOnly
+                                }
+                            } else {
+                                Civ6RollbackOutcome::Failed("回滚后未找到原会话".into())
+                            }
+                        }
+                        Err(rb_err) => {
+                            tracing::warn!("回滚文明 6 免权限重载失败: {rb_err}");
+                            if let Some(cur_slot) = self.find_slot(Some(&reload_sid)).await {
+                                {
+                                    let mut lr = cur_slot.last_req.write().await;
+                                    lr.civ6_addon = false;
+                                    lr.civ6_host_ip_override = None;
+                                }
+                                cur_slot.info.write().await.civ6_addon = false;
+                            }
+                            Civ6RollbackOutcome::Failed(rb_err)
+                        }
+                    }
+                } else {
+                    Civ6RollbackOutcome::Failed("重载后会话已丢失".into())
+                };
+
+                let final_persisted_civ6 = match outcome {
+                    Civ6RollbackOutcome::Restored => prev_room_civ6,
+                    Civ6RollbackOutcome::NetworkOnly | Civ6RollbackOutcome::Failed(_) => false,
+                };
+                if let Some(ref rid) = target_room_id {
+                    let _ = self
+                        .mutate_persisted(|cfg| {
+                            if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
+                                room.civ6_addon = final_persisted_civ6;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+                self.broadcast_snapshot().await;
+                return match outcome {
+                    Civ6RollbackOutcome::Restored => Err(
+                        "文明 6 免权限桥接启动失败（可能本地 127.0.127.1:62900/62056 被占用），已完整恢复原连接与插件状态，请查看运行日志。"
+                            .into(),
+                    ),
+                    Civ6RollbackOutcome::NetworkOnly => Err(
+                        "文明 6 免权限桥接启动失败；房间网络已恢复，但原文明 6 桥接未能重新启动，请检查 127.0.127.1 端口占用并查看运行日志。"
+                            .into(),
+                    ),
+                    Civ6RollbackOutcome::Failed(rb_err) => Err(format!(
+                        "文明 6 免权限桥接启动失败，且自动回滚原配置失败（{rb_err}），请重新连接房间并查看运行日志。"
+                    )),
+                };
+            }
+            self.broadcast_snapshot().await;
             return Ok(());
+        }
+
+        let prev_civ6_override = slot.last_req.read().await.civ6_host_ip_override.clone();
+        {
+            let mut lr = slot.last_req.write().await;
+            lr.civ6_addon = true;
+            lr.civ6_host_ip_override = if host_ip != session.host_virtual_ip {
+                Some(host_ip.clone())
+            } else {
+                None
+            };
         }
 
         let enable_res = {
             let mut civ6 = self.civ6.lock().await;
             civ6.set_target_host_ip(host_ip.clone());
-            civ6.enable(session.mode, session.role, &local_ip, &host_ip, notun_port)
-                .await
+            civ6.enable(
+                Some(slot.session_id.clone()),
+                Some(slot.gen),
+                session.mode,
+                session.role,
+                &local_ip,
+                &host_ip,
+                notun_port,
+                Some(slot.peer_vips_shared.clone()),
+            )
+            .await
         };
         if let Err(err) = enable_res {
             // Roll back persisted & live flags cleanly to their previous state if bind failed
-            slot.last_req.write().await.civ6_addon = prev_slot_civ6;
+            {
+                let mut lr = slot.last_req.write().await;
+                lr.civ6_addon = prev_slot_civ6;
+                lr.civ6_host_ip_override = prev_civ6_override;
+            }
             slot.info.write().await.civ6_addon = prev_slot_civ6;
             if let Some(ref rid) = target_room_id {
                 let _ = self
@@ -1168,22 +1710,27 @@ impl AppState {
             // Try to restore the previously owning room's live bridge that `enable()` tore down.
             let restored_prev_owner = if let Some((
                 ref prev_oid,
+                prev_gen,
                 prev_mode,
                 prev_role,
                 prev_local,
                 prev_host,
                 prev_port,
+                prev_peers,
             )) = prev_owner_restore
             {
                 let mut civ6 = self.civ6.lock().await;
                 civ6.set_target_host_ip(prev_host.to_string());
                 match civ6
                     .enable(
+                        Some(prev_oid.clone()),
+                        Some(prev_gen),
                         prev_mode,
                         prev_role,
                         &prev_local.to_string(),
                         &prev_host.to_string(),
                         prev_port,
+                        Some(prev_peers),
                     )
                     .await
                 {
@@ -1192,12 +1739,12 @@ impl AppState {
                         tracing::warn!(
                             "恢复旧房间文明 6 桥接失败 (session {prev_oid}): {restore_err}"
                         );
-                        civ6.disable();
+                        civ6.disable_async().await;
                         None
                     }
                 }
             } else {
-                self.civ6.lock().await.disable();
+                self.civ6.lock().await.disable_async().await;
                 None
             };
             if let Some(prev_oid) = restored_prev_owner {
@@ -1227,6 +1774,8 @@ impl AppState {
         }
         *self.civ6_owner_session_id.write().await = Some(slot.session_id.clone());
         slot.info.write().await.civ6_addon = true;
+        // Reconcile any active broadcast relay on this host so Civ6 service ports are never contended.
+        self.reconcile_broadcast_relay_for_civ6().await;
 
         self.append_log(
             "ok",
@@ -1258,15 +1807,20 @@ impl AppState {
         adapter_id: &str,
         action: &str,
         target_host_ip: Option<String>,
+        session_id: Option<&str>,
     ) -> Result<String, String> {
         match (adapter_id, action) {
-            ("civ6", "probe") => self.probe_civ6(target_host_ip).await,
+            ("civ6", "probe") => self.probe_civ6(target_host_ip, session_id).await,
             _ => Err(format!("插件 `{adapter_id}` 不支持操作 `{action}`")),
         }
     }
 
-    pub async fn probe_civ6(&self, target_ip: Option<String>) -> Result<String, String> {
-        let resolved = match target_ip
+    pub async fn probe_civ6(
+        &self,
+        target_ip: Option<String>,
+        session_id: Option<&str>,
+    ) -> Result<String, String> {
+        let explicit_ip = match target_ip
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
@@ -1285,26 +1839,79 @@ impl AppState {
                 }
                 Some(ip)
             }
-            None => {
-                // Always prefer focused session's real host IP (supports dynamic subnet avoidance)
-                if let Some(slot) = self.focused_slot().await {
-                    let host_ip = slot.info.read().await.host_virtual_ip.clone();
-                    if host_ip.is_empty() {
-                        None
-                    } else {
-                        Some(host_ip)
-                    }
-                } else {
-                    None
-                }
-            }
+            None => None,
         };
-        let res = self
-            .civ6
-            .lock()
-            .await
-            .probe_room(resolved.as_deref())
-            .await;
+
+        let target_slot = self.find_slot(session_id).await;
+        if session_id.is_some() && target_slot.is_none() {
+            return Err("目标会话已结束，请刷新后重试".into());
+        }
+
+        // Read `info` and `last_req` in separate scopes (never nest locks!).
+        let (
+            slot_sid,
+            slot_gen,
+            slot_mode,
+            slot_role,
+            slot_local_vip,
+            slot_default_host,
+            slot_civ6_override,
+        ) = if let Some(ref slot) = target_slot {
+            let (mode, role, vip_str, host_str) = {
+                let info = slot.info.read().await;
+                (
+                    info.mode,
+                    info.role,
+                    info.virtual_ip.clone(),
+                    info.host_virtual_ip.clone(),
+                )
+            };
+            let civ6_ov = slot
+                .last_req
+                .read()
+                .await
+                .civ6_host_ip_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (
+                Some(slot.session_id.clone()),
+                Some(slot.gen),
+                Some(mode),
+                Some(role),
+                vip_str.parse::<Ipv4Addr>().ok(),
+                if host_str.is_empty() {
+                    None
+                } else {
+                    Some(host_str)
+                },
+                civ6_ov,
+            )
+        } else {
+            (None, None, None, None, None, None, None)
+        };
+
+        let resolved = explicit_ip.or_else(|| {
+            if slot_mode == Some(NetworkMode::NoTun) && slot_role == Some(RoomRole::Client) {
+                None
+            } else {
+                slot_civ6_override.or(slot_default_host)
+            }
+        });
+
+        // Copy probe context under a brief lock, then run ALL UDP network I/O completely unlocked.
+        let ctx = self.civ6.lock().await.probe_context();
+        let res = crate::adapters::civ6::Civ6AddonManager::probe_with_context(
+            &ctx,
+            resolved.as_deref(),
+            slot_local_vip,
+            slot_mode,
+            slot_role,
+            slot_sid.as_deref(),
+            slot_gen,
+        )
+        .await;
         match res {
             Ok((pkts, bytes)) => {
                 let msg = format!(

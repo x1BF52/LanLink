@@ -842,6 +842,7 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     {
         let _ = sock.set_reuse_port(true);
     }
+    crate::adapters::civ6::bridge::disable_udp_connreset(&sock);
     let _ = sock.set_recv_buffer_size(512 * 1024);
     let _ = sock.set_send_buffer_size(512 * 1024);
     sock.set_broadcast(true)?;
@@ -857,6 +858,7 @@ fn bind_sender_udp(
     multicast_loop: bool,
 ) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    crate::adapters::civ6::bridge::disable_udp_connreset(&sock);
     let _ = sock.set_recv_buffer_size(512 * 1024);
     let _ = sock.set_send_buffer_size(512 * 1024);
     sock.set_broadcast(true)?;

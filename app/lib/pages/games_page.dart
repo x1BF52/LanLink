@@ -1769,9 +1769,17 @@ class _GamesPageState extends State<GamesPage> {
               final runningForRoom = isSessionActive && enabledForRoom;
               final adapterBusyKey = '${_currentBusyScope(snap)}|${adapter.id}';
               final busyThis = _togglingAdapters.contains(adapterBusyKey);
-              final effectiveHostIp = snap.session.hostVirtualIp.isNotEmpty
+              final defaultHostIp = snap.session.hostVirtualIp.isNotEmpty
                   ? snap.session.hostVirtualIp
                   : civ6.targetHostIp;
+              final effectiveHostIp = (runningForRoom &&
+                      isCiv6 &&
+                      civ6.targetHostIp.isNotEmpty)
+                  ? civ6.targetHostIp
+                  : defaultHostIp;
+              final isNoTunMode = isSessionActive
+                  ? snap.session.mode == 'no_tun'
+                  : !c.isTunEnabled;
 
               return CommonCard(
                 selected: enabledForRoom,
@@ -1849,6 +1857,18 @@ class _GamesPageState extends State<GamesPage> {
                                 style: tt.bodySmall
                                     ?.copyWith(color: cs.onSurfaceVariant),
                               ),
+                              if (isCiv6 && isNoTunMode) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  s.t(
+                                    '免权限模式仅建议 2 人联机（房主与加入者均需开启免权限与文明 6 插件）；3 人及以上请统一使用 TUN 虚拟网卡模式。',
+                                    'Driver-free mode is recommended for 2-player games only (both host & client must use driver-free + Civ VI add-on); use TUN mode for 3+ players.',
+                                  ),
+                                  style: tt.labelSmall?.copyWith(
+                                    color: cs.tertiary,
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -1924,8 +1944,8 @@ class _GamesPageState extends State<GamesPage> {
                           if (isCiv6)
                             Tooltip(
                               message: s.t(
-                                '发现端口 62900 · 会话端口 62056',
-                                'Discovery port 62900 · Session port 62056',
+                                '发现端口 62900-62903 · 会话端口 62056',
+                                'Discovery ports 62900-62903 · Session port 62056',
                               ),
                               child: TonalBadge(
                                 label: s.t(
@@ -1956,6 +1976,10 @@ class _GamesPageState extends State<GamesPage> {
                                                 (isCiv6 && customIp.isNotEmpty)
                                                     ? customIp
                                                     : null,
+                                            sessionId: snap.session.sessionId
+                                                    .isNotEmpty
+                                                ? snap.session.sessionId
+                                                : null,
                                           );
                                           if (context.mounted) {
                                             context.showToast(msg);
@@ -2009,6 +2033,15 @@ class _GamesPageState extends State<GamesPage> {
                           ],
                         ],
                       ),
+                      if (isCiv6 && civ6.lastActivity.trim().isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          civ6.lastActivity.trim(),
+                          style: tt.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                       if (isCiv6 && !isHost && _showCiv6CustomIp) ...[
                         const SizedBox(height: 10),
                         Row(
@@ -2023,8 +2056,8 @@ class _GamesPageState extends State<GamesPage> {
                                     'Override Host IP',
                                   ),
                                   hintText: s.t(
-                                    '留空跟随 $effectiveHostIp',
-                                    'Blank = $effectiveHostIp',
+                                    '留空恢复房间房主 $defaultHostIp',
+                                    'Blank = room host $defaultHostIp',
                                   ),
                                   prefixIcon: const Icon(
                                     Icons.radar_rounded,

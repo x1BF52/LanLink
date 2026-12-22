@@ -684,12 +684,18 @@ pub fn build_easytier_toml(
         if req.role == RoomRole::Client {
             if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
                 if seen_binds.insert(("udp", local_civ6_port)) {
+                    let civ6_target_ip = req
+                        .civ6_host_ip_override
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(host_virtual_ip);
                     native_port_forwards.push(TomlPortForward {
                         proto: "udp".to_string(),
                         bind_addr: format!("127.0.0.1:{local_civ6_port}"),
                         dst_addr: format!(
                             "{}:{CIV6_TUNNEL_PORT}",
-                            sanitize(host_virtual_ip)
+                            sanitize(civ6_target_ip)
                         ),
                     });
                 }
@@ -2028,6 +2034,7 @@ mod tests {
             force_relay: false,
             disable_auto_relay_fallback: false,
             auto_virtual_ip: None,
+            civ6_host_ip_override: None,
         };
         let rules = vec![PortForwardRule {
             id: "1".into(),
@@ -2145,6 +2152,7 @@ mod tests {
             force_relay: false,
             disable_auto_relay_fallback: false,
             auto_virtual_ip: None,
+            civ6_host_ip_override: None,
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -2214,6 +2222,7 @@ mod tests {
             force_relay: true,
             disable_auto_relay_fallback: false,
             auto_virtual_ip: None,
+            civ6_host_ip_override: None,
         };
         let toml_str = build_easytier_toml(
             &req,
@@ -2465,6 +2474,80 @@ mod tests {
         assert_eq!(
             err_info.error_msg.as_deref(),
             Some("Operation not permitted (os error 1)")
+        );
+    }
+
+    #[test]
+    fn test_civ6_host_ip_override_isolated_from_generic_port_forwards() {
+        let req = StartSessionRequest {
+            role: RoomRole::Client,
+            nickname: "ClientA".into(),
+            room_name: "civ6-room".into(),
+            room_secret: "secret-123".into(),
+            mode: NetworkMode::NoTun,
+            peer_uris: vec![],
+            enable_kcp: false,
+            virtual_ip_override: None,
+            host_virtual_ip_override: Some("10.144.144.1".into()),
+            broadcast_relay: false,
+            broadcast_ports: Vec::new(),
+            civ6_addon: true,
+            concurrent: false,
+            room_id: None,
+            label: None,
+            game_presets: Vec::new(),
+            use_public_relays: Some(false),
+            custom_port_forwards: Vec::new(),
+            proxy_networks: Vec::new(),
+            accept_routes: Vec::new(),
+            allow_wol_relay: false,
+            wol_allowed_macs: None,
+            enable_quic_proxy: false,
+            latency_first: true,
+            use_smoltcp: false,
+            listen_port: None,
+            mtu: None,
+            force_relay: false,
+            disable_auto_relay_fallback: false,
+            auto_virtual_ip: None,
+            civ6_host_ip_override: Some("10.144.144.9".into()),
+        };
+        let rules = vec![PortForwardRule {
+            id: "r1".into(),
+            name: "Minecraft".into(),
+            protocol: PortProtocol::Tcp,
+            local_port: 25565,
+            remote_port: 25565,
+            enabled: true,
+            preset_id: None,
+            room_id: None,
+            remote_ip: None,
+        }];
+        let toml_str = build_easytier_toml(
+            &req,
+            "10.144.144.2",
+            "10.144.144.1",
+            15888,
+            &rules,
+            Some(41234),
+            "LanLink",
+        );
+        let parsed: toml::Value = toml::from_str(&toml_str).unwrap();
+        let pf = parsed["port_forward"].as_array().unwrap();
+        let mc = pf
+            .iter()
+            .find(|r| r["bind_addr"].as_str() == Some("127.0.0.1:25565"))
+            .expect("generic rule missing");
+        let civ6 = pf
+            .iter()
+            .find(|r| r["bind_addr"].as_str() == Some("127.0.0.1:41234"))
+            .expect("civ6 tunnel rule missing");
+        // Generic rule MUST still target the room host (10.144.144.1)
+        assert_eq!(mc["dst_addr"].as_str(), Some("10.144.144.1:25565"));
+        // Civ6 No-TUN tunnel MUST target the overridden Civ6 game host (10.144.144.9:38669)
+        assert_eq!(
+            civ6["dst_addr"].as_str(),
+            Some(format!("10.144.144.9:{CIV6_TUNNEL_PORT}").as_str())
         );
     }
 }
