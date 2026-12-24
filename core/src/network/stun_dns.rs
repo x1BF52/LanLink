@@ -52,42 +52,66 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
     }
 
     let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    let end = (20 + msg_len).min(buf.len());
+    if !msg_len.is_multiple_of(4) || 20 + msg_len > buf.len() {
+        return None;
+    }
+    let end = 20 + msg_len;
     let mut offset = 20;
+    let mut mapped_fallback: Option<SocketAddr> = None;
 
     while offset + 4 <= end {
         let attr_type = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
         let attr_len = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
         offset += 4;
-        if offset + attr_len > end {
+        if attr_len > end - offset {
             break;
         }
         let val = &buf[offset..offset + attr_len];
 
         if attr_type == 0x0020 && attr_len >= 8 {
-            // XOR-MAPPED-ADDRESS
+            // XOR-MAPPED-ADDRESS (preferred over legacy MAPPED-ADDRESS)
             let family = val[1];
             let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
-            if family == 0x01 && attr_len >= 8 {
-                let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
-                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport));
-            } else if family == 0x02 && attr_len >= 20 {
-                let mut ip_bytes = [0u8; 16];
-                let mut mask = [0u8; 16];
-                mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-                mask[4..16].copy_from_slice(expected_tx_id);
-                for i in 0..16 {
-                    ip_bytes[i] = val[4 + i] ^ mask[i];
+            if xport != 0 {
+                match family {
+                    0x01 => {
+                        let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]])
+                            ^ STUN_MAGIC_COOKIE;
+                        return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport));
+                    }
+                    0x02 if attr_len >= 20 => {
+                        let mut ip_bytes = [0u8; 16];
+                        let mut mask = [0u8; 16];
+                        mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                        mask[4..16].copy_from_slice(expected_tx_id);
+                        for i in 0..16 {
+                            ip_bytes[i] = val[4 + i] ^ mask[i];
+                        }
+                        return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), xport));
+                    }
+                    _ => {}
                 }
-                return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), xport));
             }
         } else if attr_type == 0x0001 && attr_len >= 8 {
-            // MAPPED-ADDRESS
+            // MAPPED-ADDRESS (fallback only)
             let family = val[1];
             let port = u16::from_be_bytes([val[2], val[3]]);
-            if family == 0x01 {
-                let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
-                return Some(SocketAddr::new(IpAddr::V4(ip), port));
+            if port != 0 && mapped_fallback.is_none() {
+                match family {
+                    0x01 => {
+                        let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+                        mapped_fallback = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                    }
+                    0x02 if attr_len >= 20 => {
+                        let mut ip_bytes = [0u8; 16];
+                        ip_bytes.copy_from_slice(&val[4..20]);
+                        mapped_fallback = Some(SocketAddr::new(
+                            IpAddr::V6(Ipv6Addr::from(ip_bytes)),
+                            port,
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -95,7 +119,7 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
         offset += (attr_len + 3) & !3;
     }
 
-    None
+    mapped_fallback
 }
 
 /// Probe public IPv4 mapping using STUN servers concurrently from ONE shared local UDP socket
@@ -183,11 +207,11 @@ async fn send_and_collect_stun(
     targets: &[SocketAddr],
     wait_budget: Duration,
 ) -> Vec<SocketAddr> {
-    let mut pending_tx_ids: Vec<[u8; 12]> = Vec::with_capacity(targets.len());
+    let mut pending: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(targets.len());
     for &target in targets {
         let (req, tx_id) = build_stun_binding_request();
         if sock.send_to(&req, target).await.is_ok() {
-            pending_tx_ids.push(tx_id);
+            pending.push((target, tx_id));
         }
     }
 
@@ -195,7 +219,7 @@ async fn send_and_collect_stun(
     let deadline = Instant::now() + wait_budget;
     let mut buf = [0u8; 512];
     let mut transient_errors: u8 = 0;
-    while !pending_tx_ids.is_empty() {
+    while !pending.is_empty() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -203,16 +227,19 @@ async fn send_and_collect_stun(
             break;
         }
         match timeout(remaining, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _src))) => {
-                if let Some((pos, mapped)) = pending_tx_ids
+            Ok(Ok((n, src))) => {
+                if let Some((pos, mapped)) = pending
                     .iter()
                     .enumerate()
-                    .find_map(|(i, tx_id)| {
+                    .find_map(|(i, (target, tx_id))| {
+                        if *target != src {
+                            return None;
+                        }
                         parse_stun_binding_response(&buf[..n], tx_id).map(|m| (i, m))
                     })
                 {
                     observed.push(mapped);
-                    pending_tx_ids.remove(pos);
+                    pending.remove(pos);
                 }
             }
             Ok(Err(_)) => {
@@ -251,8 +278,11 @@ pub fn is_public_global_ipv6(ip: Ipv6Addr) -> bool {
     if (seg[0] & 0xe000) != 0x2000 {
         return false;
     }
-    // Exclude Teredo (2001:0000::/32) and documentation (2001:0db8::/32)
+    // Exclude Teredo (2001:0000::/32), documentation (2001:0db8::/32), and 6to4 (2002::/16)
     if seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8) {
+        return false;
+    }
+    if seg[0] == 0x2002 {
         return false;
     }
     true
@@ -632,13 +662,17 @@ pub fn build_dns_a_query(domain: &str, tx_id: u16) -> Option<Vec<u8>> {
 
 fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     let mut steps = 0usize;
-    while pos < buf.len() && steps < 64 {
+    while pos < buf.len() && steps < 128 {
         steps += 1;
         let len = buf[pos];
         if len == 0 {
             return Some(pos + 1);
         }
-        if (len & 0xC0) == 0xC0 {
+        let top_bits = len & 0xC0;
+        if top_bits != 0 && top_bits != 0xC0 {
+            return None;
+        }
+        if top_bits == 0xC0 {
             return (pos + 2 <= buf.len()).then_some(pos + 2);
         }
         pos = pos.checked_add(1 + len as usize)?;
@@ -798,12 +832,16 @@ async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4
     }
     let deadline = Instant::now() + Duration::from_millis(1200);
     let mut buf = [0u8; 512];
+    let mut transient_errors: u8 = 0;
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
         if rem.is_zero() {
             break;
         }
         match timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, src))) if DNS_SERVERS.contains(&src) => {
+            Ok(Ok((n, src))) => {
+                if !DNS_SERVERS.contains(&src) {
+                    continue;
+                }
                 let ips = parse_dns_a_response(&buf[..n], tx_id);
                 if !ips.is_empty() {
                     return ips;
@@ -814,20 +852,33 @@ async fn resolve_ipv4_direct_dns(domain: &str, phys_if: Option<u32>) -> Vec<Ipv4
                     break;
                 }
             }
-            Ok(Ok(_)) => continue,
-            _ => break,
+            Ok(Err(_)) => {
+                transient_errors = transient_errors.saturating_add(1);
+                if transient_errors >= 16 {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
     Vec::new()
 }
 
 fn is_safe_dns_hostname(domain: &str) -> bool {
-    let trimmed = domain.trim().trim_end_matches('.');
-    !trimmed.is_empty()
-        && trimmed.len() <= 253
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    let trimmed = domain.trim();
+    let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Parse IPv4 A records from RFC 8484 JSON DoH responses (`https://223.5.5.5/resolve`, `https://1.12.12.12/resolve`).
@@ -835,6 +886,13 @@ pub fn parse_doh_json_a_records(body: &str) -> Vec<Ipv4Addr> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
+    if val
+        .get("Status")
+        .or_else(|| val.get("status"))
+        .is_some_and(|status| status.as_i64() != Some(0))
+    {
+        return Vec::new();
+    }
     let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -852,6 +910,32 @@ pub fn parse_doh_json_a_records(body: &str) -> Vec<Ipv4Addr> {
         }
     }
     out
+}
+
+const DOH_MAX_RESPONSE_BYTES: u64 = 65_536;
+
+/// Fetch a DoH JSON response with redirects disabled and a strict 64 KiB body cap.
+fn fetch_doh_json(url: &str) -> Option<String> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_millis(1400))
+        .timeout(Duration::from_millis(2200))
+        .build();
+    let resp = agent
+        .get(url)
+        .set("Accept", "application/dns-json")
+        .call()
+        .ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    let mut text = String::new();
+    resp.into_reader()
+        .take(DOH_MAX_RESPONSE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 /// Resolve a domain's real IPv4 A records via AliDNS / DNSPod DoH over HTTPS (`223.5.5.5` / `1.12.12.12`).
@@ -872,16 +956,7 @@ async fn resolve_ipv4_via_doh(domain: &str) -> Vec<Ipv4Addr> {
             let res = timeout(
                 Duration::from_millis(2400),
                 tokio::task::spawn_blocking(move || -> Option<Vec<Ipv4Addr>> {
-                    let agent = ureq::AgentBuilder::new()
-                        .timeout_connect(Duration::from_millis(1400))
-                        .timeout(Duration::from_millis(2200))
-                        .build();
-                    let resp = agent
-                        .get(&url)
-                        .set("Accept", "application/dns-json")
-                        .call()
-                        .ok()?;
-                    let text = resp.into_string().ok()?;
+                    let text = fetch_doh_json(&url)?;
                     let ips = parse_doh_json_a_records(&text);
                     (!ips.is_empty()).then_some(ips)
                 }),
@@ -906,6 +981,13 @@ pub fn parse_doh_json_aaaa_records(body: &str) -> Vec<Ipv6Addr> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
+    if val
+        .get("Status")
+        .or_else(|| val.get("status"))
+        .is_some_and(|status| status.as_i64() != Some(0))
+    {
+        return Vec::new();
+    }
     let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -941,16 +1023,7 @@ pub async fn resolve_ipv6_via_doh(domain: &str) -> Vec<Ipv6Addr> {
             let res = timeout(
                 Duration::from_millis(2400),
                 tokio::task::spawn_blocking(move || -> Option<Vec<Ipv6Addr>> {
-                    let agent = ureq::AgentBuilder::new()
-                        .timeout_connect(Duration::from_millis(1400))
-                        .timeout(Duration::from_millis(2200))
-                        .build();
-                    let resp = agent
-                        .get(&url)
-                        .set("Accept", "application/dns-json")
-                        .call()
-                        .ok()?;
-                    let text = resp.into_string().ok()?;
+                    let text = fetch_doh_json(&url)?;
                     let ips = parse_doh_json_aaaa_records(&text);
                     (!ips.is_empty()).then_some(ips)
                 }),
@@ -1168,26 +1241,78 @@ pub async fn resolve_ipv4_bypass_fake_ip(domain: &str, phys_if: Option<u32>) -> 
     resolved
 }
 
+fn is_forbidden_resolved_relay_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || o[0] == 0
+        || o[0] >= 240
+}
+
 fn is_forbidden_resolved_relay_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
+        IpAddr::V4(v4) => is_forbidden_resolved_relay_ipv4(v4),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-                    || v4.is_broadcast();
+                return is_forbidden_resolved_relay_ipv4(v4);
             }
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local
+            let seg = v6.segments();
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let is_nat64 = seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2..6] == [0, 0, 0, 0];
+            let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_ipv4_compatible = seg[0..6] == [0, 0, 0, 0, 0, 0]
+                && !v6.is_unspecified()
+                && !v6.is_loopback();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_site_local
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_ipv4_compatible
         }
+    }
+}
+
+fn is_proxy_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_proxy_fake_ipv4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(is_proxy_fake_ipv4),
+    }
+}
+
+fn split_uri_authority(rest: &str) -> (&str, &str) {
+    match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    }
+}
+
+fn literal_relay_uri_if_safe(raw_uri: &str) -> Option<String> {
+    let uri = raw_uri.trim();
+    let (_, rest) = uri.split_once("://")?;
+    let (authority, _) = split_uri_authority(rest);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = split_host_and_port(authority)?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let ip = host.parse::<IpAddr>().ok()?;
+    if is_forbidden_resolved_relay_ip(ip) {
+        None
+    } else {
+        Some(uri.to_string())
     }
 }
 
@@ -1210,19 +1335,36 @@ pub async fn pre_resolve_fake_ip_peer_uris(
         let uri = raw_uri.trim().to_string();
         set.spawn(async move {
             let Some((scheme, rest)) = uri.split_once("://") else {
-                return (idx, Some(uri), None);
+                return (idx, None, None);
             };
             let scheme_lower = scheme.to_ascii_lowercase();
-            let host_port = rest.split('/').next().unwrap_or(rest);
-            let Some((host, port)) = split_host_and_port(host_port) else {
-                return (idx, Some(uri), None);
+            let (authority, _) = split_uri_authority(rest);
+            if authority.is_empty() || authority.contains('@') {
+                tracing::warn!("Blocked invalid relay URI `{uri}` (empty authority or userinfo)");
+                return (idx, None, None);
+            }
+            let Some((host, port)) = split_host_and_port(authority) else {
+                tracing::warn!("Blocked invalid relay URI `{uri}` (invalid host/port)");
+                return (idx, None, None);
             };
-            if host.parse::<IpAddr>().is_ok() || !is_safe_dns_hostname(host) {
+            if host.is_empty() || port == 0 {
+                tracing::warn!("Blocked invalid relay URI `{uri}` (empty host or zero port)");
+                return (idx, None, None);
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_forbidden_resolved_relay_ip(ip) {
+                    tracing::warn!("Blocked unsafe relay IP `{uri}`");
+                    return (idx, None, None);
+                }
                 return (idx, Some(uri), None);
+            }
+            if !is_safe_dns_hostname(host) {
+                tracing::warn!("Blocked invalid relay hostname `{uri}`");
+                return (idx, None, None);
             }
 
             let sys_addrs: Vec<SocketAddr> =
-                match timeout(Duration::from_millis(1200), tokio::net::lookup_host(host_port)).await
+                match timeout(Duration::from_millis(1200), tokio::net::lookup_host(authority)).await
                 {
                     Ok(Ok(iter)) => iter.collect(),
                     _ => Vec::new(),
@@ -1239,29 +1381,44 @@ pub async fn pre_resolve_fake_ip_peer_uris(
                 return (idx, None, None);
             }
 
-            // Only substitute IP for raw TCP/UDP (preserve hostname for WSS/WS TLS SNI & HTTP Host)
-            if !matches!(scheme_lower.as_str(), "tcp" | "udp") {
-                return (idx, Some(uri), None);
-            }
-
-            let has_fake_ip = sys_addrs
-                .iter()
-                .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+            let has_fake_ip = sys_addrs.iter().any(|a| is_proxy_fake_ip(a.ip()));
             // Only bypass DNS when system DNS returned a Fake-IP (`198.18.0.0/15`) or failed completely,
             // avoiding extra latency when local/router DNS already resolves cleanly.
             let needs_bypass = has_fake_ip || sys_addrs.is_empty();
+
+            // Only substitute IP for raw TCP/UDP (preserve hostname for WSS/WS TLS SNI & HTTP Host)
+            if !matches!(scheme_lower.as_str(), "tcp" | "udp") {
+                if needs_bypass {
+                    let real_ips = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
+                    if real_ips.is_empty()
+                        || real_ips
+                            .iter()
+                            .any(|ip| is_forbidden_resolved_relay_ip(IpAddr::V4(*ip)))
+                    {
+                        tracing::warn!(
+                            "Dropped relay URI `{uri}`: unable to verify safe DNS resolution"
+                        );
+                        return (idx, None, None);
+                    }
+                }
+                return (idx, Some(uri), None);
+            }
 
             if !needs_bypass {
                 return (idx, Some(uri), None);
             }
 
             let real_ips = resolve_ipv4_bypass_fake_ip(host, phys_if).await;
-            if let Some(real_ip) = real_ips.into_iter().next() {
-                let suffix = rest.find('/').map(|p| &rest[p..]).unwrap_or("");
+            if let Some(real_ip) = real_ips
+                .into_iter()
+                .find(|ip| !is_forbidden_resolved_relay_ip(IpAddr::V4(*ip)))
+            {
+                let (_, suffix) = split_uri_authority(rest);
                 let rewritten = format!("{scheme_lower}://{real_ip}:{port}{suffix}");
                 return (idx, Some(rewritten.clone()), Some((uri, rewritten)));
             }
-            (idx, Some(uri), None)
+            tracing::warn!("Dropped relay URI `{uri}`: DNS resolution failed or returned unsafe address");
+            (idx, None, None)
         });
     }
 
@@ -1287,12 +1444,13 @@ pub async fn pre_resolve_fake_ip_peer_uris(
     .await;
     set.abort_all();
 
-    // Fill any timed-out entries with their original URI so no relay is dropped
+    // Timed-out entries must not bypass validation: only backfill literal IP URIs that are
+    // already verified non-forbidden; unverified domains are dropped fail-closed.
     for (idx, raw_uri) in uris.iter().enumerate() {
         if !ordered.iter().any(|item| item.idx == idx) {
             ordered.push(ResolvedPeerItem {
                 idx,
-                effective_uri: Some(raw_uri.trim().to_string()),
+                effective_uri: literal_relay_uri_if_safe(raw_uri),
                 rewritten: None,
             });
         }
@@ -1431,11 +1589,20 @@ pub async fn detect_local_ips() -> (Vec<String>, Vec<String>, bool) {
 /// - For TCP/WS/WSS: takes the median of up to 3 TCP handshakes to the resolved endpoint to eliminate jitter.
 /// - For UDP/WG/QUIC: verifies DNS resolution cleanly without reporting a fake 0ms local `connect()` latency.
 pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
+    timeout(Duration::from_secs(8), ping_relay_uri_inner(uri))
+        .await
+        .unwrap_or((false, None))
+}
+
+async fn ping_relay_uri_inner(uri: &str) -> (bool, Option<f64>) {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return (false, None);
     };
     let scheme = scheme.to_ascii_lowercase();
-    let host_port = rest.split('/').next().unwrap_or(rest);
+    let (host_port, _) = split_uri_authority(rest);
+    if host_port.is_empty() || host_port.contains('@') {
+        return (false, None);
+    }
 
     let phys_if = find_physical_ipv4_ifindex_if_proxy_tun().await;
 
@@ -1457,10 +1624,7 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
             addrs = iter.collect();
         }
         // If system DNS returned any Clash Fake-IP (`198.18.0.0/15`) or failed, bypass via direct DNS + DoH
-        let has_fake = addrs.is_empty()
-            || addrs
-                .iter()
-                .any(|a| matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+        let has_fake = addrs.is_empty() || addrs.iter().any(|a| is_proxy_fake_ip(a.ip()));
         if has_fake {
             if let Some((host, port)) = split_host_and_port(host_port) {
                 let (direct_v4, direct_v6) = tokio::join!(
@@ -1480,18 +1644,21 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
             }
         }
     }
+    addrs.retain(|a| !is_forbidden_resolved_relay_ip(a.ip()));
     if addrs.is_empty() {
         return (false, None);
     }
+    // Sort preferred (real non-Fake-IP IPv4, then IPv6, then Fake-IP) and cap probe targets.
+    addrs.sort_by_key(|a| match a.ip() {
+        IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4) => 0,
+        IpAddr::V6(_) => 1,
+        IpAddr::V4(_) => 2,
+    });
+    addrs.truncate(4);
 
     if matches!(scheme.as_str(), "tcp" | "ws" | "wss") {
         // Prefer real non-Fake-IP IPv4 first so RTT reflects the physical direct route
-        let mut ordered = addrs;
-        ordered.sort_by_key(|a| match a.ip() {
-            IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4) => 0,
-            IpAddr::V6(_) => 1,
-            IpAddr::V4(_) => 2,
-        });
+        let ordered = addrs;
 
         let mut target: Option<SocketAddr> = None;
         let mut samples = Vec::with_capacity(3);
@@ -1518,7 +1685,7 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
 
         // A TCP SYN-ACK from a Fake-IP (`198.18.0.0/15`) is a local/router proxy fake handshake
         // that blackholes EasyTier traffic — never report it as reachable!
-        if matches!(chosen.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)) {
+        if is_proxy_fake_ip(chosen.ip()) {
             return (false, None);
         }
 
@@ -1548,16 +1715,11 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
         };
         (true, Some(clean))
     } else if scheme == "quic" {
-        let mut ordered = addrs;
-        ordered.sort_by_key(|a| match a.ip() {
-            IpAddr::V4(v4) if !is_proxy_fake_ipv4(v4) => 0,
-            IpAddr::V6(_) => 1,
-            IpAddr::V4(_) => 2,
-        });
+        let ordered = addrs;
         let mut chosen: Option<SocketAddr> = None;
         let mut samples = Vec::with_capacity(3);
         for addr in &ordered {
-            if matches!(addr.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)) {
+            if is_proxy_fake_ip(addr.ip()) {
                 continue;
             }
             if let Some(rtt) = probe_quic_addr(*addr, phys_if).await {
@@ -1586,9 +1748,7 @@ pub async fn ping_relay_uri(uri: &str) -> (bool, Option<f64>) {
     } else {
         // Raw UDP and WireGuard relays intentionally drop unauthenticated probes,
         // but reject if DNS only returned proxy Fake-IPs (`198.18.0.0/15`).
-        let has_real_addr = addrs
-            .iter()
-            .any(|a| !matches!(a.ip(), IpAddr::V4(v4) if is_proxy_fake_ipv4(v4)));
+        let has_real_addr = addrs.iter().any(|a| !is_proxy_fake_ip(a.ip()));
         if !has_real_addr {
             return (false, None);
         }

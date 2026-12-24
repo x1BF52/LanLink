@@ -45,18 +45,32 @@ pub(super) fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool
             .iter()
             .filter(|r| r.is_public && r.enabled && r.reachable != Some(false))
             .collect();
-        pub_relays.sort_by(|a, b| {
-            a.last_rtt_ms
-                .unwrap_or(500.0)
-                .partial_cmp(&b.last_rtt_ms.unwrap_or(500.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let rtt_key = |r: &RelayNode| match r.last_rtt_ms {
+            Some(v) if v.is_finite() => v,
+            Some(_) => f64::INFINITY,
+            None => 500.0,
+        };
+        pub_relays.sort_by(|a, b| rtt_key(a).total_cmp(&rtt_key(b)));
+        let mut seen_pub_uris = std::collections::HashSet::new();
+        pub_relays.retain(|r| seen_pub_uris.insert(r.uri.clone()));
         let fast_reachable_count = pub_relays
             .iter()
             .filter(|r| {
                 r.reachable == Some(true)
                     && r.last_rtt_ms.is_some_and(|ms| ms < FAST_RELAY_RTT_MS)
             })
+            .count();
+        let fast_uris: std::collections::HashSet<&str> = pub_relays
+            .iter()
+            .filter(|r| {
+                r.reachable == Some(true)
+                    && r.last_rtt_ms.is_some_and(|ms| ms < FAST_RELAY_RTT_MS)
+            })
+            .map(|r| r.uri.as_str())
+            .collect();
+        let mut selected_fast_count = relay_uris
+            .iter()
+            .filter(|u| fast_uris.contains(u.as_str()))
             .count();
         let mut added_pub = 0usize;
         for r in &pub_relays {
@@ -72,13 +86,18 @@ pub(super) fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool
             if !relay_uris.contains(&r.uri) {
                 relay_uris.push(r.uri.clone());
                 added_pub += 1;
+                if r.reachable == Some(true)
+                    && r.last_rtt_ms.is_some_and(|ms| ms < FAST_RELAY_RTT_MS)
+                {
+                    selected_fast_count += 1;
+                }
             }
         }
         // Fallback padding: ONLY pull in slow (>=150ms) or unreachable relays when fewer than 2
-        // fast reachable relays survived ping (e.g. overseas user or router Fake-IP DNS hiccup).
-        // When >= 2 fast (<120ms) relays are already selected, never pollute the room with slow
-        // overseas nodes or unreachable peers.
-        if added_pub < 2 {
+        // unique fast reachable relays are selected (including fast public relays already present
+        // as custom relays). When >= 2 fast (<120ms) relays are already selected, never pollute the
+        // room with slow overseas nodes or unreachable peers.
+        if selected_fast_count < 2 {
             for r in &pub_relays {
                 if added_pub >= MAX_DEFAULT_PUBLIC_RELAYS {
                     break;
@@ -86,10 +105,15 @@ pub(super) fn collect_default_relay_uris(cfg: &PersistedConfig, use_public: bool
                 if !relay_uris.contains(&r.uri) {
                     relay_uris.push(r.uri.clone());
                     added_pub += 1;
+                    if r.reachable == Some(true)
+                        && r.last_rtt_ms.is_some_and(|ms| ms < FAST_RELAY_RTT_MS)
+                    {
+                        selected_fast_count += 1;
+                    }
                 }
             }
         }
-        if added_pub < 2 {
+        if selected_fast_count < 2 && added_pub < 2 {
             let mut fallback: Vec<&RelayNode> = cfg
                 .relays
                 .iter()

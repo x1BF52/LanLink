@@ -14,6 +14,7 @@ $DistDir = Join-Path $Root "dist\LanLink-windows-x64"
 
 function Invoke-Checked {
     param([string]$Label, [scriptblock]$Command)
+    $global:LASTEXITCODE = 0
     & $Command
     if ($LASTEXITCODE -ne 0) {
         throw "Step failed ($Label) with exit code $LASTEXITCODE"
@@ -60,10 +61,10 @@ try {
     }
     $mainCpp = Join-Path $AppDir "windows\runner\main.cpp"
     if (Test-Path $mainCpp) {
-        $cpp = Get-Content $mainCpp -Raw
+        $cpp = [System.IO.File]::ReadAllText($mainCpp, [System.Text.Encoding]::UTF8)
         $cpp = $cpp -replace 'L"lanlink_app"', 'L"LanLink"'
         $cpp = $cpp -replace 'Win32Window::Size size\(1280, 720\)', 'Win32Window::Size size(960, 680)'
-        Set-Content $mainCpp $cpp
+        [System.IO.File]::WriteAllText($mainCpp, $cpp, [System.Text.UTF8Encoding]::new($false))
     }
 
     Invoke-Checked "flutter pub get" { flutter pub get }
@@ -87,16 +88,21 @@ $FlutterRelease = Join-Path $AppDir "build\windows\x64\runner\Release"
 Copy-Item -Path "$FlutterRelease\*" -Destination $DistDir -Recurse -Force
 Copy-Item -Path (Join-Path $CoreDir "target\release\lanlink-core.exe") -Destination $DistDir -Force
 Copy-Item -Path (Join-Path $BinDir "*") -Destination (Join-Path $DistDir "bin") -Force
-foreach ($noticeFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+$RequiredLicenseFiles = @(
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses\LGPL-3.0.txt",
+    "licenses\GPL-3.0.txt",
+    "licenses\GPL-2.0.txt"
+)
+foreach ($noticeFile in $RequiredLicenseFiles) {
     $srcNotice = Join-Path $Root $noticeFile
-    if (Test-Path $srcNotice -PathType Leaf) {
-        Copy-Item -Path $srcNotice -Destination $DistDir -Force
+    if (-not (Test-Path $srcNotice -PathType Leaf)) {
+        throw "Missing required license/notice file: $srcNotice"
     }
 }
-$LicensesSrc = Join-Path $Root "licenses"
-if (Test-Path $LicensesSrc -PathType Container) {
-    Copy-Item -Path $LicensesSrc -Destination (Join-Path $DistDir "licenses") -Recurse -Force
-}
+Copy-Item -Path (Join-Path $Root "LICENSE"), (Join-Path $Root "THIRD_PARTY_NOTICES.md") -Destination $DistDir -Force
+Copy-Item -Path (Join-Path $Root "licenses") -Destination (Join-Path $DistDir "licenses") -Recurse -Force
 
 $ZipPath = Join-Path $Root "dist\LanLink-windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

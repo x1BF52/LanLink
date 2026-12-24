@@ -39,9 +39,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
-          export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          GIT_CONFIG_COUNT=1
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
 
           sign_current_relays() {
             python3 - <<'PY'
@@ -65,7 +65,8 @@ jobs:
 
               # Skip re-signing if relays.json.sig is already valid for the current relays.json
               if os.path.isfile("relays.json.sig"):
-                  raw = open("relays.json.sig", "r", encoding="utf-8").read().strip()
+                  with open("relays.json.sig", "r", encoding="utf-8") as f:
+                      raw = f.read().strip()
                   b64 = raw[3:] if raw.startswith("v1:") else raw
                   try:
                       decoded = base64.b64decode(b64, validate=True)
@@ -102,7 +103,8 @@ jobs:
                    "-rawin", "-in", msg_path, "-out", sig_bin],
                   check=True,
               )
-              sig_bytes = open(sig_bin, "rb").read()
+              with open(sig_bin, "rb") as f:
+                  sig_bytes = f.read()
               if len(sig_bytes) != 64:
                   raise SystemExit("Unexpected Ed25519 signature length")
               subprocess.run(
@@ -117,7 +119,7 @@ jobs:
           }
 
           for attempt in 1 2 3; do
-            git fetch origin main --depth=1
+            GIT_CONFIG_COUNT="$GIT_CONFIG_COUNT" GIT_CONFIG_KEY_0="$GIT_CONFIG_KEY_0" GIT_CONFIG_VALUE_0="$GIT_CONFIG_VALUE_0" git fetch origin main --depth=1
             git checkout -B sign-relays-tmp origin/main
             sign_current_relays
             if [ -z "$(git status --porcelain -- relays.json.sig)" ]; then
@@ -126,7 +128,7 @@ jobs:
             fi
             git add relays.json.sig
             git commit -m "chore(relays): update Ed25519 signature for relays.json [skip ci]"
-            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            if GIT_CONFIG_COUNT="$GIT_CONFIG_COUNT" GIT_CONFIG_KEY_0="$GIT_CONFIG_KEY_0" GIT_CONFIG_VALUE_0="$GIT_CONFIG_VALUE_0" git push origin "HEAD:${GITHUB_REF_NAME}"; then
               exit 0
             fi
             echo "Push conflicted on attempt ${attempt}/3; resetting to latest origin/main and re-signing..."

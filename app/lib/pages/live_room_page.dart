@@ -37,6 +37,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
   String _searchQuery = '';
   String _routeFilter = 'all'; // 'all' | 'p2p' | 'relay'
   String? _lastFocusedSessionId;
+  bool _focusInitialized = false;
   String? _runningActionKey;
 
   // Hidden peer-poke tap burst state (zero visible text hints — discovered organically).
@@ -139,24 +140,27 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
       if (mounted) {
         final rawName =
             p.hostname.trim().isNotEmpty ? p.hostname.trim() : p.virtualIp;
-        final safeName = rawName.length > 18
-            ? '${rawName.substring(0, 18)}…'
+        final safeName = rawName.runes.length > 18
+            ? '${String.fromCharCodes(rawName.runes.take(18))}…'
             : rawName;
         context.showToast(
           c.strings.t('👆 戳了「$safeName」一下', '👆 Nudged "$safeName"'),
         );
       }
     } catch (_) {
-      // Keep the easter egg silent & non-intrusive on transient errors.
+      // Allow retry on transient failure; keep the easter egg silent.
+      _peerPokeCooldownUntil.remove(peerKey);
     }
   }
 
   List<PeerInfo> _filteredAndSortedPeers(
     List<PeerInfo> raw,
-    String hostVirtualIp,
-  ) {
-    final effectiveFilter = raw.length >= 4 ? _routeFilter : 'all';
-    final q = _searchQuery.trim().toLowerCase();
+    String hostVirtualIp, {
+    required String searchQuery,
+    required String routeFilter,
+  }) {
+    final effectiveFilter = raw.length >= 4 ? routeFilter : 'all';
+    final q = searchQuery.trim().toLowerCase();
     final filtered = raw.where((p) {
       if (effectiveFilter == 'p2p' && !p.isSelf && p.routeType != 'p2p') {
         return false;
@@ -196,11 +200,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     final snap = c.snapshot;
     final session = snap.session;
     final allPlayers = snap.playerPeers;
-    final visiblePlayers =
-        _filteredAndSortedPeers(allPlayers, session.hostVirtualIp);
 
     final focusedSessionId = snap.focusedSessionId;
-    if (_lastFocusedSessionId != focusedSessionId) {
+    final isSwitching =
+        _focusInitialized && _lastFocusedSessionId != focusedSessionId;
+    if (!_focusInitialized) {
+      _focusInitialized = true;
+      _lastFocusedSessionId = focusedSessionId;
+    } else if (isSwitching) {
       _lastFocusedSessionId = focusedSessionId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -211,6 +218,18 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         });
       });
     }
+
+    final effectiveSearch = isSwitching ? '' : _searchQuery;
+    if (allPlayers.length < 4 && effectiveSearch.trim().isEmpty) {
+      _routeFilter = 'all';
+    }
+    final effectiveRouteFilter = isSwitching ? 'all' : _routeFilter;
+    final visiblePlayers = _filteredAndSortedPeers(
+      allPlayers,
+      session.hostVirtualIp,
+      searchQuery: effectiveSearch,
+      routeFilter: effectiveRouteFilter,
+    );
 
     return LayoutBuilder(
       builder: (outerCtx, outerBox) {
@@ -296,6 +315,8 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                     child: _buildConfigDirtyBar(
                       context,
                       session.configDirtyReason ?? '',
+                      sessionId: session.sessionId,
+                      engineGeneration: session.engineGeneration,
                     ),
                   ),
                 ),
@@ -398,11 +419,14 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
             ? (session.hostVirtualIp.isNotEmpty ? session.hostVirtualIp : '-')
             : '127.0.0.1')
         : (session.virtualIp.isNotEmpty ? session.virtualIp : '-');
+    final hasValidIp = gameIpValue != '-' && gameIpValue.isNotEmpty;
 
-    final hostIpChip = _CopyIpChip(
+    final rawHostIpChip = _CopyIpChip(
       label: gameIpLabel,
       value: gameIpValue,
-      tooltip: s.t('点击复制 $gameIpValue', 'Copy $gameIpValue'),
+      tooltip: hasValidIp
+          ? s.t('点击复制 $gameIpValue', 'Copy $gameIpValue')
+          : s.t('暂无可用 IP', 'No IP available'),
       onCopied: () {
         if (context.mounted) {
           context.showToast(
@@ -411,6 +435,11 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         }
       },
     );
+    final Widget hostIpChip = hasValidIp
+        ? rawHostIpChip
+        : IgnorePointer(
+            child: Opacity(opacity: 0.55, child: rawHostIpChip),
+          );
 
     final copyInviteBtn = FilledButton.icon(
       style: FilledButton.styleFrom(
@@ -436,7 +465,9 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         fixedSize: const Size(40, 40),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
-      onPressed: () => showPortTestDialog(context, c, gameIpValue),
+      onPressed: hasValidIp
+          ? () => showPortTestDialog(context, c, gameIpValue)
+          : null,
       icon: const Icon(Icons.troubleshoot_rounded, size: 18),
     );
 

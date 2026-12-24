@@ -359,6 +359,13 @@ Future<void> showBackupImportDialog(
   AppController controller,
 ) async {
   final s = controller.strings;
+  String expandHomePath(String raw) {
+    if (Platform.isWindows || !raw.startsWith('~/')) return raw;
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return raw;
+    return '$home/${raw.substring(2)}';
+  }
+
   final blobCtrl = TextEditingController();
   final passCtrl = TextEditingController();
   final filePathCtrl = TextEditingController();
@@ -381,9 +388,10 @@ Future<void> showBackupImportDialog(
           final cs = Theme.of(ctx).colorScheme;
           final tt = Theme.of(ctx).textTheme;
 
-          Future<void> loadFile(String path) async {
-            final clean = path.trim().replaceAll('"', '');
-            if (clean.isEmpty) return;
+          Future<bool> loadFile(String path) async {
+            final rawClean = path.trim().replaceAll('"', '');
+            if (rawClean.isEmpty) return false;
+            final clean = expandHomePath(rawClean);
             final mySeq = ++loadSeq;
             // Clear any previously loaded backup blob immediately so a failed file switch
             // can never silently import the previous file's ciphertext.
@@ -396,15 +404,15 @@ Future<void> showBackupImportDialog(
             try {
               final f = File(clean);
               if (!await f.exists()) {
-                if (!ctx.mounted || mySeq != loadSeq) return;
+                if (!ctx.mounted || mySeq != loadSeq) return false;
                 setDialogState(() {
                   loadingFile = false;
                   errorMsg = s.t('找不到指定备份文件', 'Backup file not found');
                 });
-                return;
+                return false;
               }
               if (await f.length() > 256 * 1024) {
-                if (!ctx.mounted || mySeq != loadSeq) return;
+                if (!ctx.mounted || mySeq != loadSeq) return false;
                 setDialogState(() {
                   loadingFile = false;
                   errorMsg = s.t(
@@ -412,10 +420,10 @@ Future<void> showBackupImportDialog(
                     'Backup file exceeds 256 KB limit',
                   );
                 });
-                return;
+                return false;
               }
               final content = await f.readAsString();
-              if (!ctx.mounted || mySeq != loadSeq) return;
+              if (!ctx.mounted || mySeq != loadSeq) return false;
               setDialogState(() {
                 loadingFile = false;
                 loadedFromPath = clean;
@@ -428,67 +436,75 @@ Future<void> showBackupImportDialog(
                   'Loaded backup file',
                 ),
               );
+              return true;
             } catch (e) {
-              if (!ctx.mounted || mySeq != loadSeq) return;
+              if (!ctx.mounted || mySeq != loadSeq) return false;
               setDialogState(() {
                 loadingFile = false;
                 errorMsg = e.toString();
               });
+              return false;
             }
           }
 
           Future<void> runImport() async {
-            if (loadingFile) return;
-            final cleanPath = filePathCtrl.text.trim().replaceAll('"', '');
-            var rawBlob = blobCtrl.text.trim();
-            // If the user typed a different file path after loading an earlier file, reload
-            // from the newly entered path instead of silently importing stale ciphertext.
-            if (cleanPath.isNotEmpty &&
-                (rawBlob.isEmpty ||
-                    (loadedFromPath != null && loadedFromPath != cleanPath))) {
-              await loadFile(cleanPath);
-              if (!ctx.mounted) return;
-              rawBlob = blobCtrl.text.trim();
-            }
-            if (rawBlob.isEmpty) {
-              if (errorMsg == null) {
+            if (working || loadingFile) return;
+            setDialogState(() {
+              working = true;
+              errorMsg = null;
+            });
+            var popped = false;
+            try {
+              final cleanPath = expandHomePath(
+                filePathCtrl.text.trim().replaceAll('"', ''),
+              );
+              var rawBlob = blobCtrl.text.trim();
+              // If the user typed a different file path after loading an earlier file, reload
+              // from the newly entered path instead of silently importing stale ciphertext.
+              if (cleanPath.isNotEmpty &&
+                  (rawBlob.isEmpty ||
+                      (loadedFromPath != null &&
+                          loadedFromPath != cleanPath))) {
+                final loaded = await loadFile(cleanPath);
+                if (!ctx.mounted) return;
+                if (!loaded) return;
+                rawBlob = blobCtrl.text.trim();
+              }
+              if (rawBlob.isEmpty) {
                 setDialogState(
                   () => errorMsg = s.t(
                     '请先粘贴 LLBAK1:... 加密备份内容或载入 .llbak 文件',
                     'Paste LLBAK1:... backup text or load a .llbak file',
                   ),
                 );
+                return;
               }
-              return;
-            }
-            if (passCtrl.text.trim().isEmpty || passCtrl.text.length < 6) {
-              setDialogState(
-                () => errorMsg = s.t(
-                  '请输入至少 6 位备份解密口令',
-                  'Enter backup passphrase (at least 6 chars)',
-                ),
-              );
-              return;
-            }
-            if (mode == 'replace') {
-              final confirmed = await showMd3ConfirmDeleteDialog(
-                context: ctx,
-                icon: Icons.sync_problem_rounded,
-                title: s.t('确认覆盖现有配置？', 'Replace Existing Configuration?'),
-                message: s.t(
-                  '覆盖模式将替换当前设备的房间、节点、规则及偏好（系统开机自启保留，但自动连接房间需重新勾选；若当前正在联机请先断开）。确定继续吗？',
-                  'Replace mode overwrites saved rooms, custom relays, port forwards, and portable preferences (OS boot startup stays intact, but auto-start room selections are cleared; disconnect active rooms first). Continue?',
-                ),
-                confirmLabel: s.t('确认覆盖', 'Replace'),
-                cancelLabel: s.t('取消', 'Cancel'),
-              );
-              if (!confirmed || !ctx.mounted) return;
-            }
-            setDialogState(() {
-              working = true;
-              errorMsg = null;
-            });
-            try {
+              if (passCtrl.text.trim().isEmpty || passCtrl.text.length < 6) {
+                setDialogState(
+                  () => errorMsg = s.t(
+                    '请输入至少 6 位备份解密口令',
+                    'Enter backup passphrase (at least 6 chars)',
+                  ),
+                );
+                return;
+              }
+              if (mode == 'replace') {
+                final confirmed = await showMd3ConfirmDeleteDialog(
+                  context: ctx,
+                  icon: Icons.sync_problem_rounded,
+                  title: s.t(
+                    '确认覆盖现有配置？',
+                    'Replace Existing Configuration?',
+                  ),
+                  message: s.t(
+                    '覆盖模式将替换当前设备的房间、节点、规则及偏好（系统开机自启保留，但自动连接房间需重新勾选；若当前正在联机请先断开）。确定继续吗？',
+                    'Replace mode overwrites saved rooms, custom relays, port forwards, and portable preferences (OS boot startup stays intact, but auto-start room selections are cleared; disconnect active rooms first). Continue?',
+                  ),
+                  confirmLabel: s.t('确认覆盖', 'Replace'),
+                  cancelLabel: s.t('取消', 'Cancel'),
+                );
+                if (!confirmed || !ctx.mounted) return;
+              }
               final res = await controller.importEncryptedBackup(
                 passphrase: passCtrl.text,
                 blob: rawBlob,
@@ -498,6 +514,7 @@ Future<void> showBackupImportDialog(
               if (!ctx.mounted) return;
               passCtrl.clear();
               Navigator.pop(ctx);
+              popped = true;
               if (context.mounted) {
                 context.showToast(
                   s.t(
@@ -507,11 +524,17 @@ Future<void> showBackupImportDialog(
                 );
               }
             } catch (e) {
-              if (!ctx.mounted) return;
-              setDialogState(() {
-                working = false;
-                errorMsg = e.toString();
-              });
+              if (ctx.mounted) {
+                setDialogState(() => errorMsg = e.toString());
+              }
+            } finally {
+              if (!popped) {
+                if (ctx.mounted) {
+                  setDialogState(() => working = false);
+                } else {
+                  working = false;
+                }
+              }
             }
           }
 
@@ -565,7 +588,9 @@ Future<void> showBackupImportDialog(
                             child: TextField(
                               controller: filePathCtrl,
                               onChanged: (v) {
-                                final clean = v.trim().replaceAll('"', '');
+                                final clean = expandHomePath(
+                                  v.trim().replaceAll('"', ''),
+                                );
                                 if (loadingFile ||
                                     (loadedFromPath != null &&
                                         loadedFromPath != clean)) {

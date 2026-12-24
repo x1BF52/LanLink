@@ -17,16 +17,82 @@ import 'md3_motion.dart';
 Future<void> handleTunToggle(
   BuildContext context,
   AppController controller,
-  bool enable,
-) async {
+  bool enable, {
+  String? sessionId,
+  String? roomId,
+}) async {
   final s = controller.strings;
   try {
+    final preSnap = controller.snapshot;
+    final explicitSessionId =
+        (sessionId != null && sessionId.isNotEmpty) ? sessionId : null;
+    final explicitRoomId =
+        (roomId != null && roomId.isNotEmpty) ? roomId : null;
+    ActiveSessionEntry? targetEntry;
+    if (explicitSessionId != null) {
+      for (final e in preSnap.sessions) {
+        if (e.sessionId == explicitSessionId) {
+          targetEntry = e;
+          break;
+        }
+      }
+    }
+    if (targetEntry == null && explicitRoomId != null) {
+      for (final e in preSnap.sessions) {
+        if (e.roomId == explicitRoomId) {
+          targetEntry = e;
+          break;
+        }
+      }
+    }
+    final targetSession = targetEntry?.session ?? preSnap.session;
+    final targetSid =
+        (targetEntry != null && targetEntry.sessionId.isNotEmpty)
+            ? targetEntry.sessionId
+            : (targetSession.sessionId.isNotEmpty
+                ? targetSession.sessionId
+                : preSnap.session.sessionId);
+    final wasActive = targetSession.isActive;
+    final prevRole = targetSession.role;
+    String? targetSavedRoomId;
+    if (targetEntry != null) {
+      if (!targetEntry.isEphemeral) {
+        final directRoomId =
+            (targetEntry.roomId != null && targetEntry.roomId!.isNotEmpty)
+                ? targetEntry.roomId
+                : ((targetSession.roomId != null &&
+                        targetSession.roomId!.isNotEmpty)
+                    ? targetSession.roomId
+                    : null);
+        if (directRoomId != null) {
+          targetSavedRoomId = directRoomId;
+        } else if (targetSession.roomName.isNotEmpty) {
+          for (final r in preSnap.rooms) {
+            if (r.roomName == targetSession.roomName) {
+              targetSavedRoomId = r.id;
+              break;
+            }
+          }
+        }
+      }
+    } else if (!preSnap.isRunningTemporaryRoom) {
+      targetSavedRoomId =
+          (preSnap.session.roomId != null &&
+                  preSnap.session.roomId!.isNotEmpty)
+              ? preSnap.session.roomId
+              : (preSnap.runningSavedRoom?.id ?? preSnap.activeRoom?.id);
+    }
+    final wasTempRoom = targetEntry != null
+        ? (targetSession.isActive && targetEntry.isEphemeral)
+        : preSnap.isRunningTemporaryRoom;
+    final wasCiv6ForThisRoom = preSnap.civ6.enabled &&
+        (preSnap.civ6.ownerSessionId == null ||
+            preSnap.civ6.ownerSessionId == targetSid);
+
     if (!enable) {
-      final curSnap = controller.snapshot;
-      final sid = curSnap.session.isActive && curSnap.session.sessionId.isNotEmpty
-          ? curSnap.session.sessionId
-          : null;
-      final restarted = await controller.switchNetworkMode('no_tun', sessionId: sid);
+      final sid = wasActive && targetSid.isNotEmpty ? targetSid : null;
+      final restarted =
+          await controller.switchNetworkMode('no_tun', sessionId: sid);
       if (context.mounted) {
         final modeNameZh = Platform.isAndroid ? '免 VPN 模式' : '免权限模式';
         final modeNameEn = Platform.isAndroid ? 'No-VPN' : 'No-TUN';
@@ -43,18 +109,6 @@ Future<void> handleTunToggle(
     }
 
     // Remember whether a session was running before elevation restarts the core daemon.
-    final preSnap = controller.snapshot;
-    final wasActive = preSnap.session.isActive;
-    final wasTempRoom = preSnap.isRunningTemporaryRoom;
-    final targetSavedRoomId = !wasTempRoom
-        ? ((preSnap.session.roomId != null && preSnap.session.roomId!.isNotEmpty)
-            ? preSnap.session.roomId
-            : preSnap.activeRoom?.id)
-        : null;
-    final prevRole = preSnap.session.role;
-    final wasCiv6ForThisRoom = preSnap.civ6.enabled &&
-        (preSnap.civ6.ownerSessionId == null ||
-            preSnap.civ6.ownerSessionId == preSnap.session.sessionId);
     final prevRunningSavedRoomIds = <String>[
       for (final entry in preSnap.sessions)
         if (entry.session.isActive &&
@@ -91,7 +145,11 @@ Future<void> handleTunToggle(
       try {
         granted = await controller.grantLinuxTunCapability();
       } catch (e) {
-        if (context.mounted) context.showToast(e.toString());
+        if (context.mounted) {
+          context.showToast(
+            e is CoreApiException ? e.message : e.toString(),
+          );
+        }
         return;
       }
       if (!granted) {
@@ -270,15 +328,29 @@ Future<void> handleTunToggle(
           }
         }
       } else if (!wasTempRoom) {
-        await controller.switchNetworkMode('tun');
+        if (targetSavedRoomId == null) {
+          if (context.mounted) {
+            context.showToast(
+              s.t(
+                '无法确定要重连的目标房间，请手动重连',
+                'Could not determine the target room — please reconnect manually',
+              ),
+              tone: ToastTone.warning,
+            );
+          }
+          return;
+        }
+        await controller.switchNetworkMode(
+          'tun',
+          sessionId: targetSid.isNotEmpty ? targetSid : null,
+        );
         await controller.startActiveRoom(roomId: targetSavedRoomId);
         restarted = true;
       }
     } else {
-      final sid = preSnap.session.sessionId;
       restarted = await controller.switchNetworkMode(
         'tun',
-        sessionId: wasActive && sid.isNotEmpty ? sid : null,
+        sessionId: wasActive && targetSid.isNotEmpty ? targetSid : null,
       );
     }
     if (context.mounted) {
@@ -658,6 +730,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
   }
   if (elevated) {
     if (preserveRunningSessions && !backup.isEmpty) {
+      if (!context.mounted) return null;
       final failed = await _restoreRunningSessionsAfterElevation(
         controller,
         backup,
@@ -675,6 +748,7 @@ Future<String?> resolveElevatedModeForTemporarySession(
     return 'tun';
   }
   if (!backup.isEmpty && !controller.snapshot.session.isActive) {
+    if (!context.mounted) return null;
     final failed = await _restoreRunningSessionsAfterElevation(controller, backup);
     if (failed > 0 && context.mounted) {
       context.showToast(
@@ -802,6 +876,7 @@ Future<bool> ensureCoreElevatedForRoom(
   }
   if (elevated) {
     if (preserveRunningSessions && !backup.isEmpty) {
+      if (!context.mounted) return false;
       final failed = await _restoreRunningSessionsAfterElevation(
         controller,
         backup,
@@ -820,6 +895,7 @@ Future<bool> ensureCoreElevatedForRoom(
     return true;
   }
   if (!backup.isEmpty && !controller.snapshot.session.isActive) {
+    if (!context.mounted) return false;
     final failed = await _restoreRunningSessionsAfterElevation(controller, backup);
     if (failed > 0 && context.mounted) {
       context.showToast(

@@ -10,11 +10,20 @@ import '../utils/win_titlebar.dart';
 import 'android_bridge.dart';
 
 class CoreApiException implements Exception {
-  CoreApiException(this.message);
+  CoreApiException(this.message, {this.statusCode});
   final String message;
+  final int? statusCode;
 
   @override
   String toString() => message;
+}
+
+/// Thrown when a WebSocket connection attempt was superseded by a newer connection epoch.
+class WebSocketSupersededException implements Exception {
+  const WebSocketSupersededException();
+
+  @override
+  String toString() => 'WebSocketSupersededException';
 }
 
 class CoreHealthInfo {
@@ -59,6 +68,8 @@ class CoreClient {
 
   Process? _daemonProcess;
   WebSocket? _ws;
+  int _wsConnectEpoch = 0;
+  bool _disposed = false;
 
   String get baseUrl => 'http://$host:$port';
   String get attachedCoreMode => _attachedCoreMode;
@@ -190,6 +201,7 @@ class CoreClient {
   /// Verify that the running daemon accepts our per-session auth token using a lightweight
   /// authenticated endpoint (never touching heavy locks/crypto during cold startup).
   Future<_AuthProbeResult> _probeAuthenticatedAccess({
+    String? tokenOverride,
     Duration timeout = const Duration(seconds: 4),
   }) async {
     try {
@@ -198,7 +210,7 @@ class CoreClient {
       final req = await _http
           .openUrl('GET', uri)
           .timeout(_remainingTimeout(deadline));
-      req.headers.set('X-LanLink-Token', _authToken);
+      req.headers.set('X-LanLink-Token', tokenOverride ?? _authToken);
       final resp = await req.close().timeout(_remainingTimeout(deadline));
       await resp.drain<void>().timeout(_remainingTimeout(deadline));
       if (resp.statusCode == 200) {
@@ -215,8 +227,15 @@ class CoreClient {
     }
   }
 
-  Future<bool> _verifyAuthenticatedAccess() async =>
-      await _probeAuthenticatedAccess() == _AuthProbeResult.ok;
+  Future<bool> _verifyAuthenticatedAccess({
+    String? tokenOverride,
+    Duration? timeout,
+  }) async =>
+      await _probeAuthenticatedAccess(
+        tokenOverride: tokenOverride,
+        timeout: timeout ?? const Duration(seconds: 4),
+      ) ==
+      _AuthProbeResult.ok;
 
   /// Check if `lanlink-core` is already listening on localhost.
   Future<bool> checkHealth() async => (await fetchHealthInfo()) != null;
@@ -299,6 +318,43 @@ class CoreClient {
     }
   }
 
+  Future<bool> _isProcessAlive(int targetPid) async {
+    if (targetPid <= 0) return false;
+    if (Platform.isLinux) {
+      try {
+        return Directory('/proc/$targetPid').existsSync();
+      } catch (_) {
+        return false;
+      }
+    }
+    if (Platform.isMacOS) {
+      try {
+        final res = await Process.run(
+          'ps',
+          ['-p', '$targetPid', '-o', 'pid='],
+          runInShell: false,
+        ).timeout(const Duration(seconds: 2));
+        return res.exitCode == 0 &&
+            (res.stdout ?? '').toString().trim().isNotEmpty;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (Platform.isWindows) {
+      try {
+        final res = await Process.run(
+          'tasklist',
+          ['/FI', 'PID eq $targetPid', '/NH', '/FO', 'CSV'],
+          runInShell: false,
+        ).timeout(const Duration(seconds: 2));
+        return (res.stdout ?? '').toString().contains('"$targetPid"');
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   /// Last-resort cleanup on Linux/macOS when a stale/hung `lanlink-core` cannot be stopped
   /// via `/api/v1/shutdown`. Targets ONLY the exact verified PID (never other live GUIs).
   Future<void> _forceStopStaleUnixCore(
@@ -348,6 +404,18 @@ class CoreClient {
     return fut;
   }
 
+  bool _isRegularTokenFile(File file) {
+    try {
+      final rawType = FileSystemEntity.typeSync(file.path, followLinks: false);
+      if (rawType != FileSystemEntityType.file) return false;
+      final stat = file.statSync();
+      return stat.type == FileSystemEntityType.file &&
+          stat.size <= 64 * 1024;
+    } catch (_) {
+      return false;
+    }
+  }
+
   String? _readExternalCoreToken(String runMode) {
     try {
       if (runMode == 'cli-daemon') {
@@ -374,12 +442,14 @@ class CoreClient {
         }
         for (final path in candidates) {
           final f = File(path);
-          if (!f.existsSync()) continue;
+          if (!_isRegularTokenFile(f)) continue;
           try {
             final decoded = jsonDecode(f.readAsStringSync());
             if (decoded is Map<String, dynamic>) {
-              final raw = (decoded['token'] as String?)?.trim() ?? '';
-              final metaPort = (decoded['port'] as num?)?.toInt();
+              final tokenRaw = decoded['token'];
+              final raw = tokenRaw is String ? tokenRaw.trim() : '';
+              final portRaw = decoded['port'];
+              final metaPort = portRaw is num ? portRaw.toInt() : null;
               if (metaPort == port && _externalTokenFormatRe.hasMatch(raw)) {
                 return raw;
               }
@@ -400,7 +470,7 @@ class CoreClient {
       } else {
         return null;
       }
-      if (!file.existsSync()) return null;
+      if (!_isRegularTokenFile(file)) return null;
       final raw = file.readAsStringSync().trim();
       return _externalTokenFormatRe.hasMatch(raw) ? raw : null;
     } catch (_) {
@@ -428,9 +498,8 @@ class CoreClient {
             );
             return false;
           }
-          final prevToken = _authToken;
-          _authToken = extToken;
-          if (await _verifyAuthenticatedAccess()) {
+          if (await _verifyAuthenticatedAccess(tokenOverride: extToken)) {
+            _authToken = extToken;
             _attachedCoreMode = running.runMode;
             _daemonProcess = null;
             _logClient(
@@ -443,7 +512,6 @@ class CoreClient {
             );
             return true;
           }
-          _authToken = prevToken;
         }
         _logClient(
           'warn',
@@ -472,16 +540,17 @@ class CoreClient {
           }
         }
       }
-      // Never kill another live GUI instance's same-version authenticated core!
-      final ownedByAnotherLiveGui = running.version == expectedCoreVersion &&
-          running.authRequired &&
-          running.parentPid != null &&
-          running.parentPid! > 0 &&
-          running.parentPid != pid;
+      // Never kill another live GUI instance's core (regardless of core version)!
+      final parentPid = running.parentPid;
+      final ownedByAnotherLiveGui = running.authRequired &&
+          parentPid != null &&
+          parentPid > 0 &&
+          parentPid != pid &&
+          (await _isProcessAlive(parentPid));
       if (ownedByAnotherLiveGui) {
         _logClient(
           'warn',
-          '检测到另一个 LanLink 实例正在运行核心引擎 (PID=${running.pid}, parent=${running.parentPid})，已避免强制终止冲突进程',
+          '检测到另一个 LanLink 实例正在运行核心引擎 (PID=${running.pid}, parent=$parentPid, v${running.version})，已避免强制终止冲突进程',
         );
         return false;
       }
@@ -631,10 +700,19 @@ class CoreClient {
 
   Future<bool> _waitUntilDown({int maxAttempts = 15}) async {
     for (var i = 0; i < maxAttempts; i++) {
-      final info = await fetchHealthInfo(
-        timeout: const Duration(milliseconds: 350),
-      );
-      if (info == null) return true;
+      try {
+        final req = await _http
+            .getUrl(Uri.parse('$baseUrl/api/v1/health'))
+            .timeout(const Duration(milliseconds: 350));
+        final resp =
+            await req.close().timeout(const Duration(milliseconds: 350));
+        await resp.drain<void>().timeout(const Duration(milliseconds: 350));
+      } on SocketException {
+        // Connection refused / host unreachable => the listening port is already down.
+        return true;
+      } catch (_) {
+        // Response timeout or HTTP-level error: core is still cleaning up, keep waiting.
+      }
       await Future<void>.delayed(const Duration(milliseconds: 120));
     }
     return false;
@@ -648,9 +726,8 @@ class CoreClient {
     String disallowedBootNonce = '',
   }) async {
     final deadline = DateTime.now().add(Duration(milliseconds: maxAttempts * 500));
-    for (var i = 0; i < maxAttempts; i++) {
+    while (DateTime.now().isBefore(deadline)) {
       final remaining = deadline.difference(DateTime.now());
-      if (remaining <= Duration.zero) break;
       await Future<void>.delayed(
         remaining < const Duration(milliseconds: 200)
             ? remaining
@@ -674,8 +751,16 @@ class CoreClient {
       if (requireElevated && !info.isElevatedAdmin) {
         continue;
       }
-      if (verifyAuth && (!info.authRequired || !await _verifyAuthenticatedAccess())) {
-        continue;
+      if (verifyAuth) {
+        if (!info.authRequired) continue;
+        final authBudget = deadline.difference(DateTime.now());
+        if (authBudget <= Duration.zero) break;
+        final authTimeout = authBudget < const Duration(seconds: 4)
+            ? authBudget
+            : const Duration(seconds: 4);
+        if (!await _verifyAuthenticatedAccess(timeout: authTimeout)) {
+          continue;
+        }
       }
       return true;
     }
@@ -771,14 +856,21 @@ class CoreClient {
   }
 
   Future<WebSocket> connectWebSocket() async {
+    if (_disposed) {
+      throw CoreApiException('核心客户端已关闭');
+    }
     await closeWebSocket();
+    if (_disposed) {
+      throw CoreApiException('核心客户端已关闭');
+    }
+    final myEpoch = ++_wsConnectEpoch;
     var abandoned = false;
     final connectFuture = WebSocket.connect(
       wsUrl,
       headers: {'X-LanLink-Token': _authToken},
     );
     connectFuture.then((lateWs) {
-      if (abandoned) {
+      if (abandoned || _disposed || myEpoch != _wsConnectEpoch) {
         lateWs.close().catchError((_) {});
       }
     }).catchError((_) {});
@@ -787,17 +879,32 @@ class CoreClient {
       ws = await connectFuture.timeout(const Duration(seconds: 5));
     } catch (_) {
       abandoned = true;
+      if (!_disposed && myEpoch != _wsConnectEpoch) {
+        throw const WebSocketSupersededException();
+      }
       rethrow;
+    }
+    if (_disposed || myEpoch != _wsConnectEpoch) {
+      abandoned = true;
+      try {
+        await ws.close();
+      } catch (_) {}
+      if (!_disposed) {
+        throw const WebSocketSupersededException();
+      }
+      throw CoreApiException('核心客户端已关闭');
     }
     _ws = ws;
     return ws;
   }
 
   Future<void> closeWebSocket() async {
-    try {
-      await _ws?.close();
-    } catch (_) {}
+    _wsConnectEpoch++;
+    final ws = _ws;
     _ws = null;
+    try {
+      await ws?.close();
+    } catch (_) {}
   }
 
   /// Ask `lanlink-core` to stop EasyTier and exit cleanly before GUI closes.
@@ -822,13 +929,14 @@ class CoreClient {
     bool exitedCleanly = false;
     if (proc != null) {
       try {
-        await proc.exitCode.timeout(const Duration(milliseconds: 3800));
+        // Cover Core's 15s shutdown watchdog (firewall/virtual NIC cleanup) before force-killing.
+        await proc.exitCode.timeout(const Duration(seconds: 16));
         exitedCleanly = true;
       } catch (_) {
         exitedCleanly = false;
       }
     } else {
-      exitedCleanly = await _waitUntilDown(maxAttempts: 24);
+      exitedCleanly = await _waitUntilDown(maxAttempts: 36);
     }
 
     if (!exitedCleanly && proc != null) {
@@ -844,6 +952,8 @@ class CoreClient {
   }
 
   void dispose() {
+    _disposed = true;
+    _wsConnectEpoch++;
     unawaited(closeWebSocket());
     _daemonProcess = null;
     _http.close(force: true);
@@ -867,9 +977,9 @@ class CoreClient {
     final req = await _http
         .openUrl(method, uri)
         .timeout(_remainingTimeout(deadline));
-    req.headers.contentType = ContentType.json;
     req.headers.set('X-LanLink-Token', _authToken);
     if (body != null) {
+      req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
     }
     final resp = await req.close().timeout(_remainingTimeout(deadline));
@@ -887,7 +997,7 @@ class CoreClient {
       final msg = (decoded is Map && decoded['error'] != null)
           ? decoded['error'].toString()
           : '请求失败 (HTTP ${resp.statusCode})';
-      throw CoreApiException(msg);
+      throw CoreApiException(msg, statusCode: resp.statusCode);
     }
     return decoded;
   }
@@ -993,7 +1103,7 @@ class CoreClient {
     bool wolWhitelistOnly = false,
     List<WolDevice> wolDevices = const [],
   }) async {
-    final data = await _request('PUT', '/api/v1/rooms/$id', body: {
+    final data = await _request('PUT', '/api/v1/rooms/${Uri.encodeComponent(id)}', body: {
       'label': label,
       'role': role,
       'mode': mode,
@@ -1024,7 +1134,7 @@ class CoreClient {
   }) async {
     final data = await _request(
       'PUT',
-      '/api/v1/rooms/$id/wol-devices',
+      '/api/v1/rooms/${Uri.encodeComponent(id)}/wol-devices',
       body: {
         'wol_devices': wolDevices.map((e) => e.toJson()).toList(),
       },
@@ -1033,16 +1143,16 @@ class CoreClient {
   }
 
   Future<void> selectRoom(String id) async {
-    await _request('POST', '/api/v1/rooms/$id/select');
+    await _request('POST', '/api/v1/rooms/${Uri.encodeComponent(id)}/select');
   }
 
   Future<void> deleteRoom(String id) async {
-    await _request('DELETE', '/api/v1/rooms/$id');
+    await _request('DELETE', '/api/v1/rooms/${Uri.encodeComponent(id)}');
   }
 
   Future<RotateRoomSecretResult> rotateRoomSecret(String id) async {
     final data = _expectMap(
-      await _request('POST', '/api/v1/rooms/$id/rotate-secret'),
+      await _request('POST', '/api/v1/rooms/${Uri.encodeComponent(id)}/rotate-secret'),
       'rotateRoomSecret',
     );
     return RotateRoomSecretResult.fromJson(data);
@@ -1311,7 +1421,7 @@ class CoreClient {
     String? targetHostIp,
     String? sessionId,
   }) async {
-    await _request('POST', '/api/v1/adapters/$adapterId/toggle', body: {
+    await _request('POST', '/api/v1/adapters/${Uri.encodeComponent(adapterId)}/toggle', body: {
       'enable': enable,
       if (targetHostIp != null && targetHostIp.isNotEmpty)
         'target_host_ip': targetHostIp,
@@ -1328,7 +1438,7 @@ class CoreClient {
     final data = _expectMap(
       await _request(
         'POST',
-        '/api/v1/adapters/$adapterId/action',
+        '/api/v1/adapters/${Uri.encodeComponent(adapterId)}/action',
         body: {
           'action': action,
           if (targetHostIp != null && targetHostIp.isNotEmpty)
@@ -1389,7 +1499,7 @@ class CoreClient {
     String notes = '',
   }) async {
     final data = _expectMap(
-      await _request('PUT', '/api/v1/relays/$id', body: {
+      await _request('PUT', '/api/v1/relays/${Uri.encodeComponent(id)}', body: {
         'name': name,
         'uri': uri,
         'notes': notes,
@@ -1400,12 +1510,12 @@ class CoreClient {
   }
 
   Future<void> removeRelay(String id) async {
-    await _request('DELETE', '/api/v1/relays/$id');
+    await _request('DELETE', '/api/v1/relays/${Uri.encodeComponent(id)}');
   }
 
   Future<RelayNode> toggleRelay(String id, bool enabled) async {
     final data = _expectMap(
-      await _request('POST', '/api/v1/relays/$id/toggle', body: {
+      await _request('POST', '/api/v1/relays/${Uri.encodeComponent(id)}/toggle', body: {
         'enabled': enabled,
       }),
       'toggleRelay',
@@ -1415,7 +1525,7 @@ class CoreClient {
 
   Future<RelayNode> pingRelay(String id) async {
     final data = _expectMap(
-      await _request('POST', '/api/v1/relays/$id/ping'),
+      await _request('POST', '/api/v1/relays/${Uri.encodeComponent(id)}/ping'),
       'pingRelay',
     );
     return RelayNode.fromJson(data);
@@ -1443,11 +1553,13 @@ class CoreClient {
     required String presetId,
     required bool enable,
     String? roomId,
+    String? sessionId,
   }) async {
     await _request('POST', '/api/v1/games/presets/toggle', body: {
       'preset_id': presetId,
       'enable': enable,
       if (roomId != null && roomId.isNotEmpty) 'room_id': roomId,
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
     });
   }
 
@@ -1473,7 +1585,7 @@ class CoreClient {
   }
 
   Future<void> removePortForward(String id) async {
-    await _request('DELETE', '/api/v1/games/forwards/$id');
+    await _request('DELETE', '/api/v1/games/forwards/${Uri.encodeComponent(id)}');
   }
 
   Future<void> toggleBroadcastRelay({
@@ -1614,6 +1726,21 @@ class CoreClient {
         if (bundledFile.existsSync() && svcCore.existsSync()) {
           if (bundledFile.lengthSync() != svcCore.lengthSync()) {
             binaryOutdated = true;
+          } else {
+            final bundledHash =
+                LanLinkCrypto.sha256Bytes(bundledFile.readAsBytesSync());
+            final svcHash =
+                LanLinkCrypto.sha256Bytes(svcCore.readAsBytesSync());
+            var identical = bundledHash.length == svcHash.length;
+            if (identical) {
+              for (var i = 0; i < bundledHash.length; i++) {
+                if (bundledHash[i] != svcHash[i]) {
+                  identical = false;
+                  break;
+                }
+              }
+            }
+            if (!identical) binaryOutdated = true;
           }
         }
       }

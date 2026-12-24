@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,19 +91,136 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     parse(latest) > parse(current)
 }
 
-fn normalize_mirror_prefix(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || o == [255, 255, 255, 255]
+        || o[0] == 0
+        // 100.64.0.0/10 (CGNAT / shared address space, commonly internal overlays)
+        || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
+}
+
+fn is_disallowed_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_multicast()
+        || ip.to_ipv4().is_some_and(is_disallowed_ipv4)
+}
+
+fn is_safe_mirror_host(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
     }
-    if !trimmed.starts_with("https://") {
-        return None;
-    }
-    Some(if trimmed.ends_with('/') {
-        trimmed.to_string()
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(close) = bracketed.find(']') else {
+            return false;
+        };
+        let rest = &bracketed[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (&bracketed[..close], port)
     } else {
-        format!("{trimmed}/")
-    })
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+
+    if let Some(p) = port {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(p.parse::<u16>(), Ok(1..=u16::MAX))
+        {
+            return false;
+        }
+    }
+
+    if authority.starts_with('[') {
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| !is_disallowed_ipv6(ip));
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return !is_disallowed_ipv4(v4);
+    }
+
+    // Domain name: ASCII LDH labels only, no localhost/internal suffixes, and reject
+    // numeric last labels that WHATWG URL parsers coerce into IPv4 (e.g. `127.1`, `2130706433`).
+    let domain = host.strip_suffix('.').unwrap_or(host);
+    if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
+        return false;
+    }
+    let lower = domain.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return false;
+    }
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    if let Some(last) = domain.rsplit('.').next() {
+        if last.bytes().all(|b| b.is_ascii_digit())
+            || (last.len() > 2
+                && last.as_bytes()[..2].eq_ignore_ascii_case(b"0x")
+                && last.as_bytes()[2..].iter().all(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_mirror_prefix(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || !raw.starts_with("https://")
+        || raw.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '@' | '?' | '#' | '\\' | '\u{2018}' | '\u{2019}')
+        })
+    {
+        return None;
+    }
+    let rest = &raw["https://".len()..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if !is_safe_mirror_host(authority) {
+        return None;
+    }
+    let path_part = &rest[authority_end..];
+    if path_part.contains("..") {
+        return None;
+    }
+    let normalized = if path_part.is_empty() {
+        format!("https://{authority}/")
+    } else if path_part.ends_with('/') {
+        format!("https://{authority}{path_part}")
+    } else {
+        format!("https://{authority}{path_part}/")
+    };
+    Some(normalized)
 }
 
 /// Parse a SHA-256 hex digest from GitHub API `"sha256:<64hex>"` or a `.sha256` file `"<64hex>  LanLink.exe"`.
@@ -129,7 +246,7 @@ pub fn parse_sha256sums_entry(manifest: &str, filename: &str) -> Option<String> 
     if want.is_empty() {
         return None;
     }
-    let mut ci_match: Option<String> = None;
+    let mut matched: Option<String> = None;
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -144,33 +261,45 @@ pub fn parse_sha256sums_entry(manifest: &str, filename: &str) -> Option<String> 
         if hash_raw.len() != 64 || !hash_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let name = file_raw
-            .strip_prefix('*')
-            .unwrap_or(file_raw)
-            .strip_prefix("./")
-            .unwrap_or_else(|| file_raw.strip_prefix('*').unwrap_or(file_raw));
+        let name = file_raw.strip_prefix('*').unwrap_or(file_raw);
+        let name = name.strip_prefix("./").unwrap_or(name);
         if name == want {
-            return Some(hash_raw.to_ascii_lowercase());
-        }
-        if ci_match.is_none() && name.eq_ignore_ascii_case(want) {
-            ci_match = Some(hash_raw.to_ascii_lowercase());
+            // Duplicate target entries are ambiguous (even if hashes agree) -> reject fail-closed.
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(hash_raw.to_ascii_lowercase());
         }
     }
-    ci_match
+    matched
 }
 
-/// Parse an optional signed release-tag header (`# lanlink-release-tag: v0.9.4`) from `SHA256SUMS`.
+/// Parse a signed release-tag header (`# lanlink-release-tag: v0.9.4`) from `SHA256SUMS`.
+/// Exactly one well-formed header must exist; zero, duplicate, or malformed headers return `None`.
 pub fn parse_sha256sums_release_tag(manifest: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut count = 0usize;
     for line in manifest.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("# lanlink-release-tag:") {
+            count += 1;
             let tag = rest.trim();
-            if !tag.is_empty() && !tag.chars().any(char::is_whitespace) {
-                return Some(tag.to_string());
+            if !tag.is_empty()
+                && !tag
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '\''))
+            {
+                found = Some(tag.to_string());
+            } else {
+                return None;
             }
         }
     }
-    None
+    if count == 1 {
+        found
+    } else {
+        None
+    }
 }
 
 /// Verify an Ed25519 signature over raw `SHA256SUMS` manifest bytes, optionally enforce that a
@@ -361,14 +490,29 @@ fn validate_update_release_urls(
     Ok(tag.to_string())
 }
 
-fn parse_content_range_total(header: &str) -> Option<u64> {
+fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, u64)> {
     // e.g. "bytes 0-262143/29850123"
-    let (_, total_part) = header.trim().rsplit_once('/')?;
-    total_part
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| (1024 * 1024..=MAX_UPDATE_BYTES).contains(&n))
+    let trimmed = header.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, _, total) = parse_content_range_bounds(header)?;
+    (1024 * 1024..=MAX_UPDATE_BYTES)
+        .contains(&total)
+        .then_some(total)
 }
 
 /// Remove stale `.part`, `.chunk.*`, old `apply-update*.ps1`, and outdated `LanLink-v*.exe` files
@@ -451,7 +595,7 @@ fn build_update_info_from_release(
     let exe_asset = rel
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(target_asset));
+        .find(|a| a.name == target_asset);
     let download_url = exe_asset
         .map(|a| a.browser_download_url.clone())
         .filter(|u| is_pinned_release_url_for_tag(u, &tag))
@@ -550,6 +694,7 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
         let tx_i = tx.clone();
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
+                .redirects(0)
                 .timeout_connect(Duration::from_millis(3000))
                 .timeout(Duration::from_secs(5))
                 .build();
@@ -560,6 +705,9 @@ fn check_for_update_blocking(custom_mirror: Option<&str>) -> Result<UpdateInfo, 
                     .set("Accept", "application/json")
                     .call()
                     .map_err(|e| format!("{label}: {e}"))?;
+                if resp.status() != 200 {
+                    return Err(format!("{label}: HTTP 状态码异常 ({})", resp.status()));
+                }
                 let bytes = read_bounded_response_bytes(resp, 512 * 1024)
                     .ok_or_else(|| format!("{label}: 读取响应失败"))?;
                 let rel = serde_json::from_slice::<GhReleaseApi>(&bytes)
@@ -703,6 +851,7 @@ fn fetch_release_trust(
 
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
+                .redirects(5)
                 .timeout_connect(Duration::from_millis(2500))
                 .timeout(Duration::from_millis(4500))
                 .build();
@@ -711,6 +860,9 @@ fn fetch_release_trust(
                 else {
                     return ReleaseTrustFetch::Unavailable;
                 };
+                if m_resp.status() != 200 {
+                    return ReleaseTrustFetch::Unavailable;
+                }
                 let Some(manifest_bytes) = read_bounded_response_bytes(m_resp, 256 * 1024) else {
                     return ReleaseTrustFetch::Unavailable;
                 };
@@ -718,6 +870,9 @@ fn fetch_release_trust(
                 else {
                     return ReleaseTrustFetch::Unavailable;
                 };
+                if s_resp.status() != 200 {
+                    return ReleaseTrustFetch::Unavailable;
+                }
                 let Some(sig_bytes) = read_bounded_response_bytes(s_resp, 4 * 1024) else {
                     return ReleaseTrustFetch::Unavailable;
                 };
@@ -826,6 +981,7 @@ fn race_download_mirrors(
         let tx_i = tx.clone();
         std::thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
+                .redirects(5)
                 .timeout_connect(Duration::from_millis(1800))
                 .timeout_read(Duration::from_millis(2000))
                 .build();
@@ -853,11 +1009,49 @@ fn race_download_mirrors(
                 }
             };
             let status = resp.status();
+            if status != 200 && status != 206 {
+                let _ = tx_i.send((
+                    idx,
+                    MirrorCandidate {
+                        label,
+                        url,
+                        is_official_direct,
+                        probe_bps: 0,
+                        supports_range: false,
+                        total_bytes: None,
+                    },
+                ));
+                return;
+            }
             let content_range = resp.header("Content-Range").map(str::to_string);
             let content_len = resp
                 .header("Content-Length")
                 .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&n| n >= 1024 * 1024);
+                .filter(|&n| (1024 * 1024..=MAX_UPDATE_BYTES).contains(&n));
+            if status == 206 {
+                let range_ok = content_range
+                    .as_deref()
+                    .and_then(parse_content_range_bounds)
+                    .is_some_and(|(s, e, total)| {
+                        s == 0
+                            && e >= RACE_PROBE_BYTES - 1
+                            && (1024 * 1024..=MAX_UPDATE_BYTES).contains(&total)
+                    });
+                if !range_ok {
+                    let _ = tx_i.send((
+                        idx,
+                        MirrorCandidate {
+                            label,
+                            url,
+                            is_official_direct,
+                            probe_bps: 0,
+                            supports_range: false,
+                            total_bytes: None,
+                        },
+                    ));
+                    return;
+                }
+            }
             let total_bytes = content_range
                 .as_deref()
                 .and_then(parse_content_range_total)
@@ -1116,6 +1310,7 @@ fn download_parallel_range(
 
             workers.push(s.spawn(move || {
                 let agent = ureq::AgentBuilder::new()
+                    .redirects(5)
                     .timeout_connect(Duration::from_secs(6))
                     .timeout_read(Duration::from_secs(12))
                     .build();
@@ -1158,8 +1353,24 @@ fn download_parallel_range(
                         if resp.status() != 206 {
                             return Err(format!("{}: 未返回 206 分片响应", mirror.label));
                         }
+                        let content_range = resp.header("Content-Range").ok_or_else(|| {
+                            format!("{}: 206 响应缺少 Content-Range", mirror.label)
+                        })?;
+                        let bounds = parse_content_range_bounds(content_range).ok_or_else(|| {
+                            format!("{}: Content-Range 格式无效 ({content_range})", mirror.label)
+                        })?;
+                        if bounds.0 != job.start || bounds.1 != job.end || bounds.2 != total_bytes {
+                            return Err(format!(
+                                "{}: Content-Range 与请求不匹配 ({}-{} != {}-{})",
+                                mirror.label, bounds.0, bounds.1, job.start, job.end
+                            ));
+                        }
                         let mut reader = resp.into_reader();
-                        let mut file = File::create(chunk_path)
+                        reject_part_file_path(chunk_path)?;
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(chunk_path)
                             .map_err(|e| format!("创建分片文件失败: {e}"))?;
                         let mut buf = [0u8; 64 * 1024];
                         let chunk_started = Instant::now();
@@ -1283,6 +1494,8 @@ fn download_parallel_range(
         let mut buf = [0u8; 64 * 1024];
         let mut assembled: u64 = 0;
         let mut checked_mz = false;
+        let mut mz_prefix = [0u8; 2];
+        let mut mz_prefix_len = 0usize;
 
         for p in &chunk_paths {
             let mut cf = File::open(p).map_err(|e| format!("读取分片失败: {e}"))?;
@@ -1291,11 +1504,19 @@ fn download_parallel_range(
                 if n == 0 {
                     break;
                 }
-                if !checked_mz {
-                    if n < 2 || &buf[..2] != b"MZ" {
-                        return Err("组装文件头校验失败（非有效 Windows 可执行文件）".to_string());
+                if !checked_mz && mz_prefix_len < 2 {
+                    let take = (2 - mz_prefix_len).min(n);
+                    mz_prefix[mz_prefix_len..mz_prefix_len + take]
+                        .copy_from_slice(&buf[..take]);
+                    mz_prefix_len += take;
+                    if mz_prefix_len == 2 {
+                        if &mz_prefix != b"MZ" {
+                            return Err(
+                                "组装文件头校验失败（非有效 Windows 可执行文件）".to_string()
+                            );
+                        }
+                        checked_mz = true;
                     }
-                    checked_mz = true;
                 }
                 out.write_all(&buf[..n])
                     .map_err(|e| format!("写入组装文件失败: {e}"))?;
@@ -1324,6 +1545,53 @@ fn download_parallel_range(
 }
 
 pub type UpdateProgressCallback = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
+
+fn reject_part_file_path(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let is_link = meta.file_type().is_symlink();
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                is_link || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = is_link;
+            if is_reparse {
+                Err(format!(
+                    "拒绝写入符号链接或重解析点临时文件: {}",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("检查临时文件属性失败 ({}): {e}", path.display())),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+static UPDATE_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(target_os = "android"))]
+struct UpdateInFlightGuard;
+
+#[cfg(not(target_os = "android"))]
+impl Drop for UpdateInFlightGuard {
+    fn drop(&mut self) {
+        UPDATE_DOWNLOAD_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn acquire_update_in_flight() -> Result<UpdateInFlightGuard, String> {
+    UPDATE_DOWNLOAD_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| UpdateInFlightGuard)
+        .map_err(|_| "已有更新下载/安装任务正在执行，请等待其完成后再试".to_string())
+}
 
 /// Download the latest single-file `LanLink.exe` via concurrent mirror racing + 4-thread Range
 /// chunking, verify Windows PE header, file size, and embedded-key Ed25519 signature, and
@@ -1398,6 +1666,7 @@ fn download_and_apply_blocking(
                 .to_string(),
         );
     }
+    let _in_flight_guard = acquire_update_in_flight()?;
     #[cfg(not(windows))]
     let _ = (relaunch_headless, relaunch_port, relaunch_easytier_dir);
     let emit = |downloaded_bytes: u64,
@@ -1415,12 +1684,41 @@ fn download_and_apply_blocking(
             });
         }
     };
+    #[cfg(windows)]
+    if info.asset_name != "LanLink.exe" {
+        return Err(format!(
+            "更新资产名称非法（预期 LanLink.exe，实际 {}）",
+            info.asset_name
+        ));
+    }
+    #[cfg(not(windows))]
+    if info.asset_name.is_empty()
+        || info.asset_name.contains(['/', '\\', '%', '?', '#'])
+        || info.asset_name.contains("..")
+        || info
+            .asset_name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("更新资产名称包含非法字符".to_string());
+    }
     let expected_tag = validate_update_release_urls(
         &info.download_url,
         info.sig_url.as_deref(),
         info.sha256_url.as_deref(),
         &info.latest_version,
     )?;
+    let expected_download_suffix = format!("/{expected_tag}/{}", info.asset_name);
+    let expected_relative = format!("{expected_tag}/{}", info.asset_name);
+    if info.download_url != info.download_url.trim()
+        || !info.download_url.ends_with(&expected_download_suffix)
+        || info.download_url.strip_prefix(ALLOWED_DOWNLOAD_PREFIX)
+            != Some(expected_relative.as_str())
+    {
+        return Err(format!(
+            "更新下载地址末尾与版本标签/资产名不匹配（预期后缀 {expected_download_suffix}），已拒绝"
+        ));
+    }
     if !is_newer_version(env!("CARGO_PKG_VERSION"), &info.latest_version) {
         return Err(format!(
             "目标版本 v{} 不高于当前版本 v{}，已拒绝降级安装",
@@ -1453,11 +1751,7 @@ fn download_and_apply_blocking(
     emit(0, None, "正在优选最快镜像...", "racing", None);
     let dl_url_trimmed = info.download_url.trim().to_string();
     let sig_url_opt = info.sig_url.clone();
-    let asset_name_for_verify = if info.asset_name.trim().is_empty() {
-        "LanLink.exe".to_string()
-    } else {
-        info.asset_name.trim().to_string()
-    };
+    let asset_name_for_verify = info.asset_name.clone();
     let custom_mirror_owned = custom_mirror.map(str::to_string);
     let (release_trust_res, ranked) = std::thread::scope(|s| {
         let ua_ref = &ua;
@@ -1627,6 +1921,7 @@ fn download_and_apply_blocking(
     // 4. Fallback: single-stream sequential download across ranked mirrors with slow-speed circuit breaker
     if used_mirror.is_empty() {
         let agent = ureq::AgentBuilder::new()
+            .redirects(5)
             .timeout_connect(Duration::from_secs(8))
             .timeout_read(Duration::from_secs(20))
             .build();
@@ -1642,11 +1937,15 @@ fn download_and_apply_blocking(
                     continue;
                 }
             };
+            if resp.status() != 200 {
+                last_err = format!("{}: 下载响应状态码非 200 ({})", cand.label, resp.status());
+                continue;
+            }
 
             let expected_len = resp
                 .header("Content-Length")
                 .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&n| n >= 1024 * 1024)
+                .filter(|&n| (1024 * 1024..=MAX_UPDATE_BYTES).contains(&n))
                 .or(cand.total_bytes);
             emit(0, expected_len, &cand.label, "downloading", None);
 
@@ -1662,8 +1961,12 @@ fn download_and_apply_blocking(
 
             let has_more_mirrors = idx + 1 < candidate_count;
             let write_res = (|| -> Result<(u64, String), String> {
-                let mut f =
-                    File::create(&part_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
+                reject_part_file_path(&part_path)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part_path)
+                    .map_err(|e| format!("创建临时文件失败: {e}"))?;
                 let mut hasher = Sha256::new();
                 f.write_all(&header)
                     .map_err(|e| format!("写入失败: {e}"))?;
@@ -1791,12 +2094,7 @@ fn download_and_apply_blocking(
             });
 
         if let Some(target_exe) = launcher_exe {
-            let script_path = updates_dir.join(format!(
-                "apply-update-{}.ps1",
-                uuid::Uuid::new_v4().simple()
-            ));
-            // Write with UTF-8 BOM so Windows PowerShell 5.1 decodes Chinese paths reliably!
-            let script = build_apply_update_powershell_script(
+            match build_apply_update_powershell_script(
                 &verified_sha256,
                 &final_path,
                 &target_exe,
@@ -1805,63 +2103,73 @@ fn download_and_apply_blocking(
                 relaunch_port,
                 Some(data_dir),
                 relaunch_easytier_dir,
-            );
-            let script_arg = script_path.to_string_lossy().into_owned();
-            let wrote_script = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&script_path)
-                .and_then(|mut f| {
-                    f.write_all(script.as_bytes())?;
-                    f.sync_all()
-                })
-                .is_ok();
-            let ps_exe = {
-                let sys_root = std::env::var("SystemRoot")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| r"C:\Windows".to_string());
-                let p = PathBuf::from(sys_root)
-                    .join("System32")
-                    .join("WindowsPowerShell")
-                    .join("v1.0")
-                    .join("powershell.exe");
-                if p.is_file() {
-                    p
-                } else {
-                    PathBuf::from("powershell.exe")
+            ) {
+                Ok(script) => {
+                    let script_path = updates_dir.join(format!(
+                        "apply-update-{}.ps1",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    // Write with UTF-8 BOM so Windows PowerShell 5.1 decodes Chinese paths reliably!
+                    let wrote_script = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&script_path)
+                        .and_then(|mut f| {
+                            f.write_all(script.as_bytes())?;
+                            f.sync_all()
+                        })
+                        .is_ok();
+                    let ps_exe = {
+                        use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+                        let mut buf = [0u16; 512];
+                        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), 512) } as usize;
+                        let sys_root = if len > 0 && len < buf.len() {
+                            String::from_utf16_lossy(&buf[..len])
+                        } else {
+                            r"C:\Windows".to_string()
+                        };
+                        PathBuf::from(sys_root)
+                            .join("System32")
+                            .join("WindowsPowerShell")
+                            .join("v1.0")
+                            .join("powershell.exe")
+                    };
+                    if wrote_script
+                        && Command::new(&ps_exe)
+                            .args([
+                                "-NoProfile",
+                                "-NonInteractive",
+                                "-WindowStyle",
+                                "Hidden",
+                                "-ExecutionPolicy",
+                                "Bypass",
+                                "-File",
+                            ])
+                            .arg(&script_path)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn()
+                            .is_ok()
+                    {
+                        let message = format!(
+                            "已通过 {used_mirror} 下载 v{}{verify_tag}，正在自动替换原 LanLink.exe 并重启...",
+                            info.latest_version
+                        );
+                        return Ok(ApplyUpdateResponse {
+                            ok: true,
+                            will_restart: true,
+                            downloaded_path: final_path.display().to_string(),
+                            mirror_used: used_mirror,
+                            message,
+                        });
+                    }
+                    let _ = fs::remove_file(&script_path);
                 }
-            };
-            if wrote_script
-                && Command::new(&ps_exe)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        script_arg.as_str(),
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .is_ok()
-            {
-                let message = format!(
-                    "已通过 {used_mirror} 下载 v{}{verify_tag}，正在自动替换原 LanLink.exe 并重启...",
-                    info.latest_version
-                );
-                return Ok(ApplyUpdateResponse {
-                    ok: true,
-                    will_restart: true,
-                    downloaded_path: final_path.display().to_string(),
-                    mirror_used: used_mirror,
-                    message,
-                });
+                Err(e) => {
+                    tracing::warn!("跳过 PowerShell 自更新脚本（路径未通过安全校验）: {e}");
+                }
             }
         }
 
@@ -1930,7 +2238,76 @@ fn download_and_apply_blocking(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn is_power_shell_delim_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'
+        )
+}
+
+#[cfg(any(windows, test))]
+fn validated_ps_string(raw: &str, label: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.chars().any(is_power_shell_delim_char) {
+        return Err(format!("{label} 为空或包含换行/控制字符/PowerShell 弯单引号"));
+    }
+    // Escape ASCII single quotes by doubling inside a PowerShell single-quoted literal.
+    Ok(format!("'{}'", raw.replace('\'', "''")))
+}
+
+#[cfg(any(windows, test))]
+fn validated_ps_path(path: &Path, label: &str) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("{label} 不是有效 UTF-8 路径"))?;
+    validated_ps_string(raw, label)
+}
+
+/// Quote a single Win32 command-line argument per `CommandLineToArgvW` rules so that
+/// PowerShell `Start-Process -ArgumentList` (which space-joins array elements without
+/// adding quotes) cannot split paths containing spaces into multiple arguments.
+#[cfg(any(windows, test))]
+fn win32_quote_arg(arg: &str) -> String {
+    let needs_quotes =
+        arg.is_empty() || arg.ends_with('\\') || arg.chars().any(|c| c.is_whitespace() || c == '"');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+        }
+        backslashes = 0;
+        out.push(ch);
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(any(windows, test))]
+fn ps_argument_list_literal(arg: &str) -> Result<String, String> {
+    let win32_arg = win32_quote_arg(arg);
+    validated_ps_string(&win32_arg, "启动参数")
+}
+
+#[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments)]
 fn build_apply_update_powershell_script(
     verified_sha256: &str,
@@ -1941,37 +2318,50 @@ fn build_apply_update_powershell_script(
     relaunch_port: Option<u16>,
     relaunch_data_dir: Option<&Path>,
     relaunch_easytier_dir: Option<&Path>,
-) -> String {
-    let verified_sha256 = verified_sha256.trim().to_ascii_lowercase();
-    let src_esc = src.to_string_lossy().replace('\'', "''");
-    let dst_esc = target_exe.to_string_lossy().replace('\'', "''");
-    let expected_hash_esc = verified_sha256.replace('\'', "''");
-    let mut ps_args: Vec<String> = vec!["'--after-update'".to_string()];
+) -> Result<String, String> {
+    let hash_trim = verified_sha256.trim();
+    if hash_trim.len() != 64 || !hash_trim.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("预期 SHA-256 格式无效".to_string());
+    }
+    let expected_hash_esc = validated_ps_string(&hash_trim.to_ascii_lowercase(), "预期 SHA-256")?;
+    let src_esc = validated_ps_path(src, "src 路径")?;
+    let dst_esc = validated_ps_path(target_exe, "dst 路径")?;
+
+    let mut ps_args: Vec<String> = Vec::new();
+    ps_args.push(ps_argument_list_literal("--after-update")?);
     if relaunch_headless {
-        ps_args.push("'--headless'".to_string());
-        ps_args.push("'--autostart'".to_string());
+        for flag in ["--headless", "--autostart"] {
+            ps_args.push(ps_argument_list_literal(flag)?);
+        }
         if let Some(p) = relaunch_port.filter(|&p| p != 0 && p != 17890) {
-            ps_args.push("'--port'".to_string());
-            ps_args.push(format!("'{p}'"));
+            ps_args.push(ps_argument_list_literal("--port")?);
+            ps_args.push(ps_argument_list_literal(&p.to_string())?);
         }
         if let Some(dd) = relaunch_data_dir {
-            ps_args.push("'--data-dir'".to_string());
-            ps_args.push(format!("'{}'", dd.to_string_lossy().replace('\'', "''")));
+            let raw = dd
+                .to_str()
+                .ok_or_else(|| "data_dir 不是有效 UTF-8 路径".to_string())?;
+            ps_args.push(ps_argument_list_literal("--data-dir")?);
+            ps_args.push(ps_argument_list_literal(raw)?);
         }
         if let Some(ed) = relaunch_easytier_dir {
-            ps_args.push("'--easytier-dir'".to_string());
-            ps_args.push(format!("'{}'", ed.to_string_lossy().replace('\'', "''")));
+            let raw = ed
+                .to_str()
+                .ok_or_else(|| "easytier_dir 不是有效 UTF-8 路径".to_string())?;
+            ps_args.push(ps_argument_list_literal("--easytier-dir")?);
+            ps_args.push(ps_argument_list_literal(raw)?);
         }
     }
     let ps_arg_list = format!("@({})", ps_args.join(","));
-    format!(
-        "\u{FEFF}$src = '{src_esc}'\n\
-         $dst = '{dst_esc}'\n\
+    Ok(format!(
+        "\u{FEFF}$src = {src_esc}\n\
+         $dst = {dst_esc}\n\
          $bak = \"$dst.bak\"\n\
          $tmp = \"$dst.new\"\n\
          $guiPid = {gui_pid}\n\
+         $argList = {ps_arg_list}\n\
          $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
-         if (-not $srcHash -or ($srcHash.ToLower() -ne '{expected_hash_esc}')) {{\n\
+         if (-not $srcHash -or ($srcHash.ToLower() -ne {expected_hash_esc})) {{\n\
              exit 1\n\
          }}\n\
          if ($guiPid -gt 0) {{\n\
@@ -1991,7 +2381,7 @@ fn build_apply_update_powershell_script(
                  }}\n\
                  Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop\n\
                  $tmpHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash\n\
-                 if ($tmpHash.ToLower() -ne '{expected_hash_esc}') {{ throw 'hash mismatch' }}\n\
+                 if ($tmpHash.ToLower() -ne {expected_hash_esc}) {{ throw 'hash mismatch' }}\n\
                  Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop\n\
                  $replaced = $true\n\
                  break\n\
@@ -2005,29 +2395,28 @@ fn build_apply_update_powershell_script(
          }}\n\
          if ($replaced) {{\n\
              try {{\n\
-                 $proc = Start-Process -FilePath $dst -ArgumentList {ps_arg_list} -PassThru -ErrorAction Stop\n\
+                 $proc = Start-Process -FilePath $dst -ArgumentList $argList -PassThru -ErrorAction Stop\n\
                  Start-Sleep -Milliseconds 1200\n\
                  if ($proc.HasExited -and $proc.ExitCode -ne 0 -and (Test-Path -LiteralPath $bak)) {{\n\
                      Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
-                     Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
+                     Start-Process -FilePath $dst -ArgumentList $argList\n\
                  }} else {{\n\
                      Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue\n\
                  }}\n\
              }} catch {{\n\
                  if (Test-Path -LiteralPath $bak) {{\n\
                      Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue\n\
-                     Start-Process -FilePath $dst -ArgumentList {ps_arg_list}\n\
+                     Start-Process -FilePath $dst -ArgumentList $argList\n\
                  }}\n\
              }}\n\
          }} else {{\n\
-             Start-Process -FilePath $src -ArgumentList {ps_arg_list}\n\
+             $srcRetryHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash\n\
+             if (-not $srcRetryHash -or ($srcRetryHash.ToLower() -ne {expected_hash_esc})) {{\n\
+                 exit 2\n\
+             }}\n\
+             Start-Process -FilePath $src -ArgumentList $argList\n\
          }}\n",
-        src_esc = src_esc,
-        dst_esc = dst_esc,
-        expected_hash_esc = expected_hash_esc,
-        gui_pid = gui_pid,
-        ps_arg_list = ps_arg_list,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -2083,6 +2472,119 @@ mod tests {
         ));
         assert!(normalize_mirror_prefix("http://insecure.example.com").is_none());
         assert!(normalize_mirror_prefix("https://mirror.example.com").is_some());
+        for bad in [
+            "https://user:pw@mirror.example.com",
+            "https://mirror.example.com/?x=1",
+            "https://mirror.example.com/#frag",
+            "https://mirror.example.com\\evil",
+            "https://mirror.example.com/ path",
+            "https://mirror.example.com/\n",
+            " https://mirror.example.com",
+            "https:///nohost",
+            "https://localhost/mirror",
+            "https://127.0.0.1/",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://10.0.0.8/",
+            "https://172.16.1.1/",
+            "https://192.168.1.2/",
+            "https://169.254.1.1/",
+            "https://[::1]/",
+            "https://[::ffff:192.168.1.1]/",
+            "https://mirror.example.com:99999/",
+        ] {
+            assert!(
+                normalize_mirror_prefix(bad).is_none(),
+                "mirror should be rejected: {bad:?}"
+            );
+        }
+        assert_eq!(
+            normalize_mirror_prefix("https://mirror.example.com:8443/gh").as_deref(),
+            Some("https://mirror.example.com:8443/gh/")
+        );
+
+        assert!(parse_content_range_bounds("bytes 10-19/100").is_some());
+        assert!(parse_content_range_bounds("bytes 10-20/20").is_none());
+        assert!(parse_content_range_bounds("items 0-1/100").is_none());
+
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            parse_sha256sums_entry(&format!("{h1}  LanLink.exe\n{h2}  lanlink.exe\n"), "LanLink.exe")
+                .as_deref(),
+            Some(h1)
+        );
+        assert!(parse_sha256sums_entry(&format!("{h2}  lanlink.exe\n"), "LanLink.exe").is_none());
+        assert!(parse_sha256sums_entry(
+            &format!("{h1}  LanLink.exe\n{h2}  LanLink.exe\n"),
+            "LanLink.exe"
+        )
+        .is_none());
+        assert!(parse_sha256sums_entry(&format!("{h1} *./LanLink.exe\n"), "LanLink.exe").is_some());
+        assert_eq!(
+            parse_sha256sums_release_tag("# lanlink-release-tag: v1.2.3\n").as_deref(),
+            Some("v1.2.3")
+        );
+        assert!(parse_sha256sums_release_tag(
+            "# lanlink-release-tag: v1.2.3\n# lanlink-release-tag: v1.2.4\n"
+        )
+        .is_none());
+        assert!(parse_sha256sums_release_tag(
+            "# lanlink-release-tag: v1.2.3\n# lanlink-release-tag: v1.2.3\n"
+        )
+        .is_none());
+        assert!(parse_sha256sums_release_tag("no header\n").is_none());
+        assert!(parse_sha256sums_release_tag("# lanlink-release-tag: bad tag\n").is_none());
+
+        let sha_hex = "a".repeat(64);
+        let script = build_apply_update_powershell_script(
+            &sha_hex,
+            Path::new(r"C:\Updates\New LanLink's.exe"),
+            Path::new(r"C:\Program Files\LanLink\LanLink.exe"),
+            1234,
+            true,
+            Some(17990),
+            Some(Path::new(r"D:\User Data\LanLink\")),
+            Some(Path::new(r"D:\Easy Tier\")),
+        )
+        .expect("valid paths should build script");
+        assert!(script.contains("$argList = @("));
+        assert!(script.contains("\"D:\\User Data\\LanLink\\\\\""));
+        assert!(script.contains("$srcRetryHash"));
+        assert!(script.contains("Start-Process -FilePath $src -ArgumentList $argList"));
+        assert_eq!(win32_quote_arg(r"C:\dir\sub\"), r#""C:\dir\sub\\""#);
+        assert_eq!(win32_quote_arg("plain-flag"), "plain-flag");
+        for bad_path in [
+            "C:\\evil\npath.exe",
+            "C:\\evil\rpath.exe",
+            "C:\\evil\u{2019}path.exe",
+            "C:\\evil\u{2018}path.exe",
+            "C:\\evil\u{201a}path.exe",
+            "C:\\evil\u{201b}path.exe",
+        ] {
+            assert!(build_apply_update_powershell_script(
+                &sha_hex,
+                Path::new(bad_path),
+                Path::new(r"C:\LanLink.exe"),
+                0,
+                false,
+                None,
+                None,
+                None,
+            )
+            .is_err());
+        }
+        assert!(build_apply_update_powershell_script(
+            &sha_hex,
+            Path::new(r"C:\ok.exe"),
+            Path::new(r"C:\ok.exe"),
+            0,
+            true,
+            None,
+            Some(Path::new("C:\\data\u{201b}evil")),
+            None,
+        )
+        .is_err());
 
         let cross_tag_sig =
             "https://github.com/x1BF52/LanLink/releases/download/v0.8.1/SHA256SUMS.sig";

@@ -157,7 +157,7 @@ fn inspect_local_civ6_windows() -> Civ6LocalInspection {
     // when the system UDP table grows between the sizing call and the read call.
     unsafe {
         let mut size: u32 = 0;
-        let _ = GetExtendedUdpTable(
+        let first_ret = GetExtendedUdpTable(
             std::ptr::null_mut(),
             &mut size,
             0,
@@ -165,7 +165,7 @@ fn inspect_local_civ6_windows() -> Civ6LocalInspection {
             UDP_TABLE_OWNER_PID,
             0,
         );
-        if size < 4 {
+        if first_ret != ERROR_INSUFFICIENT_BUFFER || size < 4 {
             result.inspection_failed = true;
             return result;
         }
@@ -175,7 +175,10 @@ fn inspect_local_civ6_windows() -> Civ6LocalInspection {
         for _ in 0..4 {
             let alloc_len = (size as usize).saturating_add(4096);
             buf.resize(alloc_len, 0);
-            let mut req_size = buf.len() as u32;
+            let Ok(mut req_size) = u32::try_from(buf.len()) else {
+                result.inspection_failed = true;
+                return result;
+            };
             let ret = GetExtendedUdpTable(
                 buf.as_mut_ptr().cast(),
                 &mut req_size,

@@ -54,6 +54,12 @@ Future<void> showWolWakeDialog(
             final livePeers = liveSnap.playerPeers
                 .where((p) => p.virtualIp.trim().isNotEmpty)
                 .toList();
+            final roomChanged =
+                pinnedRoomId != null && savedRoom?.id != pinnedRoomId;
+            final sessionChanged = pinnedSessionId.isNotEmpty
+                ? session.sessionId != pinnedSessionId
+                : (session.isActive || session.sessionId.isNotEmpty);
+            final targetChanged = roomChanged || sessionChanged;
 
             Future<void> triggerWake({
               required String mac,
@@ -69,12 +75,12 @@ Future<void> showWolWakeDialog(
                 final curSnap = controller.snapshot;
                 final curSessionId = curSnap.session.sessionId;
                 final curRoomId = curSnap.runningSavedRoom?.id;
-                final roomChanged = pinnedRoomId != null &&
+                final curRoomChanged = pinnedRoomId != null &&
                     curRoomId != pinnedRoomId;
-                final sessionChanged = pinnedSessionId.isNotEmpty
+                final curSessionChanged = pinnedSessionId.isNotEmpty
                     ? curSessionId != pinnedSessionId
-                    : !curSnap.session.isActive;
-                if (roomChanged || sessionChanged) {
+                    : (curSnap.session.isActive || curSessionId.isNotEmpty);
+                if (curRoomChanged || curSessionChanged) {
                   if (ctx.mounted) {
                     setState(() {
                       wakingKey = null;
@@ -115,11 +121,14 @@ Future<void> showWolWakeDialog(
             Future<bool> persistDevices(List<WolDevice> next) async {
               final curRoom = controller.snapshot.runningSavedRoom;
               final curSessionId = controller.snapshot.session.sessionId;
+              final curSessionChanged = pinnedSessionId.isNotEmpty
+                  ? curSessionId != pinnedSessionId
+                  : (controller.snapshot.session.isActive ||
+                      curSessionId.isNotEmpty);
               if (curRoom == null ||
                   pinnedRoomId == null ||
                   curRoom.id != pinnedRoomId ||
-                  (pinnedSessionId.isNotEmpty &&
-                      curSessionId != pinnedSessionId)) {
+                  curSessionChanged) {
                 if (ctx.mounted) {
                   setState(() {
                     statusMsg = s.t(
@@ -183,6 +192,34 @@ Future<void> showWolWakeDialog(
                         height: 1.45,
                       ),
                     ),
+                    if (targetChanged) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.errorContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          roomChanged
+                              ? s.t(
+                                  '当前房间已切换或断开，请重新打开远程唤醒弹窗',
+                                  'Active room changed or disconnected — please reopen this dialog',
+                                )
+                              : s.t(
+                                  '当前联机会话已变化，请重新打开远程唤醒弹窗',
+                                  'Active session changed — please reopen this dialog',
+                                ),
+                          style: tt.bodySmall?.copyWith(
+                            color: cs.onErrorContainer,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
                     if (devices.isNotEmpty) ...[
                       const SizedBox(height: 14),
                       Text(
@@ -192,7 +229,7 @@ Future<void> showWolWakeDialog(
                         ),
                       ),
                       const SizedBox(height: 8),
-                      for (var i = 0; i < devices.length; i++)
+                      for (final dev in devices)
                         Padding(
                           padding: const EdgeInsets.only(bottom: 8),
                           child: Container(
@@ -210,11 +247,12 @@ Future<void> showWolWakeDialog(
                             child: LayoutBuilder(
                               builder: (ctx, devBox) {
                                 final stackActions = devBox.maxWidth < 330;
+                                final devWakeKey = 'dev-${dev.mac}';
                                 final infoCol = Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      devices[i].name,
+                                      dev.name,
                                       style: tt.titleSmall?.copyWith(
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -223,7 +261,7 @@ Future<void> showWolWakeDialog(
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      '${devices[i].mac} · ${s.t('代发', 'Via')} ${devices[i].relayIp ?? session.hostVirtualIp}',
+                                      '${dev.mac} · ${s.t('代发', 'Via')} ${dev.relayIp ?? session.hostVirtualIp}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: tt.bodySmall?.copyWith(
@@ -245,14 +283,14 @@ Future<void> showWolWakeDialog(
                                       horizontal: 12,
                                     ),
                                   ),
-                                  onPressed: wakingKey != null
+                                  onPressed: (wakingKey != null || targetChanged)
                                       ? null
                                       : () => triggerWake(
-                                            mac: devices[i].mac,
-                                            relayIp: devices[i].relayIp,
-                                            key: 'dev-$i',
+                                            mac: dev.mac,
+                                            relayIp: dev.relayIp,
+                                            key: devWakeKey,
                                           ),
-                                  icon: wakingKey == 'dev-$i'
+                                  icon: wakingKey == devWakeKey
                                       ? const SizedBox(
                                           width: 14,
                                           height: 14,
@@ -270,13 +308,16 @@ Future<void> showWolWakeDialog(
                                     ? IconButton(
                                         tooltip: s.t('删除', 'Remove'),
                                         visualDensity: VisualDensity.compact,
-                                        onPressed: savingDevice
+                                        onPressed: (savingDevice ||
+                                                targetChanged)
                                             ? null
                                             : () {
                                                 final next =
                                                     List<WolDevice>.from(
-                                                        devices)
-                                                      ..removeAt(i);
+                                                        devices);
+                                                final idx = next.indexOf(dev);
+                                                if (idx < 0) return;
+                                                next.removeAt(idx);
                                                 persistDevices(next);
                                               },
                                         icon: Icon(
@@ -489,7 +530,9 @@ Future<void> showWolWakeDialog(
               ),
               if (savedRoom != null)
                 OutlinedButton.icon(
-                  onPressed: savingDevice || macCtrl.text.trim().isEmpty
+                  onPressed: savingDevice ||
+                          targetChanged ||
+                          macCtrl.text.trim().isEmpty
                       ? null
                       : () async {
                           final mac = macCtrl.text.trim();
@@ -512,7 +555,9 @@ Future<void> showWolWakeDialog(
                   label: Text(s.t('保存设备', 'Save')),
                 ),
               FilledButton.icon(
-                onPressed: wakingKey != null || macCtrl.text.trim().isEmpty
+                onPressed: wakingKey != null ||
+                        targetChanged ||
+                        macCtrl.text.trim().isEmpty
                     ? null
                     : () => triggerWake(
                           mac: macCtrl.text.trim(),

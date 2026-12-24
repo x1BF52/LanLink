@@ -86,7 +86,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                             _nicknameCtrl.text = name;
                             if (context.mounted) {
                               context.showToast(
-                                snap.session.isActive
+                                controller.snapshot.session.isActive
                                     ? s.t(
                                         '昵称已保存为「$name」，重连后生效',
                                         'Saved "$name" (applies on reconnect)',
@@ -313,8 +313,9 @@ extension _SettingsNetworkSection on _SettingsPageState {
                                 final ok = await _applySettings(
                                   controller.settings.copyWith(listenPort: p),
                                 );
-                                if (!ok || !context.mounted) return;
+                                if (!ok || !mounted) return;
                                 _syncedListenPort = p;
+                                _listenPortCtrl.text = p.toString();
                                 context.showToast(
                                   s.t(
                                     '已保存固定监听端口 $p',
@@ -387,9 +388,11 @@ extension _SettingsNetworkSection on _SettingsPageState {
                         vertical: 0,
                       ),
                     ),
-                    onPressed: controller.busy
+                    onPressed: (controller.busy || _authorizingTun)
                         ? null
                         : () async {
+                            if (_authorizingTun) return;
+                            _updateState(() => _authorizingTun = true);
                             try {
                               if (Platform.isLinux) {
                                 final ok = await controller
@@ -427,6 +430,10 @@ extension _SettingsNetworkSection on _SettingsPageState {
                             } catch (e) {
                               if (context.mounted) {
                                 context.showToast(e.toString());
+                              }
+                            } finally {
+                              if (mounted) {
+                                _updateState(() => _authorizingTun = false);
                               }
                             }
                           },

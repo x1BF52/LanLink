@@ -354,6 +354,44 @@ pub fn run_cli_main_sync() {
     rt.block_on(run_cli_async(cli, data_dir));
 }
 
+fn read_auth_token_file_limited(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds 1 KiB size limit",
+        ));
+    }
+    let mut limited = file.take(max_bytes + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds 1 KiB size limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
     let shutdown_notify = Arc::new(Notify::new());
     let run_mode = if cli.headless {
@@ -362,8 +400,41 @@ async fn run_cli_async(cli: Cli, data_dir: PathBuf) {
         "managed".to_string()
     };
 
+    const MAX_AUTH_TOKEN_FILE_BYTES: u64 = 1024;
     let auth_token_from_file = cli.auth_token_file.as_ref().and_then(|path| {
-        match std::fs::read_to_string(path) {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::error!(
+                    "读取 --auth-token-file ({}) 失败: {e}（保留文件供排查）",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            tracing::error!(
+                "--auth-token-file ({}) 是符号链接，已拒绝读取",
+                path.display()
+            );
+            return None;
+        }
+        if !meta.is_file() {
+            tracing::error!(
+                "--auth-token-file ({}) 不是普通文件，已拒绝读取",
+                path.display()
+            );
+            return None;
+        }
+        if meta.len() > MAX_AUTH_TOKEN_FILE_BYTES {
+            tracing::error!(
+                "--auth-token-file ({}) 超过 1 KiB 大小上限（{} 字节），已拒绝读取",
+                path.display(),
+                meta.len()
+            );
+            return None;
+        }
+        match read_auth_token_file_limited(path, MAX_AUTH_TOKEN_FILE_BYTES) {
             Ok(s) => {
                 let _ = std::fs::remove_file(path);
                 let trimmed = s.trim().to_string();

@@ -57,6 +57,21 @@ impl AppState {
             created_at: Utc::now(),
         };
         self.mutate_persisted(|cfg| {
+            if cfg
+                .relays
+                .iter()
+                .any(|r| r.uri.eq_ignore_ascii_case(&node.uri))
+            {
+                return Err("该节点地址已存在，请勿重复添加".to_string());
+            }
+            let custom_count = cfg
+                .relays
+                .iter()
+                .filter(|r| !r.is_public && !r.is_builtin)
+                .count();
+            if custom_count >= 64 {
+                return Err("自定义中继节点数量已达上限（最多 64 个）".into());
+            }
             cfg.relays.push(node.clone());
             Ok(())
         })
@@ -104,14 +119,32 @@ impl AppState {
         }
         let (updated, uri_changed) = self
             .mutate_persisted(|cfg| {
-                let node = cfg
+                let pos = cfg
                     .relays
-                    .iter_mut()
-                    .find(|r| r.id == id)
+                    .iter()
+                    .position(|r| r.id == id)
                     .ok_or_else(|| "未找到对应的节点".to_string())?;
-                if node.is_builtin || node.is_public {
+                if cfg.relays[pos].is_builtin || cfg.relays[pos].is_public {
                     return Err("社区公共节点不支持编辑，可新增自定义节点".into());
                 }
+                if cfg
+                    .relays
+                    .iter()
+                    .any(|r| r.id != id && r.uri.eq_ignore_ascii_case(&normalized_uri))
+                {
+                    return Err("该节点地址已存在，不能与其他节点重复".to_string());
+                }
+                // Updating replaces an existing custom node in place (never adds one), so only
+                // refuse when legacy state already exceeds the 64 custom relay cap.
+                let custom_count = cfg
+                    .relays
+                    .iter()
+                    .filter(|r| !r.is_public && !r.is_builtin)
+                    .count();
+                if custom_count > 64 {
+                    return Err("自定义中继节点数量已达上限（最多 64 个）".into());
+                }
+                let node = &mut cfg.relays[pos];
                 let uri_changed = node.uri != normalized_uri;
                 node.name = name;
                 node.uri = normalized_uri;
@@ -310,7 +343,13 @@ impl AppState {
         let (fetched_nodes, source_label, sig_rejections) =
             fetch_relay_feed_racing(urls, is_custom_feed, !is_custom_feed).await;
 
-        self.mutate_persisted(|cfg| {
+        let enabled_public_changed = self.mutate_persisted(|cfg| {
+            let before_enabled: std::collections::BTreeSet<String> = cfg
+                .relays
+                .iter()
+                .filter(|r| r.is_public && r.enabled)
+                .map(|r| r.uri.to_ascii_lowercase())
+                .collect();
             if !fetched_nodes.is_empty() {
                 let now = Utc::now();
                 // Preserve user's enabled toggle & last RTT for matching URIs across syncs.
@@ -386,9 +425,19 @@ impl AppState {
                     cfg.relays.push(builtin);
                 }
             }
-            Ok(())
+            let after_enabled: std::collections::BTreeSet<String> = cfg
+                .relays
+                .iter()
+                .filter(|r| r.is_public && r.enabled)
+                .map(|r| r.uri.to_ascii_lowercase())
+                .collect();
+            Ok(before_enabled != after_enabled)
         })
         .await?;
+
+        if enabled_public_changed {
+            self.mark_config_dirty_if_connected("公共中继节点已更新").await;
+        }
 
         self.append_log(
             if fetched_nodes.is_empty() {
@@ -449,7 +498,7 @@ pub(crate) fn is_safe_feed_url(raw: &str) -> bool {
         return false;
     }
     let after = &trimmed["https://".len()..];
-    let authority = after.split('/').next().unwrap_or("");
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
@@ -530,6 +579,8 @@ async fn fetch_relay_feed_racing(
                 // Prevent open-redirect SSRF pivots and DNS-rebinding TOCTOU by validating the
                 // resolved SocketAddrs directly inside ureq's connect resolver.
                 builder = builder.redirects(0).resolver(SafeCustomFeedResolver);
+            } else {
+                builder = builder.redirects(3);
             }
             let agent = builder.build();
             let ua = format!("LanLink/{}", env!("CARGO_PKG_VERSION"));

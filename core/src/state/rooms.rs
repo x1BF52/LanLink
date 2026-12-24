@@ -196,6 +196,9 @@ impl AppState {
 
         let mut clean_presets = Vec::new();
         for pid in &input.game_presets {
+            if clean_presets.len() >= super::MAX_GAME_PRESETS {
+                break;
+            }
             let trimmed = pid.trim();
             if !trimmed.is_empty() && !clean_presets.iter().any(|x| x == trimmed) {
                 clean_presets.push(trimmed.to_string());
@@ -498,16 +501,46 @@ impl AppState {
     /// take effect immediately without waiting for reconnect).
     async fn sync_live_wol_for_room(self: &Arc<Self>, room: &RoomProfile) {
         let _op_guard = self.session_op_lock.lock().await;
-        let pro_mode = self.persisted.read().await.settings.pro_mode;
+        // Re-read the latest persisted room config & pro_mode AFTER acquiring the op lock so
+        // concurrent `upsert_room` / `update_room_wol_devices` (e.g. revoking WoL) can never be
+        // overwritten by a stale snapshot captured outside the lock.
+        let (pro_mode, latest_room) = {
+            let cfg = self.persisted.read().await;
+            let latest = cfg.rooms.iter().find(|r| r.id == room.id).cloned().map(
+                |stored| {
+                    let room_secret = match self.store.decrypt_secret(&stored.encrypted_secret) {
+                        Ok(secret) => secret,
+                        Err(e) => {
+                            tracing::warn!(
+                                "sync_live_wol_for_room failed to decrypt room `{}` secret: {e}",
+                                stored.id
+                            );
+                            String::new()
+                        }
+                    };
+                    (stored, room_secret)
+                },
+            );
+            (cfg.settings.pro_mode, latest)
+        };
         let live_slots = self.sessions.read().await.clone();
         for slot in live_slots {
             if slot.room_id.as_deref() != Some(room.id.as_str()) {
                 continue;
             }
-            let effective_allow = pro_mode && room.allow_wol_relay;
-            let next_mac_vec = if effective_allow && room.wol_whitelist_only {
+            let Some((stored_room, room_secret)) = latest_room.as_ref() else {
+                // Room was deleted concurrently: revoke any live WoL listener for it.
+                if let Some(wol) = slot.wol_listener.lock().await.take() {
+                    wol.stop();
+                }
+                slot.info.write().await.allow_wol_relay = false;
+                continue;
+            };
+            let effective_allow = pro_mode && stored_room.allow_wol_relay;
+            let next_mac_vec = if effective_allow && stored_room.wol_whitelist_only {
                 Some(
-                    room.wol_devices
+                    stored_room
+                        .wol_devices
                         .iter()
                         .map(|d| d.mac.clone())
                         .collect::<Vec<_>>(),
@@ -517,9 +550,9 @@ impl AppState {
             };
             let (identity_changed, live_room_name, live_room_secret) = {
                 let mut lr = slot.last_req.write().await;
-                let changed = lr.room_name != room.room_name
-                    || lr.room_secret != room.room_secret
-                    || lr.role != room.role;
+                let changed = lr.room_name != stored_room.room_name
+                    || lr.room_secret != *room_secret
+                    || lr.role != stored_room.role;
                 if !changed {
                     lr.allow_wol_relay = effective_allow;
                     lr.wol_allowed_macs = next_mac_vec.clone();
@@ -628,12 +661,18 @@ impl AppState {
                 let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == id) else {
                     return Err("未找到对应的房间".into());
                 };
+                let room_secret = match self.store.decrypt_secret(&room.encrypted_secret) {
+                    Ok(secret) => secret,
+                    Err(e) => {
+                        tracing::warn!(
+                            "update_room_wol_devices failed to decrypt room `{}` secret: {e}",
+                            room.id
+                        );
+                        return Err(format!("房间密码解密失败，无法更新唤醒设备: {e}"));
+                    }
+                };
                 room.wol_devices = clean_wol_devices.clone();
                 room.updated_at = Utc::now();
-                let room_secret = self
-                    .store
-                    .decrypt_secret(&room.encrypted_secret)
-                    .unwrap_or_default();
                 Ok(RoomProfile {
                     id: room.id.clone(),
                     label: room.label.clone(),
@@ -715,25 +754,26 @@ impl AppState {
             })
             .await?;
 
-        let live_slot = {
+        let live_slots: Vec<_> = {
             let slots = self.sessions.read().await.clone();
-            let mut matched = None;
+            let mut matched = Vec::new();
             for slot in slots {
                 if slot.room_id.as_deref() != Some(id) {
                     continue;
                 }
                 let status = slot.info.read().await.status;
                 if matches!(status, SessionStatus::Connected | SessionStatus::Starting) {
-                    matched = Some(slot);
-                    break;
+                    matched.push(slot);
                 }
             }
             matched
         };
 
         let mut reloaded = false;
-        if let Some(slot) = live_slot {
-            let mut reload_req = slot.last_req.read().await.clone();
+        let mut reloaded_slots: Vec<(String, bool, crate::models::StartSessionRequest)> = Vec::new();
+        for slot in live_slots {
+            let prev_req = slot.last_req.read().await.clone();
+            let mut reload_req = prev_req.clone();
             reload_req.room_secret = new_secret.clone();
             if let Err(e) = self
                 .start_session_locked(
@@ -744,7 +784,8 @@ impl AppState {
                 )
                 .await
             {
-                let _ = self
+                // 1. Restore persisted secret first so future joins use the old password again.
+                let rollback_res = self
                     .mutate_persisted(|cfg| {
                         if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == id) {
                             room.encrypted_secret = prev_secret_enc.clone();
@@ -753,25 +794,121 @@ impl AppState {
                         Ok(())
                     })
                     .await;
+                if let Err(ref rb_err) = rollback_res {
+                    tracing::error!(
+                        "重置房间「{room_label}」密钥热重载失败后回滚持久化密钥写盘失败: {rb_err}"
+                    );
+                }
+
+                // 2. Earlier slots already reloaded onto `new_secret` must also be rolled back onto
+                // the old password so a partial multi-slot failure never splits the live room.
+                let mut partial_live_new_secret = false;
+                if !reloaded_slots.is_empty() {
+                    match self.store.decrypt_secret(&prev_secret_enc) {
+                        Ok(prev_secret) if !prev_secret.trim().is_empty() => {
+                            for (sid, is_ephemeral, prev_slot_req) in &reloaded_slots {
+                                let mut restore_req = prev_slot_req.clone();
+                                restore_req.room_secret = prev_secret.clone();
+                                if let Err(rb_err) = self
+                                    .start_session_locked(
+                                        restore_req,
+                                        *is_ephemeral,
+                                        false,
+                                        Some(sid.clone()),
+                                    )
+                                    .await
+                                {
+                                    partial_live_new_secret = true;
+                                    tracing::error!(
+                                        "房间「{room_label}」密钥轮换回滚时，会话 {sid} 恢复旧密码失败（可能仍在使用新密钥）: {rb_err}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            partial_live_new_secret = true;
+                            tracing::error!(
+                                "房间「{room_label}」旧密钥为空，无法回滚已用新密钥重载的联机会话"
+                            );
+                        }
+                        Err(dec_err) => {
+                            partial_live_new_secret = true;
+                            tracing::error!(
+                                "房间「{room_label}」旧密钥解密失败，无法回滚已用新密钥重载的联机会话: {dec_err}"
+                            );
+                        }
+                    }
+                }
+
                 self.append_log(
                     "warn",
                     "rooms",
-                    format!("重置房间「{room_label}」密钥后热重载失败，已回滚: {e}"),
+                    format!(
+                        "重置房间「{room_label}」密钥后热重载失败: {e}（持久化密钥回滚: {}{}）",
+                        if rollback_res.is_ok() {
+                            "已恢复旧密码"
+                        } else {
+                            "写盘失败"
+                        },
+                        if partial_live_new_secret {
+                            "；部分会话可能仍在新密钥"
+                        } else {
+                            ""
+                        }
+                    ),
                 )
                 .await;
                 self.broadcast_snapshot().await;
-                return Err(e);
+
+                let mut err_msg = match rollback_res {
+                    Ok(()) => e,
+                    Err(rb_err) => format!(
+                        "{e}（回滚持久化密钥写盘失败: {rb_err}；持久化密钥可能与当前实际连接状态不一致，请检查磁盘后重试）"
+                    ),
+                };
+                if partial_live_new_secret {
+                    err_msg.push_str(
+                        "（部分联机会话回滚失败或无法回滚，可能仍在使用新密钥运行，请手动断开并重新连接后再试）",
+                    );
+                }
+                return Err(err_msg);
             }
             reloaded = true;
+            reloaded_slots.push((slot.session_id.clone(), slot.is_ephemeral, prev_req));
         }
 
-        let invite = self
+        let invite = match self
             .generate_invite(GenerateInviteRequest {
                 include_secret: true,
                 include_relays: true,
                 room_id: Some(id.to_string()),
             })
-            .await?;
+            .await
+        {
+            Ok(invite) => invite,
+            Err(e) => {
+                let reload_note = if reloaded {
+                    "（已自动热重载联机）"
+                } else {
+                    ""
+                };
+                tracing::warn!(
+                    "房间「{room_label}」密钥已重置并生效{reload_note}，但生成新邀请码失败: {e}"
+                );
+                self.append_log(
+                    "warn",
+                    "rooms",
+                    format!(
+                        "已重置房间「{room_label}」密钥{reload_note}，但生成新邀请码失败: {e}（新密钥已生效，请稍后重试生成邀请码）"
+                    ),
+                )
+                .await;
+                self.broadcast_snapshot().await;
+                return Err(format!(
+                    "房间「{room_label}」密钥已重置并生效{reload_note}，但生成新邀请码失败：{e}"
+                ));
+            }
+        };
         self.append_log(
             "ok",
             "rooms",

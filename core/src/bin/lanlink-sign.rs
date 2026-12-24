@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -30,6 +30,41 @@ fn build_signed_payload(domain: &[u8], sha256_hex: &str) -> Vec<u8> {
     msg.extend_from_slice(domain);
     msg.extend_from_slice(sha256_hex.to_ascii_lowercase().as_bytes());
     msg
+}
+
+fn write_private_temp_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("signature.sig");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(e) = write_private_temp_file(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn parse_32_byte_key(raw: &str) -> Result<[u8; 32], String> {
@@ -87,7 +122,7 @@ fn main() {
             let sig: Signature = signing.sign(&payload);
             let sig_b64 = B64.encode(sig.to_bytes());
             let content = format!("v1:{sig_b64}\n");
-            std::fs::write(output_sig_path, content).unwrap_or_else(|e| {
+            write_file_atomic(output_sig_path, content.as_bytes()).unwrap_or_else(|e| {
                 eprintln!("Error writing {}: {e}", output_sig_path.display());
                 std::process::exit(1);
             });

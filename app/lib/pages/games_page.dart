@@ -72,12 +72,19 @@ class _GamesPageState extends State<GamesPage> {
     final s = c.strings;
     final snap = c.snapshot;
     final targetRoomId = _focusedRoomProfile(snap)?.id;
+    final pinnedSessionId = snap.session.sessionId;
+    final isTunEnabled = c.isTunEnabled;
     final busyKey = '${_currentBusyScope(snap)}|${preset.id}';
     setState(() => _togglingPresets.add(busyKey));
     try {
-      await c.toggleGamePreset(preset, enable, roomId: targetRoomId);
+      await c.toggleGamePreset(
+        preset,
+        enable,
+        roomId: targetRoomId,
+        sessionId: pinnedSessionId,
+      );
       if (mounted) {
-        final broadcastNote = (c.isTunEnabled && preset.broadcastPort != null)
+        final broadcastNote = (isTunEnabled && preset.broadcastPort != null)
             ? s.t('与局域网广播', ' & LAN broadcast')
             : '';
         context.showToast(
@@ -730,11 +737,17 @@ class _GamesPageState extends State<GamesPage> {
                   visualDensity: VisualDensity.compact,
                   onPressed: c.coreConnected
                       ? () async {
-                          await c.reloadGamePresets();
-                          if (context.mounted) {
-                            context.showToast(
-                              s.t('已刷新应用预设与外部插件', 'Reloaded presets'),
-                            );
+                          try {
+                            await c.reloadGamePresets();
+                            if (context.mounted) {
+                              context.showToast(
+                                s.t('已刷新应用预设与外部插件', 'Reloaded presets'),
+                              );
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
                           }
                         }
                       : null,
@@ -2085,8 +2098,9 @@ class _GamesPageState extends State<GamesPage> {
                                           true,
                                           targetHostIp:
                                               ip.isEmpty ? null : ip,
-                                          sessionId: snap
-                                                  .session.sessionId.isNotEmpty
+                                          sessionId: snap.session.isActive &&
+                                                  snap.session.sessionId
+                                                      .isNotEmpty
                                               ? snap.session.sessionId
                                               : null,
                                         );

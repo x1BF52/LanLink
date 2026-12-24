@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::config::normalize_easytier_uri;
 use crate::easytier::{
-    assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, pick_free_local_udp_port,
-    EasyTierRunner, HOST_DEFAULT_VIP,
+    assign_virtual_ip, discover_easytier_binaries, parse_subnet_prefix, EasyTierRunner,
+    HOST_DEFAULT_VIP,
 };
 use crate::lan_broadcast::LanBroadcastRelay;
 use crate::models::{
@@ -256,14 +256,14 @@ impl AppState {
     /// Switch the UI focus to a specific active session slot in multi-connect mode.
     pub async fn focus_session(&self, session_id: &str) -> Result<(), String> {
         let trimmed = session_id.trim();
-        let exists = {
-            let slots = self.sessions.read().await;
-            slots.iter().any(|s| s.session_id == trimmed)
-        };
-        if !exists {
+        let slots = self.sessions.read().await;
+        if !slots.iter().any(|s| s.session_id == trimmed) {
             return Err("指定的联机会话不存在或已断开".into());
         }
+        // Keep the existence check and focus write in one critical section following the
+        // canonical lock order `sessions -> focused_session_id` to close the check/write race.
         *self.focused_session_id.write().await = Some(trimmed.to_string());
+        drop(slots);
         self.broadcast_snapshot().await;
         Ok(())
     }
@@ -283,10 +283,18 @@ impl AppState {
     ) -> Result<(), String> {
         let rollback_snapshot = if let Some(ref repl_id) = replace_slot_id {
             if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
-                let prev_req = old_slot.last_req.read().await.clone();
+                let mut prev_req = old_slot.last_req.read().await.clone();
                 let prev_civ6 = old_slot.info.read().await.civ6_addon;
+                prev_req.civ6_addon = prev_civ6;
                 let prev_ephemeral = old_slot.is_ephemeral;
-                Some((repl_id.clone(), prev_req, prev_ephemeral, prev_civ6))
+                let prev_ephemeral_forwards = old_slot.ephemeral_port_forwards.read().await.clone();
+                Some((
+                    repl_id.clone(),
+                    prev_req,
+                    prev_ephemeral,
+                    prev_civ6,
+                    prev_ephemeral_forwards,
+                ))
             } else {
                 None
             }
@@ -295,11 +303,25 @@ impl AppState {
         };
 
         let res = self
-            .start_session_locked_inner(req, is_ephemeral, force_civ6_addon, replace_slot_id)
+            .start_session_locked_inner(
+                req,
+                is_ephemeral,
+                force_civ6_addon,
+                replace_slot_id,
+                false,
+                None,
+            )
             .await;
 
         if let Err(ref err_msg) = res {
-            if let Some((repl_id, mut prev_req, prev_ephemeral, prev_civ6)) = rollback_snapshot {
+            if let Some((
+                repl_id,
+                mut prev_req,
+                prev_ephemeral,
+                prev_civ6,
+                prev_ephemeral_forwards,
+            )) = rollback_snapshot
+            {
                 let old_slot_gone = self.find_slot(Some(repl_id.as_str())).await.is_none();
                 if old_slot_gone && !self.is_shutting_down() {
                     // Pass `Some(repl_id)` so the restored slot preserves the EXACT original
@@ -312,7 +334,14 @@ impl AppState {
                     )
                     .await;
                     if let Err(rec_err) = self
-                        .start_session_locked_inner(prev_req, prev_ephemeral, prev_civ6, Some(repl_id))
+                        .start_session_locked_inner(
+                            prev_req,
+                            prev_ephemeral,
+                            prev_civ6,
+                            Some(repl_id),
+                            true,
+                            Some(prev_ephemeral_forwards),
+                        )
                         .await
                     {
                         self.append_log(
@@ -334,6 +363,8 @@ impl AppState {
         is_ephemeral: bool,
         force_civ6_addon: bool,
         replace_slot_id: Option<String>,
+        is_rollback: bool,
+        rollback_ephemeral_forwards: Option<Vec<PortForwardRule>>,
     ) -> Result<(), String> {
         // Simple <-> Pro runtime isolation:
         // In Simple Mode (`pro_mode == false`), Pro-only overrides (pinned VIP, subnet routes,
@@ -354,93 +385,71 @@ impl AppState {
         // On hot-reload/mode-switch (`replace_slot_id.is_some()`), always re-sync from latest
         // global settings so disabling QUIC / latency_first / use_smoltcp takes effect cleanly.
         let mut per_req_quic_override = false;
-        if replace_slot_id.is_some() {
-            req.enable_quic_proxy = cfg_quic;
-            req.enable_kcp = cfg_kcp && !cfg_quic;
-            req.latency_first = cfg_latency_first;
-        } else {
-            if req.enable_quic_proxy && !cfg_quic {
-                per_req_quic_override = true;
+        let mut kcp_suppressed_by_quic = false;
+        if !is_rollback {
+            // Rollback restores the exact previously running engine parameters; never re-apply
+            // global hot-reload overrides on top of the rollback snapshot.
+            if replace_slot_id.is_some() {
+                req.enable_quic_proxy = cfg_quic;
+                req.enable_kcp = cfg_kcp && !cfg_quic;
+                kcp_suppressed_by_quic = cfg_quic;
+                req.latency_first = cfg_latency_first;
+            } else {
+                if req.enable_quic_proxy && !cfg_quic {
+                    per_req_quic_override = true;
+                }
+                req.enable_quic_proxy = req.enable_quic_proxy || cfg_quic;
+                if req.enable_quic_proxy {
+                    req.enable_kcp = false;
+                    kcp_suppressed_by_quic = true;
+                }
+                req.latency_first = req.latency_first || cfg_latency_first;
             }
-            req.enable_quic_proxy = req.enable_quic_proxy || cfg_quic;
-            if req.enable_quic_proxy {
-                req.enable_kcp = false;
-            }
-            req.latency_first = req.latency_first || cfg_latency_first;
         }
 
-        if !pro_mode {
-            req.virtual_ip_override = None;
-            req.proxy_networks.clear();
-            req.accept_routes.clear();
-            req.allow_wol_relay = false;
-            req.wol_allowed_macs = None;
-            req.use_smoltcp = false;
-            req.listen_port = None;
-            req.mtu = None;
-        } else {
-            // Re-hydrate saved room Pro fields on reload/reconnect (e.g. after switching Simple -> Pro)
-            if replace_slot_id.is_some() {
-                if let Some(ref rid) = req.room_id {
-                    let cfg = self.persisted.read().await;
-                    if let Some(room) = cfg.rooms.iter().find(|r| &r.id == rid) {
-                        if self.saved_room_matches_identity(
-                            room,
-                            &req.room_name,
-                            &req.room_secret,
-                            req.role,
-                        ) {
-                            if req.virtual_ip_override.is_none() {
-                                req.virtual_ip_override = room.local_virtual_ip.clone();
-                            }
-                            if req.proxy_networks.is_empty() && !room.proxy_networks.is_empty() {
-                                req.proxy_networks = room.proxy_networks.clone();
-                            }
-                            if req.accept_routes.is_empty() && !room.accept_routes.is_empty() {
-                                req.accept_routes = room.accept_routes.clone();
-                            }
-                            if !req.allow_wol_relay && room.allow_wol_relay {
-                                req.allow_wol_relay = true;
-                            }
-                            if req.allow_wol_relay
-                                && room.wol_whitelist_only
-                                && req.wol_allowed_macs.is_none()
-                            {
-                                req.wol_allowed_macs = Some(
-                                    room.wol_devices.iter().map(|d| d.mac.clone()).collect(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            req.use_smoltcp = if replace_slot_id.is_some() {
-                cfg_smoltcp
+        if !is_rollback {
+            // Keep snapshot fields untouched during rollback.
+            if !pro_mode {
+                req.virtual_ip_override = None;
+                req.proxy_networks.clear();
+                req.accept_routes.clear();
+                req.allow_wol_relay = false;
+                req.wol_allowed_macs = None;
+                req.use_smoltcp = false;
+                req.listen_port = None;
+                req.mtu = None;
             } else {
-                req.use_smoltcp || cfg_smoltcp
-            };
-            // Only apply global fixed listen_port when no other concurrent room is already running,
-            // preventing guaranteed bind collisions in multi-room concurrent mode.
-            let has_other_live = if req.concurrent && replace_slot_id.is_none() {
-                !self.sessions.read().await.is_empty()
-            } else if let Some(ref repl_id) = replace_slot_id {
-                self.sessions
-                    .read()
-                    .await
-                    .iter()
-                    .any(|s| s.session_id != *repl_id)
-            } else {
-                false
-            };
-            if replace_slot_id.is_some() {
-                req.listen_port = if has_other_live { None } else { cfg_listen_port };
-                req.mtu = cfg_mtu;
-            } else {
-                if !has_other_live && req.listen_port.is_none() {
-                    req.listen_port = cfg_listen_port;
-                }
-                if req.mtu.is_none() {
+                // Pro fields are hydrated by the caller (initial start / restart_session) or by
+                // `update_settings` on a Simple -> Pro transition. Normal hot-reload/rollback must
+                // preserve explicit per-call disables and cleared fields.
+                req.use_smoltcp = if replace_slot_id.is_some() {
+                    cfg_smoltcp
+                } else {
+                    req.use_smoltcp || cfg_smoltcp
+                };
+                // Only apply global fixed listen_port when no other concurrent room is already running,
+                // preventing guaranteed bind collisions in multi-room concurrent mode.
+                let has_other_live = if req.concurrent && replace_slot_id.is_none() {
+                    !self.sessions.read().await.is_empty()
+                } else if let Some(ref repl_id) = replace_slot_id {
+                    self.sessions
+                        .read()
+                        .await
+                        .iter()
+                        .any(|s| s.session_id != *repl_id)
+                } else {
+                    false
+                };
+                if replace_slot_id.is_some() {
+                    req.listen_port = if has_other_live { None } else { cfg_listen_port };
                     req.mtu = cfg_mtu;
+                } else {
+                    if !has_other_live && req.listen_port.is_none() {
+                        req.listen_port = cfg_listen_port;
+                    }
+                    if req.mtu.is_none() {
+                        req.mtu = cfg_mtu;
+                    }
                 }
             }
         }
@@ -516,12 +525,13 @@ impl AppState {
         // Respect explicit request intent (`req.civ6_addon` / `req.broadcast_relay` / `req.broadcast_ports`)
         // so `restart_session` can cleanly disable addons or reset broadcast ports to default 4445.
         let was_civ6_enabled = force_civ6_addon || req.civ6_addon;
-        let mut was_ephemeral_port_forwards: Option<Vec<PortForwardRule>> = None;
+        let mut was_ephemeral_port_forwards: Option<Vec<PortForwardRule>> =
+            rollback_ephemeral_forwards;
         let mut preserve_session_id: Option<String> = None;
 
         if let Some(ref repl_id) = replace_slot_id {
             if let Some(old_slot) = self.find_slot(Some(repl_id.as_str())).await {
-                if old_slot.room_id.is_none() {
+                if old_slot.room_id.is_none() && was_ephemeral_port_forwards.is_none() {
                     was_ephemeral_port_forwards =
                         Some(old_slot.ephemeral_port_forwards.read().await.clone());
                 }
@@ -566,20 +576,28 @@ impl AppState {
         let mut used_dev_names: Vec<String> = Vec::new();
         let mut other_notun_binds: HashMap<(PortProtocol, u16), String> = HashMap::new();
         for s in &other_slots {
-            let info = s.info.read().await;
-            if info.mode == NetworkMode::Tun {
+            let (info_mode, host_virtual_ip, virtual_ip) = {
+                let info = s.info.read().await;
+                (
+                    info.mode,
+                    info.host_virtual_ip.clone(),
+                    info.virtual_ip.clone(),
+                )
+            };
+            if info_mode == NetworkMode::Tun {
                 used_dev_names.push(s.dev_name.clone());
-                let (a, b, c) = parse_subnet_prefix(if !info.host_virtual_ip.is_empty() {
-                    &info.host_virtual_ip
+                let (a, b, c) = parse_subnet_prefix(if !host_virtual_ip.is_empty() {
+                    &host_virtual_ip
                 } else {
-                    &info.virtual_ip
+                    &virtual_ip
                 });
                 other_tun_subnets.push((
                     Ipv4Network::from_prefix(Ipv4Addr::new(a, b, c, 1), 24),
                     s.label.clone(),
                 ));
-            } else if info.mode == NetworkMode::NoTun {
-                for &(proto, port) in s.bound_notun_ports.read().await.iter() {
+            } else if info_mode == NetworkMode::NoTun {
+                let bound_ports = s.bound_notun_ports.read().await.clone();
+                for (proto, port) in bound_ports {
                     other_notun_binds.insert((proto, port), s.label.clone());
                 }
             }
@@ -590,18 +608,6 @@ impl AppState {
         } else {
             "LanLink".to_string()
         };
-
-        let my_gen = Self::next_session_gen();
-        self.session_gen.store(my_gen, Ordering::SeqCst);
-        let session_id = preserve_session_id
-            .unwrap_or_else(|| format!("sess-{}-{}", my_gen, &uuid::Uuid::new_v4().to_string()[..8]));
-        let display_label = req
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| trimmed_room_name.clone());
 
         let (nickname, machine_salt, fallback_relays) = {
             let cfg = self.persisted.read().await;
@@ -782,6 +788,20 @@ impl AppState {
             effective_vip_override,
         );
 
+        // Only consume a global session generation AFTER all fallible pre-validation passes,
+        // so a rejected/colliding start never leaves a permanent gap in session generations.
+        let my_gen = Self::next_session_gen();
+        self.session_gen.store(my_gen, Ordering::SeqCst);
+        let session_id = preserve_session_id
+            .unwrap_or_else(|| format!("sess-{}-{}", my_gen, &uuid::Uuid::new_v4().to_string()[..8]));
+        let display_label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| trimmed_room_name.clone());
+
         // Pre-validation passed! Now safely tear down the replaced slot (or all slots for single-session start).
         if let Some(ref repl_id) = replace_slot_id {
             self.stop_single_slot_locked(repl_id, false, false, true)
@@ -855,7 +875,7 @@ impl AppState {
             && (req.role == RoomRole::Client || pro_mode);
         let (effective_port_forwards, mut bound_notun_pairs) = if enable_notun_forwards {
             let mut room_rules: Vec<PortForwardRule> = if let Some(ref rid) = req.room_id {
-                let mut rules: Vec<PortForwardRule> = {
+                let mut all_rules: Vec<PortForwardRule> = {
                     let cfg = self.persisted.read().await;
                     let identity_ok = cfg.rooms.iter().find(|r| &r.id == rid).is_some_and(|room| {
                         self.saved_room_matches_identity(
@@ -868,29 +888,31 @@ impl AppState {
                     if identity_ok {
                         cfg.port_forwards
                             .iter()
-                            .filter(|r| r.enabled && r.room_id.as_deref() == Some(rid.as_str()))
+                            .filter(|r| r.room_id.as_deref() == Some(rid.as_str()))
                             .cloned()
                             .collect()
                     } else {
                         Vec::new()
                     }
                 };
-                // Ensure any presets requested on the room are materialized even if not yet stored
+                // Ensure any presets requested on the room are materialized even if not yet stored.
+                // Check against the FULL room rule set (including disabled rules) first so a
+                // disabled preset rule is never silently resurrected as a duplicate enabled rule.
                 for extra in super::super::build_preset_port_forwards(
                     &req.game_presets,
                     &all_presets,
                     Some(rid.clone()),
                 ) {
-                    let exists = rules.iter().any(|r| {
+                    let exists = all_rules.iter().any(|r| {
                         r.preset_id == extra.preset_id
                             && r.remote_port == extra.remote_port
                             && r.protocol == extra.protocol
                     });
                     if !exists {
-                        rules.push(extra);
+                        all_rules.push(extra);
                     }
                 }
-                rules
+                all_rules.into_iter().filter(|r| r.enabled).collect()
             } else {
                 ephemeral_rules
                     .iter()
@@ -964,17 +986,33 @@ impl AppState {
 
         let civ6_tunnel_port =
             if req.mode == NetworkMode::NoTun && req.role == RoomRole::Client && civ6_enabled {
-                let mut picked = pick_free_local_udp_port();
+                let mut free_port = None;
                 for _ in 0..8 {
-                    let collides = other_notun_binds.contains_key(&(PortProtocol::Udp, picked))
-                        || bound_notun_pairs.contains(&(PortProtocol::Udp, picked));
-                    if !collides {
-                        break;
+                    match crate::easytier::try_pick_free_local_udp_port() {
+                        Ok(port) if port > 0 => {
+                            let collides = other_notun_binds
+                                .contains_key(&(PortProtocol::Udp, port))
+                                || bound_notun_pairs.contains(&(PortProtocol::Udp, port));
+                            if !collides {
+                                free_port = Some(port);
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::debug!("分配文明 6 免权限隧道本地 UDP 端口失败: {e}");
+                        }
                     }
-                    picked = pick_free_local_udp_port();
                 }
-                bound_notun_pairs.push((PortProtocol::Udp, picked));
-                Some(picked)
+                if let Some(port) = free_port {
+                    bound_notun_pairs.push((PortProtocol::Udp, port));
+                    Some(port)
+                } else {
+                    tracing::warn!(
+                        "未能分配到可用的文明 6 免权限隧道本地 UDP 端口，已跳过隧道端口预留"
+                    );
+                    None
+                }
             } else {
                 None
             };
@@ -1073,15 +1111,27 @@ impl AppState {
         {
             let mut slots = self.sessions.write().await;
             slots.push(Arc::clone(&slot));
+            let mut fid = self.focused_session_id.write().await;
+            let keep_other_focus = replace_slot_id.is_some()
+                && fid.as_deref().is_some_and(|cur| {
+                    cur != session_id.as_str()
+                        && slots.iter().any(|s| s.session_id.as_str() == cur)
+                });
+            if !keep_other_focus {
+                *fid = Some(session_id.clone());
+            }
         }
-        *self.focused_session_id.write().await = Some(session_id.clone());
 
         let nick_save = nickname.clone();
         let mode_save = normalized_req.mode;
         let kcp_save = normalized_req.enable_kcp;
         if let Err(e) = self
             .mutate_persisted_opt(|cfg| {
-                let update_kcp = !per_req_quic_override && cfg.settings.enable_kcp != kcp_save;
+                let update_kcp = !is_rollback
+                    && !per_req_quic_override
+                    && !kcp_suppressed_by_quic
+                    && !normalized_req.enable_quic_proxy
+                    && cfg.settings.enable_kcp != kcp_save;
                 let changed = cfg.settings.nickname != nick_save
                     || cfg.settings.preferred_mode != mode_save
                     || update_kcp;
@@ -1399,7 +1449,14 @@ impl AppState {
                     if let Some(prev_owner) = prev_civ6_owner {
                         if prev_owner != slot.session_id {
                             if let Some(prev_slot) = self.find_slot(Some(&prev_owner)).await {
-                                prev_slot.info.write().await.civ6_addon = false;
+                                {
+                                    let mut info = prev_slot.info.write().await;
+                                    info.civ6_addon = false;
+                                }
+                                {
+                                    let mut lr = prev_slot.last_req.write().await;
+                                    lr.civ6_addon = false;
+                                }
                             }
                         }
                     }
@@ -1410,6 +1467,14 @@ impl AppState {
                 Err(e) => {
                     self.append_log("warn", "civ6", format!("文明6插件自动启动失败: {e}"))
                         .await;
+                    // Clean up the unused No-TUN Civ6 tunnel port reservation on failure.
+                    if let Some(port) = slot.civ6_notun_tunnel_port.write().await.take() {
+                        *slot.civ6_notun_applied_target.write().await = None;
+                        slot.bound_notun_ports
+                            .write()
+                            .await
+                            .retain(|&(proto, p)| !(proto == PortProtocol::Udp && p == port));
+                    }
                     // Restore previous owner's Civ6 bridge if auto-enable tore it down before failing
                     let restored_prev = if let Some((
                         ref prev_oid,
@@ -1454,7 +1519,14 @@ impl AppState {
                     } else if let Some(prev_oid) = prev_civ6_owner.as_deref() {
                         *self.civ6_owner_session_id.write().await = None;
                         if let Some(prev_slot) = self.find_slot(Some(prev_oid)).await {
-                            prev_slot.info.write().await.civ6_addon = false;
+                            {
+                                let mut info = prev_slot.info.write().await;
+                                info.civ6_addon = false;
+                            }
+                            {
+                                let mut lr = prev_slot.last_req.write().await;
+                                lr.civ6_addon = false;
+                            }
                         }
                     }
                 }
@@ -1546,8 +1618,15 @@ impl AppState {
         if normalized_req.mode == NetworkMode::Tun {
             // Strictly per-room opt-in: ONLY enable broadcast relay when THIS room enabled it,
             // and use THIS room's explicitly configured ports (falling back to 4445 when empty).
-            let civ6_running_on_host =
-                slot.info.read().await.civ6_addon || self.civ6.lock().await.is_enabled();
+            let slot_civ6_addon = {
+                let s = slot.info.read().await;
+                s.civ6_addon
+            };
+            let civ6_running_on_host = if slot_civ6_addon {
+                true
+            } else {
+                self.civ6.lock().await.is_enabled()
+            };
             let desired_ports = if normalized_req.broadcast_relay {
                 let custom = super::super::effective_broadcast_ports_for_room(
                     &normalized_req.broadcast_ports,
@@ -1715,7 +1794,6 @@ impl AppState {
                 .await
                 {
                     Ok(msg) => {
-                        *slot_fw.fw_subnet_cidr.write().await = Some(subnet_cidr.clone());
                         let still_live = state_fw
                             .sessions
                             .read()
@@ -1723,6 +1801,24 @@ impl AppState {
                             .iter()
                             .any(|s| s.session_id == slot_fw.session_id && s.gen == my_gen);
                         if !still_live {
+                            let used_elsewhere = state_fw
+                                .any_active_tun_uses_subnet(&subnet_cidr, Some(&slot_fw.session_id))
+                                .await;
+                            if !used_elsewhere {
+                                cleanup_windows_virtual_lan_firewall_rule_for(Some(&subnet_cidr))
+                                    .await;
+                            }
+                            return;
+                        }
+                        *slot_fw.fw_subnet_cidr.write().await = Some(subnet_cidr.clone());
+                        let still_live_after = state_fw
+                            .sessions
+                            .read()
+                            .await
+                            .iter()
+                            .any(|s| s.session_id == slot_fw.session_id && s.gen == my_gen);
+                        if !still_live_after {
+                            *slot_fw.fw_subnet_cidr.write().await = None;
                             let used_elsewhere = state_fw
                                 .any_active_tun_uses_subnet(&subnet_cidr, Some(&slot_fw.session_id))
                                 .await;
@@ -1864,6 +1960,7 @@ impl AppState {
         let mut force_civ6 = false;
         {
             let cfg = self.persisted.read().await;
+            let pro_mode = cfg.settings.pro_mode;
             if !cfg.settings.nickname.trim().is_empty() {
                 req.nickname = cfg.settings.nickname.clone();
             }
@@ -1871,9 +1968,22 @@ impl AppState {
 
             if let Some(ref rid) = slot.room_id {
                 if let Some(stored) = cfg.rooms.iter().find(|r| &r.id == rid) {
-                    if let Ok(secret) = self.store.decrypt_secret(&stored.encrypted_secret) {
-                        req.room_secret = secret;
+                    let secret = self
+                        .store
+                        .decrypt_secret(&stored.encrypted_secret)
+                        .map_err(|_| {
+                            format!(
+                                "解密房间「{}」口令失败，请重新编辑保存房间后再重试",
+                                stored.label
+                            )
+                        })?;
+                    if secret.trim().is_empty() {
+                        return Err(format!(
+                            "房间「{}」口令为空，请重新编辑保存房间后再重试",
+                            stored.label
+                        ));
                     }
+                    req.room_secret = secret;
                     req.label = Some(stored.label.clone());
                     req.role = stored.role;
                     req.mode = stored.mode;
@@ -1891,18 +2001,22 @@ impl AppState {
                     req.broadcast_relay = stored.broadcast_relay;
                     req.broadcast_ports = stored.broadcast_ports.clone();
                     req.game_presets = stored.game_presets.clone();
-                    if stored.host_virtual_ip.is_some() || stored.role == RoomRole::Host {
-                        req.host_virtual_ip_override = stored.host_virtual_ip.clone();
+                    // Rehydrate saved-room overrides on explicit reconnect once `stored` exists and
+                    // its secret decrypted above. In Simple mode `start_session_locked_inner` strips
+                    // Pro-only fields; rollback (`is_rollback == true`) keeps the pre-reload snapshot.
+                    req.host_virtual_ip_override = stored.host_virtual_ip.clone();
+                    if pro_mode {
+                        req.virtual_ip_override = stored.local_virtual_ip.clone();
+                        req.proxy_networks = stored.proxy_networks.clone();
+                        req.accept_routes = stored.accept_routes.clone();
+                        req.allow_wol_relay = stored.allow_wol_relay;
+                        req.wol_allowed_macs = if stored.allow_wol_relay && stored.wol_whitelist_only
+                        {
+                            Some(stored.wol_devices.iter().map(|d| d.mac.clone()).collect())
+                        } else {
+                            None
+                        };
                     }
-                    req.virtual_ip_override = stored.local_virtual_ip.clone();
-                    req.proxy_networks = stored.proxy_networks.clone();
-                    req.accept_routes = stored.accept_routes.clone();
-                    req.allow_wol_relay = stored.allow_wol_relay;
-                    req.wol_allowed_macs = if stored.allow_wol_relay && stored.wol_whitelist_only {
-                        Some(stored.wol_devices.iter().map(|d| d.mac.clone()).collect())
-                    } else {
-                        None
-                    };
                 }
             }
         }
@@ -1961,6 +2075,13 @@ impl AppState {
                             .await
                     {
                         cleanup_windows_virtual_lan_firewall_rule_for(None).await;
+                    } else {
+                        self.append_log(
+                            "warn",
+                            "firewall",
+                            "等待防火墙操作锁超时，已跳过清理全局防火墙规则",
+                        )
+                        .await;
                     }
                 }
                 self.append_log("info", "session", "已断开匹配代次的联机并清理后台进程")
@@ -2011,6 +2132,13 @@ impl AppState {
             tokio::time::timeout(Duration::from_secs(2), self.firewall_op_lock.lock()).await
         {
             cleanup_windows_virtual_lan_firewall_rule_for(None).await;
+        } else {
+            self.append_log(
+                "warn",
+                "firewall",
+                "等待防火墙操作锁超时，已跳过清理全局防火墙规则",
+            )
+            .await;
         }
         if emit_log_and_snapshot && had_any {
             self.append_log("info", "session", "已断开所有联机并清理后台进程")
@@ -2048,6 +2176,10 @@ impl AppState {
             let mut cds = self.poke_cooldowns.lock().await;
             cds.retain(|(sid, _), _| sid != session_id);
         }
+        self.udp_p2p_loss_since
+            .lock()
+            .await
+            .retain(|(sid, _), _| sid != session_id);
         if allow_handoff {
             self.failover_cooldowns.lock().await.remove(session_id);
         }
@@ -2069,6 +2201,13 @@ impl AppState {
                     if !self.any_active_tun_uses_subnet(&cidr, None).await {
                         cleanup_windows_virtual_lan_firewall_rule_for(Some(&cidr)).await;
                     }
+                } else {
+                    self.append_log(
+                        "warn",
+                        "firewall",
+                        format!("等待防火墙操作锁超时，已跳过清理子网 {cidr} 防火墙规则"),
+                    )
+                    .await;
                 }
             }
         }
@@ -2183,9 +2322,19 @@ impl AppState {
                             host_civ6_active,
                         );
                         if handoff_ports.is_empty() {
-                            if custom_ports.is_empty() || !host_civ6_active {
-                                handoff_ports = crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
+                            if custom_ports.is_empty() {
+                                handoff_ports =
+                                    crate::lan_broadcast::DEFAULT_BROADCAST_PORTS.to_vec();
                             } else {
+                                self.append_log(
+                                    "warn",
+                                    "broadcast",
+                                    format!(
+                                        "房间「{}」显式配置的自定义广播端口无效或与文明 6 端口冲突，已跳过自动接管广播转发",
+                                        cand.label
+                                    ),
+                                )
+                                .await;
                                 continue;
                             }
                         }
@@ -2272,7 +2421,7 @@ impl AppState {
             self.start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
                 .await?;
             let slot_room_id = slot.room_id.clone();
-            let _ = self
+            if let Err(e) = self
                 .mutate_persisted(|cfg| {
                     cfg.settings.preferred_mode = mode;
                     if let Some(ref rid) = slot_room_id {
@@ -2283,24 +2432,42 @@ impl AppState {
                     }
                     Ok(())
                 })
+                .await
+            {
+                self.append_log(
+                    "warn",
+                    "session",
+                    format!("房间「{}」已切换网络模式，但保存配置失败: {e}", slot.label),
+                )
                 .await;
+            }
             self.broadcast_snapshot().await;
             Ok(true)
         } else {
-            self.mutate_persisted(|cfg| {
-                cfg.settings.preferred_mode = mode;
-                if let Some(active_id) = cfg.active_room_id.clone() {
-                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
-                        room.mode = mode;
-                        room.updated_at = Utc::now();
+            if let Err(e) = self
+                .mutate_persisted(|cfg| {
+                    cfg.settings.preferred_mode = mode;
+                    if let Some(active_id) = cfg.active_room_id.clone() {
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == active_id) {
+                            room.mode = mode;
+                            room.updated_at = Utc::now();
+                        }
+                    } else if let Some(first) = cfg.rooms.first_mut() {
+                        first.mode = mode;
+                        first.updated_at = Utc::now();
                     }
-                } else if let Some(first) = cfg.rooms.first_mut() {
-                    first.mode = mode;
-                    first.updated_at = Utc::now();
-                }
-                Ok(())
-            })
-            .await?;
+                    Ok(())
+                })
+                .await
+            {
+                self.append_log(
+                    "warn",
+                    "session",
+                    format!("切换联机模式为 {mode_label} 时保存配置失败: {e}"),
+                )
+                .await;
+                return Err(e);
+            }
             self.append_log("info", "session", format!("已切换联机模式为 {mode_label}"))
                 .await;
             self.broadcast_snapshot().await;
@@ -2397,22 +2564,27 @@ impl AppState {
         self: &'a Arc<Self>,
         session_id: String,
         expected_gen: u64,
-        req: StartSessionRequest,
-        is_ephemeral: bool,
+        _req: StartSessionRequest,
+        _is_ephemeral: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
         Box::pin(async move {
             let _op_guard = self.session_op_lock.lock().await;
-            let still_same = !self.is_shutting_down()
-                && self
-                    .sessions
-                    .read()
-                    .await
-                    .iter()
-                    .any(|s| s.session_id == session_id && s.gen == expected_gen);
-            if !still_same {
+            if self.is_shutting_down() {
                 return Ok(false);
             }
-            self.start_session_locked(req, is_ephemeral, false, Some(session_id))
+            let slot = self
+                .sessions
+                .read()
+                .await
+                .iter()
+                .find(|s| s.session_id == session_id && s.gen == expected_gen)
+                .cloned();
+            let Some(slot) = slot else {
+                return Ok(false);
+            };
+            let latest_req = slot.last_req.read().await.clone();
+            let latest_ephemeral = slot.is_ephemeral;
+            self.start_session_locked(latest_req, latest_ephemeral, false, Some(session_id))
                 .await?;
             Ok(true)
         })

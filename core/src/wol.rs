@@ -139,9 +139,11 @@ pub fn send_local_wol_magic_packet(mac: [u8; 6]) -> Result<usize, String> {
         SocketAddrV4::new(Ipv4Addr::BROADCAST, 7),
     ];
     for bcast in crate::network::detect_physical_broadcast_addrs() {
-        let addr = SocketAddrV4::new(bcast, 9);
-        if !targets.contains(&addr) {
-            targets.push(addr);
+        for port in [9u16, 7u16] {
+            let addr = SocketAddrV4::new(bcast, port);
+            if !targets.contains(&addr) {
+                targets.push(addr);
+            }
         }
     }
 
@@ -407,7 +409,7 @@ pub async fn send_signed_wol_via_peer(
         }
         match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, src))) => {
-                if src.ip() != std::net::IpAddr::V4(relay_peer_ip) {
+                if src.ip() != std::net::IpAddr::V4(relay_peer_ip) || src.port() != WOL_UDP_PORT {
                     continue;
                 }
                 if let Some((ok, msg)) =
@@ -433,6 +435,7 @@ pub async fn send_signed_wol_via_peer(
 pub struct WolRelayListener {
     stop_tx: watch::Sender<bool>,
     allowed_macs: Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>,
+    dispatch_tasks: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
     task: JoinHandle<()>,
 }
 
@@ -456,59 +459,84 @@ impl WolRelayListener {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let allowed_macs_shared = Arc::new(std::sync::RwLock::new(allowed_macs));
         let allowed_macs_task = Arc::clone(&allowed_macs_shared);
+        let dispatch_tasks = Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new()));
+        let dispatch_tasks_task = Arc::clone(&dispatch_tasks);
         let task = tokio::spawn(async move {
             let bind_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, WOL_UDP_PORT));
             let mut attempt: u32 = 0;
-            let sock = loop {
-                if *stop_rx.borrow() {
-                    return;
-                }
-                match UdpSocket::bind(bind_addr).await {
-                    Ok(s) => break s,
-                    Err(e) => {
-                        attempt = attempt.saturating_add(1);
-                        if attempt == 16 {
-                            let _ = log_tx.send((
-                                "warn".to_string(),
-                                format!("WoL 代发监听暂未绑定 {bind_addr}（{e}），将持续等待虚拟网卡就绪"),
-                            ));
-                        }
-                        let backoff = if attempt < 16 {
-                            Duration::from_millis(500)
-                        } else {
-                            Duration::from_secs(2)
-                        };
-                        tokio::select! {
-                            res = stop_rx.changed() => { if res.is_err() || *stop_rx.borrow() { return; } }
-                            _ = tokio::time::sleep(backoff) => {}
+            'rebind: loop {
+                let mut stop_requested = false;
+                let sock = loop {
+                    if *stop_rx.borrow() || stop_requested {
+                        break None;
+                    }
+                    match UdpSocket::bind(bind_addr).await {
+                        Ok(s) => break Some(s),
+                        Err(e) => {
+                            attempt = attempt.saturating_add(1);
+                            if attempt == 16 {
+                                let _ = log_tx.send((
+                                    "warn".to_string(),
+                                    format!("WoL 代发监听暂未绑定 {bind_addr}（{e}），将持续等待虚拟网卡就绪"),
+                                ));
+                            }
+                            let backoff = if attempt < 16 {
+                                Duration::from_millis(500)
+                            } else {
+                                Duration::from_secs(2)
+                            };
+                            tokio::select! {
+                                res = stop_rx.changed() => {
+                                    if res.is_err() || *stop_rx.borrow() {
+                                        stop_requested = true;
+                                    }
+                                }
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
                         }
                     }
-                }
-            };
-            let sock = Arc::new(sock);
-            let send_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WOL_SENDS));
-            let _ = log_tx.send((
-                "ok".to_string(),
-                format!("已开启本房间 WoL 远程唤醒代发服务 ({bind_addr})"),
-            ));
+                };
+                let Some(sock) = sock else {
+                    break 'rebind;
+                };
+                attempt = 0;
+                let sock = Arc::new(sock);
+                let send_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WOL_SENDS));
+                let _ = log_tx.send((
+                    "ok".to_string(),
+                    format!("已开启本房间 WoL 远程唤醒代发服务 ({bind_addr})"),
+                ));
 
-            let bind_ip_str = bind_ip.to_string();
-            let mut buf = [0u8; 640];
-            let mut seen_nonces: HashMap<String, Instant> = HashMap::new();
-            let mut sender_cooldowns: HashMap<Ipv4Addr, Instant> = HashMap::new();
+                let bind_ip_str = bind_ip.to_string();
+                let mut buf = [0u8; 640];
+                let mut seen_nonces: HashMap<String, Instant> = HashMap::new();
+                let mut sender_cooldowns: HashMap<Ipv4Addr, Instant> = HashMap::new();
+                let mut consecutive_recv_errors: u32 = 0;
+                let mut socket_error_rebind = false;
 
-            loop {
-                tokio::select! {
-                    res = stop_rx.changed() => {
-                        if res.is_err() || *stop_rx.borrow() {
-                            break;
+                loop {
+                    tokio::select! {
+                        res = stop_rx.changed() => {
+                            if res.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    res = sock.recv_from(&mut buf) => {
-                        let Ok((n, src)) = res else {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            continue;
-                        };
+                        res = sock.recv_from(&mut buf) => {
+                            let (n, src) = match res {
+                                Ok(v) => {
+                                    consecutive_recv_errors = 0;
+                                    v
+                                }
+                                Err(_) => {
+                                    consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
+                                    if consecutive_recv_errors >= 10 {
+                                        socket_error_rebind = true;
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                            };
                         let SocketAddr::V4(src_v4) = src else {
                             continue;
                         };
@@ -538,26 +566,11 @@ impl WolRelayListener {
                                 continue;
                             }
                         }
+                        // Never evict unexpired nonces under saturation: reject new requests instead.
                         if seen_nonces.len() >= MAX_SEEN_NONCES {
-                            if let Some(oldest) = seen_nonces
-                                .iter()
-                                .min_by_key(|(_, ts)| **ts)
-                                .map(|(k, _)| k.clone())
-                            {
-                                seen_nonces.remove(&oldest);
-                            }
-                        }
-                        if sender_cooldowns.len() >= MAX_SENDER_COOLDOWNS {
-                            if let Some(oldest) = sender_cooldowns
-                                .iter()
-                                .min_by_key(|(_, ts)| **ts)
-                                .map(|(k, _)| *k)
-                            {
-                                sender_cooldowns.remove(&oldest);
-                            }
+                            continue;
                         }
                         seen_nonces.insert(nonce.clone(), now_inst);
-                        sender_cooldowns.insert(sender_ip, now_inst);
 
                         // 2b. Optional per-room MAC allowlist guard (minimum-privilege mode).
                         let blocked_by_whitelist = {
@@ -584,6 +597,18 @@ impl WolRelayListener {
                             continue;
                         }
 
+                        // Only enforce per-sender cooldown AFTER the MAC allowlist check passes.
+                        if sender_cooldowns.len() >= MAX_SENDER_COOLDOWNS {
+                            if let Some(oldest) = sender_cooldowns
+                                .iter()
+                                .min_by_key(|(_, ts)| **ts)
+                                .map(|(k, _)| *k)
+                            {
+                                sender_cooldowns.remove(&oldest);
+                            }
+                        }
+                        sender_cooldowns.insert(sender_ip, now_inst);
+
                         // 3. Bound concurrent blocking broadcasts so the Tokio blocking pool cannot be saturated.
                         let Ok(permit) = Arc::clone(&send_sem).try_acquire_owned() else {
                             if let Some(ack_bytes) = encode_wol_ack(
@@ -604,7 +629,12 @@ impl WolRelayListener {
                         let secret_c = room_secret.clone();
                         let bind_ip_c = bind_ip_str.clone();
                         let log_tx_c = log_tx.clone();
-                        tokio::spawn(async move {
+                        {
+                            let mut set = dispatch_tasks_task
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            while set.try_join_next().is_some() {}
+                            set.spawn(async move {
                             let _permit = permit;
                             let send_res = tokio::task::spawn_blocking(move || {
                                 send_local_wol_magic_packet(mac_bytes)
@@ -638,20 +668,44 @@ impl WolRelayListener {
                             {
                                 let _ = sock_c.send_to(&ack_bytes, src).await;
                             }
-                        });
+                            });
+                        }
                     }
                 }
             }
+
+            if *stop_rx.borrow() || !socket_error_rebind {
+                break 'rebind;
+            }
+            tokio::select! {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        break 'rebind;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            }
+
+            dispatch_tasks_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .abort_all();
         });
         Self {
             stop_tx,
             allowed_macs: allowed_macs_shared,
+            dispatch_tasks,
             task,
         }
     }
 
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
+        self.dispatch_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abort_all();
         self.task.abort();
     }
 }

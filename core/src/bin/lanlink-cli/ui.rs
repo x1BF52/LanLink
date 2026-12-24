@@ -1,8 +1,7 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 use lanlink_core::models::{
-    has_forbidden_control_or_format_chars, AppSnapshot, GenerateInviteResponse, NetworkMode,
-    RoomRole, SessionStatus,
+    AppSnapshot, GenerateInviteResponse, NetworkMode, RoomRole, SessionStatus,
 };
 #[cfg(all(unix, not(target_os = "android")))]
 use lanlink_core::network::is_elevated_admin;
@@ -66,37 +65,81 @@ impl Palette {
     }
 }
 
-/// Strips ANSI escapes, control characters, and BiDi/zero-width spoofing codepoints
-/// before printing any untrusted peer hostname, room label, relay name, or log message.
+fn consume_csi<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
+    for next in chars.by_ref() {
+        if ('@'..='~').contains(&next) {
+            break;
+        }
+    }
+}
+
+fn consume_osc<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
+    while let Some(next) = chars.next() {
+        if next == '\x07' || next == '\u{009c}' {
+            break;
+        }
+        if next == '\x1b' && matches!(chars.peek(), Some('\\')) {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn consume_string_ctrl<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
+    while let Some(next) = chars.next() {
+        if next == '\u{009c}' {
+            break;
+        }
+        if next == '\x1b' && matches!(chars.peek(), Some('\\')) {
+            chars.next();
+            break;
+        }
+    }
+}
+
+/// Strips ANSI escapes (CSI/OSC/DCS), 7-bit/8-bit C1 control characters, and
+/// BiDi/zero-width spoofing codepoints before printing untrusted text.
 pub(crate) fn sanitize_for_terminal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    consume_csi(&mut chars);
                 }
-            } else if matches!(chars.peek(), Some(']')) {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if next == '\x07' || (next == '\x1b' && matches!(chars.peek(), Some('\\'))) {
-                        if next == '\x1b' {
-                            chars.next();
-                        }
-                        break;
-                    }
+                Some(']') => {
+                    chars.next();
+                    consume_osc(&mut chars);
                 }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    consume_string_ctrl(&mut chars);
+                }
+                _ => {}
+            },
+            '\u{009b}' => consume_csi(&mut chars),
+            '\u{009d}' => consume_osc(&mut chars),
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                consume_string_ctrl(&mut chars);
             }
-            continue;
+            _ => {
+                if c.is_control()
+                    || ('\u{0080}'..='\u{009f}').contains(&c)
+                    || matches!(
+                        c,
+                        '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2060}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    )
+                {
+                    continue;
+                }
+                out.push(c);
+            }
         }
-        if c.is_control() || has_forbidden_control_or_format_chars(&c.to_string()) {
-            continue;
-        }
-        out.push(c);
     }
     out
 }
@@ -164,7 +207,8 @@ pub(crate) fn extract_invite_token(raw: &str) -> Option<String> {
         })
         .unwrap_or(rest.len());
     let token = rest[..end].trim();
-    if token.len() > "lanlink://v1/".len() {
+    const MAX_INVITE_TOKEN_BYTES: usize = 8192;
+    if token.len() > "lanlink://v1/".len() && token.len() <= MAX_INVITE_TOKEN_BYTES {
         Some(token.to_string())
     } else {
         None
@@ -196,14 +240,39 @@ pub(crate) fn check_linux_tun_hint(mode: NetworkMode, pal: Palette) {
     let _ = (mode, pal);
 }
 
-pub(crate) fn prompt_sync(prompt: &str) -> io::Result<Option<String>> {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let n = io::stdin().read_line(&mut line)?;
+const MAX_PROMPT_LINE_BYTES: usize = 4096;
+
+/// Reads at most one line (bounded to `max_bytes` excluding CRLF/LF) from the
+/// process stdin without buffering an unbounded line into memory.
+fn read_bounded_stdin_line(max_bytes: usize) -> io::Result<Option<String>> {
+    let stdin = io::stdin();
+    let mut lock = stdin.lock();
+    let mut buf = Vec::with_capacity(256);
+    let n = {
+        let mut limited = (&mut lock).take((max_bytes as u64) + 2);
+        limited.read_until(b'\n', &mut buf)?
+    };
     if n == 0 {
         return Ok(None);
     }
+    let text = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "输入包含无效 UTF-8 编码"))?;
+    let content_len = text.trim_end_matches(&['\r', '\n'][..]).len();
+    if content_len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("单行输入超过 {max_bytes} 字节上限"),
+        ));
+    }
+    Ok(Some(text))
+}
+
+pub(crate) fn prompt_sync(prompt: &str) -> io::Result<Option<String>> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let Some(line) = read_bounded_stdin_line(MAX_PROMPT_LINE_BYTES)? else {
+        return Ok(None);
+    };
     Ok(Some(line.trim().to_string()))
 }
 
@@ -247,15 +316,14 @@ pub(crate) fn prompt_secret(prompt: &str) -> io::Result<Option<String>> {
         None
     };
 
-    let mut line = String::new();
-    let n = io::stdin().read_line(&mut line)?;
+    let read_res = read_bounded_stdin_line(MAX_PROMPT_LINE_BYTES);
     #[cfg(unix)]
     if _guard.as_ref().is_some_and(|g| g.active) {
         println!();
     }
-    if n == 0 {
+    let Some(line) = read_res? else {
         return Ok(None);
-    }
+    };
     let clean = line.trim_end_matches(&['\r', '\n'][..]).to_string();
     Ok(Some(clean))
 }
@@ -581,4 +649,30 @@ pub(crate) fn print_rooms_list(snap: &AppSnapshot, pal: Palette) {
         );
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_osc_and_c1_controls() {
+        let dirty = "\x1b]0;owned\x07OK\x1b]8;;https://evil.example\x1b\\Link\x1b]8;;\x1b\\";
+        assert_eq!(sanitize_for_terminal(dirty), "OKLink");
+
+        let c1 = "\u{009b}31mRed\u{009b}0m\u{009d}title\u{009c}End\u{0085}\u{009c}";
+        assert_eq!(sanitize_for_terminal(c1), "RedEnd");
+
+        let mixed = "\x1b[31mEvil\x1b[0m\r\nPeer\u{202e}Spoof";
+        assert_eq!(sanitize_for_terminal(mixed), "EvilPeerSpoof");
+    }
+
+    #[test]
+    fn invite_token_length_bounded() {
+        let prefix = "lanlink://v1/";
+        let exact = format!("{prefix}{}", "a".repeat(8192 - prefix.len()));
+        assert_eq!(extract_invite_token(&exact).as_deref(), Some(exact.as_str()));
+        let too_long = format!("{exact}a");
+        assert_eq!(extract_invite_token(&too_long), None);
+    }
 }

@@ -930,6 +930,8 @@ Future<void> showShareInviteDialog(
 
   var regenSeq = 0;
   var regenerating = false;
+  var copying = false;
+  var popped = false;
 
   await showMd3Dialog<void>(
     context: context,
@@ -1109,34 +1111,48 @@ Future<void> showShareInviteDialog(
               child: Text(s.t('关闭', 'Close')),
             ),
             FilledButton.icon(
-              onPressed: (regenerating || generated == null)
-                  ? null
-                  : () async {
-                      final codeToCopy = generated!;
-                      final msg = buildFriendlyInviteMessage(
-                        codeToCopy,
-                        isZh: s.isZh,
-                        roomLabel: pinnedLabel,
-                      );
-                      try {
-                        await Clipboard.setData(ClipboardData(text: msg));
-                      } catch (e) {
-                        if (context.mounted) context.showToast(e.toString());
-                        return;
-                      }
-                      controller.markInviteCopied(codeToCopy);
-                      if (ctx.mounted) {
-                        Navigator.pop(ctx);
-                      }
-                      if (context.mounted) {
-                        context.showToast(
-                          s.t(
-                            '已复制邀请口令，发给好友即可自动进房',
-                            'Invite copied — paste to chat for friends',
-                          ),
-                        );
-                      }
-                    },
+              onPressed:
+                  (regenerating || generated == null || copying || popped)
+                      ? null
+                      : () async {
+                          if (copying || popped) return;
+                          final codeToCopy = generated!;
+                          final msg = buildFriendlyInviteMessage(
+                            codeToCopy,
+                            isZh: s.isZh,
+                            roomLabel: pinnedLabel,
+                          );
+                          setState(() => copying = true);
+                          try {
+                            await Clipboard.setData(ClipboardData(text: msg));
+                          } catch (e) {
+                            if (ctx.mounted) {
+                              setState(() => copying = false);
+                            } else {
+                              copying = false;
+                            }
+                            if (context.mounted) {
+                              context.showToast(e.toString());
+                            }
+                            return;
+                          }
+                          if (!ctx.mounted || popped) {
+                            copying = false;
+                            return;
+                          }
+                          controller.markInviteCopied(codeToCopy);
+                          popped = true;
+                          setState(() => copying = false);
+                          Navigator.pop(ctx);
+                          if (context.mounted) {
+                            context.showToast(
+                              s.t(
+                                '已复制邀请口令，发给好友即可自动进房',
+                                'Invite copied — paste to chat for friends',
+                              ),
+                            );
+                          }
+                        },
               icon: const Icon(Icons.copy_rounded, size: 18),
               label: Text(s.t('复制邀请口令', 'Copy Invite')),
             ),

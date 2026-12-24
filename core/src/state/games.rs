@@ -45,6 +45,17 @@ impl AppState {
         enable: bool,
         room_id_override: Option<&str>,
     ) -> Result<bool, String> {
+        self.toggle_game_preset_for_target(preset_id, enable, room_id_override, None)
+            .await
+    }
+
+    pub async fn toggle_game_preset_for_target(
+        self: &Arc<Self>,
+        preset_id: &str,
+        enable: bool,
+        room_id_override: Option<&str>,
+        session_id_override: Option<&str>,
+    ) -> Result<bool, String> {
         let presets = self.all_game_presets();
         let preset = presets
             .into_iter()
@@ -55,9 +66,22 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let explicit_session_id = session_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-        // Target explicit room first, else focused live session (ephemeral or saved), else active_room_id.
-        let focused_slot = self.focused_slot().await;
+        // Target explicit live session (if still alive) first, else explicit room, else focused live session, else active_room_id.
+        let explicit_slot = if let Some(ref sid) = explicit_session_id {
+            self.find_slot(Some(sid.as_str())).await
+        } else {
+            None
+        };
+        let focused_slot = if explicit_slot.is_some() {
+            explicit_slot.clone()
+        } else {
+            self.focused_slot().await
+        };
         let is_ephemeral_target = explicit_room_id.is_none()
             && focused_slot
                 .as_ref()
@@ -104,7 +128,9 @@ impl AppState {
             {
                 let mut lr = slot.last_req.write().await;
                 if enable {
-                    if !lr.game_presets.iter().any(|p| p == preset_id) {
+                    if !lr.game_presets.iter().any(|p| p == preset_id)
+                        && lr.game_presets.len() < super::MAX_GAME_PRESETS
+                    {
                         lr.game_presets.push(preset_id.to_string());
                         changed = true;
                     }
@@ -158,7 +184,9 @@ impl AppState {
                         }
                         if let Some(ref active_id) = effective_room_id {
                             if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == active_id) {
-                                if !room.game_presets.iter().any(|p| p == preset_id) {
+                                if !room.game_presets.iter().any(|p| p == preset_id)
+                                    && room.game_presets.len() < super::MAX_GAME_PRESETS
+                                {
                                     room.game_presets.push(preset_id.to_string());
                                     added = true;
                                 }
@@ -188,26 +216,40 @@ impl AppState {
                 })
                 .await?;
 
-            // Find any live slot matching this saved room so its `last_req.game_presets` & No-TUN reload stay synced.
-            let matching_slot = if let Some(ref rid) = effective_room_id {
+            // Find live slots matching this saved room so `last_req.game_presets` & No-TUN reload stay
+            // synced with the authoritative persisted room preset list.
+            let matching_slots: Vec<_> = if let Some(ref rid) = effective_room_id {
                 let slots = self.sessions.read().await;
                 slots
                     .iter()
-                    .find(|s| s.room_id.as_deref() == Some(rid.as_str()))
+                    .filter(|s| s.room_id.as_deref() == Some(rid.as_str()))
                     .cloned()
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
-            if let Some(ref slot) = matching_slot {
-                let mut lr = slot.last_req.write().await;
-                if enable {
-                    if !lr.game_presets.iter().any(|p| p == preset_id) {
-                        lr.game_presets.push(preset_id.to_string());
-                    }
+            if !matching_slots.is_empty() {
+                let latest_presets = if let Some(ref rid) = effective_room_id {
+                    self.persisted
+                        .read()
+                        .await
+                        .rooms
+                        .iter()
+                        .find(|r| &r.id == rid)
+                        .map(|r| r.game_presets.clone())
                 } else {
-                    lr.game_presets.retain(|p| p != preset_id);
+                    None
+                };
+                if let Some(presets) = latest_presets {
+                    for slot in &matching_slots {
+                        slot.last_req.write().await.game_presets = presets.clone();
+                    }
                 }
             }
+            let matching_slot = explicit_session_id
+                .as_deref()
+                .and_then(|sid| matching_slots.iter().find(|s| s.session_id == sid).cloned())
+                .or_else(|| matching_slots.first().cloned());
             let reload_sid = matching_slot.as_ref().map(|s| s.session_id.clone());
             (changed, reload_sid, matching_slot, effective_room_id)
         };
@@ -216,13 +258,17 @@ impl AppState {
             if let Some(bport) = preset.broadcast_port {
                 // Only auto-enable THIS preset's broadcast port on the target room (never inject unrelated 4445!).
                 if let Some(ref slot) = target_slot_for_broadcast {
-                    let is_target_tun = {
+                    let (slot_status, slot_mode) = {
                         let s = slot.info.read().await;
-                        if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting) {
-                            s.mode == NetworkMode::Tun
-                        } else {
-                            self.is_effective_tun_mode().await
-                        }
+                        (s.status, s.mode)
+                    };
+                    let is_target_tun = if matches!(
+                        slot_status,
+                        SessionStatus::Connected | SessionStatus::Starting
+                    ) {
+                        slot_mode == NetworkMode::Tun
+                    } else {
+                        self.is_effective_tun_mode().await
                     };
                     if is_target_tun {
                         let mut ports = {
@@ -472,12 +518,14 @@ impl AppState {
                         rule.local_port
                     ));
                 }
-                let active_bound_conflict = slot.bound_notun_ports.read().await.iter().any(|&(proto, p)| {
-                    p == rule.local_port
-                        && (proto == PortProtocol::Both
-                            || rule.protocol == PortProtocol::Both
-                            || proto == rule.protocol)
-                });
+                let active_bound_conflict = slot
+                    .bound_notun_ports
+                    .read()
+                    .await
+                    .iter()
+                    .any(|&(proto, p)| {
+                        p == rule.local_port && super::protocols_overlap(proto, rule.protocol)
+                    });
                 if active_bound_conflict {
                     return Err(format!(
                         "本地端口 {} 已被当前房间的隧道端口占用，请更换其他本地端口",
@@ -494,6 +542,36 @@ impl AppState {
 
         let target_room_id = explicit_room_id
             .or_else(|| focused_slot.as_ref().and_then(|s| s.room_id.clone()));
+
+        // Reject saved-room forwards that collide with an already-bound No-TUN tunnel port
+        // (including the Civ VI tunnel reservation) on any live slot of the target room.
+        let effective_room_for_bounds = match &target_room_id {
+            Some(rid) => Some(rid.clone()),
+            None => self.persisted.read().await.active_room_id.clone(),
+        };
+        let active_bound_conflict = {
+            let slots = self.sessions.read().await.clone();
+            let mut conflict = false;
+            for slot in slots {
+                if slot.room_id != effective_room_for_bounds {
+                    continue;
+                }
+                let bound = slot.bound_notun_ports.read().await;
+                if bound.iter().any(|&(proto, p)| {
+                    p == req.local_port && super::protocols_overlap(proto, req.protocol)
+                }) {
+                    conflict = true;
+                    break;
+                }
+            }
+            conflict
+        };
+        if active_bound_conflict {
+            return Err(format!(
+                "本地端口 {} 已被当前房间的隧道端口占用，请更换其他本地端口",
+                req.local_port
+            ));
+        }
 
         let (rule, effective_room_id) = self
             .mutate_persisted(|cfg| {
@@ -535,7 +613,9 @@ impl AppState {
                 cfg.port_forwards.push(rule.clone());
                 if let (Some(ref rid), Some(ref pid)) = (&effective_room_id, &req.preset_id) {
                     if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                        if !room.game_presets.iter().any(|p| p == pid) {
+                        if !room.game_presets.iter().any(|p| p == pid)
+                            && room.game_presets.len() < super::MAX_GAME_PRESETS
+                        {
                             room.game_presets.push(pid.clone());
                         }
                     }
@@ -545,18 +625,34 @@ impl AppState {
             .await?;
         self.broadcast_snapshot().await;
 
-        let reload_sid = if let Some(ref rid) = effective_room_id {
+        let live_slot = if let Some(ref rid) = effective_room_id {
             self.sessions
                 .read()
                 .await
                 .iter()
                 .find(|s| s.room_id.as_deref() == Some(rid.as_str()))
-                .map(|s| s.session_id.clone())
+                .cloned()
         } else {
             None
         };
-        if let Some(sid) = reload_sid {
-            self.hot_reload_session_slot(&sid, "新增端口映射规则", true)
+        if let Some(ref slot) = live_slot {
+            let latest_presets = if let Some(ref rid) = effective_room_id {
+                self.persisted
+                    .read()
+                    .await
+                    .rooms
+                    .iter()
+                    .find(|r| &r.id == rid)
+                    .map(|r| r.game_presets.clone())
+            } else {
+                None
+            };
+            if let Some(presets) = latest_presets {
+                slot.last_req.write().await.game_presets = presets;
+            }
+        }
+        if let Some(slot) = live_slot {
+            self.hot_reload_session_slot(&slot.session_id, "新增端口映射规则", true)
                 .await;
         }
         Ok(rule)
@@ -713,8 +809,9 @@ impl AppState {
                     .filter(|p| !p.is_empty())
                     .or_else(|| (!room_saved_ports.is_empty()).then_some(room_saved_ports))
                     .unwrap_or_else(|| DEFAULT_BROADCAST_PORTS.to_vec());
+                let slot_civ6_addon = slot.info.read().await.civ6_addon;
                 let civ6_running_on_host =
-                    slot.info.read().await.civ6_addon || self.civ6.lock().await.is_enabled();
+                    slot_civ6_addon || self.civ6.lock().await.is_enabled();
                 let ports = super::effective_broadcast_ports_for_room(
                     &source_ports,
                     self.listen_port,
@@ -738,6 +835,24 @@ impl AppState {
             slot.room_id.clone()
         } else {
             self.persisted.read().await.active_room_id.clone()
+        };
+        // Backup original persisted/live broadcast ports BEFORE overwriting so a failed first
+        // enable (or cross-room switch) can roll them back instead of saving unstarted ports.
+        let prev_persisted_broadcast_ports: Option<Vec<u16>> = if let Some(ref rid) = target_room_id {
+            self.persisted
+                .read()
+                .await
+                .rooms
+                .iter()
+                .find(|r| &r.id == rid)
+                .map(|r| r.broadcast_ports.clone())
+        } else {
+            None
+        };
+        let prev_slot_broadcast_ports: Option<Vec<u16>> = if let Some(ref slot) = target_slot {
+            Some(slot.last_req.read().await.broadcast_ports.clone())
+        } else {
+            None
         };
         if let Some(ref rid) = target_room_id {
             self.mutate_persisted(|cfg| {
@@ -823,7 +938,7 @@ impl AppState {
             };
 
             let mut guard = self.broadcast_relay.lock().await;
-            let prev_ports = guard.as_ref().map(|r| r.bound_ports.clone());
+            let prev_ports = guard.as_ref().map(|r| r.ports.clone());
             if let Some(mut existing) = guard.take() {
                 existing.stop();
             }
@@ -882,8 +997,23 @@ impl AppState {
                         // Clear stale owner if restoration failed completely
                         if restored_ports_vec.is_none() {
                             *self.broadcast_owner_session_id.write().await = None;
+                            if let Some(prev_oid) = prev_owner_id.as_deref() {
+                                if prev_oid != slot.session_id {
+                                    if let Some(prev_slot) = self.find_slot(Some(prev_oid)).await {
+                                        prev_slot.info.write().await.broadcast_relay = false;
+                                    }
+                                    *self.suspended_broadcast_owner_session_id.write().await =
+                                        Some(prev_oid.to_string());
+                                }
+                            }
                         }
-                        slot.last_req.write().await.broadcast_relay = false;
+                        {
+                            let mut lr = slot.last_req.write().await;
+                            lr.broadcast_relay = false;
+                            if let Some(ref old_ports) = prev_slot_broadcast_ports {
+                                lr.broadcast_ports = old_ports.clone();
+                            }
+                        }
                         slot.info.write().await.broadcast_relay = false;
                         if let Some(ref rid) = target_room_id {
                             let _ = self
@@ -892,6 +1022,10 @@ impl AppState {
                                         cfg.rooms.iter_mut().find(|r| &r.id == rid)
                                     {
                                         room.broadcast_relay = false;
+                                        if let Some(ref old_ports) = prev_persisted_broadcast_ports
+                                        {
+                                            room.broadcast_ports = old_ports.clone();
+                                        }
                                     }
                                     Ok(())
                                 })
@@ -916,6 +1050,7 @@ impl AppState {
                 }
             }
             *self.broadcast_owner_session_id.write().await = Some(slot.session_id.clone());
+            *self.suspended_broadcast_owner_session_id.write().await = None;
             slot.info.write().await.broadcast_relay = true;
 
             if failed.is_empty() {
@@ -952,22 +1087,25 @@ impl AppState {
                 .await;
             }
         } else {
-            let mut guard = self.broadcast_relay.lock().await;
-            let should_stop_live = match (&target_slot, self.broadcast_owner_session_id.read().await.as_deref()) {
+            let should_stop_live = match (
+                &target_slot,
+                self.broadcast_owner_session_id.read().await.as_deref(),
+            ) {
                 (Some(slot), Some(owner)) => owner == slot.session_id,
                 (None, None) => true,
                 _ => false,
             };
             if should_stop_live {
+                let mut guard = self.broadcast_relay.lock().await;
                 if let Some(mut existing) = guard.take() {
                     existing.stop();
                 }
+                drop(guard);
                 *self.broadcast_owner_session_id.write().await = None;
             }
             if let Some(ref slot) = target_slot {
                 slot.info.write().await.broadcast_relay = false;
             }
-            drop(guard);
             self.append_log("info", "broadcast", "已关闭当前房间的局域网广播转发")
                 .await;
         }
@@ -1147,6 +1285,7 @@ impl AppState {
                     .await;
                 }
                 Err(e) => {
+                    let mut restored_old = false;
                     if let Some(old_ports) = prev_ports.filter(|p| !p.is_empty()) {
                         if let Ok(restored) = LanBroadcastRelay::start(
                             old_ports,
@@ -1156,9 +1295,16 @@ impl AppState {
                             self.listen_port,
                         ) {
                             *guard = Some(restored);
+                            restored_old = true;
                         }
                     }
                     drop(guard);
+                    if !restored_old {
+                        *self.broadcast_owner_session_id.write().await = None;
+                        *self.suspended_broadcast_owner_session_id.write().await =
+                            Some(owner_sid.clone());
+                        owner_slot.info.write().await.broadcast_relay = false;
+                    }
                     tracing::warn!("关闭文明 6 后恢复通用广播端口失败: {e}");
                 }
             }
@@ -1260,12 +1406,13 @@ impl AppState {
                     || parsed.is_unspecified()
                     || parsed.is_broadcast()
                     || parsed.is_link_local()
+                    || crate::network::is_proxy_fake_ipv4(parsed)
                 {
                     return Err(format!(
                         "目标文明 6 房主 IP 必须为 RFC1918 内网单播地址（如 10.144.144.1），不支持: {raw}"
                     ));
                 }
-                Some(raw)
+                Some(parsed.to_string())
             }
             None => None,
         };
@@ -1352,6 +1499,19 @@ impl AppState {
                                 && ctx.owner_session_id.as_deref() == Some(reload_sid.as_str())
                                 && ctx.owner_session_gen == Some(s.gen)
                         });
+                        if !still_active_here {
+                            if ctx.owner_session_id.as_deref() == Some(reload_sid.as_str()) {
+                                self.civ6.lock().await.disable_async().await;
+                            }
+                            if self.civ6_owner_session_id.read().await.as_deref()
+                                == Some(reload_sid.as_str())
+                            {
+                                *self.civ6_owner_session_id.write().await = None;
+                            }
+                            if let Some(ref s) = live_slot {
+                                s.info.write().await.civ6_addon = false;
+                            }
+                        }
                         if let Some(ref rid) = target_room_id {
                             let desired_persisted = if still_active_here {
                                 prev_room_civ6
@@ -1545,19 +1705,25 @@ impl AppState {
                 .await;
             let live_after = self.find_slot(Some(&reload_sid)).await;
             let civ6_ctx = self.civ6.lock().await.probe_context();
-            let civ6_actually_active = live_after.as_ref().is_some_and(|s| {
+            let still_active_here = live_after.as_ref().is_some_and(|s| {
                 civ6_ctx.enabled
                     && civ6_ctx.owner_session_id.as_deref() == Some(reload_sid.as_str())
                     && civ6_ctx.owner_session_gen == Some(s.gen)
-                    && civ6_ctx.active_mode == Some(NetworkMode::NoTun)
-                    && civ6_ctx.target_host_ip == host_ip
             });
+            let civ6_actually_active = still_active_here
+                && civ6_ctx.active_mode == Some(NetworkMode::NoTun)
+                && civ6_ctx.target_host_ip == host_ip;
             if let Err(err) = reload_res {
                 if let Some(ref rid) = target_room_id {
+                    let desired_persisted = if still_active_here {
+                        prev_room_civ6
+                    } else {
+                        false
+                    };
                     let _ = self
                         .mutate_persisted(|cfg| {
                             if let Some(room) = cfg.rooms.iter_mut().find(|r| &r.id == rid) {
-                                room.civ6_addon = prev_room_civ6;
+                                room.civ6_addon = desired_persisted;
                             }
                             Ok(())
                         })
@@ -1856,10 +2022,11 @@ impl AppState {
                     || parsed.is_multicast()
                     || parsed.is_broadcast()
                     || parsed.is_link_local()
+                    || crate::network::is_proxy_fake_ipv4(parsed)
                 {
                     return Err("探测目标 IP 必须为 RFC1918 内网单播地址（如 10.144.144.1）".into());
                 }
-                Some(ip)
+                Some(parsed.to_string())
             }
             None => None,
         };

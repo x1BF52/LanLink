@@ -153,7 +153,6 @@ pub mod android_ffi {
             return None;
         }
         let mut matched: Option<String> = None;
-        let mut fallback: Option<String> = None;
         let n = (count as usize).min(buf.len());
         for pair in &buf[..n] {
             let key_str = if pair.key.is_null() {
@@ -174,15 +173,11 @@ pub mod android_ffi {
                     (api.free_string)(pair.value);
                 }
             }
-            if !val_str.is_empty() {
-                if key_str == inst_name {
-                    matched = Some(val_str);
-                } else if fallback.is_none() {
-                    fallback = Some(val_str);
-                }
+            if !val_str.is_empty() && key_str == inst_name {
+                matched = Some(val_str);
             }
         }
-        matched.or(fallback)
+        matched
     }
 }
 
@@ -352,19 +347,32 @@ pub fn assign_virtual_ip(
 }
 
 /// Allocate an available localhost TCP port for EasyTier's RPC portal.
-pub fn pick_free_local_tcp_port() -> u16 {
+/// Returns an explicit error instead of silently falling back to a hardcoded colliding port.
+pub fn pick_free_local_tcp_port() -> Result<u16, String> {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
-        .unwrap_or(15888)
+        .map_err(|e| format!("分配本地 EasyTier RPC 端口失败: {e}"))
 }
 
-/// Allocate an available localhost UDP port for No-TUN UDP tunnel forwards (e.g. Civ6 bridge).
-pub fn pick_free_local_udp_port() -> u16 {
+/// Fallible allocator for an available localhost UDP port (No-TUN UDP tunnel forwards / Civ6 bridge).
+pub fn try_pick_free_local_udp_port() -> Result<u16, String> {
     std::net::UdpSocket::bind("127.0.0.1:0")
         .and_then(|s| s.local_addr())
         .map(|a| a.port())
-        .unwrap_or(38670)
+        .map_err(|e| format!("分配本地 No-TUN UDP 隧道端口失败: {e}"))
+}
+
+/// Compatibility wrapper for callers that still expect a bare `u16`.
+/// Returns `0` (and logs the failure) instead of silently colliding on a hardcoded port.
+pub fn pick_free_local_udp_port() -> u16 {
+    match try_pick_free_local_udp_port() {
+        Ok(port) => port,
+        Err(e) => {
+            tracing::error!("{e}");
+            0
+        }
+    }
 }
 
 /// Strip all control/newline chars from a string before handing it to the TOML serializer
@@ -489,7 +497,17 @@ pub fn build_easytier_toml(
         format!("{}-{rpc_port}", effective_dev.to_ascii_lowercase())
     };
 
-    let has_ipv6_peer = req.peer_uris.iter().any(|u| u.contains('['));
+    let has_ipv6_peer = req.peer_uris.iter().any(|u| {
+        let trimmed = u.trim();
+        if trimmed.contains("://[") {
+            return true;
+        }
+        let authority = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+            .unwrap_or(trimmed);
+        authority.starts_with('[')
+    });
     // On IPv4-only hosts (no routable global IPv6 and no explicit IPv6 peer URI), avoid binding
     // `[::]` and disable EasyTier IPv6 punching/STUN chatter that adds jitter on IPv4-only routers.
     let enable_ipv6 = if cfg!(test) {
@@ -644,7 +662,10 @@ pub fn build_easytier_toml(
     if req.mode == NetworkMode::NoTun {
         let mut seen_binds: std::collections::HashSet<(&str, u16)> =
             std::collections::HashSet::new();
-        for rule in port_forwards.iter().filter(|r| r.enabled) {
+        for rule in port_forwards
+            .iter()
+            .filter(|r| r.enabled && r.local_port != 0 && r.remote_port != 0)
+        {
             let explicit_target = rule
                 .remote_ip
                 .as_deref()
@@ -682,22 +703,34 @@ pub fn build_easytier_toml(
         }
 
         if req.role == RoomRole::Client {
-            if let Some(local_civ6_port) = civ6_notun_local_tunnel_port {
+            if let Some(local_civ6_port) = civ6_notun_local_tunnel_port.filter(|&p| p != 0) {
                 if seen_binds.insert(("udp", local_civ6_port)) {
+                    let valid_private_v4 = |s: &str| -> Option<String> {
+                        s.trim()
+                            .parse::<std::net::Ipv4Addr>()
+                            .ok()
+                            .filter(|ip| {
+                                ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+                            })
+                            .map(|ip| ip.to_string())
+                    };
                     let civ6_target_ip = req
                         .civ6_host_ip_override
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(host_virtual_ip);
-                    native_port_forwards.push(TomlPortForward {
-                        proto: "udp".to_string(),
-                        bind_addr: format!("127.0.0.1:{local_civ6_port}"),
-                        dst_addr: format!(
-                            "{}:{CIV6_TUNNEL_PORT}",
-                            sanitize(civ6_target_ip)
-                        ),
-                    });
+                        .and_then(valid_private_v4)
+                        .or_else(|| valid_private_v4(host_virtual_ip));
+                    if let Some(civ6_target_ip) = civ6_target_ip {
+                        native_port_forwards.push(TomlPortForward {
+                            proto: "udp".to_string(),
+                            bind_addr: format!("127.0.0.1:{local_civ6_port}"),
+                            dst_addr: format!(
+                                "{}:{CIV6_TUNNEL_PORT}",
+                                sanitize(&civ6_target_ip)
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -820,7 +853,7 @@ impl EasyTierRunner {
             "未找到 easytier-core 可执行文件，请确认 bin/ 目录完整或重新下载完整新版。".to_string()
         })?;
 
-        let rpc_port = pick_free_local_tcp_port();
+        let rpc_port = pick_free_local_tcp_port()?;
         let toml_content = build_easytier_toml(
             req,
             &virtual_ip,
@@ -1017,7 +1050,21 @@ impl EasyTierRunner {
             } else {
                 false
             };
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let exited_gracefully = if let Some(pid) = self
+                .child
+                .id()
+                .filter(|&p| p > 0 && p <= i32::MAX as u32)
+            {
+                let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 };
+                sent && matches!(
+                    tokio::time::timeout(Duration::from_millis(1800), self.child.wait()).await,
+                    Ok(Ok(_))
+                )
+            } else {
+                false
+            };
+            #[cfg(all(not(windows), not(unix)))]
             let exited_gracefully = false;
             if !exited_gracefully {
                 let _ = self.child.kill().await;
@@ -1070,7 +1117,7 @@ impl EasyTierRunner {
         dev_name: &str,
         log_tx: mpsc::UnboundedSender<(String, String)>,
     ) -> Result<Self, String> {
-        let rpc_port = pick_free_local_tcp_port();
+        let rpc_port = pick_free_local_tcp_port()?;
         let toml_content = build_easytier_toml(
             req,
             &virtual_ip,
@@ -1343,13 +1390,29 @@ pub fn strip_ansi_codes(raw: &str) -> String {
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
                     }
                 }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.peek().copied() {
+                        chars.next();
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
             continue;
         }
@@ -1400,7 +1463,8 @@ fn is_benign_easytier_noise(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     // 1. Wintun calls WintunOpenAdapter("LanLink") before WintunCreateAdapter("LanLink") on clean start
     (lower.contains("wintun") && lower.contains("failed to find matching adapter name"))
-        || lower.contains("0x00000490")
+        || (lower.contains("0x00000490")
+            && (lower.contains("wintun") || lower.contains("adapter")))
         // 2. Normal QUIC endpoint teardown message when easytier-core handles graceful CTRL_C_EVENT
         || lower.contains("quinn::endpoint: i/o error: socket closed")
         // 3. Routine startup notice logged at WARN by EasyTier manual connector
@@ -1440,6 +1504,9 @@ pub fn classify_easytier_log_line(raw: &str, is_stderr: bool) -> Option<(String,
     } else if upper.contains(" WARN ")
         || upper.starts_with("WARN ")
         || upper.contains("[WARN]")
+        || upper.contains(" WARNING ")
+        || upper.starts_with("WARNING ")
+        || upper.contains("[WARNING]")
     {
         "warn"
     } else if upper.contains(" DEBUG ")
@@ -1484,6 +1551,7 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             .split('/')
             .next()
             .unwrap_or("")
+            .trim()
             .to_string();
         let hostname = item
             .get("hostname")
@@ -1527,10 +1595,15 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             // before the first liveness-echo RTT sample arrives; hide it instead of flashing 1000ms.
             .filter(|ms| ms.is_finite() && *ms > 0.0 && (*ms - 1000.0).abs() > 0.001);
         let loss_rate = item.get("loss_rate").and_then(|v| {
-            v.as_f64().or_else(|| {
+            let parsed = v.as_f64().or_else(|| {
                 v.as_str()
-                    .and_then(|s| s.trim_end_matches('%').trim().parse().ok())
-            })
+                    .and_then(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok())
+            })?;
+            if parsed.is_finite() {
+                Some(parsed.clamp(0.0, 100.0))
+            } else {
+                None
+            }
         });
         let tunnel_proto = item
             .get("tunnel_proto")
@@ -1542,10 +1615,20 @@ pub fn parse_easytier_cli_peers(raw_json: &str) -> Option<Vec<PeerInfo>> {
             .and_then(|v| v.as_str())
             .unwrap_or("Unknown")
             .to_string();
-        let id = item
-            .get("id")
-            .map(|v| v.to_string().trim_matches('"').to_string())
-            .unwrap_or_else(|| format!("{hostname}@{ipv4}"));
+        let id = match item.get("id") {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(serde_json::Value::Null) | None => format!("{hostname}@{ipv4}"),
+            Some(other) => {
+                let raw = other.to_string();
+                let trimmed = raw.trim_matches('"').trim();
+                if trimmed.is_empty() {
+                    format!("{hostname}@{ipv4}")
+                } else {
+                    trimmed.to_string()
+                }
+            }
+        };
 
         let is_public_server =
             !is_self && (hostname.starts_with("PublicServer_") || ipv4.is_empty());
@@ -1664,18 +1747,27 @@ fn parse_proto_ipv4_inet(v: Option<&serde_json::Value>) -> String {
         return String::new();
     };
     if let Some(s) = v.as_str() {
-        return s.split('/').next().unwrap_or("").trim().to_string();
+        let host = s.split('/').next().unwrap_or("").trim();
+        if let Some(ip) = host
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(|ip| !ip.is_unspecified())
+        {
+            return ip.to_string();
+        }
+        return String::new();
     }
     let addr_num = v
         .get("address")
         .and_then(|a| a.get("addr"))
         .and_then(|n| n.as_u64())
-        .or_else(|| v.get("addr").and_then(|n| n.as_u64()));
-    if let Some(n) = addr_num {
-        let ip = std::net::Ipv4Addr::from(n as u32);
-        if !ip.is_unspecified() {
-            return ip.to_string();
-        }
+        .or_else(|| v.get("addr").and_then(|n| n.as_u64()))
+        .and_then(|n| u32::try_from(n).ok());
+    if let Some(ip) = addr_num
+        .map(std::net::Ipv4Addr::from)
+        .filter(|ip| !ip.is_unspecified())
+    {
+        return ip.to_string();
     }
     String::new()
 }
@@ -1742,11 +1834,11 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
 
     if let Some(my) = json_get_any(&root, &["my_node_info", "myNodeInfo"]) {
         let ipv4 = parse_proto_ipv4_inet(json_get_any(my, &["virtual_ipv4", "virtualIpv4"]));
-        let hostname = my
+        let raw_hostname = my
             .get("hostname")
             .and_then(|v| v.as_str())
-            .unwrap_or("local")
-            .to_string();
+            .filter(|h| !h.trim().is_empty());
+        let hostname = raw_hostname.unwrap_or("local").to_string();
         let peer_id = json_get_any(my, &["peer_id", "peerId"])
             .and_then(|v| v.as_u64())
             .map(|n| n.to_string())
@@ -1755,7 +1847,7 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
         let nat_type = parse_proto_nat_type(
             stun.and_then(|s| json_get_any(s, &["udp_nat_type", "udpNatType"])),
         );
-        if !ipv4.is_empty() || !hostname.is_empty() {
+        if !ipv4.is_empty() || raw_hostname.is_some() {
             peers.push(PeerInfo {
                 id: peer_id,
                 hostname,
@@ -1795,11 +1887,15 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
                 .and_then(|v| v.as_u64())
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| format!("{hostname}@{ipv4}"));
-            let cost = route
-                .and_then(|r| r.get("cost"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1);
-            let route_type = if cost <= 1 { "p2p" } else { "relay" }.to_string();
+            let cost = route.and_then(|r| r.get("cost")).and_then(|v| v.as_i64());
+            let route_type = match cost {
+                Some(0) => "local",
+                Some(1) => "p2p",
+                Some(_) => "relay",
+                None => "unknown",
+            }
+            .to_string();
+            let is_self = cost == Some(0);
 
             let mut best_lat_ms: Option<f64> = None;
             let mut loss_rate: Option<f64> = None;
@@ -1809,9 +1905,7 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
 
             if let Some(conns) = peer.and_then(|p| p.get("conns")).and_then(|v| v.as_array()) {
                 for conn in conns {
-                    if conn
-                        .get("is_closed")
-                        .or_else(|| conn.get("isClosed"))
+                    if json_get_any(conn, &["is_closed", "isClosed"])
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false)
                     {
@@ -1876,13 +1970,14 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
             let nat_type = parse_proto_nat_type(
                 stun.and_then(|s| json_get_any(s, &["udp_nat_type", "udpNatType"])),
             );
-            let is_public_server = route
-                .and_then(|r| json_get_any(r, &["feature_flag", "featureFlag"]))
-                .and_then(|f| json_get_any(f, &["is_public_server", "isPublicServer"]))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || hostname.starts_with("PublicServer_")
-                || ipv4.is_empty();
+            let is_public_server = !is_self
+                && (route
+                    .and_then(|r| json_get_any(r, &["feature_flag", "featureFlag"]))
+                    .and_then(|f| json_get_any(f, &["is_public_server", "isPublicServer"]))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || hostname.starts_with("PublicServer_")
+                    || ipv4.is_empty());
 
             let proxy_cidrs = parse_safe_proxy_cidrs_value(
                 route.and_then(|r| json_get_any(r, &["proxy_cidrs", "proxyCidrs"])),
@@ -1899,7 +1994,7 @@ pub fn parse_easytier_ffi_running_info(raw_json: &str) -> Option<EasyTierFfiRunn
                 rx_bytes,
                 tx_bytes,
                 nat_type,
-                is_self: false,
+                is_self,
                 is_public_server,
                 proxy_cidrs,
             });
@@ -1947,6 +2042,12 @@ fn dedupe_player_peers(peers: Vec<PeerInfo>) -> Vec<PeerInfo> {
     result
 }
 
+fn better_loss_rate(candidate: Option<f64>, existing: Option<f64>) -> Option<bool> {
+    let c = candidate?;
+    let e = existing?;
+    ((c - e).abs() > 0.1).then_some(c < e)
+}
+
 fn is_healthier_peer(candidate: &PeerInfo, existing: &PeerInfo) -> bool {
     if candidate.is_self != existing.is_self {
         return candidate.is_self;
@@ -1955,6 +2056,11 @@ fn is_healthier_peer(candidate: &PeerInfo, existing: &PeerInfo) -> bool {
     let exist_p2p = existing.route_type == "p2p";
     if cand_p2p != exist_p2p {
         return cand_p2p;
+    }
+    if let Some(candidate_better) =
+        better_loss_rate(candidate.loss_rate, existing.loss_rate)
+    {
+        return candidate_better;
     }
     match (candidate.latency_ms, existing.latency_ms) {
         (Some(c), Some(e)) if (c - e).abs() > 0.1 => return c < e,
@@ -1979,10 +2085,20 @@ fn parse_human_or_u64(v: Option<&serde_json::Value>) -> u64 {
         return n;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let (num_str, mult) = if let Some(n) = lower.strip_suffix("gb") {
-        (n, 1024.0 * 1024.0 * 1024.0)
+    let (num_str, mult) = if let Some(n) = lower.strip_suffix("tib") {
+        (n, 1024.0_f64.powi(4))
+    } else if let Some(n) = lower.strip_suffix("tb") {
+        (n, 1024.0_f64.powi(4))
+    } else if let Some(n) = lower.strip_suffix("gib") {
+        (n, 1024.0_f64.powi(3))
+    } else if let Some(n) = lower.strip_suffix("gb") {
+        (n, 1024.0_f64.powi(3))
+    } else if let Some(n) = lower.strip_suffix("mib") {
+        (n, 1024.0_f64.powi(2))
     } else if let Some(n) = lower.strip_suffix("mb") {
-        (n, 1024.0 * 1024.0)
+        (n, 1024.0_f64.powi(2))
+    } else if let Some(n) = lower.strip_suffix("kib") {
+        (n, 1024.0)
     } else if let Some(n) = lower.strip_suffix("kb") {
         (n, 1024.0)
     } else if let Some(n) = lower.strip_suffix('b') {
@@ -1993,7 +2109,16 @@ fn parse_human_or_u64(v: Option<&serde_json::Value>) -> u64 {
     num_str
         .trim()
         .parse::<f64>()
-        .map(|f| (f * mult) as u64)
+        .ok()
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| {
+            let bytes = f * mult;
+            if bytes.is_finite() {
+                bytes as u64
+            } else {
+                u64::MAX
+            }
+        })
         .unwrap_or(0)
 }
 

@@ -152,10 +152,11 @@ install_exec() {
   # Atomic & portable replacement for coreutils `install -m 755` (avoids ETXTBSY on OpenWrt overlayfs)
   _src="$1"
   _dst="$2"
-  _tmp="${_dst}.new.$$"
-  cp -f "$_src" "$_tmp"
-  chmod 755 "$_tmp"
-  mv -f "$_tmp" "$_dst"
+  _tmp="$(mktemp "${_dst}.new.XXXXXX")" || return 1
+  if ! cp -f "$_src" "$_tmp" || ! chmod 755 "$_tmp" || ! mv -f "$_tmp" "$_dst"; then
+    rm -f "$_tmp"
+    return 1
+  fi
 }
 
 detect_arch() {

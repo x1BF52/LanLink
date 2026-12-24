@@ -58,6 +58,7 @@ Future<void> showRoomEditorDialog(
   ];
   var obscure = isEdit;
   var submitting = false;
+  var popped = false;
   String? submitError;
   String? broadcastPortError;
   final selectedCustomPeers = <String>{
@@ -960,6 +961,29 @@ Future<void> showRoomEditorDialog(
                 onPressed: submitting
                     ? null
                     : () async {
+                        if (submitting) return;
+                        final label = labelCtrl.text.trim();
+                        final roomName = roomNameCtrl.text.trim();
+                        final roomSecret = secretCtrl.text.trim();
+                        if (label.isEmpty ||
+                            roomName.isEmpty ||
+                            roomSecret.isEmpty) {
+                          final missing = <String>[
+                            if (label.isEmpty)
+                              s.t('房间名称', 'Room Name'),
+                            if (roomName.isEmpty)
+                              s.t('房间号', 'Room ID'),
+                            if (roomSecret.isEmpty)
+                              s.t('加密口令', 'Room Secret'),
+                          ].join(s.isZh ? '、' : ', ');
+                          setState(() {
+                            submitError = s.t(
+                              '请填写$missing',
+                              'Please fill in: $missing',
+                            );
+                          });
+                          return;
+                        }
                         final peers = <String>[
                           ...selectedCustomPeers,
                           if (extraPeerCtrl.text.trim().isNotEmpty)
@@ -980,6 +1004,23 @@ Future<void> showRoomEditorDialog(
                             .map((e) => e.trim())
                             .where((e) => e.isNotEmpty)
                             .toList();
+                        final localVirtualIp = localIpCtrl.text.trim();
+                        final effectiveLocalVirtualIp = controller.isProMode
+                            ? (localVirtualIp.isEmpty ? null : localVirtualIp)
+                            : existing?.localVirtualIp;
+                        final effectiveProxyNetworks = controller.isProMode
+                            ? finalProxyNetworks
+                            : (existing?.proxyNetworks ??
+                                const <ProxyNetworkRule>[]);
+                        final effectiveAcceptRoutes = controller.isProMode
+                            ? finalAcceptRoutes
+                            : (existing?.acceptRoutes ?? const <String>[]);
+                        final effectiveAllowWolRelay = controller.isProMode
+                            ? allowWolRelay
+                            : (existing?.allowWolRelay ?? false);
+                        final effectiveWolWhitelistOnly = controller.isProMode
+                            ? wolWhitelistOnly
+                            : (existing?.wolWhitelistOnly ?? false);
                         setState(() {
                           submitting = true;
                           submitError = null;
@@ -987,11 +1028,11 @@ Future<void> showRoomEditorDialog(
                         try {
                           await controller.saveRoom(
                             id: existing?.id,
-                            label: labelCtrl.text.trim(),
+                            label: label,
                             role: role,
                             mode: mode,
-                            roomName: roomNameCtrl.text.trim(),
-                            roomSecret: secretCtrl.text.trim(),
+                            roomName: roomName,
+                            roomSecret: roomSecret,
                             peerUris: peers,
                             usePublicRelays: usePublicRelays,
                             civ6Addon: civ6Addon,
@@ -1001,24 +1042,30 @@ Future<void> showRoomEditorDialog(
                             hostVirtualIp: hostIpCtrl.text.trim().isEmpty
                                 ? null
                                 : hostIpCtrl.text.trim(),
-                            localVirtualIp: localIpCtrl.text.trim().isEmpty
-                                ? null
-                                : localIpCtrl.text.trim(),
-                            proxyNetworks: finalProxyNetworks,
-                            acceptRoutes: finalAcceptRoutes,
-                            allowWolRelay: allowWolRelay,
-                            wolWhitelistOnly: wolWhitelistOnly,
+                            localVirtualIp: effectiveLocalVirtualIp,
+                            proxyNetworks: effectiveProxyNetworks,
+                            acceptRoutes: effectiveAcceptRoutes,
+                            allowWolRelay: effectiveAllowWolRelay,
+                            wolWhitelistOnly: effectiveWolWhitelistOnly,
                             wolDevices: existing?.wolDevices ?? const [],
                           );
-                          if (ctx.mounted) {
+                          if (ctx.mounted && !popped) {
                             Navigator.pop(ctx, true);
+                            popped = true;
                           }
                         } catch (e) {
                           if (ctx.mounted) {
                             setState(() {
-                              submitting = false;
                               submitError = e.toString();
                             });
+                          }
+                        } finally {
+                          if (!popped) {
+                            if (ctx.mounted) {
+                              setState(() => submitting = false);
+                            } else {
+                              submitting = false;
+                            }
                           }
                         }
                       },

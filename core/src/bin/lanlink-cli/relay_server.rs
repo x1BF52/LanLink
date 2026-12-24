@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -160,20 +160,34 @@ fn generate_hex_token(bytes_len: usize) -> String {
     hex::encode(buf)
 }
 
-fn pick_free_loopback_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(15889)
+fn pick_free_loopback_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("绑定本地回环端口以分配中继 RPC 端口失败: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("读取本地回环 RPC 端口失败: {e}"))?;
+    Ok(addr.port())
 }
 
 fn detect_public_ipv4_best_effort() -> Option<String> {
+    use std::io::Read;
+    const MAX_IP_ECHO_BYTES: u64 = 4 * 1024;
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(2))
         .build();
     for url in ["https://4.ipw.cn", "https://api.ipify.org", "https://ifconfig.me/ip"] {
         if let Ok(resp) = agent.get(url).set("User-Agent", "LanLink-CLI").call() {
-            if let Ok(body) = resp.into_string() {
+            let mut buf = Vec::new();
+            if resp
+                .into_reader()
+                .take(MAX_IP_ECHO_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_err()
+                || buf.len() as u64 > MAX_IP_ECHO_BYTES
+            {
+                continue;
+            }
+            if let Ok(body) = std::str::from_utf8(&buf) {
                 let ip = body.trim();
                 if ip.parse::<std::net::Ipv4Addr>().is_ok() {
                     return Some(ip.to_string());
@@ -184,6 +198,63 @@ fn detect_public_ipv4_best_effort() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn normalize_linux_abs_path(p: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(p) {
+        return Some(canonical);
+    }
+    let abs = std::path::absolute(p).ok()?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::Prefix(_) => out.push(comp.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "linux")]
+fn relay_config_arg_matches(arg: &[u8], expected_normalized: &Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let candidate = Path::new(OsStr::from_bytes(arg));
+    normalize_linux_abs_path(candidate).is_some_and(|norm| norm == expected_normalized)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cmdline_matches_relay(cmdline: &[u8], expected_toml: &Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let args: Vec<&[u8]> = cmdline
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .collect();
+    let Some(&argv0) = args.first() else {
+        return false;
+    };
+    if Path::new(OsStr::from_bytes(argv0)).file_name() != Some(OsStr::new("easytier-core")) {
+        return false;
+    }
+    let Some(expected_normalized) = normalize_linux_abs_path(expected_toml) else {
+        return false;
+    };
+    let has_config_flag = args.windows(2).any(|pair| {
+        (pair[0] == b"-c" || pair[0] == b"--config")
+            && relay_config_arg_matches(pair[1], &expected_normalized)
+    });
+    let has_config_eq = args.iter().any(|arg| {
+        arg.strip_prefix(b"--config=")
+            .is_some_and(|p| relay_config_arg_matches(p, &expected_normalized))
+    });
+    has_config_flag || has_config_eq
+}
+
 fn read_relay_server_pid(data_dir: &Path) -> Option<u32> {
     let raw = fs::read_to_string(relay_server_pid_path(data_dir)).ok()?;
     let pid = raw.trim().parse::<u32>().ok()?;
@@ -192,8 +263,8 @@ fn read_relay_server_pid(data_dir: &Path) -> Option<u32> {
     }
     #[cfg(target_os = "linux")]
     {
-        let cmdline = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
-        if !cmdline.contains("easytier-core") || !cmdline.contains("relay-server.toml") {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        if !linux_cmdline_matches_relay(&cmdline, &relay_server_toml_path(data_dir)) {
             return None;
         }
         Some(pid)
@@ -281,6 +352,59 @@ fn has_procd_root_for_relay() -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
+fn write_service_file_atomic(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lanlink-service");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result: Result<(), String> = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|e| format!("创建临时服务文件失败: {e}"))?;
+        file.write_all(content)
+            .map_err(|e| format!("写入服务文件失败: {e}"))?;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("设置服务文件权限 {:04o} 失败: {e}", mode))?;
+        file.sync_all()
+            .map_err(|e| format!("同步服务文件失败: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("原子替换服务文件 {} 失败: {e}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    } else if let Ok(dir_file) = fs::File::open(parent) {
+        let _ = dir_file.sync_all();
+    }
+    result
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn run_service_command(cmd: &mut Command, label: &str) -> Result<(), String> {
+    let status = cmd
+        .status()
+        .map_err(|e| format!("执行 {label} 失败: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{label} 返回非零退出状态: {status}"))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 fn is_relay_systemd_active() -> bool {
     Path::new("/etc/systemd/system/lanlink-relay.service").is_file()
         && Command::new("systemctl")
@@ -342,24 +466,40 @@ fn print_relay_server_urls(cfg: &RelayServerConfig, pal: Palette) {
     );
 }
 
+fn wait_for_relay_pid_exit(data_dir: &Path, target_pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if read_relay_server_pid(data_dir) != Some(target_pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn stop_relay_server(data_dir: &Path, pal: Palette) -> Result<(), String> {
     let mut stopped_any = false;
     #[cfg(all(unix, not(target_os = "android")))]
     {
         if Path::new("/etc/systemd/system/lanlink-relay.service").is_file() {
-            let _ = Command::new("systemctl")
-                .args(["stop", "lanlink-relay"])
-                .status();
+            run_service_command(
+                Command::new("systemctl").args(["stop", "lanlink-relay"]),
+                "systemctl stop lanlink-relay",
+            )?;
             stopped_any = true;
         }
         if Path::new("/etc/init.d/lanlink-relay").is_file() {
-            let _ = Command::new("/etc/init.d/lanlink-relay")
-                .arg("stop")
-                .status();
+            run_service_command(
+                Command::new("/etc/init.d/lanlink-relay").arg("stop"),
+                "/etc/init.d/lanlink-relay stop",
+            )?;
             stopped_any = true;
         }
     }
-    if let Some(pid) = read_relay_server_pid(data_dir) {
+    let target_pid = read_relay_server_pid(data_dir);
+    if let Some(pid) = target_pid {
         let mut stop_ok = true;
         #[cfg(unix)]
         {
@@ -389,7 +529,33 @@ fn stop_relay_server(data_dir: &Path, pal: Palette) -> Result<(), String> {
         }
         stopped_any = true;
     }
-    let _ = fs::remove_file(relay_server_pid_path(data_dir));
+
+    // Only remove the PID file after the matching relay process has actually exited.
+    if let Some(pid) = target_pid {
+        if !wait_for_relay_pid_exit(data_dir, pid, Duration::from_secs(5)) {
+            #[cfg(unix)]
+            {
+                if read_relay_server_pid(data_dir) == Some(pid) {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+            if !wait_for_relay_pid_exit(data_dir, pid, Duration::from_secs(3)) {
+                return Err(format!(
+                    "等待中继后台进程 (PID {pid}) 退出超时，PID 文件已保留以便排查"
+                ));
+            }
+        }
+    }
+    if read_relay_server_pid(data_dir).is_some() {
+        return Err("仍有匹配的中继后台进程在运行，PID 文件未删除".to_string());
+    }
+    match fs::remove_file(relay_server_pid_path(data_dir)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("删除中继 PID 文件失败: {e}")),
+    }
     if stopped_any {
         pal.ok("私有中继服务器已停止。");
     } else {
@@ -419,9 +585,17 @@ pub(crate) fn do_relay_server_command(
         "log" | "logs" => {
             #[cfg(all(unix, not(target_os = "android")))]
             if is_relay_systemd_active() {
-                let _ = Command::new("journalctl")
+                let out = Command::new("journalctl")
                     .args(["-u", "lanlink-relay", "-n", "50", "--no-pager"])
-                    .status();
+                    .output()
+                    .map_err(|e| format!("执行 journalctl 读取中继日志失败: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("journalctl 读取中继日志失败 ({})，请检查权限", out.status));
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().take(200) {
+                    println!("{}", sanitize_for_terminal(line));
+                }
                 return Ok(());
             }
             let log_p = relay_server_log_path(data_dir);
@@ -546,7 +720,7 @@ pub(crate) fn do_relay_server_command(
                     .to_string()
             })?;
 
-            let rpc_port = pick_free_loopback_port();
+            let rpc_port = pick_free_loopback_port()?;
             // Validate & build complete TOML BEFORE overwriting relay_server.json so an invalid
             // update never corrupts an existing working relay configuration.
             let toml_text = build_relay_server_toml(&cfg, rpc_port)?;
@@ -610,19 +784,26 @@ pub(crate) fn do_relay_server_command(
                 let unit = format!(
                     "[Unit]\nDescription=LanLink Private Relay Server (No-TUN)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_line}\nRestart=always\nRestartSec=3\nLimitNOFILE=65535\nPrivateTmp=true\nNoNewPrivileges=true\n\n[Install]\nWantedBy=multi-user.target\n"
                 );
-                fs::write("/etc/systemd/system/lanlink-relay.service", unit)
-                    .map_err(|e| format!("写入 systemd 服务文件失败: {e}"))?;
-                let _ = Command::new("systemctl").arg("daemon-reload").status();
-                let st = Command::new("systemctl")
-                    .args(["enable", "--now", "lanlink-relay"])
-                    .status()
-                    .map_err(|e| format!("启动 lanlink-relay.service 失败: {e}"))?;
-                if !st.success() {
-                    return Err("systemctl enable --now lanlink-relay 失败，请运行 `journalctl -u lanlink-relay` 查看原因".into());
-                }
-                let _ = Command::new("systemctl")
-                    .args(["restart", "lanlink-relay"])
-                    .status();
+                write_service_file_atomic(
+                    Path::new("/etc/systemd/system/lanlink-relay.service"),
+                    unit.as_bytes(),
+                    0o644,
+                )?;
+                run_service_command(
+                    Command::new("systemctl").arg("daemon-reload"),
+                    "systemctl daemon-reload",
+                )?;
+                run_service_command(
+                    Command::new("systemctl").args(["enable", "lanlink-relay"]),
+                    "systemctl enable lanlink-relay",
+                )?;
+                run_service_command(
+                    Command::new("systemctl").args(["restart", "lanlink-relay"]),
+                    "systemctl restart lanlink-relay",
+                )
+                .map_err(|e| {
+                    format!("{e}；请运行 `journalctl -u lanlink-relay` 查看原因")
+                })?;
                 pal.ok("私有中继服务器已注册为 systemd 服务 (lanlink-relay) 并启动！");
                 print_relay_server_urls(&cfg, pal);
                 return Ok(());
@@ -645,25 +826,40 @@ pub(crate) fn do_relay_server_command(
                     "#!/bin/sh /etc/rc.common\nSTART=96\nSTOP=10\nUSE_PROCD=1\n\nstart_service() {{\n    procd_open_instance\n    procd_set_param command {cmd_line}\n    procd_set_param respawn 3600 5 5\n    procd_set_param stdout 1\n    procd_set_param stderr 1\n    procd_close_instance\n}}\n"
                 );
                 let init_path = Path::new("/etc/init.d/lanlink-relay");
-                fs::write(init_path, script)
-                    .map_err(|e| format!("写入 OpenWrt procd 脚本失败: {e}"))?;
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(init_path, fs::Permissions::from_mode(0o755));
-                let _ = Command::new(init_path).arg("enable").status();
-                let _ = Command::new(init_path).arg("restart").status();
+                write_service_file_atomic(init_path, script.as_bytes(), 0o755)?;
+                run_service_command(
+                    Command::new(init_path).arg("enable"),
+                    "procd enable lanlink-relay",
+                )?;
+                run_service_command(
+                    Command::new(init_path).arg("restart"),
+                    "procd restart lanlink-relay",
+                )?;
                 pal.ok("私有中继服务器已注册为 OpenWrt procd 服务并启动！");
                 print_relay_server_urls(&cfg, pal);
                 return Ok(());
             }
 
             // Detached background fallback (non-root Linux / container / macOS / Windows)
-            let _ = stop_relay_server(data_dir, pal);
+            stop_relay_server(data_dir, pal)?;
             let log_p = relay_server_log_path(data_dir);
-            let log_out = OpenOptions::new()
-                .create(true)
-                .append(true)
+            let mut log_opts = OpenOptions::new();
+            log_opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                log_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let log_out = log_opts
                 .open(&log_p)
                 .map_err(|e| format!("打开中继日志文件失败: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                log_out
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("设置中继日志文件权限 0600 失败: {e}"))?;
+            }
             let log_err = log_out
                 .try_clone()
                 .map_err(|e| format!("复制日志句柄失败: {e}"))?;
@@ -695,7 +891,7 @@ pub(crate) fn do_relay_server_command(
             pal.ok(&format!(
                 "私有中继服务器已在后台常驻启动 (PID {} · 日志: {})",
                 child.id(),
-                log_p.display()
+                sanitize_for_terminal(&log_p.display().to_string())
             ));
             print_relay_server_urls(&cfg, pal);
             Ok(())
@@ -703,5 +899,33 @@ pub(crate) fn do_relay_server_command(
         other => Err(format!(
             "未知 relay-server 子命令: {other}（可用: start / stop / status / url / log）"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relay_cmdline_matches_exact_binary_and_config_path() {
+        let expected = Path::new("/tmp/lanlink-relay-unit-a/relay-server.toml");
+        let good = b"/usr/local/lib/lanlink/bin/easytier-core\0--rpc-portal\x00127.0.0.1:15889\0-c\0/tmp/lanlink-relay-unit-a/relay-server.toml\0";
+        assert!(linux_cmdline_matches_relay(good, expected));
+
+        let dotdot = b"/usr/bin/easytier-core\0--config=/tmp/lanlink-relay-unit-a/sub/../relay-server.toml\0";
+        assert!(linux_cmdline_matches_relay(dotdot, expected));
+
+        let evil_bin = b"/tmp/evil-easytier-core\0-c\0/tmp/lanlink-relay-unit-a/relay-server.toml\0";
+        assert!(!linux_cmdline_matches_relay(evil_bin, expected));
+
+        let suffix = b"/usr/bin/easytier-core\0-c\0/tmp/lanlink-relay-unit-a/relay-server.toml.bak\0";
+        assert!(!linux_cmdline_matches_relay(suffix, expected));
+
+        let other_instance = b"/usr/bin/easytier-core\0-c\0/tmp/other-instance/relay-server.toml\0";
+        assert!(!linux_cmdline_matches_relay(other_instance, expected));
+
+        let unflagged = b"/usr/bin/easytier-core\0--note\0/tmp/lanlink-relay-unit-a/relay-server.toml\0";
+        assert!(!linux_cmdline_matches_relay(unflagged, expected));
     }
 }

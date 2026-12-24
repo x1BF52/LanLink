@@ -104,6 +104,10 @@ class LanLinkVpnService : VpnService() {
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
 
+    /// Engine generation whose EasyTier session was bound to `vpnInterface` via `setTunFd`.
+    /// Guarded by `teardownMutex`.
+    private var vpnInterfaceEngineGen: Long = 0L
+
     @Volatile
     private var activeTunConfigKey: String? = null
 
@@ -114,11 +118,37 @@ class LanLinkVpnService : VpnService() {
     // an already-running reaper's `allowAfterDestroy` flag instead of losing handoff to CAS.
     private var deferredReaperActive: Boolean = false
     private var deferredReaperAllowAfterDestroy: Boolean = false
-    private var deferredReaperExpectedGen: Int = 0
-    private var deferredReaperExpectedEngineGen: Long = 0L
 
     private val teardownMutex = Any()
-    private val deferredClosePfds = mutableListOf<ParcelFileDescriptor>()
+
+    /// A detached TUN fd awaiting confirmed EasyTier stop of its owning engine generation.
+    /// Every entry is only closed after `stopSessionIfGen(engineGen)` (or safe legacy equivalent)
+    /// returns `0` or `-1` — never unconditionally on generation change or service stop.
+    private data class DeferredTunFd(
+        val pfd: ParcelFileDescriptor,
+        val engineGen: Long,
+    )
+
+    private val deferredClosePfds = mutableListOf<DeferredTunFd>()
+
+    /// Monotonic counter bumped whenever a new deferred fd is enqueued so the reaper only
+    /// restarts after exhausting attempts when fresh work actually arrived.
+    private var deferredAddSeq: Long = 0L
+
+    private fun addDeferredPfdLocked(pfd: ParcelFileDescriptor, engineGen: Long) {
+        if (deferredClosePfds.none { it.pfd === pfd }) {
+            deferredClosePfds.add(DeferredTunFd(pfd, engineGen))
+            deferredAddSeq++
+        }
+    }
+
+    private data class TunStartContext(
+        val canReuse: Boolean,
+        val myGen: Int,
+        val myEngineGen: Long,
+        val acceptRoutes: List<String>,
+        val requestedTunKey: String?,
+    )
 
     @Volatile
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -181,34 +211,70 @@ class LanLinkVpnService : VpnService() {
         val rawMtu = intent.getIntExtra(EXTRA_MTU, 0)
         val effectiveMtu = if (rawMtu in 1200..1420) rawMtu else 1380
         val reqEngineGen = intent.getLongExtra(EXTRA_ENGINE_GENERATION, 0L)
-        if (reqEngineGen > 0L) {
-            activeEngineGen.set(reqEngineGen)
-            recordLatestEngineGen(reqEngineGen)
-        } else {
-            // Reset generation so an unversioned intent can never emit stale generation tags.
-            activeEngineGen.set(0L)
-        }
-        val acceptRoutes = if (intent.hasExtra(EXTRA_ACCEPT_ROUTES)) {
-            val list = intent.getStringArrayListExtra(EXTRA_ACCEPT_ROUTES) ?: arrayListOf()
-            lastAcceptRoutes = list.toList()
-            list
-        } else {
-            lastAcceptRoutes
-        }
-
-        val myEngineGen = activeEngineGen.get()
-        val requestedTunKey = if (isTun) {
-            "$myEngineGen|$virtualIp|$effectiveMtu|${acceptRoutes.sorted().joinToString(",")}"
+        val intentAcceptRoutes: List<String>? = if (intent.hasExtra(EXTRA_ACCEPT_ROUTES)) {
+            (intent.getStringArrayListExtra(EXTRA_ACCEPT_ROUTES) ?: arrayListOf()).toList()
         } else {
             null
         }
-        // If FlutterEngine recreated while the exact same live TUN interface is already stably
-        // running (and NO stop task is queued in `vpnExecutor`), refresh notification in place
-        // instead of tearing down and rebuilding the active tunnel.
-        val canReuseTunInPlace = synchronized(teardownMutex) {
-            isTun && !stopPending && vpnInterface != null && activeTunConfigKey == requestedTunKey
+
+        // Atomically update monotonic `activeEngineGen`, decide `canReuseTunInPlace`, and bump
+        // `sessionGen` under `teardownMutex` so generation updates cannot race with stop/onDestroy.
+        val startCtx = synchronized(teardownMutex) {
+            val previousEngineGen = activeEngineGen.get()
+            if (reqEngineGen > 0L) {
+                // Monotonic non-zero generation: never clear on `reqEngineGen <= 0` and never roll back.
+                if (reqEngineGen > previousEngineGen) {
+                    activeEngineGen.set(reqEngineGen)
+                }
+                recordLatestEngineGen(reqEngineGen)
+            }
+            val myEngineGen = activeEngineGen.get()
+            val reuseRoutes = intentAcceptRoutes ?: lastAcceptRoutes
+            val reuseKey = if (isTun) {
+                "$myEngineGen|$virtualIp|$effectiveMtu|${reuseRoutes.sorted().joinToString(",")}"
+            } else {
+                null
+            }
+            // If FlutterEngine recreated while the exact same live TUN interface is already stably
+            // running (and NO stop task is queued in `vpnExecutor`), refresh notification in place
+            // instead of tearing down and rebuilding the active tunnel.
+            val canReuse = isTun && !stopPending && vpnInterface != null && activeTunConfigKey == reuseKey
+            if (canReuse) {
+                if (intentAcceptRoutes != null) {
+                    lastAcceptRoutes = intentAcceptRoutes
+                }
+                TunStartContext(
+                    canReuse = true,
+                    myGen = sessionGen.get(),
+                    myEngineGen = myEngineGen,
+                    acceptRoutes = reuseRoutes,
+                    requestedTunKey = reuseKey,
+                )
+            } else {
+                // Fresh (non-reused) TUN setup: missing EXTRA_ACCEPT_ROUTES defaults to emptyList()
+                // so routes from a previous room never leak into a new room's TUN interface.
+                val freshRoutes = intentAcceptRoutes ?: emptyList()
+                lastAcceptRoutes = freshRoutes
+                val freshKey = if (isTun) {
+                    "$myEngineGen|$virtualIp|$effectiveMtu|${freshRoutes.sorted().joinToString(",")}"
+                } else {
+                    null
+                }
+                // Increment generation BEFORE entering foreground so any queued stop task from an earlier
+                // session cannot pass the generation guard and revoke the newly started foreground state.
+                stopPending = false
+                val nextGen = sessionGen.incrementAndGet()
+                TunStartContext(
+                    canReuse = false,
+                    myGen = nextGen,
+                    myEngineGen = myEngineGen,
+                    acceptRoutes = freshRoutes,
+                    requestedTunKey = freshKey,
+                )
+            }
         }
-        if (canReuseTunInPlace) {
+
+        if (startCtx.canReuse) {
             val notif = buildNotification(roomName, virtualIp, subtitle, true)
             try {
                 startAsForeground(notif)
@@ -219,12 +285,10 @@ class LanLinkVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        // Increment generation BEFORE entering foreground so any queued stop task from an earlier
-        // session cannot pass the generation guard and revoke the newly started foreground state.
-        val myGen = synchronized(teardownMutex) {
-            stopPending = false
-            sessionGen.incrementAndGet()
-        }
+        val myGen = startCtx.myGen
+        val myEngineGen = startCtx.myEngineGen
+        val acceptRoutes = startCtx.acceptRoutes
+        val requestedTunKey = startCtx.requestedTunKey
         val notif = buildNotification(roomName, virtualIp, subtitle, isTun)
         try {
             startAsForeground(notif)
@@ -248,6 +312,7 @@ class LanLinkVpnService : VpnService() {
                         acceptRoutes,
                         effectiveMtu,
                         myGen,
+                        myEngineGen,
                     )
                     if (ok && sessionGen.get() == myGen) {
                         activeTunConfigKey = requestedTunKey
@@ -263,9 +328,51 @@ class LanLinkVpnService : VpnService() {
                         stopSelfResult(startId)
                     }
                 } else {
-                    // No-TUN keep-alive foreground mode: close any previous TUN fd cleanly.
-                    activeTunConfigKey = null
-                    closeTunInterface()
+                    // No-TUN ("免 VPN") keep-alive foreground mode: if a previous TUN interface
+                    // existed, confirm its owning old engine session stopped BEFORE closing its fd
+                    // (never close a TUN fd out from under a live EasyTier reader).
+                    val detachedPair = synchronized(teardownMutex) {
+                        if (sessionGen.get() != myGen) {
+                            null
+                        } else {
+                            activeTunConfigKey = null
+                            val cur = vpnInterface
+                            val curEngine = vpnInterfaceEngineGen
+                            vpnInterface = null
+                            vpnInterfaceEngineGen = 0L
+                            cur to curEngine
+                        }
+                    } ?: return@execute
+                    val detachedPfd = detachedPair.first
+                    val detachedEngineGen = detachedPair.second
+                    if (detachedPfd != null) {
+                        val shouldStop = detachedEngineGen > 0L &&
+                            (reqEngineGen <= 0L || detachedEngineGen < reqEngineGen)
+                        if (shouldStop) {
+                            stopSessionAndClosePfd(
+                                pfd = detachedPfd,
+                                origin = "switchToNoTun",
+                                expectedEngineGen = detachedEngineGen,
+                                pfdEngineGen = detachedEngineGen,
+                            )
+                        } else {
+                            // Extreme same-generation switch or unversioned fd: NEVER risk stopping
+                            // the currently live no-VPN session. Defer the fd so the reaper closes it
+                            // only after confirmed stop of its own engine generation.
+                            Log.w(
+                                TAG,
+                                "switchToNoTun deferring detached TUN fd " +
+                                    "(detachedEngineGen=$detachedEngineGen, reqEngineGen=$reqEngineGen)"
+                            )
+                            val shouldScheduleRetry = synchronized(teardownMutex) {
+                                addDeferredPfdLocked(detachedPfd, detachedEngineGen)
+                                deferredClosePfds.isNotEmpty()
+                            }
+                            if (shouldScheduleRetry) {
+                                scheduleDeferredPfdRetry(allowRetryAfterDestroy = destroyed)
+                            }
+                        }
+                    }
                 }
             }
         } catch (e: RejectedExecutionException) {
@@ -283,11 +390,10 @@ class LanLinkVpnService : VpnService() {
         eventName: String?,
         stopStartId: Int? = null,
     ): Boolean {
-        val myGen = synchronized(teardownMutex) {
+        val (myGen, myEngineGen) = synchronized(teardownMutex) {
             stopPending = true
-            sessionGen.incrementAndGet()
+            sessionGen.incrementAndGet() to activeEngineGen.get()
         }
-        val myEngineGen = activeEngineGen.get()
         val targetStartId = stopStartId ?: latestStartId.get()
         return try {
             vpnExecutor.execute {
@@ -338,26 +444,41 @@ class LanLinkVpnService : VpnService() {
 
     override fun onDestroy() {
         val wasActive = foregroundActive || vpnInterface != null
-        destroyed = true
-        sessionGen.incrementAndGet()
-        foregroundActive = false
+        val (fdToClose, fdEngineGen, hasDeferred) = synchronized(teardownMutex) {
+            destroyed = true
+            // Unconditionally allow any current or future deferred fd reaper to keep running after
+            // destroy. Fixes the race where teardownLocked nulls vpnInterface and blocks 2.5s in JNI
+            // before deferring its pfd, while onDestroy sees vpnInterface == null and leaves
+            // deferredReaperAllowAfterDestroy = false — stranding the fd for 2 minutes.
+            deferredReaperAllowAfterDestroy = true
+            sessionGen.incrementAndGet()
+            foregroundActive = false
+            val cur = vpnInterface
+            val curEngine = vpnInterfaceEngineGen
+            vpnInterface = null
+            vpnInterfaceEngineGen = 0L
+            activeTunConfigKey = null
+            Triple(cur, curEngine, deferredClosePfds.isNotEmpty())
+        }
         vpnExecutor.shutdownNow()
-        val expectedGen = sessionGen.get()
         val expectedEngineGen = activeEngineGen.get()
         if (wasActive) {
             emitGenEvent("vpn_stopped", expectedEngineGen)
         }
         // Detach TUN fd and perform generational JNI stop + fd close entirely off the main thread
-        // (serialized via teardownMutex) so an in-flight worker JNI stop can never ANR onDestroy().
+        // so an in-flight worker JNI stop can never ANR onDestroy().
         Thread({
-            val (fdToClose, hasDeferred) = synchronized(teardownMutex) {
-                val cur = vpnInterface
-                vpnInterface = null
-                activeTunConfigKey = null
-                cur to deferredClosePfds.isNotEmpty()
-            }
             if (fdToClose != null || hasDeferred) {
-                stopSessionAndClosePfd(fdToClose, "onDestroy", expectedGen, expectedEngineGen)
+                stopSessionAndClosePfd(
+                    pfd = fdToClose,
+                    origin = "onDestroy",
+                    expectedEngineGen = if (fdEngineGen > 0L) fdEngineGen else expectedEngineGen,
+                    pfdEngineGen = fdEngineGen,
+                )
+            }
+            val stillDeferred = synchronized(teardownMutex) { deferredClosePfds.isNotEmpty() }
+            if (stillDeferred) {
+                scheduleDeferredPfdRetry(allowRetryAfterDestroy = true)
             }
         }, "lanlink-vpn-destroy").start()
         releaseMulticastLock()
@@ -483,6 +604,7 @@ class LanLinkVpnService : VpnService() {
         acceptRoutes: List<String>,
         effectiveMtu: Int,
         myGen: Int,
+        myEngineGen: Long,
     ): Boolean {
         val cleanIp = virtualIp.substringBefore('/').trim()
         val parsed = cleanIp.split('.').mapNotNull { it.toIntOrNull() }
@@ -552,23 +674,14 @@ class LanLinkVpnService : VpnService() {
 
             LanLinkCoreJni.ensureLoaded()
             // Retry briefly in case EasyTier's virtual NIC task is still spinning up.
-            // Keep `pfd` unpublished until `setTunFd(fd)` succeeds inside `teardownMutex` so
-            // `onDestroy()` / `closeTunInterface()` can NEVER close `fd` out from under JNI,
-            // and never touch the previous live `vpnInterface` if establishing/binding fails.
+            // NEVER hold `teardownMutex` across JNI or Thread.sleep: `setTunFd` can block while
+            // Core is busy, which would stall `onStartCommand` / `onDestroy` (ANR risk).
+            // Publish `vpnInterface = pfd` under a short lock only after `setTunFd(fd)` returns 0,
+            // re-checking `sessionGen`/`destroyed` and rolling back (closing pfd) if already stale.
             var rc = -1
             for (attempt in 0 until 10) {
-                var aborted = false
-                synchronized(teardownMutex) {
-                    if (sessionGen.get() != myGen || destroyed) {
-                        aborted = true
-                    } else {
-                        rc = LanLinkCoreJni.setTunFd(fd)
-                        if (rc == 0) {
-                            previousPfd = vpnInterface
-                            vpnInterface = pfd
-                            pendingPfd = null
-                        }
-                    }
+                val aborted = synchronized(teardownMutex) {
+                    sessionGen.get() != myGen || destroyed
                 }
                 if (aborted) {
                     try {
@@ -578,10 +691,43 @@ class LanLinkVpnService : VpnService() {
                     pendingPfd = null
                     return false
                 }
-                if (rc == 0) break
+                rc = try {
+                    LanLinkCoreJni.setTunFd(fd)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "setTunFd JNI exception: ${t.message}")
+                    -1
+                }
+                if (rc == 0) {
+                    val committed = synchronized(teardownMutex) {
+                        if (sessionGen.get() == myGen && !destroyed) {
+                            previousPfd = vpnInterface
+                            vpnInterface = pfd
+                            vpnInterfaceEngineGen = myEngineGen
+                            pendingPfd = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!committed) {
+                        // Session superseded or destroyed while JNI was running: EasyTier just
+                        // accepted this fd via `setTunFd`, so NEVER close it directly. Route through
+                        // generational stop confirmation (or defer for reaper if unconfirmed).
+                        pendingPfd = null
+                        stopSessionAndClosePfd(
+                            pfd = pfd,
+                            origin = "tunBindRollback",
+                            expectedEngineGen = myEngineGen,
+                            pfdEngineGen = myEngineGen,
+                        )
+                        return false
+                    }
+                    break
+                }
                 try {
                     Thread.sleep(150)
                 } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
                     try {
                         pendingPfd?.close()
                     } catch (_: Throwable) {
@@ -619,121 +765,115 @@ class LanLinkVpnService : VpnService() {
     private fun stopSessionAndClosePfd(
         pfd: ParcelFileDescriptor?,
         origin: String,
-        expectedGen: Int,
         expectedEngineGen: Long,
+        pfdEngineGen: Long = expectedEngineGen,
     ) {
-        // Step 1: Under short lock, check whether a newer session has already superseded us
-        // without EVER holding `teardownMutex` across a blocking 2.5s JNI call (prevents
-        // main-thread ANR in `onStartCommand` / `enqueueStop`).
-        var callIfGen = false
-        var callLegacy = false
-        synchronized(teardownMutex) {
-            val latest = latestEngineGen.get()
-            val supersededByNewerInstance =
-                (expectedEngineGen > 0L && latest > expectedEngineGen) ||
-                    (expectedEngineGen <= 0L && latest > 0L)
-            if (sessionGen.get() != expectedGen || supersededByNewerInstance) {
-                // A newer session (on this or a recreated Service instance) has already started;
-                // NEVER stop it. Close our stale fds cleanly and return.
-                try {
-                    pfd?.close()
-                } catch (_: Throwable) {
-                }
-                drainDeferredPfdsLocked()
-                return
-            }
-            if (expectedEngineGen > 0L) {
-                callIfGen = true
-            } else if (latest == 0L) {
-                callLegacy = true
-            }
-        }
+        // Each TUN fd is bound to the specific EasyTier engine generation (`pfdEngineGen`) that
+        // attached it via setTunFd. Generational `stopSessionIfGen` never touches newer sessions
+        // (`gen > targetEngineGen`), so this confirmation is safe even if a user reconnected a
+        // new session concurrently. Never hold `teardownMutex` across JNI (2.5s timeout -> ANR).
+        val targetEngineGen = if (pfdEngineGen > 0L) pfdEngineGen else expectedEngineGen
+        val latestAtStart = latestEngineGen.get()
+        val callIfGen = targetEngineGen > 0L
+        val callLegacy = !callIfGen && latestAtStart == 0L
+        // Legacy unversioned pfd superseded by a newer versioned session: do NOT call legacy
+        // `stopSession()` (it would kill the new session). Its old EasyTier instance was already
+        // replaced via `run_instance`'s internal `stop_all()`, so its fd is no longer attached.
+        val legacySupersededByVersioned = !callIfGen && latestAtStart > 0L
 
-        // Step 2: Execute blocking JNI teardown OUTSIDE `teardownMutex`.
-        var timedOut = false
-        try {
-            if (LanLinkCoreJni.ensureLoaded()) {
-                if (callIfGen) {
-                    val rc = LanLinkCoreJni.stopSessionIfGen(expectedEngineGen)
-                    if (rc != 0 && rc != -1) {
-                        Log.w(TAG, "stopSessionIfGen JNI returned $rc in $origin; deferring TUN fd close")
-                        timedOut = true
-                    }
-                } else if (callLegacy) {
-                    // Safe fallback only for unversioned sessions when no versioned session exists.
-                    val rc = LanLinkCoreJni.stopSession()
-                    if (rc != 0 && rc != -1) {
-                        Log.w(TAG, "stopSession JNI returned $rc in $origin; deferring TUN fd close")
-                        timedOut = true
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "stopSession JNI warning in $origin: ${t.message}")
-        }
-
-        // Step 3: Under short lock, close `pfd` or enqueue it for deferred reaping.
-        synchronized(teardownMutex) {
-            if (!timedOut) {
-                try {
-                    pfd?.close()
-                } catch (_: Throwable) {
-                }
-                drainDeferredPfdsLocked()
-            } else {
-                if (pfd != null) {
-                    deferredClosePfds.add(pfd)
-                }
-                if (deferredClosePfds.isNotEmpty()) {
-                    scheduleDeferredPfdRetry(
-                        expectedGen,
-                        expectedEngineGen,
-                        allowRetryAfterDestroy = (origin == "onDestroy"),
-                    )
-                }
-            }
-        }
-    }
-
-    private fun drainDeferredPfdsLocked() {
-        if (deferredClosePfds.isEmpty()) return
-        for (stale in deferredClosePfds) {
+        var confirmed = legacySupersededByVersioned
+        if (!confirmed) {
             try {
-                stale.close()
-            } catch (_: Throwable) {
+                if (LanLinkCoreJni.ensureLoaded()) {
+                    val rc = when {
+                        callIfGen -> LanLinkCoreJni.stopSessionIfGen(targetEngineGen)
+                        callLegacy -> LanLinkCoreJni.stopSession()
+                        else -> -3
+                    }
+                    confirmed = (rc == 0 || rc == -1)
+                    if (!confirmed) {
+                        Log.w(TAG, "stopSession JNI returned $rc in $origin; deferring TUN fd close")
+                    }
+                } else {
+                    Log.w(TAG, "Native library unavailable in $origin; deferring TUN fd close")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "stopSession JNI warning in $origin: ${t.message}")
+                confirmed = false
             }
         }
-        deferredClosePfds.clear()
+
+        val shouldScheduleRetry = synchronized(teardownMutex) {
+            if (confirmed) {
+                if (pfd != null) {
+                    deferredClosePfds.removeAll { it.pfd === pfd }
+                    try {
+                        pfd.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+                // Also release any older deferred pfds that this confirmed stop already covered.
+                closeCoveredDeferredPfdsLocked(
+                    stoppedUpToEngineGen = if (callIfGen) targetEngineGen else 0L,
+                    legacyConfirmed = legacySupersededByVersioned ||
+                        (callLegacy && latestEngineGen.get() == 0L),
+                )
+            } else if (pfd != null) {
+                addDeferredPfdLocked(pfd, targetEngineGen)
+            }
+            deferredClosePfds.isNotEmpty()
+        }
+        if (shouldScheduleRetry) {
+            scheduleDeferredPfdRetry(allowRetryAfterDestroy = destroyed)
+        }
     }
 
-    private fun scheduleDeferredPfdRetry(
-        expectedGen: Int,
-        expectedEngineGen: Long,
-        allowRetryAfterDestroy: Boolean = false,
+    private fun closeCoveredDeferredPfdsLocked(
+        stoppedUpToEngineGen: Long,
+        legacyConfirmed: Boolean,
     ) {
-        val shouldSpawn = synchronized(teardownMutex) {
-            deferredReaperExpectedGen = expectedGen
-            if (expectedEngineGen > deferredReaperExpectedEngineGen) {
-                deferredReaperExpectedEngineGen = expectedEngineGen
+        if (deferredClosePfds.isEmpty()) return
+        val iter = deferredClosePfds.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            val covered = if (entry.engineGen > 0L) {
+                stoppedUpToEngineGen > 0L && entry.engineGen <= stoppedUpToEngineGen
+            } else {
+                legacyConfirmed
             }
-            if (allowRetryAfterDestroy) {
+            if (covered) {
+                iter.remove()
+                try {
+                    entry.pfd.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun scheduleDeferredPfdRetry(allowRetryAfterDestroy: Boolean = false) {
+        var reaperStartSeq = 0L
+        val shouldSpawn = synchronized(teardownMutex) {
+            if (allowRetryAfterDestroy || destroyed) {
                 deferredReaperAllowAfterDestroy = true
             }
-            if (deferredReaperActive) {
+            if (deferredReaperActive || deferredClosePfds.isEmpty()) {
                 false
             } else {
                 deferredReaperActive = true
+                reaperStartSeq = deferredAddSeq
                 true
             }
         }
         if (!shouldSpawn) {
             return
         }
-        Thread({
+        val reaper = Thread({
             try {
-                // Capped exponential backoff (~2 minutes total) so a slow JNI teardown is reliably
-                // reaped without stranding deferred TUN fds or closing them under a live EasyTier.
+                // Capped exponential backoff (~2 minutes per reaper pass) so a slow JNI teardown
+                // is reliably reaped without holding `teardownMutex` across blocking JNI calls.
                 val maxAttempts = 24
+                var warnedUnversionedDeferred = false
                 for (attempt in 0 until maxAttempts) {
                     val delayMs = when (attempt) {
                         0 -> 2000L
@@ -744,60 +884,120 @@ class LanLinkVpnService : VpnService() {
                     try {
                         Thread.sleep(delayMs)
                     } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
                         return@Thread
                     }
-                    var done = false
-                    synchronized(teardownMutex) {
-                        val targetGen = deferredReaperExpectedGen
-                        val targetEngineGen = deferredReaperExpectedEngineGen
-                        val allowAfterDestroy = deferredReaperAllowAfterDestroy
-                        val latest = latestEngineGen.get()
-                        val supersededByNewerInstance =
-                            (targetEngineGen > 0L && latest > targetEngineGen) ||
-                                (targetEngineGen <= 0L && latest > 0L)
-                        if (deferredClosePfds.isEmpty()) {
-                            done = true
-                        } else if (destroyed && !allowAfterDestroy) {
-                            // Keep waiting for onDestroy's teardown thread to upgrade allowAfterDestroy
-                            // or drain deferred fds directly; do not strand fds by exiting early.
-                            done = false
-                        } else if (sessionGen.get() != targetGen || supersededByNewerInstance) {
-                            // A newer session has started: NEVER call stopSession() (would kill the
-                            // fresh session). Old deferred fds are no longer owned by it, so close them.
-                            drainDeferredPfdsLocked()
-                            done = true
-                        } else {
-                            try {
-                                if (LanLinkCoreJni.ensureLoaded()) {
-                                    val rc = if (targetEngineGen > 0L) {
-                                        LanLinkCoreJni.stopSessionIfGen(targetEngineGen)
-                                    } else {
-                                        LanLinkCoreJni.stopSession()
-                                    }
+
+                    // 1. Snapshot under short lock ONLY — release before calling JNI.
+                    //    Never block/skip on `destroyed`: `onDestroy()` sets `deferredReaperAllowAfterDestroy`
+                    //    unconditionally AND `destroyed` itself means we should keep trying to stop old
+                    //    engine generations and release deferred fds rather than spin.
+                    val snapshot = synchronized(teardownMutex) {
+                        deferredClosePfds.toList()
+                    }
+                    if (snapshot.isEmpty()) {
+                        return@Thread
+                    }
+
+                    // 2. Confirm stop OUTSIDE `teardownMutex`, per deferred entry's bound engineGen.
+                    //    When sessionGen != targetGen (user reconnected a new session), we still
+                    //    call `stopSessionIfGen(oldEngineGen)` — NEVER blind-close unconfirmed fds
+                    //    and NEVER call unversioned stopSession() while a newer versioned session exists.
+                    val confirmedEngineGens = mutableSetOf<Long>()
+                    for (engineGen in snapshot.map { it.engineGen }.toSet()) {
+                        try {
+                            if (LanLinkCoreJni.ensureLoaded()) {
+                                if (engineGen > 0L) {
+                                    val rc = LanLinkCoreJni.stopSessionIfGen(engineGen)
                                     if (rc == 0 || rc == -1) {
-                                        drainDeferredPfdsLocked()
-                                        done = true
+                                        confirmedEngineGens.add(engineGen)
+                                    } else {
+                                        Log.w(TAG, "Reaper stopSessionIfGen($engineGen) returned $rc")
+                                    }
+                                } else {
+                                    val latest = latestEngineGen.get()
+                                    if (latest > 0L) {
+                                        // Unversioned fd cannot be safely matched to a specific engine
+                                        // generation once a versioned session exists: NEVER mark it
+                                        // confirmed and blind-close it; keep it deferred with a warning.
+                                        if (!warnedUnversionedDeferred) {
+                                            warnedUnversionedDeferred = true
+                                            Log.w(
+                                                TAG,
+                                                "Reaper keeping unversioned deferred TUN fd unconfirmed " +
+                                                    "(latestEngineGen=$latest)"
+                                            )
+                                        }
+                                    } else {
+                                        val rc = LanLinkCoreJni.stopSession()
+                                        if (rc == 0 || rc == -1) {
+                                            confirmedEngineGens.add(engineGen)
+                                        } else {
+                                            Log.w(TAG, "Reaper legacy stopSession() returned $rc")
+                                        }
                                     }
                                 }
-                            } catch (_: Throwable) {
                             }
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Reaper stopSession JNI warning: ${t.message}")
                         }
                     }
-                    if (done) return@Thread
+
+                    // 3. Short lock to close ONLY confirmed entries still present in the list.
+                    val allClear = synchronized(teardownMutex) {
+                        if (confirmedEngineGens.isNotEmpty()) {
+                            val iter = deferredClosePfds.iterator()
+                            while (iter.hasNext()) {
+                                val entry = iter.next()
+                                if (entry.engineGen in confirmedEngineGens) {
+                                    iter.remove()
+                                    try {
+                                        entry.pfd.close()
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                            }
+                        }
+                        deferredClosePfds.isEmpty()
+                    }
+                    if (allClear) {
+                        return@Thread
+                    }
                 }
                 Log.w(
                     TAG,
-                    "Deferred TUN fd reaper exhausted $maxAttempts attempts; keeping fds deferred to avoid use-after-close"
+                    "Deferred TUN fd reaper exhausted $maxAttempts attempts; keeping unconfirmed fds deferred"
                 )
             } finally {
-                synchronized(teardownMutex) {
+                val restartNeeded = synchronized(teardownMutex) {
                     deferredReaperActive = false
                     if (deferredClosePfds.isEmpty()) {
                         deferredReaperAllowAfterDestroy = false
                     }
+                    if (deferredClosePfds.isNotEmpty() &&
+                        (!destroyed || deferredReaperAllowAfterDestroy)
+                    ) {
+                        if (deferredAddSeq != reaperStartSeq) {
+                            true
+                        } else {
+                            Log.w(
+                                TAG,
+                                "Deferred TUN fd reaper stopping after exhausting attempts with no new " +
+                                    "deferred fds; waiting for next explicit wake"
+                            )
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                if (restartNeeded) {
+                    scheduleDeferredPfdRetry(allowRetryAfterDestroy = true)
                 }
             }
-        }, "lanlink-vpn-fd-reaper").start()
+        }, "lanlink-vpn-fd-reaper")
+        reaper.isDaemon = true
+        reaper.start()
     }
 
     private fun emitGenEvent(baseEvent: String, engineGen: Long) {
@@ -811,22 +1011,40 @@ class LanLinkVpnService : VpnService() {
         expectedGen: Int = sessionGen.get(),
         expectedEngineGen: Long = activeEngineGen.get(),
     ) {
-        val detachedPfd = synchronized(teardownMutex) {
-            if (sessionGen.get() != expectedGen) return
-            val cur = vpnInterface
-            vpnInterface = null
-            activeTunConfigKey = null
-            cur
-        }
+        val detachResult = synchronized(teardownMutex) {
+            if (sessionGen.get() != expectedGen) {
+                null
+            } else {
+                val cur = vpnInterface
+                val curEngine = vpnInterfaceEngineGen
+                vpnInterface = null
+                vpnInterfaceEngineGen = 0L
+                activeTunConfigKey = null
+                Triple(cur, curEngine, deferredClosePfds.isNotEmpty())
+            }
+        } ?: return
+        val (detachedPfd, detachedEngineGen, hadDeferred) = detachResult
         if (notifyCore) {
-            stopSessionAndClosePfd(detachedPfd, "teardownLocked", expectedGen, expectedEngineGen)
+            stopSessionAndClosePfd(
+                pfd = detachedPfd,
+                origin = "teardownLocked",
+                expectedEngineGen = if (detachedEngineGen > 0L) detachedEngineGen else expectedEngineGen,
+                pfdEngineGen = detachedEngineGen,
+            )
         } else {
+            // `stopVpn` / ACTION_STOP path (`notifyCore = false`): Flutter already stopped EasyTier
+            // via Core HTTP API. Close the current active TUN fd, but NEVER unconditionally force-
+            // close `deferredClosePfds` whose previous stopSession JNI timed out (still in use by
+            // a stopping engine!). Let the confirmed reaper finish them safely.
             synchronized(teardownMutex) {
                 try {
                     detachedPfd?.close()
                 } catch (_: Throwable) {
                 }
-                drainDeferredPfdsLocked()
+            }
+            val hasDeferredLeft = synchronized(teardownMutex) { deferredClosePfds.isNotEmpty() }
+            if (hadDeferred || hasDeferredLeft) {
+                scheduleDeferredPfdRetry(allowRetryAfterDestroy = destroyed)
             }
         }
         // Re-check generation AFTER the up-to-2.5s JNI stop wait: if a newer ACTION_START
@@ -927,17 +1145,6 @@ class LanLinkVpnService : VpnService() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             cm?.unregisterNetworkCallback(cb)
         } catch (_: Throwable) {
-        }
-    }
-
-    private fun closeTunInterface() {
-        synchronized(teardownMutex) {
-            try {
-                vpnInterface?.close()
-            } catch (_: Throwable) {
-            }
-            vpnInterface = null
-            activeTunConfigKey = null
         }
     }
 

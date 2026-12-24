@@ -230,7 +230,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                       } else {
                                         nextIds.remove(room.id);
                                       }
-                                      if (autoStart.enabled || svcStatus.installed) {
+                                      if (autoStart.enabled) {
                                         _applyAutoStart(
                                           enabled: autoStart.enabled,
                                           silent: settings.autoStartSilent,
@@ -302,7 +302,8 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                               horizontal: 12,
                             ),
                           ),
-                          onPressed: _updatingAutoStart
+                          onPressed: (!controller.coreConnected ||
+                                  _updatingAutoStart)
                               ? null
                               : () => _applyAutoStart(
                                     enabled: true,
@@ -359,14 +360,21 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                               horizontal: 12,
                             ),
                           ),
-                          onPressed: _updatingAutoStart
+                          onPressed: (!controller.coreConnected ||
+                                  _updatingAutoStart)
                               ? null
                               : () => _applyAutoStart(
-                                    enabled: true,
+                                    enabled: autoStart.enabled,
                                     silent: settings.autoStartSilent,
                                     headless: autoStart.headless ||
                                         settings.autoStartHeadless,
-                                    roomIds: settings.autoStartRoomIds,
+                                    roomIds: settings.autoStartRoomIds
+                                        .where(
+                                          (id) => snap.rooms.any(
+                                            (r) => r.id == id,
+                                          ),
+                                        )
+                                        .toList(),
                                     preferElevated:
                                         autoStart.isTaskScheduler,
                                   ),
@@ -522,7 +530,8 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                           horizontal: 14,
                                         ),
                                       ),
-                                      onPressed: _updatingAutoStart
+                                      onPressed: (!controller.coreConnected ||
+                                              _updatingAutoStart)
                                           ? null
                                           : _installOrUpgradeService,
                                       icon: isInstallBusy
@@ -563,7 +572,8 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                         horizontal: 14,
                                       ),
                                     ),
-                                    onPressed: _updatingAutoStart
+                                    onPressed: (!controller.coreConnected ||
+                                            _updatingAutoStart)
                                         ? null
                                         : () async {
                                             final confirmed =

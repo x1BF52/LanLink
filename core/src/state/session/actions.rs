@@ -25,6 +25,7 @@ impl AppState {
         mode: Option<NetworkMode>,
         concurrent: bool,
     ) -> Result<(), String> {
+        let _op_guard = self.session_op_lock.lock().await;
         let (room_name, room_secret) = generate_random_room_credentials();
         let (nickname, preferred_mode, enable_kcp, peer_uris) = {
             let cfg = self.persisted.read().await;
@@ -45,7 +46,6 @@ impl AppState {
         }
         let suggested_vip = suggest_room_host_vip(&room_name, &occupied);
 
-        let _op_guard = self.session_op_lock.lock().await;
         self.start_session_locked(
             StartSessionRequest {
                 role: RoomRole::Host,
@@ -99,6 +99,7 @@ impl AppState {
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
             .await;
+        let _op_guard = self.session_op_lock.lock().await;
         let Some(slot) = self.find_slot(session_id).await else {
             return Err("当前没有正在运行的房间".into());
         };
@@ -182,16 +183,22 @@ impl AppState {
                 wol_devices,
             )
         };
+        let is_civ6_owner = self
+            .civ6_owner_session_id
+            .read()
+            .await
+            .as_deref()
+            == Some(slot.session_id.as_str());
+        let civ6_addon_active = if is_civ6_owner {
+            self.civ6.lock().await.is_enabled()
+        } else {
+            false
+        };
+        let ephemeral_forwards: Vec<PortForwardRule> =
+            slot.ephemeral_port_forwards.read().await.clone();
         let (saved, created_new) = if let Some(found) = existing_room {
             (found, false)
         } else {
-            let is_civ6_owner = self
-                .civ6_owner_session_id
-                .read()
-                .await
-                .as_deref()
-                == Some(slot.session_id.as_str());
-            let civ6_addon_active = is_civ6_owner && self.civ6.lock().await.is_enabled();
             let saved = self
                 .upsert_room(
                     None,
@@ -222,8 +229,6 @@ impl AppState {
         };
         // Migrate ephemeral port forwards onto the saved room, deduplicating by
         // (room_id, preset_id, local_port, remote_port, protocol).
-        let ephemeral_forwards: Vec<PortForwardRule> =
-            slot.ephemeral_port_forwards.read().await.clone();
         if !ephemeral_forwards.is_empty() {
             let saved_id = saved.id.clone();
             let migrated = self
@@ -283,19 +288,34 @@ impl AppState {
         req.virtual_ip_override = None;
         req.auto_virtual_ip = None;
 
+        let mut prev_persisted = None;
         if let Some(ref rid) = slot.room_id {
             let rid_owned = rid.clone();
-            let _ = self
-                .mutate_persisted_opt(|cfg| {
-                    if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
-                        room.role = RoomRole::Client;
-                        room.updated_at = Utc::now();
-                        Ok(((), true))
-                    } else {
-                        Ok(((), false))
-                    }
-                })
-                .await;
+            let prev = {
+                let cfg = self.persisted.read().await;
+                cfg.rooms
+                    .iter()
+                    .find(|r| r.id == rid_owned)
+                    .map(|r| (r.role, r.local_virtual_ip.clone(), r.updated_at))
+            };
+            if let Some((prev_role, prev_local, prev_updated)) = prev {
+                if let Err(e) = self
+                    .mutate_persisted_opt(|cfg| {
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
+                            room.role = RoomRole::Client;
+                            room.local_virtual_ip = None;
+                            room.updated_at = Utc::now();
+                            Ok(((), true))
+                        } else {
+                            Ok(((), false))
+                        }
+                    })
+                    .await
+                {
+                    return Err(format!("保存房间角色变更失败: {e}"));
+                }
+                prev_persisted = Some((prev_role, prev_local, prev_updated));
+            }
         }
         self.append_log(
             "info",
@@ -306,8 +326,42 @@ impl AppState {
             ),
         )
         .await;
-        self.start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
+        if let Err(e) = self
+            .start_session_locked(req, slot.is_ephemeral, false, Some(slot.session_id.clone()))
             .await
+        {
+            if let (Some(ref rid), Some((prev_role, prev_local, prev_updated))) =
+                (&slot.room_id, prev_persisted)
+            {
+                let rid_owned = rid.clone();
+                let rollback_res = self
+                    .mutate_persisted_opt(|cfg| {
+                        if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
+                            room.role = prev_role;
+                            room.local_virtual_ip = prev_local;
+                            room.updated_at = prev_updated;
+                            Ok(((), true))
+                        } else {
+                            Ok(((), false))
+                        }
+                    })
+                    .await;
+                if let Err(rb_err) = rollback_res {
+                    self.append_log(
+                        "error",
+                        "session",
+                        format!(
+                            "切换角色失败后回滚房间「{}」配置写盘失败: {rb_err}",
+                            slot.label
+                        ),
+                    )
+                    .await;
+                }
+                self.broadcast_snapshot().await;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Send an authenticated virtual-LAN UDP poke to an online peer inside a TUN session.
@@ -348,12 +402,16 @@ impl AppState {
             return Err("目标成员虚拟 IP 不在当前房间虚拟子网内".into());
         }
 
-        // Verify target IP is currently a live non-self peer in this room
+        // Verify target IP is currently a live non-self, non-public-server peer in this room
         let target_name = {
             let peers = slot.peers.read().await;
             peers
                 .iter()
-                .find(|p| !p.is_self && p.virtual_ip == target_ip.to_string())
+                .find(|p| {
+                    !p.is_self
+                        && !p.is_public_server
+                        && p.virtual_ip == target_ip.to_string()
+                })
                 .map(|p| {
                     if p.hostname.trim().is_empty() {
                         p.virtual_ip.clone()
@@ -364,25 +422,6 @@ impl AppState {
         }
         .ok_or_else(|| "对方当前不在此房间在线列表中".to_string())?;
 
-        // Enforce per-target outgoing cooldown to prevent spam
-        {
-            let now = std::time::Instant::now();
-            let mut cds = self.poke_cooldowns.lock().await;
-            let key = (slot.session_id.clone(), target_ip);
-            if let Some(&prev) = cds.get(&key) {
-                if now.duration_since(prev) < OUTGOING_PER_TARGET_COOLDOWN {
-                    let remain = (OUTGOING_PER_TARGET_COOLDOWN - now.duration_since(prev))
-                        .as_secs()
-                        .max(1);
-                    return Err(format!("操作太频繁，请 {remain} 秒后再试"));
-                }
-            }
-            if cds.len() >= 128 {
-                cds.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
-            }
-            cds.insert(key, now);
-        }
-
         let secret = slot
             .room_secret
             .read()
@@ -391,7 +430,30 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "当前房间凭证不可用".to_string())?;
 
+        // Enforce per-target outgoing cooldown before sending, and only record it after send succeeds.
+        let key = (slot.session_id.clone(), target_ip);
+        {
+            let now = std::time::Instant::now();
+            let cds = self.poke_cooldowns.lock().await;
+            if let Some(&prev) = cds.get(&key) {
+                if now.duration_since(prev) < OUTGOING_PER_TARGET_COOLDOWN {
+                    let remain = (OUTGOING_PER_TARGET_COOLDOWN - now.duration_since(prev))
+                        .as_secs()
+                        .max(1);
+                    return Err(format!("操作太频繁，请 {remain} 秒后再试"));
+                }
+            }
+        }
+
         send_poke_udp(local_vip, target_ip, &room_name, &secret, &my_nick).await?;
+        {
+            let now = std::time::Instant::now();
+            let mut cds = self.poke_cooldowns.lock().await;
+            if cds.len() >= 128 {
+                cds.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
+            }
+            cds.insert(key, now);
+        }
         Ok(target_name)
     }
 
@@ -441,9 +503,11 @@ impl AppState {
             }
             let peer_online = {
                 let peers = slot.peers.read().await;
-                peers
-                    .iter()
-                    .any(|p| !p.is_self && p.virtual_ip == relay_ip.to_string())
+                peers.iter().any(|p| {
+                    !p.is_self
+                        && !p.is_public_server
+                        && p.virtual_ip == relay_ip.to_string()
+                })
             };
             if !peer_online {
                 return Err(format!(
@@ -494,15 +558,22 @@ impl AppState {
         let Some(slot) = self.find_slot(req.session_id.as_deref()).await else {
             return Err("当前未在联机房间中".into());
         };
-        let (local_vip, room_id, is_connected, session_mode) = {
+        let (local_vip, room_id, status, session_mode) = {
             let info = slot.info.read().await;
             (
-                info.virtual_ip.parse::<Ipv4Addr>().ok(),
+                info.virtual_ip
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .or_else(|| info.host_virtual_ip.parse::<Ipv4Addr>().ok()),
                 slot.room_id.clone(),
-                info.status == SessionStatus::Connected,
+                info.status,
                 info.mode,
             )
         };
+        if status == SessionStatus::Starting {
+            return Err("房间正在启动中，请稍候片刻再切换远端网段".into());
+        }
+        let is_connected = status == SessionStatus::Connected;
         if req.accept {
             if session_mode == NetworkMode::NoTun {
                 return Err("免权限模式没有虚拟网卡，请先切换到 TUN 模式后再放行远端网段".into());
@@ -512,7 +583,12 @@ impl AppState {
                 peers
                     .iter()
                     .filter(|p| !p.is_self && !p.is_public_server)
-                    .any(|p| p.proxy_cidrs.iter().any(|c| c == &norm_cidr))
+                    .any(|p| {
+                        p.proxy_cidrs.iter().any(|c| {
+                            crate::network::validate_private_cidr_or_host_ip(c, 12, 32)
+                                .is_ok_and(|(_, _, norm)| norm == norm_cidr)
+                        })
+                    })
             };
             if !advertised {
                 return Err(format!(
@@ -602,7 +678,7 @@ impl AppState {
                 if let Some(ref rid) = room_id {
                     let rid_owned = rid.clone();
                     let prev_save = previous_routes.clone();
-                    let _ = self
+                    if let Err(rb_err) = self
                         .mutate_persisted_opt(|cfg| {
                             if let Some(room) = cfg.rooms.iter_mut().find(|r| r.id == rid_owned) {
                                 room.accept_routes = prev_save;
@@ -612,7 +688,18 @@ impl AppState {
                                 Ok(((), false))
                             }
                         })
+                        .await
+                    {
+                        self.append_log(
+                            "error",
+                            "session",
+                            format!(
+                                "热重载失败后回滚房间「{}」远端网段配置写盘失败: {rb_err}",
+                                slot.label
+                            ),
+                        )
                         .await;
+                    }
                 }
                 self.append_log(
                     "warn",

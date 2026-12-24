@@ -48,6 +48,44 @@ class DashboardPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final snap = controller.snapshot;
     final session = snap.session;
+    final s = controller.strings;
+    final errorBannerLines = <String>[];
+    final seenErrorKeys = <String>{};
+    void appendSessionError(String sessionId, String label, String message) {
+      final key = sessionId.isNotEmpty
+          ? 'sid:$sessionId'
+          : 'msg:$label\u0000$message';
+      if (!seenErrorKeys.add(key)) return;
+      final roomLabel = label.trim();
+      errorBannerLines.add(
+        roomLabel.isEmpty
+            ? message
+            : s.t('「$roomLabel」：$message', '"$roomLabel": $message'),
+      );
+    }
+
+    for (final entry in snap.sessions) {
+      final entrySession = entry.session;
+      if (!entrySession.isError || entrySession.errorMessage == null) {
+        continue;
+      }
+      final label = entry.label.isNotEmpty
+          ? entry.label
+          : (entrySession.label.isNotEmpty
+              ? entrySession.label
+              : entrySession.roomName);
+      appendSessionError(
+        entry.sessionId.isNotEmpty ? entry.sessionId : entrySession.sessionId,
+        label,
+        entrySession.errorMessage!,
+      );
+    }
+    if (session.isError && session.errorMessage != null) {
+      final label = session.label.isNotEmpty ? session.label : session.roomName;
+      appendSessionError(session.sessionId, label, session.errorMessage!);
+    }
+    final hasErrorBanner = errorBannerLines.isNotEmpty;
+    final errorBannerText = errorBannerLines.join('\n');
 
     return LayoutBuilder(
       builder: (ctx, box) {
@@ -85,13 +123,13 @@ class DashboardPage extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Md3FadeSlideReveal(
-                    visible: session.isError && session.errorMessage != null,
-                    child: (session.isError && session.errorMessage != null)
+                    visible: hasErrorBanner,
+                    child: hasErrorBanner
                         ? Padding(
                             padding: const EdgeInsets.only(bottom: 12),
                             child: _buildErrorBanner(
                               context,
-                              session.errorMessage!,
+                              errorBannerText,
                             ),
                           )
                         : const SizedBox.shrink(),
@@ -386,7 +424,7 @@ class DashboardPage extends StatelessWidget {
                           ? s.t('TUN 模式', 'TUN Mode')
                           : (Platform.isAndroid
                               ? s.t('免 VPN 模式', 'No-VPN Mode')
-                              : s.t('免权限模式', 'No-TUN'))),
+                              : s.t('免权限模式', 'No-TUN Mode'))),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: tt.labelLarge?.copyWith(
@@ -855,6 +893,13 @@ class DashboardPage extends StatelessWidget {
                                       fontWeight: FontWeight.w700,
                                     ),
                                   ),
+                                  if (isFocused)
+                                    TonalBadge(
+                                      icon: Icons.radio_button_checked_rounded,
+                                      backgroundColor: cs.primaryContainer,
+                                      foregroundColor: cs.onPrimaryContainer,
+                                      label: s.t('当前', 'Active'),
+                                    ),
                                   TonalBadge(
                                     label: s.t(
                                       '$entryPlayers 人在线',

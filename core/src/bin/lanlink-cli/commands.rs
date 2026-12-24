@@ -162,6 +162,21 @@ pub(crate) fn do_host_command(
         let created = client.create_quick_room(Some(label), mode)?;
         client.start_active_room(Some(&created.id), concurrent)?;
     } else if !concurrent && !snap.sessions.is_empty() && snap.session.role == RoomRole::Host {
+        if let Some(m) = mode {
+            if snap.session.mode != m {
+                pal.info(&format!(
+                    "正在将当前房主房间「{}」切换为 {}...",
+                    sanitize_for_terminal(&snap.session.label),
+                    mode_label(m)
+                ));
+                let sid = if snap.session.session_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(snap.session.session_id.as_str())
+                };
+                client.switch_mode(m, sid)?;
+            }
+        }
         if no_invite {
             pal.ok("已有房主房间在后台运行（已启用 --no-invite 隐藏敏感口令；如需同时多开请加 `-c --new`）。");
         } else {
@@ -297,7 +312,7 @@ pub(crate) fn do_join_command(
         sanitize_for_terminal(&payload.room_name)
     ));
 
-    if !ephemeral {
+    let joined_session = if !ephemeral {
         // Security (P0-01): Only refresh an existing saved Client room when BOTH `room_name` AND
         // `room_secret` match, so an untrusted invite sharing a room name can never inherit
         // local-only Pro authorizations (pinned VIP, subnet routing, WoL relay/devices).
@@ -359,32 +374,67 @@ pub(crate) fn do_join_command(
         };
         // Migrate any custom port forwards carried by the invite onto the saved room (avoiding duplicates).
         if !payload.custom_port_forwards.is_empty() {
-            let latest_snap = client.snapshot().unwrap_or_else(|_| snap.clone());
+            let mut known_forwards: Vec<_> = client
+                .snapshot()
+                .unwrap_or_else(|_| snap.clone())
+                .port_forwards
+                .into_iter()
+                .filter(|f| f.room_id.as_deref() == Some(room_id.as_str()))
+                .map(|f| (f.protocol, f.local_port, f.remote_port))
+                .collect();
+            let mut failed: Vec<String> = Vec::new();
             for cf in &payload.custom_port_forwards {
-                let already_exists = latest_snap.port_forwards.iter().any(|existing| {
-                    existing.room_id.as_deref() == Some(room_id.as_str())
-                        && existing.protocol == cf.protocol
-                        && existing.local_port == cf.local_port
-                        && existing.remote_port == cf.remote_port
-                });
-                if !already_exists {
-                    let _ = client.add_port_forward(&AddPortForwardRequest {
-                        name: cf.name.clone(),
-                        protocol: cf.protocol,
-                        local_port: cf.local_port,
-                        remote_port: cf.remote_port,
-                        preset_id: None,
-                        remote_ip: None,
-                        room_id: Some(room_id.clone()),
-                    });
+                let key = (cf.protocol, cf.local_port, cf.remote_port);
+                if known_forwards.contains(&key) {
+                    continue;
                 }
+                match client.add_port_forward(&AddPortForwardRequest {
+                    name: cf.name.clone(),
+                    protocol: cf.protocol,
+                    local_port: cf.local_port,
+                    remote_port: cf.remote_port,
+                    preset_id: None,
+                    remote_ip: None,
+                    room_id: Some(room_id.clone()),
+                }) {
+                    Ok(()) => known_forwards.push(key),
+                    Err(e) => failed.push(format!(
+                        "{} ({:?} {}/{}) : {e}",
+                        sanitize_for_terminal(&cf.name),
+                        cf.protocol,
+                        cf.local_port,
+                        cf.remote_port
+                    )),
+                }
+            }
+            if !failed.is_empty() {
+                pal.warn(&format!(
+                    "部分邀请自定义端口转发导入失败（其余已继续应用）: {}",
+                    failed.join("; ")
+                ));
             }
         }
         client.start_active_room(Some(&room_id), concurrent)?;
         let after = client.snapshot()?;
-        if after.session.mode != mode {
-            let _ = client.switch_mode(mode, None);
+        let entry = after
+            .sessions
+            .iter()
+            .find(|entry| entry.room_id.as_deref() == Some(room_id.as_str()))
+            .cloned()
+            .ok_or_else(|| "房间已启动，但未能在后台快照中定位到该房间会话".to_string())?;
+        let mut joined_session = entry.session;
+        if joined_session.mode != mode {
+            client.switch_mode(mode, Some(&entry.session_id))?;
+            let after = client.snapshot()?;
+            if let Some(updated) = after
+                .sessions
+                .into_iter()
+                .find(|e| e.session_id == entry.session_id)
+            {
+                joined_session = updated.session;
+            }
         }
+        joined_session
     } else {
         client.start_session(&StartSessionRequest {
             role: RoomRole::Client,
@@ -419,14 +469,14 @@ pub(crate) fn do_join_command(
             auto_virtual_ip: None,
             civ6_host_ip_override: None,
         })?;
-    }
+        client.snapshot()?.session
+    };
 
-    let after = client.snapshot()?;
     pal.ok(&format!(
         "已加入房间「{}」！本机 IP: {} | 房主 IP: {}",
-        sanitize_for_terminal(&after.session.label),
-        sanitize_for_terminal(&after.session.virtual_ip),
-        sanitize_for_terminal(&after.session.host_virtual_ip)
+        sanitize_for_terminal(&joined_session.label),
+        sanitize_for_terminal(&joined_session.virtual_ip),
+        sanitize_for_terminal(&joined_session.host_virtual_ip)
     ));
     pal.info("后台常驻运行中（关闭 SSH 不断线，开机自动重连）。查看成员: `lanlink peers`");
     Ok(())
@@ -495,7 +545,7 @@ pub(crate) fn do_subnet_command(
     room: Option<String>,
     pal: Palette,
 ) -> Result<(), String> {
-    let snap = client.snapshot()?;
+    let mut snap = client.snapshot()?;
     let target = find_target_room(&snap, room.as_deref())
         .ok_or_else(|| "暂无已保存的房间，请先执行 `lanlink host` 或 `lanlink join`".to_string())?
         .clone();
@@ -512,15 +562,24 @@ pub(crate) fn do_subnet_command(
     }
     if let Some(cidr) = share {
         let mapped = map.filter(|s| !s.trim().is_empty());
-        input.proxy_networks.push(ProxyNetworkRule {
-            cidr,
-            mapped_cidr: mapped,
-        });
-        modified = true;
+        if let Some(existing) = input.proxy_networks.iter_mut().find(|r| r.cidr == cidr) {
+            if existing.mapped_cidr != mapped {
+                existing.mapped_cidr = mapped;
+                modified = true;
+            }
+        } else {
+            input.proxy_networks.push(ProxyNetworkRule {
+                cidr,
+                mapped_cidr: mapped,
+            });
+            modified = true;
+        }
     }
     if let Some(route_cidr) = accept {
-        input.accept_routes.push(route_cidr);
-        modified = true;
+        if !input.accept_routes.iter().any(|r| r == &route_cidr) {
+            input.accept_routes.push(route_cidr);
+            modified = true;
+        }
     }
 
     let final_room = if modified {
@@ -530,27 +589,38 @@ pub(crate) fn do_subnet_command(
         {
             let mut next_settings = snap.settings.clone();
             next_settings.pro_mode = true;
-            let _ = client.update_settings(&next_settings);
+            client.update_settings(&next_settings)?;
         }
         let updated = client.update_room(&target.id, &input)?;
         pal.ok(&format!(
             "已更新房间「{}」的子网路由配置",
             sanitize_for_terminal(&updated.label)
         ));
-        let live_sid = snap.sessions.iter().find_map(|s| {
-            (s.room_id.as_deref() == Some(updated.id.as_str())
+        let live_session = snap.sessions.iter().find(|s| {
+            s.room_id.as_deref() == Some(updated.id.as_str())
                 && matches!(
                     s.session.status,
                     SessionStatus::Connected | SessionStatus::Starting
-                ))
-            .then(|| s.session_id.clone())
+                )
+        }).map(|s| {
+            (
+                s.session_id.clone(),
+                (s.session.engine_generation > 0).then_some(s.session.engine_generation),
+            )
         });
-        if let Some(sid) = live_sid {
+        if let Some((sid, expected_gen)) = live_session {
             pal.info("正在平滑重连该房间以立即生效...");
-            client.restart_session(&sid, None)?;
+            client.restart_session(&sid, expected_gen)?;
             pal.ok("子网路由已生效");
+            snap = client.snapshot()?;
+            snap.rooms
+                .iter()
+                .find(|r| r.id == updated.id)
+                .cloned()
+                .unwrap_or(updated)
+        } else {
+            updated
         }
-        updated
     } else {
         target
     };
@@ -607,9 +677,9 @@ pub(crate) fn do_subnet_command(
             };
             println!(
                 "    - {}  (来自 {} · {})  {}",
-                d.cidr,
+                sanitize_for_terminal(&d.cidr),
                 sanitize_for_terminal(&d.peer_hostname),
-                d.peer_ip,
+                sanitize_for_terminal(&d.peer_ip),
                 tag
             );
         }
@@ -643,14 +713,13 @@ pub(crate) fn do_wol_command(
         mac,
         room,
     } = opts;
-    let snap = client.snapshot()?;
-    let target = find_target_room(&snap, room.as_deref());
+    let mut snap = client.snapshot()?;
+    let target = find_target_room(&snap, room.as_deref()).cloned();
 
-    let mut final_room: Option<RoomProfile> = target.cloned();
+    let mut final_room: Option<RoomProfile> = target.clone();
     if relay.is_some() || add.is_some() {
         let tgt = target
-            .ok_or_else(|| "未找到目标房间，请先执行 `lanlink host` 或 `lanlink join`".to_string())?
-            .clone();
+            .ok_or_else(|| "未找到目标房间，请先执行 `lanlink host` 或 `lanlink join`".to_string())?;
         let mut input = room_to_input(&tgt);
         let mut modified = false;
         let mut relay_changed = false;
@@ -678,7 +747,7 @@ pub(crate) fn do_wol_command(
             if !snap.settings.pro_mode {
                 let mut next_settings = snap.settings.clone();
                 next_settings.pro_mode = true;
-                let _ = client.update_settings(&next_settings);
+                client.update_settings(&next_settings)?;
             }
             let updated = client.update_room(&tgt.id, &input)?;
             pal.ok(&format!(
@@ -686,20 +755,40 @@ pub(crate) fn do_wol_command(
                 sanitize_for_terminal(&updated.label)
             ));
             if relay_changed {
-                let live_sid = snap.sessions.iter().find_map(|s| {
-                    (s.room_id.as_deref() == Some(updated.id.as_str())
-                        && matches!(
-                            s.session.status,
-                            SessionStatus::Connected | SessionStatus::Starting
-                        ))
-                    .then(|| s.session_id.clone())
-                });
-                if let Some(sid) = live_sid {
+                let live_session = snap
+                    .sessions
+                    .iter()
+                    .find(|s| {
+                        s.room_id.as_deref() == Some(updated.id.as_str())
+                            && matches!(
+                                s.session.status,
+                                SessionStatus::Connected | SessionStatus::Starting
+                            )
+                    })
+                    .map(|s| {
+                        (
+                            s.session_id.clone(),
+                            (s.session.engine_generation > 0)
+                                .then_some(s.session.engine_generation),
+                        )
+                    });
+                if let Some((sid, expected_gen)) = live_session {
                     pal.info("正在平滑重连该房间以启停 WoL 代发监听...");
-                    client.restart_session(&sid, None)?;
+                    client.restart_session(&sid, expected_gen)?;
+                    snap = client.snapshot()?;
+                    final_room = Some(
+                        snap.rooms
+                            .iter()
+                            .find(|r| r.id == updated.id)
+                            .cloned()
+                            .unwrap_or(updated),
+                    );
+                } else {
+                    final_room = Some(updated);
                 }
+            } else {
+                final_room = Some(updated);
             }
-            final_room = Some(updated);
         }
     }
 
@@ -878,26 +967,51 @@ pub(crate) fn do_backup_command(
     }
 }
 
+fn report_follow_command_status(
+    result: std::io::Result<std::process::ExitStatus>,
+    tool: &str,
+    pal: Palette,
+) -> Result<(), String> {
+    match result {
+        Ok(status) if status.success() => Ok(()),
+        // Ctrl+C / terminal signal termination is the normal way to leave follow mode.
+        Ok(status) if status.code().is_none() => Ok(()),
+        Ok(status) => {
+            pal.warn(&format!(
+                "外部命令 {tool} 执行失败（{status}），请确认已安装或改用 `lanlink log` 查看本地日志。"
+            ));
+            Ok(())
+        }
+        Err(e) => {
+            pal.warn(&format!(
+                "无法执行外部命令 {tool}: {e}；可改用 `lanlink log` 查看本地日志。"
+            ));
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn do_log_command(
     data_dir: &Path,
     lines: usize,
     follow: bool,
     pal: Palette,
 ) -> Result<(), String> {
+    let lines = lines.clamp(1, 2000);
     if follow {
         #[cfg(all(unix, not(target_os = "android")))]
         if is_systemd_active() && data_dir == Path::new("/etc/lanlink") {
             pal.info("正在实时跟踪 systemd 日志（按 Ctrl+C 退出查看，后台服务不受影响）...");
-            let _ = Command::new("journalctl")
+            let status = Command::new("journalctl")
                 .args(["-u", "lanlink", "-n", &lines.to_string(), "-f"])
                 .status();
-            return Ok(());
+            return report_follow_command_status(status, "journalctl", pal);
         } else if is_procd_active() && data_dir == Path::new("/etc/lanlink") {
             pal.info("正在实时跟踪 OpenWrt procd 日志（按 Ctrl+C 退出查看，后台服务不受影响）...");
-            let _ = Command::new("logread")
+            let status = Command::new("logread")
                 .args(["-f", "-e", "lanlink"])
                 .status();
-            return Ok(());
+            return report_follow_command_status(status, "logread", pal);
         }
 
         let log_file = if data_dir.join("logs").join("lanlink-core.log").is_file() {
@@ -915,11 +1029,11 @@ pub(crate) fn do_log_command(
             "正在实时跟踪 {}（按 Ctrl+C 退出查看，不影响后台联机）...",
             log_file.display()
         ));
-        let _ = Command::new("tail")
+        let status = Command::new("tail")
             .args(["-n", &lines.to_string(), "-f"])
             .arg(&log_file)
             .status();
-        return Ok(());
+        return report_follow_command_status(status, "tail", pal);
     }
 
     // Prefer structured logs from live daemon snapshot if running
@@ -970,7 +1084,10 @@ pub(crate) fn do_log_command(
             let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
         }
         let mut raw = Vec::new();
-        let _ = file.read_to_end(&mut raw);
+        if let Err(e) = file.take(MAX_TAIL_BYTES).read_to_end(&mut raw) {
+            pal.warn(&format!("读取日志文件 {} 失败: {e}", log_file.display()));
+            return Ok(());
+        }
         let text = String::from_utf8_lossy(&raw);
         let mut iter = text.lines();
         if truncated_head {
@@ -978,8 +1095,7 @@ pub(crate) fn do_log_command(
             let _ = iter.next();
         }
         let all: Vec<&str> = iter.collect();
-        let capped = lines.clamp(1, 2000);
-        let skip = all.len().saturating_sub(capped);
+        let skip = all.len().saturating_sub(lines);
         for line in all.into_iter().skip(skip) {
             println!("  {}", sanitize_for_terminal(line));
         }

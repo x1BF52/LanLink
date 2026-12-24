@@ -64,6 +64,12 @@ pub(crate) fn parse_vfs_cap_has_net_admin(raw: &[u8]) -> bool {
             if raw.len() < 24 {
                 return false;
             }
+            // v3 capabilities scoped to a non-initial user namespace (`rootid != 0`) do not grant
+            // host-level CAP_NET_ADMIN.
+            let rootid = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+            if rootid != 0 {
+                return false;
+            }
         }
         _ => return false,
     }
@@ -198,8 +204,18 @@ pub fn enumerate_local_ipv4_networks() -> Vec<Ipv4Network> {
         let table_ptr = buf.as_ptr() as *const MIB_IPADDRTABLE;
         let mut out = BTreeSet::new();
         unsafe {
-            let count = (*table_ptr).dwNumEntries as usize;
+            // Bound `dwNumEntries` by the actual allocated byte length of `buf` so a racy/corrupt
+            // count can never cause out-of-bounds reads of `MIB_IPADDRROW` entries.
+            let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u32>());
+            let header_bytes = std::mem::offset_of!(MIB_IPADDRTABLE, table);
             let first_row = (*table_ptr).table.as_ptr();
+            let row_bytes = std::mem::size_of_val(&*first_row);
+            let max_count = if row_bytes == 0 || buf_bytes <= header_bytes {
+                0
+            } else {
+                (buf_bytes - header_bytes) / row_bytes
+            };
+            let count = ((*table_ptr).dwNumEntries as usize).min(max_count);
             for i in 0..count {
                 let row = &*first_row.add(i);
                 // Ignore disconnected/deleting Windows interfaces (MIB_IPADDR_DISCONNECTED=0x0008,
@@ -550,10 +566,199 @@ pub(super) fn parse_windows_arp_output(
     }
 }
 
+/// Returns true if an interface friendly name / description / OS interface name matches a known
+/// virtual NIC (WSL/Docker/Hyper-V/VMware/vEthernet/TUN/TAP/utun/virbr/br-/ZeroTier/Tailscale/Clash/Mihomo).
+pub(crate) fn is_virtual_nic_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    if n.starts_with("br-") || n.starts_with("zt") {
+        return true;
+    }
+    const KEYWORDS: &[&str] = &[
+        "wsl",
+        "docker",
+        "hyper-v",
+        "hyperv",
+        "vmware",
+        "vmnet",
+        "vethernet",
+        "virtualbox",
+        "vboxnet",
+        "tun",
+        "tap",
+        "utun",
+        "virbr",
+        "tailscale",
+        "zerotier",
+        "clash",
+        "mihomo",
+        "easytier",
+        "lanlink",
+    ];
+    KEYWORDS.iter().any(|k| n.contains(k))
+}
+
+/// Collect IPv4 addresses belonging to known virtual interfaces (by OS interface name / adapter
+/// description), so physical-LAN discovery helpers can exclude them without changing the signature
+/// or semantics of `enumerate_local_ipv4_networks` (which is also used for conflict detection).
+fn detect_virtual_iface_ipv4_addrs() -> std::collections::HashSet<Ipv4Addr> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetAdaptersAddresses, GetIpAddrTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+            GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPADDRTABLE,
+        };
+        use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+        fn utf16_ptr_str(ptr: *const u16) -> String {
+            if ptr.is_null() {
+                return String::new();
+            }
+            unsafe {
+                let mut len = 0usize;
+                while len < 512 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+            }
+        }
+
+        let mut virtual_indices: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST;
+        let mut size: u32 = 16384;
+        let mut buf: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
+        let mut ret = ERROR_BUFFER_OVERFLOW;
+        for _ in 0..3 {
+            buf.resize((size.max(4096) as usize).div_ceil(8), 0);
+            size = (buf.len() * 8) as u32;
+            ret = unsafe {
+                GetAdaptersAddresses(
+                    AF_INET as u32,
+                    flags,
+                    std::ptr::null(),
+                    buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                    &mut size,
+                )
+            };
+            if ret != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+        }
+        if ret == 0 {
+            let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !ptr.is_null() {
+                let adapter = unsafe { &*ptr };
+                let friendly = utf16_ptr_str(adapter.FriendlyName);
+                let desc = utf16_ptr_str(adapter.Description);
+                if is_virtual_nic_name(&friendly) || is_virtual_nic_name(&desc) {
+                    virtual_indices.insert(unsafe { adapter.Anonymous1.Anonymous.IfIndex });
+                }
+                ptr = adapter.Next;
+            }
+        }
+
+        let mut virtual_ips = std::collections::HashSet::new();
+        if virtual_indices.is_empty() {
+            return virtual_ips;
+        }
+
+        let mut tsize: u32 = 0;
+        let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut tsize, 0) };
+        if first != ERROR_INSUFFICIENT_BUFFER || tsize == 0 {
+            return virtual_ips;
+        }
+        let mut tbuf: Vec<u32> = Vec::new();
+        let mut ok = ERROR_INSUFFICIENT_BUFFER;
+        for _ in 0..3 {
+            let word_len = (tsize as usize).div_ceil(std::mem::size_of::<u32>());
+            tbuf.resize(word_len.max(16), 0);
+            let table_ptr = tbuf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+            ok = unsafe { GetIpAddrTable(table_ptr, &mut tsize, 0) };
+            if ok != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+        if ok != 0 || tbuf.is_empty() {
+            return virtual_ips;
+        }
+
+        unsafe {
+            let table_ptr = tbuf.as_ptr() as *const MIB_IPADDRTABLE;
+            let tbuf_bytes = tbuf.len().saturating_mul(std::mem::size_of::<u32>());
+            let header_bytes = std::mem::offset_of!(MIB_IPADDRTABLE, table);
+            let first_row = (*table_ptr).table.as_ptr();
+            let row_bytes = std::mem::size_of_val(&*first_row);
+            let max_count = if row_bytes == 0 || tbuf_bytes <= header_bytes {
+                0
+            } else {
+                (tbuf_bytes - header_bytes) / row_bytes
+            };
+            let count = ((*table_ptr).dwNumEntries as usize).min(max_count);
+            for i in 0..count {
+                let row = &*first_row.add(i);
+                if virtual_indices.contains(&row.dwIndex) {
+                    let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                        virtual_ips.insert(ip);
+                    }
+                }
+            }
+        }
+        virtual_ips
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        let mut out = std::collections::HashSet::new();
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if !ifa.ifa_name.is_null() {
+                        let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                        if is_virtual_nic_name(&name) {
+                            let is_up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+                            if is_up
+                                && !ifa.ifa_addr.is_null()
+                                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                            {
+                                let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                                let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                                    out.insert(ip);
+                                }
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+        out
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        std::collections::HashSet::new()
+    }
+}
+
 /// Detect local physical RFC1918 LAN CIDRs (sorted with `192.168.x.x` first for home/office routers).
 pub fn detect_physical_private_lan_cidrs() -> Vec<String> {
     let mut cidrs: Vec<(u8, String)> = Vec::new();
+    let virtual_ips = detect_virtual_iface_ipv4_addrs();
     for net in detect_occupied_ipv4_networks() {
+        if virtual_ips.contains(&net.ip) || is_proxy_fake_ipv4(net.ip) {
+            continue;
+        }
         let p = net.prefix_len();
         if !(16..=30).contains(&p) {
             continue;
@@ -585,7 +790,11 @@ pub fn detect_physical_private_lan_cidrs() -> Vec<String> {
 /// (used alongside `255.255.255.255` when broadcasting Wake-on-LAN magic packets).
 pub fn detect_physical_broadcast_addrs() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
+    let virtual_ips = detect_virtual_iface_ipv4_addrs();
     for net in detect_occupied_ipv4_networks() {
+        if virtual_ips.contains(&net.ip) {
+            continue;
+        }
         let p = net.prefix_len();
         if !(16..=30).contains(&p) {
             continue;
@@ -724,6 +933,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_is_virtual_nic_name_matching() {
+        assert!(is_virtual_nic_name("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(is_virtual_nic_name("VMware Virtual Ethernet Adapter for VMnet8"));
+        assert!(is_virtual_nic_name("docker0"));
+        assert!(is_virtual_nic_name("virbr0"));
+        assert!(is_virtual_nic_name("br-1a2b3c4d"));
+        assert!(is_virtual_nic_name("zt7nqwt7uk"));
+        assert!(is_virtual_nic_name("Tailscale Tunnel"));
+        assert!(is_virtual_nic_name("Mihomo"));
+        assert!(is_virtual_nic_name("Clash TUN"));
+        assert!(is_virtual_nic_name("utun3"));
+        assert!(is_virtual_nic_name("tap0"));
+
+        assert!(!is_virtual_nic_name("Ethernet"));
+        assert!(!is_virtual_nic_name("以太网"));
+        assert!(!is_virtual_nic_name("Wi-Fi"));
+        assert!(!is_virtual_nic_name("enp3s0"));
+        assert!(!is_virtual_nic_name("eth0"));
+        assert!(!is_virtual_nic_name("Intel(R) Ethernet Controller I225-V"));
+    }
+
+    #[test]
     fn test_is_lanlink_virtual_ipv4() {
         assert!(is_lanlink_virtual_ipv4(Ipv4Addr::new(10, 144, 42, 1)));
         assert!(!is_lanlink_virtual_ipv4(Ipv4Addr::new(192, 168, 1, 50)));
@@ -772,6 +1003,11 @@ mod tests {
         let mut wrong_cap = valid_v2;
         wrong_cap[4..8].copy_from_slice(&(1u32 << 10).to_le_bytes());
         assert!(!parse_vfs_cap_has_net_admin(&wrong_cap));
+
+        // v3 capability with non-zero `rootid` (non-initial user namespace) -> false
+        let mut foreign_root_v3 = valid_v3;
+        foreign_root_v3[20..24].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(!parse_vfs_cap_has_net_admin(&foreign_root_v3));
 
         // Truncated v3 (20 bytes instead of required 24 bytes) -> false
         assert!(!parse_vfs_cap_has_net_admin(&valid_v3[..20]));

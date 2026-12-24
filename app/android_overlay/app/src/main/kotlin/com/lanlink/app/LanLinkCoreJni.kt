@@ -11,8 +11,9 @@ object LanLinkCoreJni {
             // Preload EasyTier FFI library into the process namespace before lanlink_core dlopens it.
             try {
                 System.loadLibrary("easytier_ffi")
-            } catch (_: UnsatisfiedLinkError) {
+            } catch (e: UnsatisfiedLinkError) {
                 // Allow lanlink_core to still start and surface a clear diagnostic if missing.
+                android.util.Log.w("LanLinkCoreJni", "Failed to preload easytier_ffi library", e)
             }
             System.loadLibrary("lanlink_core")
             loaded = true

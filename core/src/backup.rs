@@ -20,7 +20,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::hmac_sha256;
+use crate::crypto::{hmac_sha256, zeroize_bytes};
 use crate::models::{NetworkMode, PortForwardRule, RelayNode, RoomProfile, UserSettings};
 
 pub const BACKUP_PREFIX: &str = "LLBAK1:";
@@ -142,11 +142,11 @@ pub struct ImportBackupResponse {
 }
 
 pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
-    let len = passphrase.chars().count();
-    if passphrase.trim().is_empty() || len < MIN_PASSPHRASE_CHARS {
+    let trimmed_len = passphrase.trim().chars().count();
+    if trimmed_len < MIN_PASSPHRASE_CHARS {
         return Err(format!("备份口令至少需要 {MIN_PASSPHRASE_CHARS} 位非空字符"));
     }
-    if len > MAX_PASSPHRASE_CHARS {
+    if passphrase.chars().count() > MAX_PASSPHRASE_CHARS {
         return Err(format!("备份口令长度不能超过 {MAX_PASSPHRASE_CHARS} 位"));
     }
     Ok(())
@@ -154,6 +154,7 @@ pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
 
 /// RFC 2898 PBKDF2-HMAC-SHA256 deriving a 32-byte key.
 pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    assert!(iterations >= 1, "PBKDF2 iterations must be >= 1");
     // Pre-compute HMAC inner/outer padded key blocks once to keep 200k iterations fast (~40ms release).
     const BLOCK_SIZE: usize = 64;
     let mut k_block = [0u8; BLOCK_SIZE];
@@ -194,6 +195,12 @@ pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [
             *dst ^= *src;
         }
     }
+
+    // `dk` is the return value and must stay intact; only wipe intermediate key material.
+    zeroize_bytes(&mut u);
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
     dk
 }
 
@@ -208,8 +215,14 @@ fn seal_backup_with_iters(
     iterations: u32,
 ) -> Result<String, String> {
     validate_passphrase(passphrase)?;
-    let plaintext = serde_json::to_vec(payload).map_err(|e| format!("序列化备份数据失败: {e}"))?;
+    if !(MIN_PBKDF2_ITERS..=MAX_PBKDF2_ITERS).contains(&iterations) {
+        return Err(format!(
+            "备份加密迭代次数必须在 {MIN_PBKDF2_ITERS}..={MAX_PBKDF2_ITERS} 范围内"
+        ));
+    }
+    let mut plaintext = serde_json::to_vec(payload).map_err(|e| format!("序列化备份数据失败: {e}"))?;
     if plaintext.len() > 150_000 {
+        zeroize_bytes(&mut plaintext);
         return Err("备份数据过大，请减少房间或规则数量后重试".into());
     }
 
@@ -226,17 +239,18 @@ fn seal_backup_with_iters(
     header[11..27].copy_from_slice(&salt);
     header[27..39].copy_from_slice(&nonce_bytes);
 
-    let derived_key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), &salt, iterations);
+    let mut derived_key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), &salt, iterations);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&derived_key));
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &plaintext,
-                aad: &header,
-            },
-        )
-        .map_err(|e| format!("加密备份失败: {e}"))?;
+    let encrypted = cipher.encrypt(
+        Nonce::from_slice(&nonce_bytes),
+        Payload {
+            msg: &plaintext,
+            aad: &header,
+        },
+    );
+    zeroize_bytes(&mut derived_key);
+    zeroize_bytes(&mut plaintext);
+    let ciphertext = encrypted.map_err(|e| format!("加密备份失败: {e}"))?;
 
     let mut combined = Vec::with_capacity(HEADER_LEN + ciphertext.len());
     combined.extend_from_slice(&header);
@@ -250,26 +264,28 @@ pub fn open_backup(blob: &str, passphrase: &str) -> Result<BackupPayloadV1, Stri
     if blob.len() > MAX_BACKUP_BLOB_CHARS * 2 {
         return Err("备份数据体积超出安全上限，已拒绝导入".into());
     }
-    // Allow users to paste backup text wrapped with newlines/spaces or exported files with trailing comments.
-    let compact: String = blob
+    // Skip only full-line `#` comments and blank lines, require an exact prefix match,
+    // and strip whitespace solely from the base64 payload (never inside `BACKUP_PREFIX`).
+    let body: String = blob
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect::<String>()
-        .chars()
-        .filter(|c| !c.is_whitespace())
         .collect();
-    if compact.is_empty() {
+    if body.is_empty() {
         return Err("请先粘贴备份密文或选择 .llbak 备份文件".into());
     }
-    if compact.len() > MAX_BACKUP_BLOB_CHARS {
-        return Err("备份数据体积超出安全上限，已拒绝导入".into());
-    }
-    let b64 = compact
+    let b64_raw = body
         .strip_prefix(BACKUP_PREFIX)
         .ok_or_else(|| "备份格式不受支持，请确认内容完整".to_string())?;
+    let b64: String = b64_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if b64.is_empty() {
+        return Err("请先粘贴备份密文或选择 .llbak 备份文件".into());
+    }
+    if b64.len() > MAX_BACKUP_BLOB_CHARS {
+        return Err("备份数据体积超出安全上限，已拒绝导入".into());
+    }
     let combined = URL_SAFE_NO_PAD
-        .decode(b64)
+        .decode(&b64)
         .map_err(|_| "备份内容编码损坏，请确认已完整复制全部字符".to_string())?;
     if combined.len() <= HEADER_LEN + 16 {
         return Err("备份数据长度不完整或已截断".into());
@@ -289,20 +305,23 @@ pub fn open_backup(blob: &str, passphrase: &str) -> Result<BackupPayloadV1, Stri
     let salt = &header[11..27];
     let nonce_bytes = &header[27..39];
 
-    let derived_key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), salt, iterations);
+    let mut derived_key = pbkdf2_hmac_sha256_32(passphrase.as_bytes(), salt, iterations);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&derived_key));
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(nonce_bytes),
-            Payload {
-                msg: ciphertext,
-                aad: header,
-            },
-        )
-        .map_err(|_| "口令错误或备份内容已被篡改，无法解密".to_string())?;
+    let decrypted = cipher.decrypt(
+        Nonce::from_slice(nonce_bytes),
+        Payload {
+            msg: ciphertext,
+            aad: header,
+        },
+    );
+    zeroize_bytes(&mut derived_key);
+    let mut plaintext =
+        decrypted.map_err(|_| "口令错误或备份内容已被篡改，无法解密".to_string())?;
 
-    let payload: BackupPayloadV1 = serde_json::from_slice(&plaintext)
-        .map_err(|_| "备份内容损坏或版本不兼容，无法导入".to_string())?;
+    let parsed = serde_json::from_slice::<BackupPayloadV1>(&plaintext);
+    zeroize_bytes(&mut plaintext);
+    let payload: BackupPayloadV1 =
+        parsed.map_err(|_| "备份内容损坏或版本不兼容，无法导入".to_string())?;
     if payload.version != BACKUP_VERSION {
         return Err(format!("备份版本 v{} 不受支持，请先升级 LanLink", payload.version));
     }

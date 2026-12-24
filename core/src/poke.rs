@@ -108,10 +108,8 @@ pub fn decode_and_verify_poke(
         return None;
     }
     let pkt: PokePacket = serde_json::from_slice(raw).ok()?;
-    if pkt.v != 1
-        || pkt.room.trim() != expected_room.trim()
-        || pkt.target != expected_target_ip
-    {
+    let clean_room = pkt.room.trim();
+    if pkt.v != 1 || clean_room != expected_room.trim() || pkt.target != expected_target_ip {
         return None;
     }
     if pkt.nonce.len() < 8 || pkt.nonce.len() > 32 || !pkt.nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -129,7 +127,7 @@ pub fn decode_and_verify_poke(
     }
     let expected_mac = hmac_sha256(
         room_secret.as_bytes(),
-        poke_sign_input(&pkt.room, &pkt.from, &pkt.target, &pkt.nonce, pkt.ts).as_bytes(),
+        poke_sign_input(clean_room, &pkt.from, &pkt.target, &pkt.nonce, pkt.ts).as_bytes(),
     );
     if !constant_time_eq(&provided_mac, &expected_mac) {
         return None;

@@ -122,8 +122,12 @@ function Invoke-Adb {
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $escaped = @()
     foreach ($a in $allArgs) {
-        if ($a -match '[\s"]') {
-            $escaped += ('"{0}"' -f ($a -replace '"', '\"'))
+        if ($null -eq $a) { $a = "" }
+        if ($a.Length -eq 0 -or $a -match '[\s"]') {
+            # Windows C runtime argv rules: double backslashes before quotes and trailing backslashes inside quotes.
+            $q = $a -replace '(\\*)"', '$1$1\"'
+            $q = $q -replace '(\\+)$', '$1$1'
+            $escaped += ('"{0}"' -f $q)
         } else {
             $escaped += $a
         }

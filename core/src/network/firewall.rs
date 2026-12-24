@@ -4,8 +4,48 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use super::cidr::is_elevated_admin;
-#[cfg(windows)]
-use super::cidr::sanitize_private_virtual_subnet_cidr;
+
+/// Strictly validate an RFC1918 private `/24` virtual subnet CIDR and normalize its network address.
+/// Unlike the silent-fallback sanitizer, invalid input returns an error so firewall rules can never
+/// be accidentally applied to or cleaned from the wrong `10.144.144.0/24` subnet.
+#[cfg(any(windows, test))]
+fn validate_private_virtual_subnet_cidr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((ip_part, prefix_part)) = trimmed.split_once('/') else {
+        return Err(format!("无效的虚拟网段 CIDR（缺少 /24 掩码）: `{trimmed}`"));
+    };
+    if prefix_part.trim() != "24" {
+        return Err(format!("安全限制：虚拟网段必须为 /24: `{trimmed}`"));
+    }
+    let ip: std::net::Ipv4Addr = ip_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的虚拟网段 IP: `{trimmed}`"))?;
+    if !ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+    {
+        return Err(format!("安全限制：虚拟网段必须为 RFC1918 私网地址: `{trimmed}`"));
+    }
+    let o = ip.octets();
+    Ok(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+}
+
+/// Validate a custom Wintun adapter name before embedding it into a PowerShell regex pattern.
+#[cfg(any(windows, test))]
+fn validate_dev_name_for_powershell(dev_name: &str) -> Option<&str> {
+    let trimmed = dev_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .then_some(trimmed)
+}
 
 /// Instantly set a LanLink Wintun adapter's IPv4 & IPv6 `InterfaceMetric` via Win32 IP Helper API
 /// (<1ms, zero PowerShell/WMI) so Windows & FlClash never treat the 10Gbps Wintun adapter as a
@@ -88,14 +128,41 @@ async fn run_win_cmd_with_timeout(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .creation_flags(crate::win_util::CREATE_NO_WINDOW);
 
     match timeout(max_wait, cmd.output()).await {
         Ok(Ok(out)) => Some(out),
-        _ => None,
+        Ok(Err(e)) => {
+            tracing::warn!("执行系统命令 {program} 失败: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                "执行系统命令 {program} 超时（{}ms）",
+                max_wait.as_millis()
+            );
+            None
+        }
     }
+}
+
+#[cfg(windows)]
+fn log_win_cmd_failure(context: &str, out: &std::process::Output) {
+    if out.status.success() {
+        return;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let raw_detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    let detail: String = raw_detail.chars().take(400).collect();
+    let detail = if detail.is_empty() { "<无输出>" } else { detail.as_str() };
+    tracing::warn!("{context} 失败 (status={}): {detail}", out.status);
 }
 
 /// On Windows (when elevated), raises `LanLink` Wintun `InterfaceMetric` to 200 immediately via
@@ -130,6 +197,10 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
                     .to_string(),
             );
         }
+        let validated_cidr = match virtual_subnet_cidr {
+            Some(raw) => Some(validate_private_virtual_subnet_cidr(raw)?),
+            None => None,
+        };
 
         let mut actions = Vec::new();
 
@@ -170,6 +241,8 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
                 {
                     if out.status.success() {
                         actions.push("已放行 easytier-core 隧道入站".to_string());
+                    } else {
+                        log_win_cmd_failure("添加 easytier-core 防火墙规则", &out);
                     }
                 }
             }
@@ -177,8 +250,7 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
 
         // 3. Strictly allow inner virtual-subnet peer traffic (ICMP ping + all game ports)
         //    ONLY when a specific active TUN subnet CIDR is provided (never leave orphan default rules when idle).
-        if let Some(raw_cidr) = virtual_subnet_cidr {
-            let clean_cidr = sanitize_private_virtual_subnet_cidr(Some(raw_cidr));
+        if let Some(clean_cidr) = validated_cidr.as_deref() {
             let rule_name_arg = format!("name=LanLink Virtual LAN ({clean_cidr})");
             let local_ip_arg = format!("localip={clean_cidr}");
             let remote_ip_arg = format!("remoteip={clean_cidr}");
@@ -216,38 +288,51 @@ pub async fn fix_windows_firewall_for_lanlink_adapter(
             {
                 if out.status.success() {
                     actions.push(format!("已放行虚拟网段 {clean_cidr} 内互通与 Ping"));
+                } else {
+                    log_win_cmd_failure("添加虚拟网段防火墙规则", &out);
                 }
             }
         }
 
         // 4. Best-effort set ONLY LanLink-owned virtual adapters to Private network category
         //    (never modify independent user-deployed EasyTier adapters).
-        let ps_script = "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
-            Where-Object { $_.InterfaceAlias -match '^LanLink($|-)' -or $_.Name -match '^LanLink($|-)' }; \
-            if ($p) { \
-                foreach ($item in $p) { \
-                    Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
-                    $item.InterfaceAlias \
-                } \
-            }";
-        if let Some(out) = run_win_cmd_with_timeout(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps_script,
-            ],
-            Duration::from_millis(3500),
-        )
-        .await
-        {
-            let changed = String::from_utf8_lossy(&out.stdout);
-            if out.status.success() && !changed.trim().is_empty() {
-                actions.push("已将虚拟网卡设为「专用网络」".to_string());
+        if let Some(safe_dev) = validate_dev_name_for_powershell(dev_name) {
+            let pattern = format!("^{safe_dev}($|-)");
+            let ps_script = format!(
+                "$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | \
+                 Where-Object {{ $_.InterfaceAlias -match '{pattern}' -or $_.Name -match '{pattern}' }}; \
+                 if ($p) {{ \
+                     foreach ($item in $p) {{ \
+                         Set-NetConnectionProfile -InterfaceIndex $item.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue; \
+                         $item.InterfaceAlias \
+                     }} \
+                 }}"
+            );
+            if let Some(out) = run_win_cmd_with_timeout(
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &ps_script,
+                ],
+                Duration::from_millis(3500),
+            )
+            .await
+            {
+                let changed = String::from_utf8_lossy(&out.stdout);
+                if out.status.success() {
+                    if !changed.trim().is_empty() {
+                        actions.push("已将虚拟网卡设为「专用网络」".to_string());
+                    }
+                } else {
+                    log_win_cmd_failure("设置虚拟网卡专用网络配置", &out);
+                }
             }
+        } else {
+            tracing::warn!("跳过网络 Profile 设置：dev_name `{dev_name}` 含非法字符或为空");
         }
 
         if actions.is_empty() {
@@ -274,7 +359,10 @@ pub async fn cleanup_windows_virtual_lan_firewall_rule_for(subnet_cidr: Option<&
             return;
         }
         if let Some(cidr) = subnet_cidr {
-            let clean = sanitize_private_virtual_subnet_cidr(Some(cidr));
+            let Ok(clean) = validate_private_virtual_subnet_cidr(cidr) else {
+                tracing::warn!("跳过清理虚拟网段防火墙规则：非法网段 `{cidr}`");
+                return;
+            };
             let rule_name_arg = format!("name=LanLink Virtual LAN ({clean})");
             let _ = run_win_cmd_with_timeout(
                 "netsh",
@@ -303,4 +391,38 @@ pub async fn cleanup_windows_virtual_lan_firewall_rule_for(subnet_cidr: Option<&
 /// Best-effort removal of LanLink's legacy ephemeral virtual-subnet inbound firewall rule.
 pub async fn cleanup_windows_virtual_lan_firewall_rule() {
     cleanup_windows_virtual_lan_firewall_rule_for(None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_private_virtual_subnet_cidr_strict() {
+        assert_eq!(
+            validate_private_virtual_subnet_cidr("10.145.144.1/24").unwrap(),
+            "10.145.144.0/24"
+        );
+        assert_eq!(
+            validate_private_virtual_subnet_cidr("172.24.144.0/24").unwrap(),
+            "172.24.144.0/24"
+        );
+        assert!(validate_private_virtual_subnet_cidr("8.8.8.0/24").is_err());
+        assert!(validate_private_virtual_subnet_cidr("10.0.0.0/8").is_err());
+        assert!(validate_private_virtual_subnet_cidr("127.0.0.1/24").is_err());
+        assert!(validate_private_virtual_subnet_cidr("169.254.1.0/24").is_err());
+        assert!(validate_private_virtual_subnet_cidr("10.144.144.0").is_err());
+    }
+
+    #[test]
+    fn test_validate_dev_name_for_powershell() {
+        assert_eq!(validate_dev_name_for_powershell("LanLink"), Some("LanLink"));
+        assert_eq!(
+            validate_dev_name_for_powershell("My-Tun_2"),
+            Some("My-Tun_2")
+        );
+        assert_eq!(validate_dev_name_for_powershell("Lan'Link"), None);
+        assert_eq!(validate_dev_name_for_powershell("LanLink; calc"), None);
+        assert_eq!(validate_dev_name_for_powershell(""), None);
+    }
 }

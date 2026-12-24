@@ -5,6 +5,17 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+for lic_file in \
+  "LICENSE" \
+  "THIRD_PARTY_NOTICES.md" \
+  "licenses/LGPL-3.0.txt" \
+  "licenses/GPL-3.0.txt" \
+  "licenses/GPL-2.0.txt"; do
+  if [ ! -f "${ROOT_DIR}/${lic_file}" ]; then
+    echo "Error: missing required license file: ${ROOT_DIR}/${lic_file}" >&2
+    exit 1
+  fi
+done
 BUNDLE_DIR="${ROOT_DIR}/app/build/linux/x64/release/bundle"
 if [ -z "${CORE_BIN:-}" ]; then
   if [ -f "${ROOT_DIR}/core/target/x86_64-unknown-linux-musl/release/lanlink-core" ]; then
@@ -243,12 +254,15 @@ for cand in /usr/sbin/setcap /sbin/setcap /usr/bin/setcap; do
     break
   fi
 done
-if [ -n "$SETCAP_BIN" ] && [ -f /usr/lib/lanlink/bin/easytier-core ]; then
-  if ! "$SETCAP_BIN" cap_net_admin=ep /usr/lib/lanlink/bin/easytier-core; then
+TARGET_BIN="/usr/lib/lanlink/bin/easytier-core"
+if [ -n "$SETCAP_BIN" ] && [ ! -L "$TARGET_BIN" ] && [ -f "$TARGET_BIN" ]; then
+  if chmod go-w "$TARGET_BIN" && "$SETCAP_BIN" cap_net_admin=ep "$TARGET_BIN"; then
+    :
+  else
     echo "lanlink-gui: warning: setcap failed; TUN mode will prompt via pkexec on first use." >&2
   fi
 else
-  echo "lanlink-gui: note: setcap not found (install libcap2-bin for passwordless TUN mode)." >&2
+  echo "lanlink-gui: note: setcap skipped (setcap not found or target missing/symlink)." >&2
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true

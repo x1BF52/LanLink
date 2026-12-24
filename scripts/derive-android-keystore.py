@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True, type=Path, help="Output PKCS#12 keystore path")
     parser.add_argument("--alias", default="lanlink", help="Key alias inside keystore")
+    parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Optional expected X.509 certificate SHA-256 fingerprint (hex, colons optional); aborts on mismatch",
+    )
     parser.add_argument("--password", default=None, help="Keystore & key password (legacy CLI flag)")
     parser.add_argument(
         "--password-env",
@@ -248,6 +254,11 @@ def main() -> int:
         print(f"Error: environment variable {args.secret_env} is empty.", file=sys.stderr)
         return 1
 
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        print("Error: required executable 'openssl' was not found in PATH.", file=sys.stderr)
+        return 1
+
     # Derive deterministic P-256 private scalar in [1, N-1]
     digest = hashlib.sha256(b"LanLink-Android-Release-Key-v1\n" + secret.encode("utf-8")).digest()
     priv_d = (int.from_bytes(digest, "big") % (N - 1)) + 1
@@ -257,6 +268,18 @@ def main() -> int:
     key_der = _build_ec_private_key_der(priv_d, pub_uncompressed)
     cert_der = _build_x509_cert_der(priv_d, pub_uncompressed)
     cert_fp = hashlib.sha256(cert_der).hexdigest().upper()
+
+    if args.expected_sha256 is not None:
+        expected_sha = "".join(args.expected_sha256.split()).replace(":", "").lower()
+        if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
+            print("Error: --expected-sha256 must be a 64-character hex string (colons allowed).", file=sys.stderr)
+            return 1
+        if not hmac.compare_digest(cert_fp.lower(), expected_sha):
+            print(
+                f"Error: certificate SHA-256 mismatch! expected={expected_sha} actual={cert_fp.lower()}",
+                file=sys.stderr,
+            )
+            return 1
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -272,7 +295,7 @@ def main() -> int:
         child_env["LANLINK_P12_PASSOUT"] = password
         subprocess.check_call(
             [
-                "openssl",
+                openssl_bin,
                 "pkcs12",
                 "-export",
                 "-inkey",
@@ -288,6 +311,7 @@ def main() -> int:
             ],
             env=child_env,
         )
+    os.chmod(args.out, 0o600)
 
     print(f"Derived deterministic Android release keystore: {args.out}")
     print(f"Certificate SHA-256: {':'.join(cert_fp[i:i+2] for i in range(0, 64, 2))}")

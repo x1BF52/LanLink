@@ -211,19 +211,27 @@ impl ConfigStore {
             return Ok(cached);
         }
 
-        if self.key_path.exists() {
+        let key_meta = match fs::symlink_metadata(&self.key_path) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ConfigError::Io(e)),
+        };
+        if let Some(meta) = key_meta {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to read .secret.key symlink",
+                )));
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let meta = fs::symlink_metadata(&self.key_path)?;
-                if meta.file_type().is_symlink() {
-                    return Err(ConfigError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "refusing to read .secret.key symlink",
-                    )));
-                }
                 if meta.permissions().mode() & 0o077 != 0 {
-                    let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
+                    if let Err(e) =
+                        fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!("failed to set 0600 permissions on .secret.key: {e}");
+                    }
                 }
             }
             // Retry briefly in case a peer process just created `.secret.key` and is still flushing 32 bytes.
@@ -257,7 +265,10 @@ impl ConfigStore {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+                        if let Err(e) = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))
+                        {
+                            tracing::warn!("failed to set 0600 on corrupt key backup: {e}");
+                        }
                     }
                     tracing::error!(
                         "密钥文件 `.secret.key` 长度异常 ({} 字节)，已移至 {} 并重新生成",
@@ -278,7 +289,10 @@ impl ConfigStore {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+                        if let Err(e) = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))
+                        {
+                            tracing::warn!("failed to set 0600 on corrupt key backup: {e}");
+                        }
                     }
                     fs::remove_file(&self.key_path)?;
                     tracing::error!(
@@ -308,7 +322,11 @@ impl ConfigStore {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600));
+                    if let Err(e) =
+                        fs::set_permissions(&self.key_path, fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!("failed to set 0600 on new .secret.key: {e}");
+                    }
                 }
                 *cache = Some(key);
                 Ok(key)
@@ -356,7 +374,7 @@ impl ConfigStore {
         let combined = URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|e| ConfigError::Crypto(e.to_string()))?;
-        if combined.len() <= 12 {
+        if combined.len() < 28 {
             return Err(ConfigError::Crypto("ciphertext too short".into()));
         }
         let (nonce_bytes, ciphertext) = combined.split_at(12);
@@ -389,6 +407,13 @@ impl ConfigStore {
                         Utc::now().timestamp()
                     ));
                     // Refuse to overwrite/reset a corrupted config unless the original file is safely backed up.
+                    let meta = fs::symlink_metadata(&self.config_path)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(ConfigError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "refusing to back up corrupted config.json symlink",
+                        )));
+                    }
                     fs::copy(&self.config_path, &backup).map_err(|be| {
                         ConfigError::Io(std::io::Error::new(
                             be.kind(),
@@ -397,6 +422,15 @@ impl ConfigStore {
                             ),
                         ))
                     })?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Err(e) =
+                            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))
+                        {
+                            tracing::warn!("failed to set 0600 on corrupt config backup: {e}");
+                        }
+                    }
                     warning = Some(format!(
                         "本地配置文件损坏 ({err})，已备份至 {}，已重置为默认配置",
                         backup.display()
@@ -484,8 +518,10 @@ impl ConfigStore {
                     }
                 }
             }
-            cfg.port_forwards_migrated = true;
-            dirty = true;
+            if !cfg.port_forwards.iter().any(|rule| rule.room_id.is_none()) {
+                cfg.port_forwards_migrated = true;
+                dirty = true;
+            }
         }
 
         // One-time v0.9.8 transport stability migration:
@@ -604,10 +640,14 @@ impl ConfigStore {
             .data_dir
             .join(format!("config.{}.tmp", uuid::Uuid::new_v4()));
         let write_res: Result<(), std::io::Error> = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
             if let Err(e) = f.sync_all() {
                 if matches!(
@@ -628,6 +668,17 @@ impl ConfigStore {
         if let Err(e) = fs::rename(&tmp_path, &self.config_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
+        }
+        #[cfg(unix)]
+        {
+            if let Err(e) = fs::File::open(&self.data_dir).and_then(|dir| dir.sync_all()) {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                ) {
+                    tracing::warn!("failed to fsync data directory after config rename: {e}");
+                }
+            }
         }
         Ok(())
     }
@@ -665,8 +716,8 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         ));
     }
 
-    // Split optional `/path` suffix (e.g. `wss://relay.example.com:443/ws`) before port validation
-    let (authority, path_suffix) = match host_port.find('/') {
+    // Split optional `/path` / query / fragment suffix before port validation
+    let (authority, path_suffix) = match host_port.find(['/', '?', '#']) {
         Some(idx) => (&host_port[..idx], &host_port[idx..]),
         None => (host_port, ""),
     };
@@ -674,9 +725,22 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
         return Err(ConfigError::InvalidRelayUri("主机地址无效".into()));
     }
 
-    // Bare IPv6 address without brackets (e.g. "2001:db8::1")
+    // Bare IPv6 address without brackets (e.g. "2001:db8::1") — default port depends on scheme.
     if authority.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Ok(format!("{scheme}://[{authority}]:11010{path_suffix}"));
+        let default_port = match scheme.as_str() {
+            "wss" => 443,
+            "ws" => 80,
+            _ => 11010,
+        };
+        return Ok(format!("{scheme}://[{authority}]:{default_port}{path_suffix}"));
+    }
+
+    if !authority.starts_with('[')
+        && (authority.contains('[') || authority.contains(']') || authority.contains('\\'))
+    {
+        return Err(ConfigError::InvalidRelayUri(
+            "主机地址包含非法字符".into(),
+        ));
     }
 
     // Ensure a valid non-empty host and non-zero port are attached (default EasyTier port is 11010)
@@ -711,6 +775,9 @@ pub fn normalize_easytier_uri(raw: &str) -> Result<String, ConfigError> {
     } else if let Some((host_part, p)) = authority.rsplit_once(':') {
         if host_part.trim().is_empty() {
             return Err(ConfigError::InvalidRelayUri("主机名不能为空".into()));
+        }
+        if host_part.contains(':') || host_part.contains('\\') {
+            return Err(ConfigError::InvalidRelayUri("主机名包含非法字符".into()));
         }
         if let Ok(port) = p.parse::<u16>() {
             if port == 0 {
@@ -869,8 +936,14 @@ fn encode_compact_uri(buf: &mut Vec<u8>, raw_uri: &str) -> Result<(), ConfigErro
 
 fn decode_compact_uri(data: &[u8], pos: &mut usize) -> Result<String, ConfigError> {
     let tag = read_u8(data, pos)?;
+    if (tag & 0x70) != 0 {
+        return Err(ConfigError::InvalidInvite("邀请码节点标签包含非法保留位".into()));
+    }
     let code = tag & 0x0F;
     if code == 0x0F {
+        if tag != 0x0F {
+            return Err(ConfigError::InvalidInvite("邀请码原始节点标签格式非法".into()));
+        }
         return read_len_str(data, pos);
     }
     let scheme = scheme_code_to_str(code)
@@ -899,7 +972,7 @@ fn is_valid_private_host_vip(ip: std::net::Ipv4Addr) -> bool {
 /// Encode an InvitePayload into an ultra-compact binary `lanlink://v1/<base64url>` string.
 pub fn encode_invite(payload: &InvitePayload) -> Result<String, ConfigError> {
     let room_name = payload.room_name.trim();
-    if room_name.is_empty() || room_name.chars().count() > 64 {
+    if room_name.is_empty() || room_name.chars().count() > 64 || room_name.len() > 255 {
         return Err(ConfigError::InvalidInvite("房间名称为空或过长（最多 64 字符）".into()));
     }
     let secret_opt = payload
@@ -1292,6 +1365,21 @@ pub(crate) fn sanitize_broadcast_ports(ports: &[u16], core_listen_port: u16) -> 
     out
 }
 
+/// IPv4 ranges allowed for untrusted invite/feed relays (RFC1918 private LAN relays permitted).
+fn is_safe_invite_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // Note: RFC1918 private ranges are intentionally permitted for LAN relays.
+    !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_unspecified()
+        && !v4.is_multicast()
+        && !v4.is_broadcast()
+        && o[0] != 0 // 0.0.0.0/8 ("this" network)
+        && o[0] < 240 // 240.0.0.0/4 (reserved / Class E)
+        && !(o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10 (CGNAT)
+        && !(o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 (benchmarking)
+}
+
 /// Reject loopback (`127.0.0.0/8`, `::1`, `localhost`), link-local / cloud metadata (`169.254.0.0/16`,
 /// `fe80::/10`), and unspecified (`0.0.0.0`, `::`) relay endpoints embedded inside untrusted invite codes or relay feeds.
 pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
@@ -1315,7 +1403,7 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    let lower = host.trim().to_ascii_lowercase();
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if lower.is_empty()
         || lower == "localhost"
         || lower.ends_with(".localhost")
@@ -1325,25 +1413,56 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
         return false;
     }
     if let Ok(v4) = lower.parse::<std::net::Ipv4Addr>() {
-        return !v4.is_loopback()
-            && !v4.is_link_local()
-            && !v4.is_unspecified()
-            && !v4.is_multicast()
-            && !v4.is_broadcast();
+        return is_safe_invite_ipv4(v4);
     }
     if let Ok(v6) = lower.parse::<std::net::Ipv6Addr>() {
         if let Some(v4) = v6.to_ipv4_mapped() {
-            return !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !v4.is_broadcast();
+            return is_safe_invite_ipv4(v4);
         }
-        let seg0 = v6.segments()[0];
-        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-        return !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_link_local;
+        let seg = v6.segments();
+        let seg0 = seg[0];
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+        let is_site_local = (seg0 & 0xffc0) == 0xfec0; // fec0::/10
+        let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+        let is_nat64_well_known = seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0; // 64:ff9b::/96
+        let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001; // 64:ff9b:1::/48
+        let is_v4_compatible = seg[..6].iter().all(|&s| s == 0); // ::/96 (IPv4-compatible)
+        let is_6to4 = seg[0] == 0x2002; // 2002::/16
+        let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000; // 2001::/32
+        let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+        return !v6.is_loopback()
+            && !v6.is_unspecified()
+            && !v6.is_multicast()
+            && !is_link_local
+            && !is_site_local
+            && !is_ula
+            && !is_nat64_well_known
+            && !is_nat64_local
+            && !is_v4_compatible
+            && !is_6to4
+            && !is_teredo
+            && !is_doc;
     }
-    !is_bracketed_v6
+    if is_bracketed_v6 {
+        return false;
+    }
+    // Reject non-standard IPv4 literals rejected by strict `Ipv4Addr` parsing but accepted by
+    // libc `inet_aton` / browser URL parsers: single decimal `2130706433`, hex `0x7f000001`,
+    // octal `0177.0.0.1`, shorthand `127.1` (all end in an all-digit or `0x` hex numeric label).
+    let last_label = lower.rsplit('.').next().unwrap_or("");
+    let all_digits = !last_label.is_empty() && last_label.bytes().all(|b| b.is_ascii_digit());
+    let hex_literal = last_label
+        .strip_prefix("0x")
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if all_digits || hex_literal {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

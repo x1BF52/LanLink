@@ -108,8 +108,9 @@ class AppController extends ChangeNotifier {
   Timer? _reconnectTimer;
   StreamSubscription<dynamic>? _wsSub;
   int _wsGeneration = 0;
-  bool _wsParseErrorLogged = false;
+  DateTime? _wsParseErrorLoggedAt;
   bool _disposed = false;
+  bool _shuttingDown = false;
 
   /// Tracks invite links copied by THIS user so the auto-clipboard detector
   /// never prompts about your own copied links.
@@ -412,10 +413,25 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  ActiveSessionInfo? _selectAndroidVpnSession(AppSnapshot snap) {
+    ActiveSessionInfo? fallback;
+    for (final entry in snap.sessions) {
+      final candidate = entry.session;
+      if (!candidate.isConnected) continue;
+      if (candidate.mode == 'tun') return candidate;
+      fallback ??= candidate;
+    }
+    if (fallback != null) return fallback;
+    if (snap.sessions.isEmpty && snap.session.isConnected) {
+      return snap.session;
+    }
+    return null;
+  }
+
   void _syncAndroidVpnState(AppSnapshot snap) {
     if (!AndroidBridge.instance.isAndroid) return;
-    final session = snap.session;
-    if (session.isConnected) {
+    final session = _selectAndroidVpnSession(snap);
+    if (session != null) {
       final vip = session.virtualIp.trim();
       final roomCode = session.roomName.trim();
       final isTun = session.mode == 'tun';
@@ -527,13 +543,13 @@ class AppController extends ChangeNotifier {
         });
       }
     } else if (!snap.sessions.any((e) => e.session.isActive) &&
-        !session.isActive) {
+        !snap.session.isActive) {
       _androidVpnFailedKey = null;
       if (_activeAndroidVpnKey != null) {
         _activeAndroidVpnKey = null;
         _activeAndroidNotifKey = null;
         _androidVpnOp = _androidVpnOp.catchError((_) {}).then((_) async {
-          if (_activeAndroidVpnKey != null) return;
+          if (_disposed || _activeAndroidVpnKey != null) return;
           try {
             await AndroidBridge.instance.stopVpn();
           } catch (e) {
@@ -550,15 +566,44 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> shutdownCleanly({bool forceStopExternal = false}) async {
-    _disposed = true;
+    if (_disposed || _shuttingDown) return;
+    _shuttingDown = true;
+    // Give any in-flight settings write a bounded grace window before tearing down transport.
+    try {
+      await _settingsWriteChain
+          .timeout(const Duration(seconds: 2), onTimeout: () {});
+    } catch (_) {}
     _wsGeneration++;
     _reconnectTimer?.cancel();
-    await _wsSub?.cancel();
-    // Stop EasyTier / core BEFORE closing Android's TUN fd so EasyTier never reads a closed/reused fd.
-    await _client.shutdownDaemonCleanly(forceStopExternal: forceStopExternal);
+    _reconnectTimer = null;
+    final wsSub = _wsSub;
+    _wsSub = null;
+    try {
+      await wsSub?.cancel();
+      // Stop EasyTier / core BEFORE closing Android's TUN fd so EasyTier never reads a closed/reused fd.
+      await _client.shutdownDaemonCleanly(forceStopExternal: forceStopExternal);
+    } catch (_) {
+      _shuttingDown = false;
+      if (!_disposed) {
+        unawaited(init(silent: true));
+      }
+      rethrow;
+    }
+    _disposed = true;
+    final androidSub = _androidEventSub;
+    _androidEventSub = null;
+    try {
+      await androidSub?.cancel();
+    } catch (_) {}
     if (AndroidBridge.instance.isAndroid) {
       await _androidVpnOp.catchError((_) {});
-      await AndroidBridge.instance.stopVpn();
+      _activeAndroidVpnKey = null;
+      _activeAndroidNotifKey = null;
+      try {
+        await AndroidBridge.instance.stopVpn();
+      } catch (e) {
+        addLocalClientLog('warn', '停止 Android VPN 服务异常: $e');
+      }
     }
   }
 
@@ -691,14 +736,14 @@ class AppController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _flushPendingOfflineSettings({UserSettings? serverBase}) async {
+  Future<void> _flushPendingOfflineSettings() async {
     if (_disposed || _pendingOfflineSettings == null) return;
     // Always serialize offline settings replay through `_settingsWriteChain` so it can NEVER
     // race concurrently with online `updateSettings()` PUT calls or get permanently skipped.
     final op = _settingsWriteChain.then((_) async {
       while (!_disposed && _pendingOfflineSettings != null) {
         final rawPending = _pendingOfflineSettings!;
-        final effectiveBase = serverBase ?? _lastServerSnapshot.settings;
+        final effectiveBase = _lastServerSnapshot.settings;
         final pending = _offlineSettingsBaseline != null
             ? _mergeOfflineSettingsDiff(
                 effectiveBase,
@@ -710,10 +755,10 @@ class AppController extends ChangeNotifier {
         _settingsWritesInFlight++;
         try {
           await _client.updateSettings(pending);
+          _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: pending);
           if (_settingsRevision == replayRev) {
             _pendingOfflineSettings = null;
             _offlineSettingsBaseline = null;
-            _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: pending);
             _snapshot = _snapshot.copyWith(settings: pending, recentLogs: _logs);
             _confirmedSettingsUntil =
                 DateTime.now().add(_optimisticConfirmWindow);
@@ -735,7 +780,9 @@ class AppController extends ChangeNotifier {
         }
       }
     });
-    _settingsWriteChain = op.catchError((_) {});
+    _settingsWriteChain = op.catchError((Object e) {
+      addLocalClientLog('warn', '离线设置写入队列异常: $e');
+    });
     await op;
   }
 
@@ -745,15 +792,18 @@ class AppController extends ChangeNotifier {
       // can merge only changed fields onto real persisted settings instead of clobbering them with defaults.
       final snap = await _client.fetchSnapshot();
       final presetList = await _client.fetchGamePresets();
-      await _flushPendingOfflineSettings(serverBase: snap.settings);
-      _applyIncomingSnapshot(snap, allowNotifications: false);
+      _lastServerSnapshot = snap;
+      await _flushPendingOfflineSettings();
+      final appliedSnap =
+          snap.copyWith(settings: _lastServerSnapshot.settings);
+      _applyIncomingSnapshot(appliedSnap, allowNotifications: false);
       _presets = presetList;
       _coreConnected = true;
       _connectionBannerError = null;
       notifyListeners();
       // Drain any offline setting edit that occurred while _syncInitialData was awaiting snapshot
       if (_pendingOfflineSettings != null) {
-        unawaited(_flushPendingOfflineSettings(serverBase: snap.settings));
+        unawaited(_flushPendingOfflineSettings());
       }
       if (_pendingRunAutoStart) {
         _pendingRunAutoStart = false;
@@ -771,7 +821,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _connectWsLoop() async {
-    if (_disposed) return;
+    if (_disposed || _shuttingDown) return;
     _reconnectTimer?.cancel();
     final gen = ++_wsGeneration;
     try {
@@ -785,6 +835,10 @@ class AppController extends ChangeNotifier {
       notifyListeners();
 
       await _wsSub?.cancel();
+      if (_disposed || gen != _wsGeneration) {
+        await ws.close();
+        return;
+      }
       _wsSub = ws.listen(
         (dynamic raw) {
           if (raw is! String || _disposed || gen != _wsGeneration) return;
@@ -827,8 +881,11 @@ class AppController extends ChangeNotifier {
               onPokeReceived?.call(poke);
             }
           } catch (e) {
-            if (!_wsParseErrorLogged) {
-              _wsParseErrorLogged = true;
+            final now = DateTime.now();
+            final lastLogged = _wsParseErrorLoggedAt;
+            if (lastLogged == null ||
+                now.difference(lastLogged) >= const Duration(seconds: 30)) {
+              _wsParseErrorLoggedAt = now;
               addLocalClientLog('warn', 'WS 快照解析异常: $e');
             }
           }
@@ -836,6 +893,8 @@ class AppController extends ChangeNotifier {
         onError: (_) => _onWsClosed(gen),
         onDone: () => _onWsClosed(gen),
       );
+    } on WebSocketSupersededException {
+      return;
     } catch (_) {
       _onWsClosed(gen);
     }
@@ -859,8 +918,27 @@ class AppController extends ChangeNotifier {
     _confirmedSettingsUntil = null;
   }
 
-  String _presetScopeKey(AppSnapshot snap, {String? roomId}) {
+  String _presetScopeKey(
+    AppSnapshot snap, {
+    String? roomId,
+    String? sessionId,
+  }) {
     if (roomId != null && roomId.isNotEmpty) return 'room:$roomId';
+    if (sessionId != null && sessionId.isNotEmpty) {
+      for (final entry in snap.sessions) {
+        if (entry.sessionId == sessionId) {
+          final rid = entry.roomId ?? entry.session.roomId;
+          if (rid != null && rid.isNotEmpty) return 'room:$rid';
+          return 'sess:$sessionId';
+        }
+      }
+      if (snap.session.isActive && snap.session.sessionId == sessionId) {
+        final rid = snap.session.roomId;
+        if (rid != null && rid.isNotEmpty) return 'room:$rid';
+        return 'sess:$sessionId';
+      }
+      return 'sess:$sessionId';
+    }
     if (snap.session.isActive) {
       if (snap.session.roomId != null && snap.session.roomId!.isNotEmpty) {
         return 'room:${snap.session.roomId!}';
@@ -1309,8 +1387,12 @@ class AppController extends ChangeNotifier {
         final mergedById = <int, LogEntry>{
           for (final e in snap.recentLogs) e.id: e,
         };
+        var maxServerLogId = snap.recentLogs.first.id;
+        for (final e in snap.recentLogs) {
+          if (e.id > maxServerLogId) maxServerLogId = e.id;
+        }
         for (final e in _logs) {
-          if (e.id > snap.recentLogs.last.id) {
+          if (e.id > maxServerLogId) {
             mergedById[e.id] = e;
           }
         }
@@ -1392,6 +1474,12 @@ class AppController extends ChangeNotifier {
 
   void _onWsClosed(int gen) {
     if (_disposed || gen != _wsGeneration) return;
+    _wsGeneration++;
+    final sub = _wsSub;
+    _wsSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
     _coreConnected = false;
     _clearOptimisticSwitchState();
     _reapplyOptimisticFromServer();
@@ -1400,10 +1488,10 @@ class AppController extends ChangeNotifier {
   }
 
   void _scheduleReconnect() {
-    if (_disposed) return;
+    if (_disposed || _shuttingDown) return;
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(const Duration(seconds: 3), () {
-      if (_disposed) return;
+      if (_disposed || _shuttingDown) return;
       // Always route auto-reconnect through guarded `init(silent: true)` so manual retries and
       // timer callbacks never race, without flashing the primary FAB busy every 3 seconds.
       unawaited(init(silent: true));
@@ -1621,7 +1709,9 @@ class AppController extends ChangeNotifier {
       } else if (Platform.isLinux) {
         await Process.start('xdg-open', [dirPath], runInShell: false);
       }
-    } catch (_) {}
+    } catch (e) {
+      addLocalClientLog('warn', '打开目录失败 ($dirPath): $e');
+    }
   }
 
   Future<RoomProfile> saveRoom({
@@ -1717,7 +1807,9 @@ class AppController extends ChangeNotifier {
               break;
             }
           }
-        } catch (_) {}
+        } catch (e) {
+          addLocalClientLog('warn', '刷新快照以查找目标房间失败: $e');
+        }
       }
       // Never silently fall back to an unrelated `activeRoom` when an explicit `roomId` was requested.
       if (target == null) {
@@ -1886,8 +1978,11 @@ class AppController extends ChangeNotifier {
           remotePort: cf.remotePort,
           roomId: room.id,
         );
-      } catch (_) {
-        // Ignore duplicate local-port conflicts if rule already exists on this room
+      } catch (e) {
+        addLocalClientLog(
+          'warn',
+          '导入邀请端口转发失败 (${cf.name}): $e',
+        );
       }
     }
 
@@ -2103,10 +2198,47 @@ class AppController extends ChangeNotifier {
     GamePreset preset,
     bool enable, {
     String? roomId,
+    String? sessionId,
   }) async {
-    final targetRoomId = roomId ??
-        (_snapshot.session.isActive ? _snapshot.session.roomId : null);
-    final scopeKey = _presetScopeKey(_snapshot, roomId: targetRoomId);
+    String? targetRoomId = roomId;
+    String? targetSessionId = sessionId;
+    if (targetRoomId != null && targetRoomId.isEmpty) targetRoomId = null;
+    if (targetSessionId != null && targetSessionId.isEmpty) {
+      targetSessionId = null;
+    }
+    if (targetSessionId != null) {
+      var resolved = false;
+      for (final entry in _snapshot.sessions) {
+        if (entry.sessionId != targetSessionId) continue;
+        resolved = true;
+        if (targetRoomId == null) {
+          final rid = entry.roomId ?? entry.session.roomId;
+          if (rid != null && rid.isNotEmpty) targetRoomId = rid;
+        }
+        break;
+      }
+      if (!resolved &&
+          _snapshot.session.isActive &&
+          _snapshot.session.sessionId == targetSessionId &&
+          targetRoomId == null) {
+        final rid = _snapshot.session.roomId;
+        if (rid != null && rid.isNotEmpty) targetRoomId = rid;
+      }
+    } else if (_snapshot.session.isActive) {
+      if (targetRoomId == null) {
+        final rid = _snapshot.session.roomId;
+        if (rid != null && rid.isNotEmpty) {
+          targetRoomId = rid;
+        } else if (_snapshot.session.sessionId.isNotEmpty) {
+          targetSessionId = _snapshot.session.sessionId;
+        }
+      }
+    }
+    final scopeKey = _presetScopeKey(
+      _snapshot,
+      roomId: targetRoomId,
+      sessionId: targetSessionId,
+    );
     final toggleKey = _makePresetToggleKey(scopeKey, preset.id);
     final myRev = (_presetToggleRev[toggleKey] ?? 0) + 1;
     _presetToggleRev[toggleKey] = myRev;
@@ -2119,6 +2251,7 @@ class AppController extends ChangeNotifier {
         presetId: preset.id,
         enable: enable,
         roomId: targetRoomId,
+        sessionId: targetSessionId,
       );
       if (_presetToggleRev[toggleKey] == myRev) {
         _confirmedPresetUntil[toggleKey] =
@@ -2353,7 +2486,9 @@ class AppController extends ChangeNotifier {
             _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
       }
     });
-    _settingsWriteChain = op.then<void>((_) {}).catchError((_) {});
+    _settingsWriteChain = op.then<void>((_) {}).catchError((Object e) {
+      addLocalClientLog('warn', '配置开机自启失败: $e');
+    });
     return await op;
   }
 
@@ -2479,10 +2614,14 @@ class AppController extends ChangeNotifier {
   Future<String> uninstallWindowsService({
     void Function(String step)? onStep,
   }) async {
+    _reconnectTimer?.cancel();
     onStep?.call('停止并卸载服务…');
     final res = await _client.uninstallWindowsService();
-    final msg = (res['message'] as String?) ?? '已卸载 Windows 系统服务';
-    final needsHandoff = (res['needs_handoff'] as bool?) ?? false;
+    final msg = res['message'] is String
+        ? res['message'] as String
+        : '已卸载 Windows 系统服务';
+    final needsHandoff =
+        res['needs_handoff'] is bool ? res['needs_handoff'] as bool : false;
     if (needsHandoff) {
       onStep?.call('恢复便携核心…');
       _wsGeneration++;
@@ -2524,24 +2663,38 @@ class AppController extends ChangeNotifier {
       final op = _settingsWriteChain.then((_) async {
         if (_disposed || _settingsRevision != myRev) return;
         if (_coreConnected) {
-          final merged = _mergeOfflineSettingsDiff(
-            _lastServerSnapshot.settings,
-            offlineBase,
-            next,
-          );
-          await _client.updateSettings(merged);
-          _lastServerSnapshot = _lastServerSnapshot.copyWith(settings: merged);
-          if (_settingsRevision == myRev) {
-            _pendingOfflineSettings = null;
-            _offlineSettingsBaseline = null;
-            _confirmedSettingsUntil =
-                DateTime.now().add(_optimisticConfirmWindow);
+          _settingsWritesInFlight++;
+          try {
+            final merged = _mergeOfflineSettingsDiff(
+              _lastServerSnapshot.settings,
+              offlineBase,
+              next,
+            );
+            await _client.updateSettings(merged);
+            _lastServerSnapshot =
+                _lastServerSnapshot.copyWith(settings: merged);
+            if (_settingsRevision == myRev) {
+              _pendingOfflineSettings = null;
+              _offlineSettingsBaseline = null;
+              _confirmedSettingsUntil =
+                  DateTime.now().add(_optimisticConfirmWindow);
+              _snapshot = _snapshot.copyWith(
+                settings: merged,
+                recentLogs: _logs,
+              );
+              notifyListeners();
+            }
+          } finally {
+            _settingsWritesInFlight =
+                _settingsWritesInFlight > 0 ? _settingsWritesInFlight - 1 : 0;
           }
         } else {
           _pendingOfflineSettings = next;
         }
       });
-      _settingsWriteChain = op.catchError((_) {});
+      _settingsWriteChain = op.catchError((Object e) {
+        addLocalClientLog('warn', '离线转在线保存设置失败: $e');
+      });
       return;
     }
     _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
@@ -2564,9 +2717,13 @@ class AppController extends ChangeNotifier {
         _offlineSettingsBaseline = null;
         _confirmedSettingsUntil =
             DateTime.now().add(_optimisticConfirmWindow);
+        _snapshot = _snapshot.copyWith(settings: next, recentLogs: _logs);
+        notifyListeners();
       }
     });
-    _settingsWriteChain = op.catchError((_) {});
+    _settingsWriteChain = op.catchError((Object e) {
+      addLocalClientLog('warn', '保存设置失败: $e');
+    });
     try {
       await op;
     } catch (_) {
@@ -2604,13 +2761,19 @@ class AppController extends ChangeNotifier {
     if (_coreConnected) {
       try {
         await _client.clearLogs();
-      } catch (_) {}
+      } catch (e) {
+        addLocalClientLog('warn', '清空核心日志失败: $e');
+      }
     }
   }
 
   static final RegExp _inviteUriRe = RegExp(r'lanlink://\S+', caseSensitive: false);
   static final RegExp _transportUriRe = RegExp(
-    r'\b(tcp|udp|ws|wss|quic|ring)://(\[[^\]]+\]|[^/\s:"\x27,;\)\]]+)(:\d+)?',
+    r'\b(tcp|udp|ws|wss|quic|ring|https?)://(\[[^\]]+\]|[^/\s:"\x27,;\)\]]+)(:\d+)?',
+    caseSensitive: false,
+  );
+  static final RegExp _credentialParamRe = RegExp(
+    r'\b(token|secret|password|pass)\s*=\s*("[^"]*"|\x27[^\x27]*\x27|[^\s,;)]+)',
     caseSensitive: false,
   );
   static final RegExp _winUserPathRe =
@@ -2663,12 +2826,6 @@ class AppController extends ChangeNotifier {
     Iterable<String> sensitiveLiterals = const [],
   }) {
     var out = input;
-    for (final secret in sensitiveLiterals) {
-      final trimmed = secret.trim();
-      if (trimmed.length >= 3) {
-        out = out.replaceAll(trimmed, '[REDACTED]');
-      }
-    }
     out = out.replaceAll(_inviteUriRe, 'lanlink://[REDACTED]');
     out = out.replaceAllMapped(_transportUriRe, (m) {
       final scheme = m.group(1)!;
@@ -2679,6 +2836,22 @@ class AppController extends ChangeNotifier {
       }
       return '$scheme://[REDACTED_HOST]$port';
     });
+    out = out.replaceAllMapped(
+      _credentialParamRe,
+      (m) => '${m.group(1)}=[REDACTED]',
+    );
+    for (final secret in sensitiveLiterals) {
+      final trimmed = secret.trim();
+      if (trimmed.isEmpty) continue;
+      if (trimmed.length >= 3) {
+        out = out.replaceAll(trimmed, '[REDACTED]');
+      } else {
+        final boundaryRe = RegExp(
+          '(?<![A-Za-z0-9_])${RegExp.escape(trimmed)}(?![A-Za-z0-9_])',
+        );
+        out = out.replaceAll(boundaryRe, '[REDACTED]');
+      }
+    }
     out = out.replaceAllMapped(_winUserPathRe, (m) => '${m.group(1)}***');
     out = out.replaceAllMapped(_unixUserPathRe, (m) => '${m.group(1)}***');
     out = out.replaceAllMapped(_ipv4Re, (m) {
@@ -2741,10 +2914,13 @@ class AppController extends ChangeNotifier {
   }
 
   /// Build a truly sanitized, 4-section plain-text diagnostics report for troubleshooting.
-  String buildSanitizedDiagnosticLog({bool errorsOnly = false}) {
+  String buildSanitizedDiagnosticLog({
+    bool errorsOnly = false,
+    bool coreOnly = false,
+  }) {
     final diag = _snapshot.diagnostics;
     final sess = _snapshot.session;
-    final allLogs = logs;
+    final allLogs = coreOnly ? _logs : logs;
     final errorEntries = allLogs
         .where((l) => l.level == 'error' || l.level == 'warn')
         .toList();
@@ -2950,7 +3126,8 @@ class AppController extends ChangeNotifier {
         (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
       );
       return files.take(5).toList();
-    } catch (_) {
+    } catch (e) {
+      addLocalClientLog('warn', '扫描最近备份文件失败: $e');
       return const [];
     }
   }
@@ -2968,6 +3145,7 @@ class AppController extends ChangeNotifier {
     _reconnectTimer?.cancel();
     _wsSub?.cancel();
     _androidEventSub?.cancel();
+    _androidEventSub = null;
     _client.onClientLog = null;
     _client.dispose();
     super.dispose();

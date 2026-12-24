@@ -40,6 +40,12 @@ use crate::wol::WolRelayListener;
 const MAX_RECENT_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB rolling log file
 pub const MAX_CONCURRENT_SESSIONS: usize = if cfg!(target_os = "android") { 1 } else { 4 };
+pub(crate) const MAX_GAME_PRESETS: usize = 64;
+
+/// Returns true when two port-forward protocol selectors can contend for the same local port.
+pub(crate) fn protocols_overlap(a: PortProtocol, b: PortProtocol) -> bool {
+    a == PortProtocol::Both || b == PortProtocol::Both || a == b
+}
 
 /// Runtime state for a single live room session (Desktop supports up to 4 concurrent slots;
 /// Android is strictly single-session due to OS single-VpnService constraint).
@@ -299,6 +305,8 @@ pub struct AppState {
     pub(crate) poke_cooldowns: Mutex<HashMap<(String, Ipv4Addr), Instant>>,
     pub(crate) failover_cooldowns: Mutex<HashMap<String, Instant>>,
     pub(crate) crash_restarts: Mutex<HashMap<String, (u32, Instant)>>,
+    /// First instant a session slot observed sustained direct-UDP packet loss above threshold.
+    pub(crate) udp_p2p_loss_since: Mutex<HashMap<(String, u64), Instant>>,
     pub update_info: RwLock<Option<UpdateInfo>>,
     pub logs: RwLock<VecDeque<LogEntry>>,
     log_seq: AtomicU64,
@@ -513,6 +521,7 @@ impl AppState {
             poke_cooldowns: Mutex::new(HashMap::new()),
             failover_cooldowns: Mutex::new(HashMap::new()),
             crash_restarts: Mutex::new(HashMap::new()),
+            udp_p2p_loss_since: Mutex::new(HashMap::new()),
             update_info: RwLock::new(None),
             logs: RwLock::new(initial_logs),
             log_seq: AtomicU64::new(next_log_seq),
@@ -1318,15 +1327,37 @@ impl AppState {
                     &dev,
                 )
                 .await?;
-                *slot.fw_subnet_cidr.write().await = Some(cidr.clone());
-                // If this slot disconnected while we were applying firewall rules, clean up immediately
-                let still_exists = self
+                // Re-check the live slot by (session_id, gen) and confirm it is still the same
+                // active TUN subnet before publishing `fw_subnet_cidr`; otherwise clean up the
+                // orphan rule immediately when no other active TUN session uses this subnet.
+                let current_slot = self
                     .sessions
                     .read()
                     .await
                     .iter()
-                    .any(|x| x.session_id == slot.session_id);
-                if !still_exists {
+                    .find(|x| x.session_id == slot.session_id && x.gen == slot.gen)
+                    .cloned();
+                let still_current = if let Some(cur) = current_slot {
+                    let s = cur.info.read().await;
+                    if matches!(s.status, SessionStatus::Connected | SessionStatus::Starting)
+                        && s.mode == crate::models::NetworkMode::Tun
+                    {
+                        let ip_str = if !s.host_virtual_ip.is_empty() {
+                            s.host_virtual_ip.as_str()
+                        } else {
+                            crate::easytier::HOST_DEFAULT_VIP
+                        };
+                        let (a, b, c) = crate::easytier::parse_subnet_prefix(ip_str);
+                        format!("{a}.{b}.{c}.0/24") == cidr
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if still_current {
+                    *slot.fw_subnet_cidr.write().await = Some(cidr.clone());
+                } else {
                     let used_elsewhere = self
                         .any_active_tun_uses_subnet(&cidr, Some(&slot.session_id))
                         .await;
@@ -1409,7 +1440,9 @@ impl AppState {
                 return Err("自定义 MTU 需在 1200~1420 之间（推荐 1360 或 1280）".into());
             }
         }
+        let was_pro_mode = self.persisted.read().await.settings.pro_mode;
         let switched_to_simple = !new_settings.pro_mode;
+        let switched_to_pro = new_settings.pro_mode && !was_pro_mode;
         let dirty_reason = self
             .mutate_persisted(|cfg| {
                 let mut reason: Option<&'static str> = None;
@@ -1474,6 +1507,53 @@ impl AppState {
                     let mut info = slot.info.write().await;
                     info.discovered_routes.clear();
                     info.allow_wol_relay = false;
+                }
+            }
+        } else if switched_to_pro {
+            // Simple -> Pro transition: rehydrate live slots from the saved room so the next
+            // hot-reload picks up Pro fields without overriding explicit per-call disables later.
+            let _op_guard = self.session_op_lock.lock().await;
+            let rooms = self.persisted.read().await.rooms.clone();
+            let slots = self.sessions.read().await.clone();
+            for slot in slots {
+                let Some(ref rid) = slot.room_id else {
+                    continue;
+                };
+                let Some(room) = rooms.iter().find(|r| &r.id == rid) else {
+                    continue;
+                };
+                let stored_secret = self
+                    .store
+                    .decrypt_secret(&room.encrypted_secret)
+                    .ok();
+                let mut lr = slot.last_req.write().await;
+                let identity_ok = lr.room_name == room.room_name
+                    && lr.role == room.role
+                    && stored_secret
+                        .as_deref()
+                        .is_some_and(|secret| secret == lr.room_secret.trim());
+                if !identity_ok {
+                    continue;
+                }
+                if lr.virtual_ip_override.is_none() {
+                    lr.virtual_ip_override = room.local_virtual_ip.clone();
+                }
+                if lr.proxy_networks.is_empty() && !room.proxy_networks.is_empty() {
+                    lr.proxy_networks = room.proxy_networks.clone();
+                }
+                if lr.accept_routes.is_empty() && !room.accept_routes.is_empty() {
+                    lr.accept_routes = room.accept_routes.clone();
+                }
+                if !lr.allow_wol_relay && room.allow_wol_relay {
+                    lr.allow_wol_relay = true;
+                }
+                if lr.allow_wol_relay
+                    && room.wol_whitelist_only
+                    && lr.wol_allowed_macs.is_none()
+                {
+                    lr.wol_allowed_macs = Some(
+                        room.wol_devices.iter().map(|d| d.mac.clone()).collect(),
+                    );
                 }
             }
         }
@@ -1708,6 +1788,11 @@ impl AppState {
                     if !ip.is_private() || crate::network::is_proxy_fake_ipv4(ip) {
                         return Err(format!("备份房间 `{label}` 的房主虚拟 IP 必须是私有内网地址"));
                     }
+                    if ip.octets()[3] == 0 || ip.octets()[3] == 255 {
+                        return Err(format!(
+                            "备份房间 `{label}` 的房主虚拟 IP 末位不能为 0 或 255: {s}"
+                        ));
+                    }
                     Ok::<String, String>(ip.to_string())
                 })
                 .transpose()?;
@@ -1723,9 +1808,34 @@ impl AppState {
                     if !ip.is_private() || crate::network::is_proxy_fake_ipv4(ip) {
                         return Err(format!("备份房间 `{label}` 的固定虚拟 IP 必须是私有内网地址"));
                     }
+                    if ip.octets()[3] == 0 || ip.octets()[3] == 255 {
+                        return Err(format!(
+                            "备份房间 `{label}` 的固定虚拟 IP 末位不能为 0 或 255: {s}"
+                        ));
+                    }
                     Ok::<String, String>(ip.to_string())
                 })
                 .transpose()?;
+            if let (Some(ref h), Some(ref l)) = (&host_vip, &local_vip) {
+                let h_ip: std::net::Ipv4Addr = h
+                    .parse()
+                    .map_err(|_| format!("备份房间 `{label}` 的房主虚拟 IP 无效"))?;
+                let l_ip: std::net::Ipv4Addr = l
+                    .parse()
+                    .map_err(|_| format!("备份房间 `{label}` 的固定虚拟 IP 无效"))?;
+                if h_ip == l_ip {
+                    return Err(format!(
+                        "备份房间 `{label}` 的固定虚拟 IP 不能与房主虚拟 IP 相同"
+                    ));
+                }
+                let ho = h_ip.octets();
+                let lo = l_ip.octets();
+                if ho[0] != lo[0] || ho[1] != lo[1] || ho[2] != lo[2] {
+                    return Err(format!(
+                        "备份房间 `{label}` 的固定虚拟 IP 必须与房主虚拟 IP 在同一 /24 网段"
+                    ));
+                }
+            }
 
             let mut proxy_networks = Vec::new();
             for pn in &raw_room.proxy_networks {
@@ -1841,7 +1951,12 @@ impl AppState {
                 civ6_addon: raw_room.civ6_addon,
                 broadcast_relay: raw_room.broadcast_relay,
                 broadcast_ports,
-                game_presets: raw_room.game_presets.iter().take(16).cloned().collect(),
+                game_presets: raw_room
+                    .game_presets
+                    .iter()
+                    .take(MAX_GAME_PRESETS)
+                    .cloned()
+                    .collect(),
                 host_virtual_ip: host_vip,
                 local_virtual_ip: local_vip,
                 proxy_networks,
@@ -2033,7 +2148,7 @@ impl AppState {
                     };
                     let dup = cfg.port_forwards.iter().any(|existing| {
                         existing.room_id.as_deref() == Some(rid.as_str())
-                            && existing.protocol == pf.protocol
+                            && protocols_overlap(existing.protocol, pf.protocol)
                             && existing.local_port == pf.local_port
                     });
                     if dup {

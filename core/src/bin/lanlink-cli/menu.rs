@@ -16,7 +16,8 @@ use crate::daemon::{
 use crate::ui::{
     check_linux_tun_hint, extract_invite_token, format_cli_error, mode_label, mode_short,
     press_enter_to_continue, print_invite_card, print_peers_table, print_rooms_list,
-    print_status_card, prompt_sync, role_label, sanitize_for_terminal, status_label, Palette,
+    print_status_card, prompt_secret, prompt_sync, role_label, sanitize_for_terminal, status_label,
+    Palette,
 };
 use crate::upgrade::{do_uninstall_command, do_update_command};
 
@@ -244,7 +245,7 @@ fn menu_join_invite(client: &DaemonClient, pal: Palette) -> io::Result<()> {
         }
     };
     let secret = if payload.room_secret.as_deref().unwrap_or("").is_empty() {
-        let Some(s) = prompt_sync("该口令不含密码，请输入房间密码: ")? else {
+        let Some(s) = prompt_secret("该口令不含密码，请输入房间密码: ")? else {
             return Ok(());
         };
         if s.is_empty() {
@@ -457,7 +458,7 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                 return Ok(());
             }
             let rn = prompt_sync("自定义房间号 (留空自动生成): ")?.unwrap_or_default();
-            let rs = prompt_sync("自定义房间密码 (留空自动生成): ")?.unwrap_or_default();
+            let rs = prompt_secret("自定义房间密码 (留空自动生成): ")?.unwrap_or_default();
             let m = prompt_sync("连接模式 (1=TUN  2=No-TUN) [1]: ")?.unwrap_or_default();
             let br = prompt_sync("开启局域网广播转发 (MC/局域网刷房)? [y/N]: ")?
                 .unwrap_or_default();
@@ -469,14 +470,19 @@ fn menu_rooms_manage(client: &DaemonClient, pal: Palette) -> io::Result<()> {
             let created_res = if rn.is_empty() && rs.is_empty() && !br.eq_ignore_ascii_case("y") {
                 client.create_quick_room(Some(label), Some(mode))
             } else {
-                let gen_suffix = &generate_random_token()[..6];
+                let suffix_token = generate_random_token();
+                let gen_suffix = suffix_token.get(..6).unwrap_or(suffix_token.as_str());
                 let room_name = if rn.is_empty() {
                     format!("lanlink-{gen_suffix}")
                 } else {
                     rn
                 };
                 let room_secret = if rs.is_empty() {
-                    generate_random_token()[..12].to_string()
+                    let secret_token = generate_random_token();
+                    secret_token
+                        .get(..12)
+                        .unwrap_or(secret_token.as_str())
+                        .to_string()
                 } else {
                     rs
                 };
@@ -594,10 +600,12 @@ fn menu_stop_or_restart(
             }
             Err(e) => pal.err(&format_cli_error(&e)),
         },
-        "4" => {
-            stop_daemon_service(data_dir, Some(client), pal);
-            return Ok(true);
-        }
+        "4" => match stop_daemon_service(data_dir, Some(client), pal) {
+            Ok(()) => return Ok(true),
+            Err(e) => {
+                pal.err(&format_cli_error(&e));
+            }
+        },
         _ => return Ok(false),
     }
     press_enter_to_continue(pal);
@@ -710,29 +718,33 @@ fn menu_mode_and_ports(client: &DaemonClient, pal: Palette) -> io::Result<()> {
                 return Ok(());
             }
             let proto_s = prompt_sync("协议 (tcp / udp) [tcp]: ")?.unwrap_or_default();
-            let protocol = if proto_s.eq_ignore_ascii_case("udp") {
-                PortProtocol::Udp
-            } else {
-                PortProtocol::Tcp
+            let protocol = match proto_s.trim().to_ascii_lowercase().as_str() {
+                "" | "tcp" => PortProtocol::Tcp,
+                "udp" => PortProtocol::Udp,
+                _ => {
+                    pal.err("协议无效：仅支持 tcp / udp（留空默认 tcp）");
+                    return Ok(());
+                }
             };
             let Some(port_s) = prompt_sync("端口号 (1-65535): ")? else {
                 return Ok(());
             };
-            if let Ok(port) = port_s.parse::<u16>() {
-                match client.add_port_forward(&AddPortForwardRequest {
-                    name,
-                    protocol,
-                    local_port: port,
-                    remote_port: port,
-                    preset_id: None,
-                    room_id: None,
-                    remote_ip: None,
-                }) {
-                    Ok(()) => pal.ok("已添加端口转发规则"),
-                    Err(e) => pal.err(&format_cli_error(&e)),
+            match port_s.trim().parse::<u16>() {
+                Ok(port) if port >= 1 => {
+                    match client.add_port_forward(&AddPortForwardRequest {
+                        name,
+                        protocol,
+                        local_port: port,
+                        remote_port: port,
+                        preset_id: None,
+                        room_id: None,
+                        remote_ip: None,
+                    }) {
+                        Ok(()) => pal.ok("已添加端口转发规则"),
+                        Err(e) => pal.err(&format_cli_error(&e)),
+                    }
                 }
-            } else {
-                pal.err("端口号无效");
+                _ => pal.err("端口号无效（须为 1-65535 的整数）"),
             }
         }
         "5" => {
@@ -895,13 +907,18 @@ fn menu_system_settings(client: &DaemonClient, data_dir: &Path, pal: Palette) ->
     };
     println!("\n{}--- 系统设置 & 诊断 ---{}", pal.cyan, pal.reset);
     println!("  当前昵称 : {}", sanitize_for_terminal(&snap.settings.nickname));
-    println!("  配置目录 : {}", data_dir.display());
+    println!(
+        "  配置目录 : {}",
+        sanitize_for_terminal(&data_dir.display().to_string())
+    );
     println!(
         "  EasyTier : {}",
-        snap.diagnostics
-            .easytier_path
-            .as_deref()
-            .unwrap_or("未检测到")
+        sanitize_for_terminal(
+            snap.diagnostics
+                .easytier_path
+                .as_deref()
+                .unwrap_or("未检测到"),
+        )
     );
     println!();
     println!("  1. 修改联机昵称");

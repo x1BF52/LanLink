@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 typedef _FindWindowWNative = IntPtr Function(
   Pointer<Utf16> lpClassName,
@@ -365,7 +366,9 @@ void releaseSingleInstanceWindows() {
 /// Uses `isLeaf: true` for `SetLastError` -> `CreateMutexW` -> `GetLastError` so Dart VM
 /// safepoints/GC never clobber Win32's thread-local `LastError` between calls.
 /// When launched via `--after-update` (`LANLINK_AFTER_UPDATE=1`), waits up to 15s for the
-/// previous instance to finish exiting instead of spawning a competing instance.
+/// previous instance to finish exiting instead of spawning a competing instance. If the mutex
+/// is still marked owned after 15s but no surviving old Flutter window exists, allows takeover
+/// so the relaunched app never silently disappears.
 bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
   if (!Platform.isWindows) return true;
   if (_singleInstanceMutexHandle != 0) return true;
@@ -402,19 +405,50 @@ bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
         final handle = createMutexW(nullptr, 0, mutexName);
         final lastErr = getLastError();
 
-        // ERROR_ALREADY_EXISTS = 183
-        if (handle != 0 && lastErr == 183) {
-          closeHandle(handle);
+        // ERROR_ALREADY_EXISTS = 183: judge ownership by LastError, not handle alone,
+        // so a null handle paired with 183 never falls through to a competing instance.
+        if (lastErr == 183) {
+          if (handle != 0) {
+            closeHandle(handle);
+          } else {
+            debugPrint(
+              '[LanLink] CreateMutexW returned handle=0 with ERROR_ALREADY_EXISTS (183).',
+            );
+          }
           if (isAfterUpdate && attempt + 1 < maxAttempts) {
             sleep(const Duration(milliseconds: 200));
             continue;
           }
-          _bringExistingWindowToFrontWindows(windowTitle);
+          final activated = _bringExistingWindowToFrontWindows(windowTitle);
+          if (isAfterUpdate && !activated) {
+            debugPrint(
+              '[LanLink] --after-update mutex still held after retries, but no live old '
+              'window exists; taking over startup instead of exiting.',
+            );
+            break;
+          }
+          debugPrint(
+            '[LanLink] Single-instance mutex already exists (183); '
+            'brought existing window to front: $activated.',
+          );
           return false;
         }
+
         if (handle != 0) {
           _singleInstanceMutexHandle = handle;
           return true;
+        }
+
+        // handle == 0 with lastErr != 183: mutex creation genuinely failed (ACL, security
+        // software hook, etc.) — never confuse this with ERROR_ALREADY_EXISTS. Log loudly;
+        // avoid killing a legitimate normal startup solely because AV blocked CreateMutexW.
+        debugPrint(
+          '[LanLink] CreateMutexW failed (handle=0, lastError=$lastErr, '
+          'isAfterUpdate=$isAfterUpdate).',
+        );
+        if (isAfterUpdate && attempt + 1 < maxAttempts) {
+          sleep(const Duration(milliseconds: 200));
+          continue;
         }
         break;
       }
@@ -422,12 +456,13 @@ bool acquireSingleInstanceWindows({String windowTitle = 'LanLink'}) {
       calloc.free(mutexName);
     }
     return true;
-  } catch (_) {
+  } catch (e, st) {
+    debugPrint('[LanLink] acquireSingleInstanceWindows error: $e\n$st');
     return true;
   }
 }
 
-void _bringExistingWindowToFrontWindows(String windowTitle) {
+bool _bringExistingWindowToFrontWindows(String windowTitle) {
   try {
     final user32 = _user32Dll;
     final findWindowW =
@@ -472,17 +507,30 @@ void _bringExistingWindowToFrontWindows(String windowTitle) {
         showWindow(hwnd, 9);
       }
       setForegroundWindow(hwnd);
+      return true;
     }
-  } catch (_) {}
+  } catch (e) {
+    debugPrint('[LanLink] Failed to activate existing window: $e');
+  }
+  return false;
 }
 
 /// Opens Windows Explorer and highlights [filePath], falling back to opening its parent folder.
 Future<void> revealFileInOsManager(String filePath) async {
   final file = File(filePath);
   final parentPath = file.parent.path;
+  // Reject embedded quotes for Explorer `/select,"..."` so a crafted filename cannot
+  // terminate the quoted token and inject extra Explorer switches. Fall back to parent dir.
+  final hasQuote = filePath.contains('"');
+  if (hasQuote) {
+    debugPrint(
+      '[LanLink] revealFileInOsManager: path contains double quotes; '
+      'opening parent directory without /select.',
+    );
+  }
   try {
     if (Platform.isWindows) {
-      if (file.existsSync()) {
+      if (!hasQuote && file.existsSync()) {
         // Use ShellExecuteW so Explorer receives the exact `/select,"<path>"` token cleanly
         // even when filePath contains spaces or special characters.
         final shell32 = _shell32Dll;

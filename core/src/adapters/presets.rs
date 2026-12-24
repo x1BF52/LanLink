@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::models::{GamePreset, PortProtocol, PresetPort};
@@ -271,26 +272,60 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
     let builtin_ids: std::collections::HashSet<String> =
         presets.iter().map(|p| p.id.clone()).collect();
     let plugins_dir = data_dir.join("plugins");
+    let Ok(dir_meta) = fs::symlink_metadata(&plugins_dir) else {
+        return presets;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        tracing::warn!(
+            "Skipping symlink or non-directory plugins folder: {}",
+            plugins_dir.display()
+        );
+        return presets;
+    }
     let Ok(entries) = fs::read_dir(&plugins_dir) else {
         return presets;
     };
 
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
     paths.sort();
+    paths.truncate(64);
 
-    for path in paths {
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+    const MAX_EXTERNAL_PLUGINS: usize = 256;
+    let mut external_count: usize = 0;
+
+    'files: for path in paths {
+        if external_count >= MAX_EXTERNAL_PLUGINS {
+            break;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let Ok(path_meta) = fs::symlink_metadata(&path) else {
             tracing::warn!("Skipping unreadable game plugin path: {}", path.display());
             continue;
         };
-        if !meta.file_type().is_file() {
+        if path_meta.file_type().is_symlink() || !path_meta.is_file() {
             tracing::warn!(
                 "Skipping non-regular or symlink game plugin: {}",
                 path.display()
             );
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            tracing::warn!("Skipping unreadable game plugin file: {}", path.display());
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            tracing::warn!("Skipping game plugin with unreadable handle metadata: {}", path.display());
+            continue;
+        };
+        if !meta.is_file() {
+            tracing::warn!("Skipping non-regular game plugin handle: {}", path.display());
             continue;
         }
         if meta.len() > 256 * 1024 {
@@ -301,9 +336,13 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             );
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let mut raw = String::new();
+        if file.take(256 * 1024 + 1).read_to_string(&mut raw).is_err()
+            || raw.len() > 256 * 1024
+        {
+            tracing::warn!("Skipping oversized or unreadable game plugin: {}", path.display());
             continue;
-        };
+        }
         let Ok(root_val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             tracing::warn!("Skipping invalid game plugin JSON: {}", path.display());
             continue;
@@ -317,7 +356,10 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             }
         };
 
-        for item_val in raw_items {
+        for item_val in raw_items.into_iter().take(512) {
+            if external_count >= MAX_EXTERNAL_PLUGINS {
+                break 'files;
+            }
             if let Some(sv) = item_val.get("schema_version") {
                 if sv.as_u64() != Some(1) {
                     tracing::warn!(
@@ -354,6 +396,12 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             {
                 tracing::warn!("Skipping plugin with empty, oversized, or control/format-char fields: {}", path.display());
                 continue;
+            }
+            // Deduplicate identical (protocol, port) entries within a plugin (keep first label).
+            {
+                let mut seen_ports: std::collections::HashSet<(crate::models::PortProtocol, u16)> =
+                    std::collections::HashSet::new();
+                p.ports.retain(|pp| seen_ports.insert((pp.protocol, pp.port)));
             }
             if p.ports.len() > 32 {
                 tracing::warn!(
@@ -398,16 +446,16 @@ pub fn load_all_game_presets(data_dir: &Path) -> Vec<GamePreset> {
             p.id = id;
             p.name_zh = name_zh;
             p.is_external_plugin = true;
-            if let Some(slot) = presets.iter_mut().find(|existing| existing.id == p.id) {
+            if presets.iter().any(|existing| existing.id == p.id) {
                 tracing::warn!(
-                    "External plugin `{}` from {} overrides earlier external plugin with same id",
+                    "Skipping duplicate external plugin id `{}` from {} (keeping first definition)",
                     p.id,
                     path.display()
                 );
-                *slot = p;
-            } else {
-                presets.push(p);
+                continue;
             }
+            presets.push(p);
+            external_count += 1;
         }
     }
 

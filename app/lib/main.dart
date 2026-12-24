@@ -332,18 +332,27 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     _exiting = true;
     cleanupWindowsSystemNotification();
     final fut = () async {
+      var coreShutdownDone = false;
       try {
         // Hide the main window immediately so closing feels instant while core/EasyTier cleans up.
         if (DesktopWindowService.instance.isDesktopWindowActive) {
           await DesktopWindowService.instance.hideToTray();
         }
         await _controller.shutdownCleanly();
-        releaseSingleInstanceWindows();
+        coreShutdownDone = true;
         await DesktopWindowService.instance.destroyAndExit();
+        releaseSingleInstanceWindows();
         if (Platform.isWindows || Platform.isLinux) {
           exit(0);
         }
       } catch (e, st) {
+        if (coreShutdownDone && (Platform.isWindows || Platform.isLinux)) {
+          debugPrint(
+            'LanLinkApp: core already shut down but native window teardown failed ($e); exiting with code 1',
+          );
+          releaseSingleInstanceWindows();
+          exit(1);
+        }
         _exitFuture = null;
         _exiting = false;
         final stackFirst = st
@@ -356,6 +365,34 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
         AppController.recordGlobalClientError(
           stackFirst.isEmpty ? 'AppExit: $e' : 'AppExit: $e @ $stackFirst',
         );
+        debugPrint('LanLinkApp: clean exit aborted, restoring main window: $e');
+        // We hid the window before shutdownCleanly(); never leave a hidden orphan process
+        // behind when aborting exit. Restore the UI, or tear down the native window if restore fails.
+        var restored = false;
+        try {
+          restored = await DesktopWindowService.instance.showFromTray();
+        } catch (restoreError, restoreStack) {
+          debugPrint(
+            'LanLinkApp: failed to restore window ($restoreError); '
+            'destroying window to avoid hidden orphan.\n$restoreStack',
+          );
+        }
+        if (!restored && (Platform.isWindows || Platform.isLinux)) {
+          debugPrint(
+            'LanLinkApp: window restore unavailable; destroying window and exiting with code 1',
+          );
+          try {
+            await DesktopWindowService.instance.destroyAndExit();
+          } catch (_) {}
+          exit(1);
+        }
+        final exitFailureMessage =
+            restored ? '退出失败，已恢复主窗口：$e' : '退出应用失败：$e';
+        _controller.addLocalClientLog('error', exitFailureMessage);
+        final ctx = _navKey.currentContext;
+        if (ctx != null && ctx.mounted) {
+          ctx.showToast(exitFailureMessage, tone: ToastTone.error);
+        }
         rethrow;
       }
     }();
@@ -377,10 +414,10 @@ class _LanLinkAppState extends State<LanLinkApp> with WidgetsBindingObserver {
     cleanupWindowsSystemNotification();
     try {
       await _controller.shutdownCleanly();
-      releaseSingleInstanceWindows();
       if (DesktopWindowService.instance.isDesktopWindowActive) {
         await DesktopWindowService.instance.destroyAndExit();
       }
+      releaseSingleInstanceWindows();
     } catch (_) {}
     return AppExitResponse.exit;
   }
@@ -564,7 +601,9 @@ class _LanLinkShellState extends State<LanLinkShell>
   @override
   void initState() {
     super.initState();
-    _wasConnected = widget.controller.snapshot.session.isConnected;
+    final snapshot = widget.controller.snapshot;
+    _wasConnected = snapshot.sessions.any((e) => e.session.isConnected) ||
+        snapshot.session.isConnected;
     if (_wasConnected) {
       _activeTab = NavTab.liveRoom;
     }
@@ -705,8 +744,14 @@ class _LanLinkShellState extends State<LanLinkShell>
       if (!mounted) return;
       // Avoid stacking a clipboard prompt over another active modal dialog (e.g. after UAC return)
       if (ModalRoute.of(context)?.isCurrent != true) return;
-      if (c.snapshot.session.isConnected &&
-          c.snapshot.session.roomName == payload.roomName) {
+      final alreadyInRoom = c.snapshot.sessions.any(
+            (e) =>
+                e.session.isActive &&
+                e.session.roomName == payload.roomName,
+          ) ||
+          (c.snapshot.session.isConnected &&
+              c.snapshot.session.roomName == payload.roomName);
+      if (alreadyInRoom) {
         _lastPromptedClipboardCode = code;
         return;
       }
@@ -735,10 +780,19 @@ class _LanLinkShellState extends State<LanLinkShell>
     final c = widget.controller;
     try {
       if (!c.snapshot.session.isActive) {
+        if (c.busy) return;
         final ready = await ensureCoreElevatedForRoom(context, c);
         if (!ready) return;
+        // Re-check after awaiting UAC: state may have changed while the prompt was open,
+        // and calling toggleConnection() on an active session would disconnect it instead.
+        if (!c.snapshot.session.isActive && !c.busy) {
+          await c.toggleConnection();
+        }
+        return;
       }
-      await c.toggleConnection();
+      if (!c.busy) {
+        await c.toggleConnection();
+      }
     } catch (e) {
       if (mounted) context.showToast(e.toString());
     }

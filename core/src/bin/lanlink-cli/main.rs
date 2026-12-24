@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[cfg(all(unix, not(target_os = "android")))]
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use tokio::sync::Notify;
@@ -29,8 +29,8 @@ use crate::commands::{
 #[cfg(all(unix, not(target_os = "android")))]
 use crate::daemon::{has_procd_init, has_systemd_unit, is_unix_root};
 use crate::daemon::{
-    default_cli_data_dir, run_daemon_mode, stop_daemon_service, wait_daemon_shutdown_signal,
-    DaemonClient,
+    default_cli_data_dir, is_pid_alive, run_daemon_mode, stop_daemon_service,
+    wait_daemon_shutdown_signal, DaemonClient,
 };
 use crate::menu::{print_relays_table, run_interactive_panel};
 use crate::relay_server::{do_relay_server_command, RelayServerCmdOpts};
@@ -537,6 +537,45 @@ async fn run_legacy_foreground(
 // Entrypoint
 // ============================================================================
 
+fn restart_standalone_daemon(
+    data_dir: &std::path::Path,
+    easytier_dir: Option<&std::path::Path>,
+    pal: Palette,
+) -> Result<(), String> {
+    let old_pid = DaemonClient::try_connect(data_dir).map(|client| client.pid);
+    stop_daemon_service(data_dir, None, pal)?;
+    if let Some(pid) = old_pid {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if !is_pid_alive(pid) && DaemonClient::try_connect(data_dir).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if is_pid_alive(pid) {
+            return Err(format!(
+                "旧后台守护进程 (PID {pid}) 在超时时间内仍未退出，已取消重启以避免误报成功"
+            ));
+        }
+        if DaemonClient::try_connect(data_dir).is_some() {
+            return Err(format!(
+                "旧后台守护进程 (PID {pid}) 停止后仍有服务在监听，已取消重启以避免误报成功"
+            ));
+        }
+    } else {
+        for _ in 0..20 {
+            if DaemonClient::try_connect(data_dir).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let client = DaemonClient::ensure_running(data_dir, easytier_dir, pal)?;
+    pal.ok(&format!("后台守护进程已重启 (PID {})", client.pid));
+    Ok(())
+}
+
 fn main() {
     let args = CliArgs::parse();
     let pal = Palette::detect();
@@ -775,8 +814,7 @@ fn main() {
         }
         Some(Commands::Stop { current, daemon }) => {
             if daemon {
-                stop_daemon_service(&data_dir, None, pal);
-                Ok(())
+                stop_daemon_service(&data_dir, None, pal)
             } else if let Some(client) = DaemonClient::try_connect(&data_dir) {
                 client.snapshot().and_then(|snap| {
                     if current {
@@ -826,35 +864,11 @@ fn main() {
                         Err(e) => Err(e),
                     }
                 } else {
-                    stop_daemon_service(&data_dir, None, pal);
-                    for _ in 0..20 {
-                        if DaemonClient::try_connect(&data_dir).is_none() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                    DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).map(
-                        |c| {
-                            pal.ok(&format!("后台守护进程已重启 (PID {})", c.pid));
-                        },
-                    )
+                    restart_standalone_daemon(&data_dir, easytier_dir.as_deref(), pal)
                 }
                 #[cfg(not(all(unix, not(target_os = "android"))))]
                 {
-                    stop_daemon_service(&data_dir, None, pal);
-                    for _ in 0..20 {
-                        if DaemonClient::try_connect(&data_dir).is_none() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                    DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).map(
-                        |c| {
-                            pal.ok(&format!("后台守护进程已重启 (PID {})", c.pid));
-                        },
-                    )
+                    restart_standalone_daemon(&data_dir, easytier_dir.as_deref(), pal)
                 }
             } else {
                 DaemonClient::ensure_running(&data_dir, easytier_dir.as_deref(), pal).and_then(
@@ -1004,6 +1018,7 @@ fn main() {
                 let snap = client.snapshot()?;
                 let mut next = snap.settings.clone();
                 let mut changed = false;
+                let mut pro_transport_requested = false;
                 if let Some(nick) = nickname.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
                 {
                     next.nickname = nick;
@@ -1019,22 +1034,34 @@ fn main() {
                     changed = true;
                 }
                 if let Some(v) = quic {
-                    next.enable_quic_proxy = v.eq_ignore_ascii_case("on");
+                    let enabled = v.eq_ignore_ascii_case("on");
+                    if enabled {
+                        pro_transport_requested = true;
+                    }
+                    next.enable_quic_proxy = enabled;
                     changed = true;
                 }
                 if let Some(v) = latency_first {
-                    next.latency_first = v.eq_ignore_ascii_case("on");
+                    let enabled = v.eq_ignore_ascii_case("on");
+                    if enabled {
+                        pro_transport_requested = true;
+                    }
+                    next.latency_first = enabled;
                     changed = true;
                 }
                 if changed {
                     client.update_settings(&next)?;
                     pal.ok("配置参数已更新");
                 }
+                if !next.pro_mode && pro_transport_requested {
+                    pal.warn("当前专业组网模式未开启（pro_mode = false），`--quic` / `--latency-first` 仅在专业组网模式下生效；请先执行 `lanlink config --pro-mode on`。");
+                }
                 if let Some(uri) = add_relay
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    let safe_uri = sanitize_for_terminal(uri);
                     let exists = snap
                         .relays
                         .iter()
@@ -1048,7 +1075,9 @@ fn main() {
                                 "notes": "CLI/Docker",
                             }),
                         )?;
-                        pal.ok(&format!("已添加自定义节点: {uri}"));
+                        pal.ok(&format!("已添加自定义节点: {safe_uri}"));
+                    } else {
+                        pal.info(&format!("自定义节点已存在，未重复添加: {safe_uri}"));
                     }
                 }
                 if !changed && add_relay.is_none() {

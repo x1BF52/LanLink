@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,10 +38,26 @@ const MAX_RATE_LIMIT_PEERS: usize = 256;
 
 /// Parse a Minecraft Java LAN multicast payload:
 /// `[MOTD]Alice's World[/MOTD][AD]54321[/AD]` -> `Some(("Alice's World", 54321))`.
+/// Locate the real `[AD]<port>[/AD]` value byte range strictly after `[/MOTD]` (using `rfind("[AD]")`
+/// so a forged `[AD]` inside the MOTD text can never shadow the genuine port tag).
+fn find_mc_ad_value_range(text: &str) -> Option<(usize, usize)> {
+    let search_base = if let Some(m_start) = text.find("[MOTD]") {
+        let content_start = m_start + 6;
+        let rel_end = text[content_start..].find("[/MOTD]")?;
+        content_start + rel_end + 7 // len("[/MOTD]") == 7
+    } else {
+        0
+    };
+    let tail = &text[search_base..];
+    let rel_ad = tail.rfind("[AD]")?;
+    let ad_start = search_base + rel_ad + 4;
+    let ad_end = text[ad_start..].find("[/AD]")? + ad_start;
+    Some((ad_start, ad_end))
+}
+
 pub fn parse_mc_java_announce(payload: &[u8]) -> Option<(String, u16)> {
     let text = std::str::from_utf8(payload).ok()?;
-    let ad_start = text.find("[AD]")? + 4;
-    let ad_end = text[ad_start..].find("[/AD]")? + ad_start;
+    let (ad_start, ad_end) = find_mc_ad_value_range(text)?;
     let port = text[ad_start..ad_end].trim().parse::<u16>().ok()?;
     if port == 0 {
         return None;
@@ -64,9 +80,15 @@ pub fn parse_mc_java_announce(payload: &[u8]) -> Option<(String, u16)> {
 /// Rewrite `[AD]<old_port>[/AD]` inside a Minecraft Java LAN announce to `[AD]<new_port>[/AD]`,
 /// preserving the original MOTD bytes cleanly.
 pub fn rewrite_mc_java_announce_port(payload: &[u8], new_port: u16) -> Option<Vec<u8>> {
+    if new_port == 0 {
+        return None;
+    }
     let text = std::str::from_utf8(payload).ok()?;
-    let ad_start = text.find("[AD]")? + 4;
-    let ad_end = text[ad_start..].find("[/AD]")? + ad_start;
+    let (ad_start, ad_end) = find_mc_ad_value_range(text)?;
+    let orig_port = text[ad_start..ad_end].trim().parse::<u16>().ok()?;
+    if orig_port == 0 {
+        return None;
+    }
     let mut out = String::with_capacity(text.len() + 8);
     out.push_str(&text[..ad_start]);
     out.push_str(&new_port.to_string());
@@ -178,12 +200,21 @@ impl Drop for QueryProxySession {
 struct McTcpProxyEntry {
     local_port: u16,
     last_seen: Instant,
+    active_conns: Arc<AtomicUsize>,
     accept_task: JoinHandle<()>,
 }
 
 impl Drop for McTcpProxyEntry {
     fn drop(&mut self) {
         self.accept_task.abort();
+    }
+}
+
+struct ActiveMcConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveMcConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -197,9 +228,12 @@ async fn spawn_mc_local_tcp_proxy(
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
     let local_port = listener.local_addr()?.port();
     let target = SocketAddrV4::new(remote_ip, remote_port);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_conns_accept = Arc::clone(&active_conns);
 
     let accept_task = tokio::spawn(async move {
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
+        let mut last_ip_refresh: Option<Instant> = None;
         loop {
             tokio::select! {
                 res = shutdown_rx.changed() => {
@@ -219,17 +253,37 @@ async fn spawn_mc_local_tcp_proxy(
                             if v4.is_loopback() || v4 == local_vip || allowed_local_ips.contains(&v4) {
                                 true
                             } else {
-                                let fresh = tokio::task::spawn_blocking(enumerate_local_ipv4_addrs)
+                                // Cooldown window (>= 2s) so external connection attempts cannot force
+                                // expensive spawn_blocking interface enumerations or stall `accept()`.
+                                let in_cooldown = last_ip_refresh
+                                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                                if in_cooldown {
+                                    false
+                                } else {
+                                    last_ip_refresh = Some(Instant::now());
+                                    let fresh = tokio::time::timeout(
+                                        Duration::from_millis(800),
+                                        tokio::task::spawn_blocking(enumerate_local_ipv4_addrs),
+                                    )
                                     .await
-                                    .unwrap_or_default();
-                                if fresh.contains(&v4) {
-                                    allowed_local_ips = fresh;
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|ip| {
+                                        let o = ip.octets();
+                                        !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                                    })
+                                    .collect::<Vec<Ipv4Addr>>();
+                                    for ip in fresh {
+                                        if !allowed_local_ips.contains(&ip) {
+                                            allowed_local_ips.push(ip);
+                                        }
+                                    }
                                     if !allowed_local_ips.contains(&local_vip) {
                                         allowed_local_ips.push(local_vip);
                                     }
-                                    true
-                                } else {
-                                    false
+                                    allowed_local_ips.contains(&v4)
                                 }
                             }
                         }
@@ -246,7 +300,10 @@ async fn spawn_mc_local_tcp_proxy(
                     };
                     let _ = inbound.set_nodelay(true);
                     let mut conn_shutdown = shutdown_rx.clone();
+                    let conn_active = Arc::clone(&active_conns_accept);
+                    active_conns_accept.fetch_add(1, Ordering::Relaxed);
                     tokio::spawn(async move {
+                        let _guard = ActiveMcConnGuard(conn_active);
                         let _permit = permit;
                         let connected = tokio::select! {
                             _ = conn_shutdown.changed() => None,
@@ -276,6 +333,7 @@ async fn spawn_mc_local_tcp_proxy(
     Ok(McTcpProxyEntry {
         local_port,
         last_seen: Instant::now(),
+        active_conns,
         accept_task,
     })
 }
@@ -412,7 +470,8 @@ impl LanBroadcastRelay {
                             if !mc_tcp_proxies.is_empty() {
                                 mc_tcp_proxies.retain(|_, p| {
                                     !p.accept_task.is_finished()
-                                        && now.duration_since(p.last_seen) < MC_PROXY_IDLE_TIMEOUT
+                                        && (now.duration_since(p.last_seen) < MC_PROXY_IDLE_TIMEOUT
+                                            || p.active_conns.load(Ordering::Relaxed) > 0)
                                 });
                             }
                             if !query_sessions.is_empty() {
@@ -464,7 +523,8 @@ impl LanBroadcastRelay {
                             if !mc_tcp_proxies.is_empty() {
                                 mc_tcp_proxies.retain(|_, p| {
                                     !p.accept_task.is_finished()
-                                        && now.duration_since(p.last_seen) < MC_PROXY_IDLE_TIMEOUT
+                                        && (now.duration_since(p.last_seen) < MC_PROXY_IDLE_TIMEOUT
+                                            || p.active_conns.load(Ordering::Relaxed) > 0)
                                 });
                             }
 
@@ -744,15 +804,17 @@ impl LanBroadcastRelay {
                                                     });
                                                     if psock.send_to(payload, dst).await.is_ok() {
                                                         counter.fetch_add(1, Ordering::Relaxed);
+                                                        query_sessions.insert(
+                                                            sess_key,
+                                                            QueryProxySession {
+                                                                proxy_sock: psock,
+                                                                last_used: now,
+                                                                pump_task,
+                                                            },
+                                                        );
+                                                    } else {
+                                                        pump_task.abort();
                                                     }
-                                                    query_sessions.insert(
-                                                        sess_key,
-                                                        QueryProxySession {
-                                                            proxy_sock: psock,
-                                                            last_used: now,
-                                                            pump_task,
-                                                        },
-                                                    );
                                                 }
                                             } else if send_sock.send_to(payload, dst).await.is_ok() {
                                                 counter.fetch_add(1, Ordering::Relaxed);

@@ -473,6 +473,7 @@ extension _LiveRoomMembers on _LiveRoomPageState {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final isP2p = p.routeType == 'p2p';
+    final isTunMode = widget.controller.snapshot.session.mode == 'tun';
     final isHostIp = p.virtualIp == hostVirtualIp;
     final lat = p.latencyMs;
     final loss = p.lossRate ?? 0.0;
@@ -667,9 +668,10 @@ extension _LiveRoomMembers on _LiveRoomPageState {
           final leftIdentity = buildLeftIdentity(compactCard: compactCard);
           return Row(
             children: [
-              // Only the identity section accepts the hidden multi-tap poke, isolated from the copy button.
+              // Only the identity section accepts the hidden multi-tap poke in TUN mode,
+              // isolated from the copy button.
               Expanded(
-                child: p.isSelf
+                child: (p.isSelf || !isTunMode)
                     ? leftIdentity
                     : GestureDetector(
                         behavior: HitTestBehavior.opaque,
@@ -715,14 +717,18 @@ extension _LiveRoomMembers on _LiveRoomPageState {
           IconButton(
             tooltip: s.t('复制虚拟 IP', 'Copy Virtual IP'),
             visualDensity: VisualDensity.compact,
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: p.virtualIp));
-              if (context.mounted) {
-                context.showToast(
-                  s.t('已复制 ${p.virtualIp}', 'Copied ${p.virtualIp}'),
-                );
-              }
-            },
+            onPressed: p.virtualIp.isEmpty
+                ? null
+                : () async {
+                    await Clipboard.setData(
+                      ClipboardData(text: p.virtualIp),
+                    );
+                    if (context.mounted) {
+                      context.showToast(
+                        s.t('已复制 ${p.virtualIp}', 'Copied ${p.virtualIp}'),
+                      );
+                    }
+                  },
             icon: const Icon(Icons.copy_rounded, size: 16),
           ),
         ],

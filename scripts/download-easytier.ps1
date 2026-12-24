@@ -14,7 +14,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -30,7 +31,7 @@ if ($env:GITHUB_TOKEN) {
     $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
 }
 
-$release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
+$release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 120
 $asset = $release.assets | Where-Object { $_.name -match "easytier-windows-x86_64.*\.zip$" } | Select-Object -First 1
 
 if (-not $asset) {
@@ -51,7 +52,7 @@ $zipPath = Join-Path $tmpDir $asset.name
 
 try {
     Write-Host "[LanLink] Downloading $($asset.name) ($($release.tag_name)) ..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
+    Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 120
 
     if (-not ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
         throw "EasyTier release asset $($asset.name) is missing a valid sha256 digest from GitHub API; refusing unverified binary."
@@ -91,7 +92,7 @@ try {
         Write-Host "  -> Copied $($file.Name) ($([Math]::Round($file.Length / 1KB, 1)) KB)" -ForegroundColor Green
     }
 
-    $requiredFiles = @("easytier-core.exe", "Packet.dll", "wintun.dll")
+    $requiredFiles = @("easytier-core.exe", "easytier-cli.exe", "Packet.dll", "wintun.dll")
     foreach ($req in $requiredFiles) {
         $reqPath = Join-Path $OutDir $req
         if (-not (Test-Path $reqPath) -or (Get-Item $reqPath).Length -le 0) {

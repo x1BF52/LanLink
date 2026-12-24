@@ -141,21 +141,70 @@ fn is_elevated_admin() -> bool {
     }
 }
 
-#[cfg(windows)]
 fn reject_reparse_point(path: &Path) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to use symlink/reparse directory: {}", path.display()),
-            ));
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let is_link = meta.file_type().is_symlink();
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                is_link || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = is_link;
+            if is_reparse {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to use symlink/reparse path: {}", path.display()),
+                ));
+            }
+            Ok(())
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
+}
+
+/// Query the OS Windows directory via `GetSystemWindowsDirectoryW` (never environment variables).
+/// Declared directly so the launcher does not require the `Win32_System_SystemInformation` feature.
+#[cfg(windows)]
+fn system_windows_dir() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut size: u32 = 260;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; size as usize];
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), size) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            let s = String::from_utf16(&buf[..len]).ok()?;
+            let bytes = s.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+                && !s.chars().any(char::is_control)
+            {
+                return Some(PathBuf::from(s));
+            }
+            return None;
+        }
+        if len >= 32_768 {
+            return None;
+        }
+        size = (len as u32).saturating_add(1).max(size.saturating_add(1));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn system_windows_dir_or_fallback() -> PathBuf {
+    system_windows_dir().unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
 #[cfg(windows)]
@@ -206,14 +255,9 @@ fn lock_elevated_dir_owner_and_acl(icacls: &Path, dir: &Path) -> io::Result<()> 
 
 #[cfg(windows)]
 fn harden_elevated_runtime_root(root: &Path) -> io::Result<()> {
-    let sys_root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|s| {
-            let b = s.as_bytes();
-            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
-        })
-        .unwrap_or_else(|| r"C:\Windows".to_string());
-    let icacls = PathBuf::from(&sys_root).join("System32").join("icacls.exe");
+    let icacls = system_windows_dir_or_fallback()
+        .join("System32")
+        .join("icacls.exe");
     let icacls_bin = if icacls.is_file() {
         icacls
     } else {
@@ -239,16 +283,17 @@ fn runtime_root() -> PathBuf {
     {
         // Security: when running elevated, NEVER execute extracted binaries/DLLs from the
         // standard-user-writable `%LOCALAPPDATA%` directory (blocks TOCTOU privilege escalation),
-        // and derive ProgramData from the validated SystemDrive rather than an untrusted env path.
+        // and derive ProgramData from `GetSystemWindowsDirectoryW` (never `SystemDrive`/`SystemRoot`).
         if is_elevated_admin() {
-            let sys_drive = std::env::var("SystemDrive")
-                .ok()
-                .filter(|s| {
-                    let b = s.as_bytes();
-                    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-                })
-                .unwrap_or_else(|| "C:".to_string());
-            return PathBuf::from(format!(r"{sys_drive}\ProgramData"))
+            let win_dir = system_windows_dir_or_fallback();
+            let letter = win_dir
+                .to_string_lossy()
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .unwrap_or('C');
+            return PathBuf::from(format!("{letter}:\\"))
+                .join("ProgramData")
                 .join("LanLink")
                 .join("runtime-admin");
         }
@@ -262,37 +307,102 @@ fn runtime_root() -> PathBuf {
     std::env::temp_dir().join("LanLink").join("runtime")
 }
 
+const MAX_ZIP_ENTRIES: usize = 256;
+const MAX_EXTRACT_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const ZIP_MODE_SYMLINK: u32 = 0o120000;
+const ZIP_MODE_TYPE_MASK: u32 = 0o170000;
+
 fn extract_zip_to(bytes: &[u8], dest: &Path) -> io::Result<()> {
+    extract_zip_to_with_limits(
+        bytes,
+        dest,
+        MAX_ZIP_ENTRIES,
+        MAX_EXTRACT_TOTAL_BYTES,
+    )
+}
+
+fn extract_zip_to_with_limits(
+    bytes: &[u8],
+    dest: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> io::Result<()> {
+    reject_reparse_point(dest)?;
     fs::create_dir_all(dest)?;
+    reject_reparse_point(dest)?;
     let reader = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
+    if archive.len() > max_entries {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zip entry count {} exceeds limit {max_entries}", archive.len()),
+        ));
+    }
+
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & ZIP_MODE_TYPE_MASK) == ZIP_MODE_SYMLINK)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing symlink entry in zip: {}", entry.name()),
+            ));
+        }
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe zip entry path: {}", entry.name()),
+            ));
         };
         let out_path = dest.join(rel_path);
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
+            reject_reparse_point(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            reject_reparse_point(&out_path)?;
+            if entry.size() > max_total_bytes.saturating_sub(total_written) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "zip uncompressed size exceeds safety limit",
+                ));
+            }
             let mut out_file = fs::File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            let remaining = max_total_bytes - total_written;
+            let copied = {
+                let mut limited = (&mut entry).take(remaining.saturating_add(1));
+                io::copy(&mut limited, &mut out_file)?
+            };
+            if copied > remaining {
+                drop(out_file);
+                let _ = fs::remove_file(&out_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "zip stream exceeded total uncompressed byte limit",
+                ));
+            }
+            total_written += copied;
         }
     }
     Ok(())
 }
 
 fn is_stale_staging_dir(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
     let Ok(modified) = meta.modified() else {
         return false;
     };
@@ -349,21 +459,26 @@ fn cleanup_old_versions(root: &Path, keep_dir_name: &str) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name == keep_dir_name {
-                    continue;
+        // Inspect links themselves (`symlink_metadata`) and never traverse/delete into a link target.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || reject_reparse_point(&path).is_err() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name == keep_dir_name {
+                continue;
+            }
+            if name.starts_with(".staging-") {
+                // Clean up orphaned staging folders left behind by crashed prior launches (>5 min old)
+                if is_stale_staging_dir(&path) {
+                    let _ = fs::remove_dir_all(&path);
                 }
-                if name.starts_with(".staging-") {
-                    // Clean up orphaned staging folders left behind by crashed prior launches (>5 min old)
-                    if is_stale_staging_dir(&path) {
-                        let _ = fs::remove_dir_all(&path);
-                    }
-                } else if is_payload_hash_dir(name) {
-                    // Skip any older version folder that still has a running executable!
-                    if !is_version_dir_in_use(&path) {
-                        let _ = fs::remove_dir_all(&path);
-                    }
+            } else if is_payload_hash_dir(name) {
+                // Skip any older version folder that still has a running executable!
+                if !is_version_dir_in_use(&path) {
+                    let _ = fs::remove_dir_all(&path);
                 }
             }
         }
@@ -468,42 +583,48 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
         "lanlink_app"
     });
 
-    if fs::symlink_metadata(root)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "runtime root must not be a symlink",
-        ));
-    }
-    #[cfg(windows)]
+    reject_reparse_point(root)?;
+    fs::create_dir_all(root)?;
+    reject_reparse_point(root)?;
     reject_reparse_point(&target_dir)?;
     if is_bundle_intact(&target_dir) {
         cleanup_old_versions(root, PAYLOAD_HASH);
         return Ok(app_exe);
     }
-    if target_dir.exists() && is_version_dir_in_use(&target_dir) {
+    if fs::symlink_metadata(&target_dir).is_ok() && is_version_dir_in_use(&target_dir) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "active runtime directory failed integrity verification while in use",
         ));
     }
 
-    fs::create_dir_all(root)?;
     let staging = root.join(format!(".staging-{}-{}", PAYLOAD_HASH, std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
+    reject_reparse_point(&staging)?;
+    if let Err(e) = fs::remove_dir_all(&staging) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    reject_reparse_point(&staging)?;
 
-    extract_zip_to(PAYLOAD_ZIP, &staging)?;
-    fs::write(staging.join(".ready"), PAYLOAD_HASH)?;
-    if !is_bundle_intact(&staging) {
+    let stage_res = (|| -> io::Result<()> {
+        extract_zip_to(PAYLOAD_ZIP, &staging)?;
+        reject_reparse_point(&staging)?;
+        fs::write(staging.join(".ready"), PAYLOAD_HASH)?;
+        if !is_bundle_intact(&staging) {
+            return Err(io::Error::other(
+                "freshly extracted runtime failed SHA-256 integrity verification",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
         let _ = fs::remove_dir_all(&staging);
-        return Err(io::Error::other(
-            "freshly extracted runtime failed SHA-256 integrity verification",
-        ));
+        return Err(e);
     }
 
-    if target_dir.exists() {
+    reject_reparse_point(&target_dir)?;
+    if fs::symlink_metadata(&target_dir).is_ok() {
         let _ = fs::remove_dir_all(&target_dir);
     }
     if fs::rename(&staging, &target_dir).is_err() {
@@ -517,6 +638,289 @@ fn ensure_extracted(root: &Path) -> io::Result<PathBuf> {
 
     cleanup_old_versions(root, PAYLOAD_HASH);
     Ok(app_exe)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while let Some(b) = bytes.get(*pos) {
+        if matches!(*b, b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn eat_json_byte(bytes: &[u8], pos: &mut usize, expected: u8) -> bool {
+    if bytes.get(*pos) == Some(&expected) {
+        *pos += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_json_hex4(bytes: &[u8], pos: &mut usize) -> Option<u16> {
+    let end = pos.checked_add(4)?;
+    let slice = bytes.get(*pos..end)?;
+    let text = std::str::from_utf8(slice).ok()?;
+    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u16::from_str_radix(text, 16).ok()?;
+    *pos = end;
+    Some(value)
+}
+
+fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if !eat_json_byte(bytes, pos, b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(&b) = bytes.get(*pos) {
+        *pos += 1;
+        match b {
+            b'"' => return Some(out),
+            b'\\' => {
+                let esc = *bytes.get(*pos)?;
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = parse_json_hex4(bytes, pos)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if !eat_json_byte(bytes, pos, b'\\')
+                                || !eat_json_byte(bytes, pos, b'u')
+                            {
+                                return None;
+                            }
+                            let low = parse_json_hex4(bytes, pos)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            out.push(char::from_u32(combined)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(code as u32)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            0x00..=0x1F => return None,
+            0x20..=0x7F => out.push(b as char),
+            _ => {
+                let start = *pos - 1;
+                let rest = std::str::from_utf8(bytes.get(start..)?).ok()?;
+                let ch = rest.chars().next()?;
+                *pos = start + ch.len_utf8();
+                out.push(ch);
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_number(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    eat_json_byte(bytes, pos, b'-');
+    match bytes.get(*pos) {
+        Some(b'0') => *pos += 1,
+        Some(b'1'..=b'9') => {
+            *pos += 1;
+            while bytes.get(*pos).is_some_and(|b| b.is_ascii_digit()) {
+                *pos += 1;
+            }
+        }
+        _ => return None,
+    }
+    if eat_json_byte(bytes, pos, b'.') {
+        let mut frac_digits = 0usize;
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_digit()) {
+            *pos += 1;
+            frac_digits += 1;
+        }
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    if bytes
+        .get(*pos)
+        .is_some_and(|b| matches!(*b, b'e' | b'E'))
+    {
+        *pos += 1;
+        if bytes.get(*pos).is_some_and(|b| matches!(*b, b'+' | b'-')) {
+            *pos += 1;
+        }
+        let mut exp_digits = 0usize;
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_digit()) {
+            *pos += 1;
+            exp_digits += 1;
+        }
+        if exp_digits == 0 {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize, depth: u32) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    skip_json_ws(bytes, pos);
+    match bytes.get(*pos) {
+        Some(b'"') => {
+            let _ = parse_json_string(bytes, pos)?;
+            Some(())
+        }
+        Some(b'{') => {
+            *pos += 1;
+            skip_json_ws(bytes, pos);
+            if eat_json_byte(bytes, pos, b'}') {
+                return Some(());
+            }
+            loop {
+                skip_json_ws(bytes, pos);
+                let _ = parse_json_string(bytes, pos)?;
+                skip_json_ws(bytes, pos);
+                if !eat_json_byte(bytes, pos, b':') {
+                    return None;
+                }
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_json_ws(bytes, pos);
+                if eat_json_byte(bytes, pos, b'}') {
+                    break;
+                }
+                if !eat_json_byte(bytes, pos, b',') {
+                    return None;
+                }
+            }
+            Some(())
+        }
+        Some(b'[') => {
+            *pos += 1;
+            skip_json_ws(bytes, pos);
+            if eat_json_byte(bytes, pos, b']') {
+                return Some(());
+            }
+            loop {
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_json_ws(bytes, pos);
+                if eat_json_byte(bytes, pos, b']') {
+                    break;
+                }
+                if !eat_json_byte(bytes, pos, b',') {
+                    return None;
+                }
+            }
+            Some(())
+        }
+        Some(b't') if bytes.get(*pos..*pos + 4) == Some(b"true") => {
+            *pos += 4;
+            Some(())
+        }
+        Some(b'f') if bytes.get(*pos..*pos + 5) == Some(b"false") => {
+            *pos += 5;
+            Some(())
+        }
+        Some(b'n') if bytes.get(*pos..*pos + 4) == Some(b"null") => {
+            *pos += 4;
+            Some(())
+        }
+        Some(b'-' | b'0'..=b'9') => skip_json_number(bytes, pos),
+        _ => None,
+    }
+}
+
+/// Strictly verify a top-level JSON object whose `"service"` string field equals `"lanlink-core"`
+/// (not a substring inside another string value or nested object). Uses zero external deps.
+fn body_is_lanlink_service(body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    skip_json_ws(body, &mut pos);
+    if !eat_json_byte(body, &mut pos, b'{') {
+        return false;
+    }
+    skip_json_ws(body, &mut pos);
+    if eat_json_byte(body, &mut pos, b'}') {
+        return false;
+    }
+    let mut found_service = false;
+    loop {
+        skip_json_ws(body, &mut pos);
+        let Some(key) = parse_json_string(body, &mut pos) else {
+            return false;
+        };
+        skip_json_ws(body, &mut pos);
+        if !eat_json_byte(body, &mut pos, b':') {
+            return false;
+        }
+        skip_json_ws(body, &mut pos);
+        if key == "service" {
+            let Some(val) = parse_json_string(body, &mut pos) else {
+                return false;
+            };
+            if val != "lanlink-core" {
+                return false;
+            }
+            found_service = true;
+        } else if skip_json_value(body, &mut pos, 0).is_none() {
+            return false;
+        }
+        skip_json_ws(body, &mut pos);
+        if eat_json_byte(body, &mut pos, b'}') {
+            break;
+        }
+        if !eat_json_byte(body, &mut pos, b',') {
+            return false;
+        }
+    }
+    skip_json_ws(body, &mut pos);
+    found_service && pos == body.len()
+}
+
+/// Validate an HTTP health-check response: status line `HTTP/1.x 200 ...` and a JSON body
+/// separated by the header/boundary blank line with `"service" == "lanlink-core"`.
+fn is_lanlink_health_response(resp: &[u8]) -> bool {
+    let Some((header_end, sep_len)) = find_subslice(resp, b"\r\n\r\n")
+        .map(|i| (i, 4usize))
+        .or_else(|| find_subslice(resp, b"\n\n").map(|i| (i, 2usize)))
+    else {
+        return false;
+    };
+    let Ok(headers) = std::str::from_utf8(&resp[..header_end]) else {
+        return false;
+    };
+    let status_line = headers.lines().next().unwrap_or("");
+    if !status_line.starts_with("HTTP/1.") || !status_line.contains(" 200 ") {
+        return false;
+    }
+    let mut tokens = status_line.split_whitespace();
+    let Some(version) = tokens.next() else {
+        return false;
+    };
+    let Some(code) = tokens.next() else {
+        return false;
+    };
+    if !version.starts_with("HTTP/1.") || code != "200" {
+        return false;
+    }
+    body_is_lanlink_service(&resp[header_end + sep_len..])
 }
 
 fn main() {
@@ -604,15 +1008,7 @@ fn main() {
                     Err(_) => break,
                 }
             }
-            if resp.is_empty() {
-                return false;
-            }
-            let s = String::from_utf8_lossy(&resp);
-            let status_ok = s
-                .lines()
-                .next()
-                .is_some_and(|line| line.starts_with("HTTP/1.") && line.contains(" 200"));
-            status_ok && s.contains("\"service\"") && s.contains("lanlink-core")
+            is_lanlink_health_response(&resp)
         };
 
         if after_update {
@@ -745,5 +1141,111 @@ fn main() {
             app_exe.display()
         ));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lanlink_launcher_test_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn test_health_response_status_and_json_service() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\",\"service\":\"lanlink-core\"}";
+        assert!(is_lanlink_health_response(ok));
+
+        for bad in [
+            &b"HTTP/1.1 201 Created\r\n\r\n{\"service\":\"lanlink-core\"}"[..],
+            &b"HTTP/1.1 2000 Weird\r\n\r\n{\"service\":\"lanlink-core\"}"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n{\"service\":\"other\"}"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n{\"service\":\"lanlink-core-evil\"}"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n{\"note\":\"\\\"service\\\":\\\"lanlink-core\\\"\"}"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n{\"nested\":{\"service\":\"lanlink-core\"}}"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Hint: {\"service\":\"lanlink-core\"}\r\n\r\n{\"ok\":true}"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n{\"service\":\"lanlink-core\",}"[..],
+        ] {
+            assert!(
+                !is_lanlink_health_response(bad),
+                "response should be rejected: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Escaped unicode for the service value should decode cleanly (`lanlink-core`).
+        assert!(is_lanlink_health_response(
+            b"HTTP/1.1 200 OK\r\n\r\n{\"service\":\"lanlink\\u002dcore\"}"
+        ));
+    }
+
+    #[test]
+    fn test_extract_zip_rejects_traversal_and_enforces_limits() {
+        let zip_bytes = make_zip(&[("bin/hello.txt", b"hello")]);
+        let root = temp_dir("extract");
+        let ok_dest = root.join("ok");
+        extract_zip_to(&zip_bytes, &ok_dest).unwrap();
+        assert_eq!(
+            fs::read(ok_dest.join("bin/hello.txt")).unwrap(),
+            b"hello"
+        );
+
+        assert!(extract_zip_to_with_limits(&zip_bytes, &root.join("too_few_entries"), 0, 1024).is_err());
+        assert!(extract_zip_to_with_limits(&zip_bytes, &root.join("too_few_bytes"), 10, 4).is_err());
+
+        let traversal = make_zip(&[("../evil.txt", b"bad")]);
+        assert!(extract_zip_to(&traversal, &root.join("trav")).is_err());
+        assert!(!root.join("evil.txt").exists());
+
+        // Forge a Unix S_IFLNK mode in the central directory external attributes.
+        let mut symlink_zip = make_zip(&[("evil-link", b"/tmp/target")]);
+        let cd_idx = find_subslice(&symlink_zip, b"PK\x01\x02").expect("central directory");
+        symlink_zip[cd_idx + 5] = 3; // Unix creator OS
+        let attrs = (0o120777u32) << 16;
+        symlink_zip[cd_idx + 38..cd_idx + 42].copy_from_slice(&attrs.to_le_bytes());
+        let link_dest = root.join("links");
+        assert!(extract_zip_to(&symlink_zip, &link_dest).is_err());
+        assert!(fs::symlink_metadata(link_dest.join("evil-link")).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cleanup_old_versions_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("cleanup");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let link = root.join("0123456789ab");
+        symlink(&outside, &link).unwrap();
+
+        cleanup_old_versions(&root, "ffffffffffff");
+        assert!(outside.join("keep.txt").is_file());
+        assert!(fs::symlink_metadata(&link).is_ok());
+
+        let _ = fs::remove_dir_all(root);
     }
 }

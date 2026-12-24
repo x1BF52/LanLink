@@ -72,6 +72,7 @@ fi
 DAEMON_PID=$!
 
 cleanup() {
+  trap - TERM INT QUIT EXIT
   code="${1:-0}"
   echo "[LanLink Docker] Received stop signal, shutting down cleanly..."
   lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" stop --daemon >/dev/null 2>&1 || true
@@ -79,7 +80,8 @@ cleanup() {
   wait "$DAEMON_PID" 2>/dev/null || true
   exit "$code"
 }
-trap 'cleanup 0' TERM INT
+trap 'cleanup 0' TERM INT QUIT
+trap 'cleanup $?' EXIT
 
 # Wait until local daemon API responds (strict `--check` returns non-zero while daemon is booting)
 READY=0
@@ -148,15 +150,23 @@ fi
 # Optional custom relay nodes (comma-separated URIs)
 if [ -n "${LANLINK_CUSTOM_RELAYS:-}" ]; then
   OLD_IFS="$IFS"
+  set -f
   IFS=','
   for uri in $LANLINK_CUSTOM_RELAYS; do
     IFS="$OLD_IFS"
     trimmed="$(printf '%s' "$uri" | tr -d '[:space:]')"
     if [ -n "$trimmed" ]; then
+      case "$trimmed" in
+        -*)
+          echo "[LanLink Docker] ERROR: refusing option-like relay URI in LANLINK_CUSTOM_RELAYS: $trimmed" >&2
+          cleanup 1
+          ;;
+      esac
       lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" config --add-relay "$trimmed" || true
     fi
   done
   IFS="$OLD_IFS"
+  set +f
 fi
 
 # Mode selection (`tun` default, or `no-tun` for zero-capability containers)
@@ -182,15 +192,23 @@ if [ -n "${LANLINK_INVITE:-}" ]; then
   fi
   if [ -n "${LANLINK_PEERS:-}" ]; then
     OLD_IFS="$IFS"
+    set -f
     IFS=','
     for peer_uri in $LANLINK_PEERS; do
       IFS="$OLD_IFS"
       trimmed="$(printf '%s' "$peer_uri" | tr -d '[:space:]')"
       if [ -n "$trimmed" ]; then
+        case "$trimmed" in
+          -*)
+            echo "[LanLink Docker] ERROR: refusing option-like peer URI in LANLINK_PEERS: $trimmed" >&2
+            cleanup 1
+            ;;
+        esac
         set -- "$@" --peer "$trimmed"
       fi
     done
     IFS="$OLD_IFS"
+    set +f
   fi
   lanlink "$@"
 elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
@@ -214,15 +232,23 @@ elif [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   fi
   if [ -n "${LANLINK_PEERS:-}" ]; then
     OLD_IFS="$IFS"
+    set -f
     IFS=','
     for peer_uri in $LANLINK_PEERS; do
       IFS="$OLD_IFS"
       trimmed="$(printf '%s' "$peer_uri" | tr -d '[:space:]')"
       if [ -n "$trimmed" ]; then
+        case "$trimmed" in
+          -*)
+            echo "[LanLink Docker] ERROR: refusing option-like peer URI in LANLINK_PEERS: $trimmed" >&2
+            cleanup 1
+            ;;
+        esac
         set -- "$@" --peer "$trimmed"
       fi
     done
     IFS="$OLD_IFS"
+    set +f
   fi
   lanlink "$@"
 elif [ -n "${LANLINK_ROOM_SECRET:-}" ]; then
@@ -240,15 +266,26 @@ if [ -n "${LANLINK_INVITE:-}" ] || [ -n "${LANLINK_ROOM_NAME:-}" ]; then
   fi
   if [ -n "${LANLINK_SHARE_SUBNETS:-}" ]; then
     OLD_IFS="$IFS"
+    set -f
     IFS=','
     for entry in $LANLINK_SHARE_SUBNETS; do
       IFS="$OLD_IFS"
       trimmed="$(printf '%s' "$entry" | tr -d '[:space:]')"
       [ -z "$trimmed" ] && continue
       case "$trimmed" in
+        -*)
+          echo "[LanLink Docker] ERROR: refusing option-like subnet rule in LANLINK_SHARE_SUBNETS: $trimmed" >&2
+          cleanup 1
+          ;;
         *=*)
           src="${trimmed%%=*}"
           dst="${trimmed#*=}"
+          case "$dst" in
+            -*)
+              echo "[LanLink Docker] ERROR: refusing option-like subnet mapping target in LANLINK_SHARE_SUBNETS: $trimmed" >&2
+              cleanup 1
+              ;;
+          esac
           lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" subnet --share "$src" --map "$dst"
           ;;
         *)
@@ -257,17 +294,26 @@ if [ -n "${LANLINK_INVITE:-}" ] || [ -n "${LANLINK_ROOM_NAME:-}" ]; then
       esac
     done
     IFS="$OLD_IFS"
+    set +f
   fi
   if [ -n "${LANLINK_ACCEPT_ROUTES:-}" ]; then
     OLD_IFS="$IFS"
+    set -f
     IFS=','
     for cidr in $LANLINK_ACCEPT_ROUTES; do
       IFS="$OLD_IFS"
       trimmed="$(printf '%s' "$cidr" | tr -d '[:space:]')"
       [ -z "$trimmed" ] && continue
+      case "$trimmed" in
+        -*)
+          echo "[LanLink Docker] ERROR: refusing option-like CIDR in LANLINK_ACCEPT_ROUTES: $trimmed" >&2
+          cleanup 1
+          ;;
+      esac
       lanlink --data-dir "$DATA_DIR" --easytier-dir "$EASYTIER_DIR" subnet --accept "$trimmed"
     done
     IFS="$OLD_IFS"
+    set +f
   fi
 
   # Reconcile signed WoL relay listener declaratively (false revokes any previously enabled relay)

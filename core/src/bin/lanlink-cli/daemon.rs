@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::TcpListener;
@@ -94,13 +95,17 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("无法将目录 {} 权限设置为 0700: {e}", dir.display()))?;
     }
     Ok(())
 }
 
 pub(crate) fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -121,11 +126,27 @@ pub(crate) fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(
             let _ = fs::remove_file(&tmp);
             return Err(format!("写入 {} 失败: {e}", tmp.display()));
         }
-        let _ = file.sync_all();
+        if let Err(e) = file.sync_all() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("同步 {} 失败: {e}", tmp.display()));
+        }
     }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("替换 {} 失败: {e}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        match fs::File::open(parent) {
+            Ok(dir) => {
+                if let Err(e) = dir.sync_all() {
+                    tracing::warn!("同步目录 {} 失败: {e}", parent.display());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("无法打开目录 {} 以同步元数据: {e}", parent.display());
+            }
+        }
     }
     Ok(())
 }
@@ -155,13 +176,44 @@ pub(crate) fn acquire_daemon_lock(data_dir: &Path) -> Result<DaemonLockGuard, St
     Ok(DaemonLockGuard { _file: file })
 }
 
+const MAX_DAEMON_STATE_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_regular_file_limited(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
+        return None;
+    }
+    use std::io::Read;
+    let mut limited = file.take(max_bytes + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 pub(crate) fn read_daemon_meta(data_dir: &Path) -> Option<DaemonMeta> {
-    let raw = fs::read_to_string(daemon_meta_path(data_dir)).ok()?;
+    let raw = read_regular_file_limited(&daemon_meta_path(data_dir), MAX_DAEMON_STATE_FILE_BYTES)?;
     serde_json::from_str::<DaemonMeta>(&raw).ok()
 }
 
 pub(crate) fn read_autostart_rooms(data_dir: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(autostart_rooms_path(data_dir)) else {
+    let Some(raw) =
+        read_regular_file_limited(&autostart_rooms_path(data_dir), MAX_DAEMON_STATE_FILE_BYTES)
+    else {
         return Vec::new();
     };
     serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
@@ -232,6 +284,18 @@ pub(crate) fn is_procd_active() -> bool {
 // Daemon HTTP Client (talks to background `lanlink daemon` on 127.0.0.1)
 // ============================================================================
 
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 pub(crate) struct DaemonClient {
     base_url: String,
     token: String,
@@ -242,6 +306,7 @@ pub(crate) struct DaemonClient {
 impl DaemonClient {
     pub(crate) fn from_meta(meta: &DaemonMeta) -> Self {
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(3))
             .timeout_read(Duration::from_secs(45))
             .timeout_write(Duration::from_secs(10))
@@ -257,6 +322,7 @@ impl DaemonClient {
     pub(crate) fn try_connect(data_dir: &Path) -> Option<Self> {
         let meta = read_daemon_meta(data_dir)?;
         let quick_agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_millis(800))
             .timeout_read(Duration::from_millis(1500))
             .build();
@@ -331,24 +397,42 @@ impl DaemonClient {
         // If root + systemd or OpenWrt procd service is installed and managing /etc/lanlink, start via init
         #[cfg(all(unix, not(target_os = "android")))]
         if is_unix_root() && data_dir == Path::new("/etc/lanlink") {
-            let started_init = if has_systemd_unit() {
-                let _ = Command::new("systemctl")
-                    .args(["start", "lanlink"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                true
-            } else if has_procd_init() {
-                let _ = Command::new("/etc/init.d/lanlink")
-                    .arg("start")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                true
-            } else {
-                false
-            };
-            if started_init {
+            let init_attempt: Option<(&str, std::io::Result<std::process::ExitStatus>)> =
+                if has_systemd_unit() {
+                    Some((
+                        "systemd",
+                        Command::new("systemctl")
+                            .args(["start", "lanlink"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status(),
+                    ))
+                } else if has_procd_init() {
+                    Some((
+                        "procd",
+                        Command::new("/etc/init.d/lanlink")
+                            .arg("start")
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status(),
+                    ))
+                } else {
+                    None
+                };
+            if let Some((init_kind, result)) = init_attempt {
+                match result {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        return Err(format!(
+                            "通过 {init_kind} 启动 lanlink 服务失败（{status}），请检查服务日志（systemctl status lanlink / journalctl -u lanlink 或 logread）"
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "无法调用 {init_kind} 启动 lanlink 服务: {e}；请检查服务日志"
+                        ));
+                    }
+                }
                 let deadline = Instant::now() + Duration::from_secs(6);
                 while Instant::now() < deadline {
                     if let Some(client) = Self::try_connect(data_dir) {
@@ -356,17 +440,36 @@ impl DaemonClient {
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 }
+                return Err(format!(
+                    "已通过 {init_kind} 启动 lanlink 服务，但等待后台守护进程就绪超时；请检查服务日志（systemctl status lanlink / journalctl -u lanlink 或 logread）后重试，避免重复拉起独立守护进程"
+                ));
             }
         }
 
         // Otherwise spawn a detached background daemon process (survives SSH disconnect!)
         ensure_private_dir(data_dir)?;
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(daemon_log_path(data_dir))
-            .map_err(|e| format!("无法打开后台日志文件: {e}"))?;
+        let log_path = daemon_log_path(data_dir);
+        let mut log_opts = OpenOptions::new();
+        log_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            log_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let log_file = log_opts
+            .open(&log_path)
+            .map_err(|e| format!("无法打开后台日志文件 {}: {e}", log_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = log_file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                tracing::warn!(
+                    "无法将后台日志文件 {} 权限收紧为 0600: {e}",
+                    log_path.display()
+                );
+            }
+        }
         let log_err = log_file
             .try_clone()
             .map_err(|e| format!("无法复制日志句柄: {e}"))?;
@@ -519,7 +622,7 @@ impl DaemonClient {
         id: &str,
         input: &RoomProfileInput,
     ) -> Result<RoomProfile, String> {
-        self.put_json(&format!("/api/v1/rooms/{id}"), input)
+        self.put_json(&format!("/api/v1/rooms/{}", encode_path_segment(id)), input)
     }
 
     pub(crate) fn wake_wol(&self, req: &WakeWolRequest) -> Result<WakeWolResponse, String> {
@@ -560,12 +663,14 @@ impl DaemonClient {
     }
 
     pub(crate) fn delete_room(&self, id: &str) -> Result<(), String> {
-        let _: serde_json::Value = self.delete(&format!("/api/v1/rooms/{id}"))?;
+        let _: serde_json::Value =
+            self.delete(&format!("/api/v1/rooms/{}", encode_path_segment(id)))?;
         Ok(())
     }
 
     pub(crate) fn select_room(&self, id: &str) -> Result<(), String> {
-        let _: serde_json::Value = self.post_empty(&format!("/api/v1/rooms/{id}/select"))?;
+        let _: serde_json::Value =
+            self.post_empty(&format!("/api/v1/rooms/{}/select", encode_path_segment(id)))?;
         Ok(())
     }
 
@@ -695,7 +800,7 @@ impl DaemonClient {
 
     pub(crate) fn toggle_relay(&self, id: &str, enabled: bool) -> Result<(), String> {
         let _: serde_json::Value = self.post_json(
-            &format!("/api/v1/relays/{id}/toggle"),
+            &format!("/api/v1/relays/{}/toggle", encode_path_segment(id)),
             &serde_json::json!({ "enabled": enabled }),
         )?;
         Ok(())
@@ -725,7 +830,8 @@ impl DaemonClient {
     }
 
     pub(crate) fn delete_port_forward(&self, id: &str) -> Result<(), String> {
-        let _: serde_json::Value = self.delete(&format!("/api/v1/games/forwards/{id}"))?;
+        let _: serde_json::Value =
+            self.delete(&format!("/api/v1/games/forwards/{}", encode_path_segment(id)))?;
         Ok(())
     }
 
@@ -970,59 +1076,63 @@ pub(crate) async fn run_daemon_mode(
         let mut rx = state.ws_tx.subscribe();
         let mut last_written: Option<Vec<String>> = None;
         loop {
-            match rx.recv().await {
-                Ok(WsEvent::Snapshot { data }) => {
+            let data = match rx.recv().await {
+                Ok(WsEvent::Snapshot { data }) => data,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     if flag_watch.load(Ordering::SeqCst) || state.is_shutting_down() {
                         break;
                     }
-                    // Preserve autostart list on transient startup error when 0 sessions are active
-                    if data.sessions.is_empty() && data.session.status == SessionStatus::Error {
-                        continue;
-                    }
-                    let mut active_saved: Vec<String> = Vec::new();
-                    for entry in &data.sessions {
-                        // Include `Starting` as well as `Connected` so a transient hot-reload
-                        // never wipes saved auto-reconnect rooms to `[]`.
-                        if matches!(
-                            entry.session.status,
-                            SessionStatus::Connected | SessionStatus::Starting
-                        ) {
-                            if let Some(rid) = &entry.room_id {
-                                if !active_saved.contains(rid) {
-                                    active_saved.push(rid.clone());
-                                }
-                            }
-                        }
-                    }
-                    if !active_saved.is_empty() {
-                        seen_any_active = true;
-                        retained_failed_ids.retain(|rid| !active_saved.contains(rid));
-                    } else if !seen_any_active {
-                        // When started with `--auto-reconnect=false`, do not wipe prior saved
-                        // autostart_rooms.json on the initial idle snapshot before any room runs.
-                        continue;
-                    }
-                    // Drop any retained failed room that was deleted from persisted rooms.
-                    retained_failed_ids.retain(|rid| data.rooms.iter().any(|r| &r.id == rid));
-                    for rid in &retained_failed_ids {
+                    Box::new(state.snapshot().await)
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if flag_watch.load(Ordering::SeqCst) || state.is_shutting_down() {
+                break;
+            }
+            // Preserve autostart list on transient startup error when 0 sessions are active
+            if data.sessions.is_empty() && data.session.status == SessionStatus::Error {
+                continue;
+            }
+            let mut active_saved: Vec<String> = Vec::new();
+            for entry in &data.sessions {
+                // Include `Starting` as well as `Connected` so a transient hot-reload
+                // never wipes saved auto-reconnect rooms to `[]`.
+                if matches!(
+                    entry.session.status,
+                    SessionStatus::Connected | SessionStatus::Starting
+                ) {
+                    if let Some(rid) = &entry.room_id {
                         if !active_saved.contains(rid) {
                             active_saved.push(rid.clone());
                         }
                     }
-                    if last_written.as_ref() != Some(&active_saved) {
-                        match write_autostart_rooms(&data_dir_watch, &active_saved) {
-                            Ok(()) => {
-                                last_written = Some(active_saved);
-                            }
-                            Err(e) => {
-                                tracing::warn!("写入自启动房间列表失败（将在下次快照重试）: {e}");
-                            }
-                        }
+                }
+            }
+            if !active_saved.is_empty() {
+                seen_any_active = true;
+                retained_failed_ids.retain(|rid| !active_saved.contains(rid));
+            } else if !seen_any_active {
+                // When started with `--auto-reconnect=false`, do not wipe prior saved
+                // autostart_rooms.json on the initial idle snapshot before any room runs.
+                continue;
+            }
+            // Drop any retained failed room that was deleted from persisted rooms.
+            retained_failed_ids.retain(|rid| data.rooms.iter().any(|r| &r.id == rid));
+            for rid in &retained_failed_ids {
+                if !active_saved.contains(rid) {
+                    active_saved.push(rid.clone());
+                }
+            }
+            if last_written.as_ref() != Some(&active_saved) {
+                match write_autostart_rooms(&data_dir_watch, &active_saved) {
+                    Ok(()) => {
+                        last_written = Some(active_saved);
+                    }
+                    Err(e) => {
+                        tracing::warn!("写入自启动房间列表失败（将在下次快照重试）: {e}");
                     }
                 }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -1051,31 +1161,96 @@ pub(crate) async fn run_daemon_mode(
     res
 }
 
+#[cfg(unix)]
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(raw) => {
+                if let Some(state) = raw
+                    .rfind(')')
+                    .and_then(|close_paren| raw.get(close_paren + 2..))
+                    .and_then(|rest| rest.chars().next())
+                {
+                    return state != 'Z' && state != 'X';
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+        CloseHandle(handle);
+        // 259 == STILL_ACTIVE
+        ok && exit_code == 259
+    }
+}
+
 pub(crate) fn stop_daemon_service(
     data_dir: &Path,
     client: Option<&DaemonClient>,
     pal: Palette,
-) {
+) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "android")))]
     if is_unix_root() && data_dir == Path::new("/etc/lanlink") {
         if is_systemd_active() {
-            let _ = Command::new("systemctl").args(["stop", "lanlink"]).status();
+            let status = Command::new("systemctl")
+                .args(["stop", "lanlink"])
+                .status()
+                .map_err(|e| format!("停止 systemd 服务失败: {e}"))?;
+            if !status.success() {
+                return Err(format!("systemctl stop lanlink 返回失败: {status}"));
+            }
             pal.ok("已停止 systemd 后台服务 (lanlink.service)");
-            return;
+            return Ok(());
         }
         if is_procd_active() {
-            let _ = Command::new("/etc/init.d/lanlink").arg("stop").status();
+            let status = Command::new("/etc/init.d/lanlink")
+                .arg("stop")
+                .status()
+                .map_err(|e| format!("停止 OpenWrt procd 服务失败: {e}"))?;
+            if !status.success() {
+                return Err(format!("/etc/init.d/lanlink stop 返回失败: {status}"));
+            }
             pal.ok("已停止 OpenWrt procd 后台服务 (/etc/init.d/lanlink)");
-            return;
+            return Ok(());
         }
     }
     if let Some(c) = client {
-        let _ = c.shutdown_daemon();
+        c.shutdown_daemon()
+            .map_err(|e| format!("停止后台守护进程失败: {e}"))?;
         pal.ok("已停止 LanLink 后台守护进程");
     } else if let Some(c) = DaemonClient::try_connect(data_dir) {
-        let _ = c.shutdown_daemon();
+        c.shutdown_daemon()
+            .map_err(|e| format!("停止后台守护进程失败: {e}"))?;
         pal.ok("已停止 LanLink 后台守护进程");
     } else {
         pal.info("后台守护进程当前未运行。");
     }
+    Ok(())
 }

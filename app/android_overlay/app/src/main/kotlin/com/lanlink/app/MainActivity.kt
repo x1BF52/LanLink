@@ -51,6 +51,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private var pendingVpnResult: MethodChannel.Result? = null
+    private var pendingVpnNeedsPrepareAfterNotif: Boolean = false
+    private var pendingVpnTimeoutRunnable: Runnable? = null
     private var localEventSink: EventChannel.EventSink? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -95,47 +97,82 @@ class MainActivity : FlutterActivity() {
                 val port = call.argument<Int>("port") ?: 17890
                 val dataDir = filesDir.absolutePath
                 thread(name = "lanlink-jni-start") {
-                    val loaded = LanLinkCoreJni.ensureLoaded()
-                    if (!loaded) {
-                        mainHandler.post {
-                            result.success(
-                                mapOf(
-                                    "ok" to false,
-                                    "error" to "无法加载 liblanlink_core.so 原生库"
-                                )
-                            )
+                    try {
+                        val loaded = LanLinkCoreJni.ensureLoaded()
+                        if (!loaded) {
+                            mainHandler.post {
+                                try {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to false,
+                                            "error" to "无法加载 liblanlink_core.so 原生库"
+                                        )
+                                    )
+                                } catch (_: Throwable) {
+                                    // FlutterEngine may have been destroyed before callback ran.
+                                }
+                            }
+                            return@thread
                         }
-                        return@thread
-                    }
-                    val rc = LanLinkCoreJni.startCore(dataDir, authToken, port)
-                    mainHandler.post {
-                        result.success(
-                            mapOf(
-                                "ok" to (rc == 0),
-                                "code" to rc,
-                                "dataDir" to dataDir
-                            )
-                        )
+                        val rc = LanLinkCoreJni.startCore(dataDir, authToken, port)
+                        mainHandler.post {
+                            try {
+                                result.success(
+                                    mapOf(
+                                        "ok" to (rc == 0),
+                                        "code" to rc,
+                                        "dataDir" to dataDir
+                                    )
+                                )
+                            } catch (_: Throwable) {
+                                // FlutterEngine may have been destroyed before callback ran.
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        mainHandler.post {
+                            try {
+                                result.success(
+                                    mapOf(
+                                        "ok" to false,
+                                        "error" to (t.message ?: "startCore failed")
+                                    )
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
                     }
                 }
             }
 
             "prepareVpn" -> {
-                requestNotificationPermissionIfNeeded()
                 val prepareIntent = VpnService.prepare(this)
                 if (prepareIntent == null) {
                     result.success(true)
+                    // VPN consent already granted: safe to prompt notification permission now
+                    // without stacking it on top of a VPN authorization dialog.
+                    requestNotificationPermissionIfNeeded()
                 } else if (pendingVpnResult != null) {
                     // Avoid clobbering an already-open system VPN consent dialog and stranding its Future.
                     result.success(false)
                 } else {
                     pendingVpnResult = result
-                    try {
-                        @Suppress("DEPRECATION")
-                        startActivityForResult(prepareIntent, REQ_VPN_PREPARE)
-                    } catch (_: Throwable) {
-                        pendingVpnResult = null
-                        result.success(false)
+                    armPendingVpnWatchdog()
+                    // On Android 13+, request POST_NOTIFICATIONS FIRST and only launch the system
+                    // VPN consent activity in onRequestPermissionsResult — never show two dialogs at once.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        pendingVpnNeedsPrepareAfterNotif = true
+                        try {
+                            requestPermissions(
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                REQ_POST_NOTIFICATIONS
+                            )
+                        } catch (_: Throwable) {
+                            launchPendingVpnConsent()
+                        }
+                    } else {
+                        launchPendingVpnConsent()
                     }
                 }
             }
@@ -204,12 +241,22 @@ class MainActivity : FlutterActivity() {
 
             "openUrl" -> {
                 val url = call.argument<String>("url")?.trim().orEmpty()
-                if (!url.startsWith("https://")) {
+                val uri = try {
+                    Uri.parse(url)
+                } catch (_: Exception) {
+                    null
+                }
+                if (uri == null ||
+                    !uri.scheme.equals("https", ignoreCase = true) ||
+                    uri.host.isNullOrBlank() ||
+                    uri.userInfo != null
+                ) {
                     result.success(false)
                     return
                 }
                 try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     startActivity(intent)
@@ -257,6 +304,60 @@ class MainActivity : FlutterActivity() {
             }
 
             else -> result.notImplemented()
+        }
+    }
+
+    private fun armPendingVpnWatchdog() {
+        cancelPendingVpnWatchdog()
+        val watchdog = Runnable {
+            pendingVpnTimeoutRunnable = null
+            completePendingVpnResult(false)
+        }
+        pendingVpnTimeoutRunnable = watchdog
+        mainHandler.postDelayed(watchdog, 35_000L)
+    }
+
+    private fun cancelPendingVpnWatchdog() {
+        val watchdog = pendingVpnTimeoutRunnable ?: return
+        pendingVpnTimeoutRunnable = null
+        mainHandler.removeCallbacks(watchdog)
+    }
+
+    private fun completePendingVpnResult(value: Boolean) {
+        pendingVpnNeedsPrepareAfterNotif = false
+        cancelPendingVpnWatchdog()
+        val pending = pendingVpnResult ?: return
+        pendingVpnResult = null
+        try {
+            pending.success(value)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun launchPendingVpnConsent() {
+        pendingVpnNeedsPrepareAfterNotif = false
+        if (pendingVpnResult == null) return
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent == null) {
+            completePendingVpnResult(true)
+            return
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(prepareIntent, REQ_VPN_PREPARE)
+        } catch (_: Throwable) {
+            completePendingVpnResult(false)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS && pendingVpnNeedsPrepareAfterNotif) {
+            launchPendingVpnConsent()
         }
     }
 
@@ -341,6 +442,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        completePendingVpnResult(false)
         if (eventSink === localEventSink) {
             eventSink = null
         }
@@ -349,21 +451,21 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        val pending = pendingVpnResult
-        pendingVpnResult = null
-        try {
-            pending?.success(false)
-        } catch (_: Throwable) {
-        }
+        completePendingVpnResult(false)
         super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_VPN_PREPARE) {
+            pendingVpnNeedsPrepareAfterNotif = false
+            cancelPendingVpnWatchdog()
             val pending = pendingVpnResult
             pendingVpnResult = null
-            pending?.success(resultCode == Activity.RESULT_OK)
+            try {
+                pending?.success(resultCode == Activity.RESULT_OK)
+            } catch (_: Throwable) {
+            }
             return
         }
         @Suppress("DEPRECATION")

@@ -256,15 +256,18 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 count=1,
             )
 
-    # 5. Wire deterministic release signingConfig from LANLINK_ANDROID_KEYSTORE when present
+    # 5. Wire deterministic release signingConfig from LANLINK_ANDROID_KEYSTORE when present.
+    # Fail closed on CI (CI=true) release builds without a release keystore instead of silently
+    # falling back to debug signing, unless this is an explicit debug build or an explicit opt-out
+    # (e.g. CI external apksigner re-signing pipeline via lanlinkAllowDebugSigning=true).
     if "LANLINK_ANDROID_KEYSTORE" not in text:
         if is_kts:
             signing_block = (
-                "\n    signingConfigs {\n"
+                "\n    val lanlinkKsPath = System.getenv(\"LANLINK_ANDROID_KEYSTORE\")?.trim()\n"
+                "    signingConfigs {\n"
                 '        create("release") {\n'
-                '            val ksPath = System.getenv("LANLINK_ANDROID_KEYSTORE")\n'
-                '            if (!ksPath.isNullOrBlank()) {\n'
-                '                storeFile = file(ksPath)\n'
+                '            if (!lanlinkKsPath.isNullOrEmpty()) {\n'
+                '                storeFile = file(lanlinkKsPath)\n'
                 '                storeType = "PKCS12"\n'
                 '                storePassword = System.getenv("LANLINK_ANDROID_KEY_PASS") ?: ""\n'
                 '                keyAlias = System.getenv("LANLINK_ANDROID_KEY_ALIAS") ?: "lanlink"\n'
@@ -274,21 +277,40 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 "    }\n"
             )
             text = re.sub(r'(android\s*\{)', r'\1' + signing_block, text, count=1)
+            release_signing_expr = (
+                "signingConfig = run {\n"
+                '    val isCi = System.getenv("CI")?.trim()?.equals("true", ignoreCase = true) == true\n'
+                "    val lanlinkTasks = project.gradle.startParameter.taskNames\n"
+                '    val isExplicitDebugBuild = lanlinkTasks.isNotEmpty() && lanlinkTasks.all { it.lowercase().contains("debug") }\n'
+                '    val allowDebugSigning = project.findProperty("lanlinkAllowDebugSigning")?.toString() == "true" ||\n'
+                '        System.getenv("LANLINK_ALLOW_DEBUG_SIGNING")?.trim()?.equals("true", ignoreCase = true) == true\n'
+                "    when {\n"
+                '        !lanlinkKsPath.isNullOrEmpty() -> signingConfigs.getByName("release")\n'
+                "        isCi && !isExplicitDebugBuild && !allowDebugSigning ->\n"
+                '            throw org.gradle.api.GradleException("LANLINK_ANDROID_KEYSTORE is empty on CI (CI=true) for a non-debug build; refusing silent debug signing fallback")\n'
+                "        else -> {\n"
+                "            if (isCi) {\n"
+                '                logger.warn("Using debug signing on CI due to explicit debug build task or lanlinkAllowDebugSigning opt-out.")\n'
+                "            }\n"
+                '            signingConfigs.getByName("debug")\n'
+                "        }\n"
+                "    }\n"
+                "}"
+            )
             text, sub_count = re.subn(
                 r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
-                'signingConfig = if (!System.getenv("LANLINK_ANDROID_KEYSTORE").isNullOrBlank()) '
-                'signingConfigs.getByName("release") else signingConfigs.getByName("debug")',
+                lambda _: release_signing_expr,
                 text,
             )
             if sub_count == 0:
                 raise RuntimeError("Failed to patch release signingConfig in build.gradle.kts")
         else:
             signing_block = (
-                "\n    signingConfigs {\n"
+                "\n    def lanlinkKsPath = System.getenv(\"LANLINK_ANDROID_KEYSTORE\")?.trim()\n"
+                "    signingConfigs {\n"
                 "        release {\n"
-                '            def ksPath = System.getenv("LANLINK_ANDROID_KEYSTORE")\n'
-                "            if (ksPath != null && !ksPath.trim().isEmpty()) {\n"
-                "                storeFile file(ksPath)\n"
+                '            if (lanlinkKsPath != null && !lanlinkKsPath.isEmpty()) {\n'
+                "                storeFile file(lanlinkKsPath)\n"
                 '                storeType "PKCS12"\n'
                 '                storePassword System.getenv("LANLINK_ANDROID_KEY_PASS") ?: ""\n'
                 '                keyAlias System.getenv("LANLINK_ANDROID_KEY_ALIAS") ?: "lanlink"\n'
@@ -298,9 +320,28 @@ def patch_app_gradle(app_dir: Path, ndk_version: str | None) -> None:
                 "    }\n"
             )
             text = re.sub(r'(android\s*\{)', r'\1' + signing_block, text, count=1)
+            release_signing_expr = (
+                "signingConfig(({ ->\n"
+                '                def isCi = System.getenv("CI")?.trim()?.equalsIgnoreCase("true") == true\n'
+                "                def lanlinkTasks = project.gradle.startParameter.taskNames\n"
+                '                def isExplicitDebugBuild = !lanlinkTasks.isEmpty() && lanlinkTasks.every { t -> t.toLowerCase().contains("debug") }\n'
+                '                def allowDebugSigning = project.findProperty("lanlinkAllowDebugSigning")?.toString() == "true" ||\n'
+                '                    System.getenv("LANLINK_ALLOW_DEBUG_SIGNING")?.trim()?.equalsIgnoreCase("true") == true\n'
+                '                if (lanlinkKsPath != null && !lanlinkKsPath.isEmpty()) {\n'
+                "                    return signingConfigs.release\n"
+                "                }\n"
+                "                if (isCi && !isExplicitDebugBuild && !allowDebugSigning) {\n"
+                '                    throw new org.gradle.api.GradleException("LANLINK_ANDROID_KEYSTORE is empty on CI (CI=true) for a non-debug build; refusing silent debug signing fallback")\n'
+                "                }\n"
+                "                if (isCi) {\n"
+                '                    logger.warn("Using debug signing on CI due to explicit debug build task or lanlinkAllowDebugSigning opt-out.")\n'
+                "                }\n"
+                "                return signingConfigs.debug\n"
+                "            }.call()))"
+            )
             text, sub_count = re.subn(
                 r'signingConfig\s+signingConfigs\.debug',
-                'signingConfig (System.getenv("LANLINK_ANDROID_KEYSTORE") ? signingConfigs.release : signingConfigs.debug)',
+                lambda _: release_signing_expr,
                 text,
             )
             if sub_count == 0:

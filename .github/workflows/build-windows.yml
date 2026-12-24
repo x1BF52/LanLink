@@ -50,7 +50,10 @@ jobs:
 
       - name: Build Rust Core (Release)
         working-directory: core
-        run: cargo build --release --locked
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Download EasyTier Windows binaries (all DLLs + EXEs)
         shell: pwsh
@@ -101,6 +104,7 @@ jobs:
         run: |
           if (-not (Test-Path "windows")) {
             flutter create --platforms=windows --project-name lanlink_app .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if (-not (Test-Path "../assets/app_icon.ico")) {
             throw "Missing canonical assets/app_icon.ico"
@@ -124,6 +128,7 @@ jobs:
             Set-Content "windows/runner/flutter_window.cpp" $fw
           }
           flutter pub get
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter analyze --no-fatal-infos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter test
@@ -131,7 +136,10 @@ jobs:
 
       - name: Build Flutter Windows Release
         working-directory: app
-        run: flutter build windows --release
+        shell: pwsh
+        run: |
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Assemble Portable Windows ZIP
         shell: pwsh
@@ -316,6 +324,9 @@ jobs:
 
       - name: Analyze & Test Flutter App (isolated before release signing secrets)
         working-directory: app
+        env:
+          # 仅运行分析与宿主单元测试，不产出 APK；显式声明避免 CI 签名门禁干扰非打包任务。
+          ORG_GRADLE_PROJECT_lanlinkAllowDebugSigning: "true"
         run: |
           set -euo pipefail
           flutter pub get
@@ -341,6 +352,9 @@ jobs:
 
       - name: Build Flutter Android Release APK (arm64-v8a, without release keystore in build env)
         working-directory: app
+        env:
+          # 后续步骤使用独立 release 密钥外部重签名并强校验证书指纹；此处显式声明允许临时 debug 签名而非静默回退。
+          ORG_GRADLE_PROJECT_lanlinkAllowDebugSigning: "true"
         run: |
           set -euo pipefail
           BUILD_NUM="${{ github.run_number }}"
@@ -360,10 +374,22 @@ jobs:
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "$OUT_APK" || true
           fi
-          if ! unzip -l "$OUT_APK" | grep -q 'assets/licenses/LGPL-3.0.txt'; then
-            echo "::error::Android APK is missing bundled assets/licenses/LGPL-3.0.txt!"
-            exit 1
-          fi
+          python3 - "$OUT_APK" <<'PY'
+          import sys, zipfile
+          required = [
+              "assets/licenses/LICENSE",
+              "assets/licenses/THIRD_PARTY_NOTICES.md",
+              "assets/licenses/LGPL-3.0.txt",
+              "assets/licenses/GPL-3.0.txt",
+              "assets/licenses/GPL-2.0.txt",
+          ]
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+          missing = [p for p in required if p not in names]
+          if missing:
+              raise SystemExit("APK is missing bundled license files: " + ", ".join(missing))
+          print("Verified bundled APK license files:", ", ".join(required))
+          PY
           sha256sum "$OUT_APK"
           ls -lh "$OUT_APK"
 
@@ -398,6 +424,7 @@ jobs:
           echo "::add-mask::$KS_PASS"
           DERIVE_OUT="$(KS_PASS="$KS_PASS" python3 scripts/derive-android-keystore.py \
             --out "$KS_PATH" \
+            --expected-sha256 "$PINNED_CERT_SHA" \
             --alias lanlink \
             --password-env KS_PASS \
             --secret-env LANLINK_ANDROID_KEYSTORE_SEED)"
@@ -454,10 +481,22 @@ jobs:
             echo "::error::APK signing cert SHA-256 (${ACTUAL_CERT_SHA:-empty}) does not match pinned release key (${PINNED_CERT_SHA})!"
             exit 1
           fi
-          if ! unzip -l "$OUT_APK" | grep -q 'assets/licenses/LGPL-3.0.txt'; then
-            echo "::error::Signed Android Release APK is missing bundled assets/licenses/LGPL-3.0.txt!"
-            exit 1
-          fi
+          python3 - "$OUT_APK" <<'PY'
+          import sys, zipfile
+          required = [
+              "assets/licenses/LICENSE",
+              "assets/licenses/THIRD_PARTY_NOTICES.md",
+              "assets/licenses/LGPL-3.0.txt",
+              "assets/licenses/GPL-3.0.txt",
+              "assets/licenses/GPL-2.0.txt",
+          ]
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+          missing = [p for p in required if p not in names]
+          if missing:
+              raise SystemExit("Signed Android Release APK is missing bundled license files: " + ", ".join(missing))
+          print("Verified bundled signed APK license files:", ", ".join(required))
+          PY
           echo "Verified Android APK release cert SHA-256: $ACTUAL_CERT_SHA"
           sha256sum "$OUT_APK"
           ls -lh "$OUT_APK"
@@ -548,7 +587,8 @@ jobs:
           with tempfile.TemporaryDirectory() as td:
               zpath = os.path.join(td, asset["name"])
               print(f"Downloading {asset['name']}...")
-              dreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
+              # Never send Authorization to asset CDN redirects; download URLs are public.
+              dreq = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "LanLink-Builder"})
               with urllib.request.urlopen(dreq, timeout=120) as r, open(zpath, "wb") as f:
                   shutil.copyfileobj(r, f)
               expected = {
@@ -726,7 +766,8 @@ jobs:
           os.makedirs("linux-bin", exist_ok=True)
           with tempfile.TemporaryDirectory() as td:
               zpath = os.path.join(td, asset["name"])
-              dreq = urllib.request.Request(asset["browser_download_url"], headers=headers)
+              # Never send Authorization to asset CDN redirects; download URLs are public.
+              dreq = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "LanLink-Builder"})
               with urllib.request.urlopen(dreq, timeout=120) as r, open(zpath, "wb") as f:
                   shutil.copyfileobj(r, f)
               expected = "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6"

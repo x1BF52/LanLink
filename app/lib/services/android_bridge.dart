@@ -14,9 +14,12 @@ class AndroidBridge {
 
   static const MethodChannel _method = MethodChannel('com.lanlink.app/android');
   static const EventChannel _events = EventChannel('com.lanlink.app/android_events');
+  static const Duration _initialResubDelay = Duration(seconds: 2);
+  static const int _maxResubDelaySeconds = 30;
 
   StreamSubscription<dynamic>? _eventSub;
   Timer? _resubTimer;
+  Duration _resubDelay = _initialResubDelay;
   final StreamController<String> _eventController = StreamController<String>.broadcast();
 
   bool get isAndroid => !kIsWeb && Platform.isAndroid;
@@ -28,7 +31,13 @@ class AndroidBridge {
 
   void _scheduleEventResubscribe() {
     if (!isAndroid || _resubTimer?.isActive == true) return;
-    _resubTimer = Timer(const Duration(seconds: 2), () {
+    final delay = _resubDelay;
+    final nextSeconds = _resubDelay.inSeconds * 2;
+    _resubDelay = Duration(
+      seconds: nextSeconds > _maxResubDelaySeconds ? _maxResubDelaySeconds : nextSeconds,
+    );
+    debugPrint('AndroidBridge: scheduling event resubscribe in ${delay.inSeconds}s');
+    _resubTimer = Timer(delay, () {
       _resubTimer = null;
       _ensureEventListening();
     });
@@ -40,15 +49,20 @@ class AndroidBridge {
     _resubTimer = null;
     _eventSub = _events.receiveBroadcastStream().listen(
       (event) {
+        // Healthy data flow: reset exponential resubscribe backoff.
+        _resubDelay = _initialResubDelay;
         if (event is String && event.isNotEmpty) {
           _eventController.add(event);
         }
       },
-      onError: (_) {
+      onError: (Object error) {
+        debugPrint('AndroidBridge: event channel error: $error');
         final sub = _eventSub;
         _eventSub = null;
         if (sub != null) {
-          unawaited(sub.cancel());
+          unawaited(sub.cancel().catchError((Object e) {
+            debugPrint('AndroidBridge: event sub cancel error: $e');
+          }));
         }
         _scheduleEventResubscribe();
       },
@@ -75,6 +89,7 @@ class AndroidBridge {
       }
       return null;
     } catch (e) {
+      debugPrint('AndroidBridge.startCore error: $e');
       return {'ok': false, 'error': e.toString()};
     }
   }
@@ -85,9 +100,13 @@ class AndroidBridge {
     try {
       final ok = await _method
           .invokeMethod<bool>('prepareVpn')
-          .timeout(const Duration(seconds: 30), onTimeout: () => false);
+          .timeout(const Duration(seconds: 30), onTimeout: () {
+        debugPrint('AndroidBridge.prepareVpn timed out after 30s');
+        return false;
+      });
       return ok ?? false;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.prepareVpn error: $e');
       return false;
     }
   }
@@ -115,7 +134,8 @@ class AndroidBridge {
         'engineGeneration': engineGeneration,
       });
       return ok ?? false;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.startVpn error: $e');
       return false;
     }
   }
@@ -135,7 +155,9 @@ class AndroidBridge {
         'subtitle': subtitle,
         'isTun': isTun,
       });
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('AndroidBridge.updateVpnNotification error: $e');
+    }
   }
 
   /// Stop `LanLinkVpnService` foreground service and close any active TUN fd.
@@ -143,16 +165,19 @@ class AndroidBridge {
     if (!isAndroid) return;
     try {
       await _method.invokeMethod<bool>('stopVpn');
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('AndroidBridge.stopVpn error: $e');
+    }
   }
 
-  /// Launch an external http/https URL in Android's default browser.
+  /// Launch an external https URL in Android's default browser.
   Future<bool> openUrl(String url) async {
     if (!isAndroid) return false;
     try {
       final ok = await _method.invokeMethod<bool>('openUrl', {'url': url});
       return ok ?? false;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.openUrl error: $e');
       return false;
     }
   }
@@ -166,7 +191,8 @@ class AndroidBridge {
         if (subject != null) 'subject': subject,
       });
       return ok ?? false;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.shareText error: $e');
       return false;
     }
   }
@@ -180,7 +206,8 @@ class AndroidBridge {
         return model.trim();
       }
       return null;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.getDeviceModel error: $e');
       return null;
     }
   }
@@ -197,7 +224,8 @@ class AndroidBridge {
         'body': body,
       });
       return ok ?? false;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.showPokeNotification error: $e');
       return false;
     }
   }
@@ -208,7 +236,8 @@ class AndroidBridge {
     try {
       final active = await _method.invokeMethod<bool>('hasExternalVpn');
       return active ?? false;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('AndroidBridge.hasExternalVpn error: $e');
       return false;
     }
   }

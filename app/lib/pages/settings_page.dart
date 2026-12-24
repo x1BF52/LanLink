@@ -46,6 +46,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int? _syncedListenPort;
   bool _fixingFirewall = false;
   bool _exportingLog = false;
+  bool _authorizingTun = false;
   bool _updatingAutoStart = false;
   String? _serviceActionStep;
   String? _serviceActionKind; // 'install' | 'uninstall'
@@ -55,6 +56,7 @@ class _SettingsPageState extends State<SettingsPage> {
   );
   bool _lastSvcInstalledFlag = false;
   bool _svcCheckScheduled = false;
+  bool _settingsSyncScheduled = false;
   _LogFilterMode _logFilter = _LogFilterMode.all;
 
   void _refreshLocalSvcCheck() {
@@ -118,6 +120,22 @@ class _SettingsPageState extends State<SettingsPage> {
     if (_updatingAutoStart) return;
     final controller = widget.controller;
     final s = controller.strings;
+    void showResultToast(AutoStartStatus status) {
+      if (controller.snapshot.serviceStatus.activeInThisCore) {
+        context.showToast(
+          s.t('系统服务自连房间已更新', 'Service auto-connect rooms updated'),
+        );
+      } else if (!status.enabled) {
+        context.showToast(s.t('已关闭开机自启', 'Auto-start disabled'));
+      } else if (preferElevated && status.isTaskScheduler) {
+        context.showToast(
+          s.t('已配置管理员计划任务自启', 'Scheduled Task auto-start ready'),
+        );
+      } else {
+        context.showToast(s.t('开机自启配置已更新', 'Auto-start updated'));
+      }
+    }
+
     setState(() => _updatingAutoStart = true);
     try {
       if (preferElevated && !controller.snapshot.diagnostics.isElevatedAdmin) {
@@ -138,39 +156,21 @@ class _SettingsPageState extends State<SettingsPage> {
         roomIds: roomIds,
         preferElevated: preferElevated,
       );
-      if (mounted) {
-        if (controller.snapshot.serviceStatus.activeInThisCore) {
-          context.showToast(s.t('系统服务自连房间已更新', 'Service auto-connect rooms updated'));
-        } else if (!status.enabled) {
-          context.showToast(s.t('已关闭开机自启', 'Auto-start disabled'));
-        } else if (preferElevated && status.isTaskScheduler) {
-          context.showToast(
-            s.t('已配置管理员计划任务自启', 'Scheduled Task auto-start ready'),
-          );
-        } else {
-          context.showToast(s.t('开机自启配置已更新', 'Auto-start updated'));
-        }
-      }
+      if (mounted) showResultToast(status);
     } catch (e) {
       final err = e.toString();
       if (err.contains('NEEDS_ELEVATION:') && Platform.isWindows && mounted) {
         final ok = await controller.elevateCoreInPlaceWindows();
         if (ok) {
           try {
-            await controller.configureAutoStart(
+            final retryStatus = await controller.configureAutoStart(
               enabled: enabled,
               silent: silent,
               headless: headless,
               roomIds: roomIds,
               preferElevated: preferElevated,
             );
-            if (mounted) {
-              context.showToast(
-                enabled
-                    ? s.t('开机自启配置已更新', 'Auto-start updated')
-                    : s.t('已关闭开机自启', 'Auto-start disabled'),
-              );
-            }
+            if (mounted) showResultToast(retryStatus);
             return;
           } catch (retryErr) {
             if (mounted) context.showToast(retryErr.toString());
@@ -328,12 +328,15 @@ class _SettingsPageState extends State<SettingsPage> {
     final snap = widget.controller.snapshot;
     final settings = snap.settings;
 
-    if ((settings.nickname != _syncedNickname && !_nickFocus.hasFocus) ||
-        (settings.listenPort != _syncedListenPort &&
-            !_listenPortFocus.hasFocus)) {
+    if (!_settingsSyncScheduled &&
+        ((settings.nickname != _syncedNickname && !_nickFocus.hasFocus) ||
+            (settings.listenPort != _syncedListenPort &&
+                !_listenPortFocus.hasFocus))) {
+      _settingsSyncScheduled = true;
       final nextNick = settings.nickname;
       final nextPort = settings.listenPort;
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        _settingsSyncScheduled = false;
         if (!mounted) return;
         if (nextNick != _syncedNickname && !_nickFocus.hasFocus) {
           _syncedNickname = nextNick;

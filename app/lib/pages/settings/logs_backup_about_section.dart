@@ -30,24 +30,33 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
         padding: lanLinkButtonPadding(horizontal: 12, hasIcon: true),
       ),
       onPressed: () async {
-        final report = controller.buildSanitizedDiagnosticLog(
-          errorsOnly: _logFilter == _LogFilterMode.errors,
-        );
-        await Clipboard.setData(
-          ClipboardData(text: report),
-        );
-        if (context.mounted) {
-          context.showToast(
-            _logFilter == _LogFilterMode.errors
-                ? s.t(
-                    '已复制脱敏错误报告',
-                    'Sanitized error report copied',
-                  )
-                : s.t(
-                    '已复制脱敏诊断日志',
-                    'Sanitized logs copied',
-                  ),
+        try {
+          final report = controller.buildSanitizedDiagnosticLog(
+            errorsOnly: _logFilter == _LogFilterMode.errors,
+            coreOnly: _logFilter == _LogFilterMode.coreOnly,
           );
+          await Clipboard.setData(
+            ClipboardData(text: report),
+          );
+          if (context.mounted) {
+            context.showToast(
+              _logFilter == _LogFilterMode.errors
+                  ? s.t(
+                      '已复制脱敏错误报告',
+                      'Sanitized error report copied',
+                    )
+                  : s.t(
+                      '已复制脱敏诊断日志',
+                      'Sanitized logs copied',
+                    ),
+            );
+          }
+        } catch (e) {
+          if (context.mounted) {
+            context.showToast(
+              s.t('复制日志失败：$e', 'Copy logs failed: $e'),
+            );
+          }
         }
       },
       icon: const Icon(Icons.copy_rounded, size: 16),
@@ -248,8 +257,19 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                     IconButton(
                       tooltip: s.t('清空日志', 'Clear Logs'),
                       visualDensity: VisualDensity.compact,
-                      onPressed:
-                          allLogs.isEmpty ? null : () => controller.clearLogs(),
+                      onPressed: allLogs.isEmpty
+                          ? null
+                          : () async {
+                              try {
+                                await controller.clearLogs();
+                              } catch (e) {
+                                if (context.mounted) {
+                                  context.showToast(
+                                    s.t('清空日志失败：$e', 'Clear logs failed: $e'),
+                                  );
+                                }
+                              }
+                            },
                       icon: Icon(
                         Icons.delete_outline_rounded,
                         size: 19,
@@ -279,7 +299,17 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                         ),
                         onPressed: allLogs.isEmpty
                             ? null
-                            : () => controller.clearLogs(),
+                            : () async {
+                                try {
+                                  await controller.clearLogs();
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    context.showToast(
+                                      s.t('清空日志失败：$e', 'Clear logs failed: $e'),
+                                    );
+                                  }
+                                }
+                              },
                         icon: const Icon(
                           Icons.delete_outline_rounded,
                           size: 16,
@@ -891,11 +921,20 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
         child: InkWell(
           borderRadius: BorderRadius.circular(6),
           onTap: () async {
-            await Clipboard.setData(ClipboardData(text: value));
-            if (context.mounted) {
-              context.showToast(
-                s.t('已复制到剪贴板', 'Copied to clipboard'),
-              );
+            try {
+              final sanitized = AppController.sanitizeDiagnosticText(value);
+              await Clipboard.setData(ClipboardData(text: sanitized));
+              if (context.mounted) {
+                context.showToast(
+                  s.t('已复制到剪贴板', 'Copied to clipboard'),
+                );
+              }
+            } catch (e) {
+              if (context.mounted) {
+                context.showToast(
+                  s.t('复制失败：$e', 'Copy failed: $e'),
+                );
+              }
             }
           },
           child: Padding(

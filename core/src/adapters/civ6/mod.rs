@@ -101,12 +101,14 @@ impl Civ6AddonManager {
         if trimmed.is_empty() {
             return;
         }
-        self.target_host_ip = trimmed.to_string();
-        if let (Some(tx), Some(local_vip), Ok(next_host)) = (
-            self.tun_target_tx.as_ref(),
-            self.active_local_vip,
-            trimmed.parse::<Ipv4Addr>(),
-        ) {
+        let Ok(next_host) = trimmed.parse::<Ipv4Addr>() else {
+            return;
+        };
+        if !next_host.is_private() {
+            return;
+        }
+        self.target_host_ip = next_host.to_string();
+        if let (Some(tx), Some(local_vip)) = (self.tun_target_tx.as_ref(), self.active_local_vip) {
             let _ = tx.send(Civ6TunDiscoveryConfig {
                 local_vip,
                 target_host_vip: next_host,
@@ -127,6 +129,9 @@ impl Civ6AddonManager {
         if let Some(mut h) = self.active_handle.take() {
             h.stop();
         }
+        if let Ok(mut cache) = self.cached_inspection.try_lock() {
+            *cache = None;
+        }
         self.last_manual_note = "已关闭文明 6 专属增强模块".to_string();
     }
 
@@ -143,6 +148,7 @@ impl Civ6AddonManager {
         if let Some(mut h) = self.active_handle.take() {
             h.stop_async().await;
         }
+        *self.cached_inspection.lock().await = None;
         self.last_manual_note = "已关闭文明 6 专属增强模块".to_string();
     }
 
@@ -158,9 +164,38 @@ impl Civ6AddonManager {
         notun_local_tunnel_port: Option<u16>,
         peer_vips_shared: Option<Arc<RwLock<Vec<Ipv4Addr>>>>,
     ) -> Result<(), String> {
-        self.disable_async().await;
+        // Parse & validate ALL parameters BEFORE tearing down any currently running bridge.
+        let parsed_local_vip = local_vip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("无效本机虚拟 IP: {local_vip}"))?;
+        let parsed_host_vip = host_vip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("无效房主虚拟 IP: {host_vip}"))?;
+        if parsed_local_vip.is_unspecified()
+            || parsed_local_vip.is_multicast()
+            || parsed_host_vip.is_unspecified()
+            || parsed_host_vip.is_multicast()
+        {
+            return Err(format!(
+                "无效的虚拟 IP 参数（本机 {local_vip}，房主 {host_vip}）：不能为未指定或组播地址"
+            ));
+        }
+        let notun_client_port = if matches!((mode, role), (NetworkMode::NoTun, RoomRole::Client)) {
+            let port = notun_local_tunnel_port.ok_or_else(|| {
+                "免权限模式下请先开启文明 6 增强并连接房间，以便 EasyTier 映射 38669 隧道端口"
+                    .to_string()
+            })?;
+            if port == 0 {
+                return Err("免权限隧道本地端口不能为 0".to_string());
+            }
+            Some(port)
+        } else {
+            None
+        };
 
-        let parsed_local_vip = local_vip.parse::<Ipv4Addr>().ok();
+        self.disable_async().await;
 
         match (mode, role) {
             (NetworkMode::Tun, RoomRole::Host) => {
@@ -170,12 +205,8 @@ impl Civ6AddonManager {
                 );
             }
             (NetworkMode::Tun, RoomRole::Client) => {
-                let l_ip: Ipv4Addr = local_vip
-                    .parse()
-                    .map_err(|_| format!("无效本机虚拟 IP: {local_vip}"))?;
-                let h_ip: Ipv4Addr = host_vip
-                    .parse()
-                    .map_err(|_| format!("无效房主虚拟 IP: {host_vip}"))?;
+                let l_ip = parsed_local_vip;
+                let h_ip = parsed_host_vip;
                 let (tx, rx) = watch::channel(Civ6TunDiscoveryConfig {
                     local_vip: l_ip,
                     target_host_vip: h_ip,
@@ -196,10 +227,9 @@ impl Civ6AddonManager {
                 self.active_handle = Some(handle);
             }
             (NetworkMode::NoTun, RoomRole::Client) => {
-                let port = notun_local_tunnel_port.ok_or_else(|| {
-                    "免权限模式下请先开启文明 6 增强并连接房间，以便 EasyTier 映射 38669 隧道端口"
-                        .to_string()
-                })?;
+                let Some(port) = notun_client_port else {
+                    return Err("无效的免权限隧道本地端口".to_string());
+                };
                 let handle = start_notun_client_bridge(port).await?;
                 self.active_notun_tunnel_port = Some(port);
                 self.active_handle = Some(handle);
@@ -211,8 +241,8 @@ impl Civ6AddonManager {
         self.owner_session_gen = owner_session_gen;
         self.active_mode = Some(mode);
         self.active_role = Some(role);
-        self.active_local_vip = parsed_local_vip;
-        self.target_host_ip = host_vip.to_string();
+        self.active_local_vip = Some(parsed_local_vip);
+        self.target_host_ip = parsed_host_vip.to_string();
         self.enabled = true;
         Ok(())
     }

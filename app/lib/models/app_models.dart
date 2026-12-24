@@ -1,5 +1,58 @@
 // Strongly typed Dart models mirroring `lanlink-core` v0.9 JSON schema.
 
+// Type-safe JSON readers: core updates, cached settings, or malformed payloads must never
+// crash model decoding via unchecked `as` casts or non-finite `num.toInt()` conversions.
+String? _asStrOrNull(Object? value) => value is String ? value : null;
+
+String _asStr(Object? value, [String fallback = '']) =>
+    value is String ? value : fallback;
+
+bool? _asBoolOrNull(Object? value) => value is bool ? value : null;
+
+bool _asBool(Object? value, [bool fallback = false]) =>
+    value is bool ? value : fallback;
+
+int? _asIntOrNull(Object? value) =>
+    value is num && value.isFinite ? value.toInt() : null;
+
+int _asInt(Object? value, [int fallback = 0]) =>
+    _asIntOrNull(value) ?? fallback;
+
+double? _asDoubleOrNull(Object? value) =>
+    value is num && value.isFinite ? value.toDouble() : null;
+
+double _asDouble(Object? value, [double fallback = 0.0]) =>
+    _asDoubleOrNull(value) ?? fallback;
+
+List<Object?> _asList(Object? value) =>
+    value is List<Object?> ? value : const <Object?>[];
+
+List<String> _asStrList(Object? value) =>
+    _asList(value).whereType<String>().toList();
+
+Map<String, dynamic>? _asMap(Object? value) {
+  if (value is! Map<Object?, Object?>) return null;
+  final out = <String, dynamic>{};
+  for (final entry in value.entries) {
+    final key = entry.key;
+    if (key is String) out[key] = entry.value;
+  }
+  return out;
+}
+
+List<Map<String, dynamic>> _asMapList(Object? value) =>
+    _asList(value)
+        .map(_asMap)
+        .whereType<Map<String, dynamic>>()
+        .toList();
+
+List<int> _asPortList(Object? value) =>
+    _asList(value)
+        .map(_asIntOrNull)
+        .whereType<int>()
+        .where((p) => p >= 1 && p <= 65535)
+        .toList();
+
 class ProxyNetworkRule {
   const ProxyNetworkRule({
     required this.cidr,
@@ -16,9 +69,9 @@ class ProxyNetworkRule {
       };
 
   factory ProxyNetworkRule.fromJson(Map<String, dynamic> json) {
-    final mapped = json['mapped_cidr'] as String?;
+    final mapped = _asStrOrNull(json['mapped_cidr']);
     return ProxyNetworkRule(
-      cidr: (json['cidr'] as String?) ?? '',
+      cidr: _asStr(json['cidr']),
       mappedCidr:
           mapped != null && mapped.trim().isNotEmpty ? mapped.trim() : null,
     );
@@ -47,11 +100,11 @@ class WolDevice {
       };
 
   factory WolDevice.fromJson(Map<String, dynamic> json) {
-    final relay = json['relay_ip'] as String?;
+    final relay = _asStrOrNull(json['relay_ip']);
     return WolDevice(
-      id: (json['id'] as String?) ?? '',
-      name: (json['name'] as String?) ?? '',
-      mac: (json['mac'] as String?) ?? '',
+      id: _asStr(json['id']),
+      name: _asStr(json['name']),
+      mac: _asStr(json['mac']),
       relayIp: relay != null && relay.trim().isNotEmpty ? relay.trim() : null,
     );
   }
@@ -77,11 +130,11 @@ class DiscoveredRoute {
 
   factory DiscoveredRoute.fromJson(Map<String, dynamic> json) {
     return DiscoveredRoute(
-      cidr: (json['cidr'] as String?) ?? '',
-      peerHostname: (json['peer_hostname'] as String?) ?? '',
-      peerIp: (json['peer_ip'] as String?) ?? '',
-      conflictsLocal: (json['conflicts_local'] as bool?) ?? false,
-      accepted: (json['accepted'] as bool?) ?? false,
+      cidr: _asStr(json['cidr']),
+      peerHostname: _asStr(json['peer_hostname']),
+      peerIp: _asStr(json['peer_ip']),
+      conflictsLocal: _asBool(json['conflicts_local']),
+      accepted: _asBool(json['accepted']),
     );
   }
 }
@@ -97,8 +150,8 @@ class ArpNeighbor {
 
   factory ArpNeighbor.fromJson(Map<String, dynamic> json) {
     return ArpNeighbor(
-      ip: (json['ip'] as String?) ?? '',
-      mac: (json['mac'] as String?) ?? '',
+      ip: _asStr(json['ip']),
+      mac: _asStr(json['mac']),
     );
   }
 }
@@ -136,21 +189,19 @@ class ContinuousPingReport {
 
   factory ContinuousPingReport.fromJson(Map<String, dynamic> json) {
     return ContinuousPingReport(
-      targetIp: (json['target_ip'] as String?) ?? '',
-      method: (json['method'] as String?) ?? '',
-      samplesMs: ((json['samples_ms'] as List?) ?? const [])
-          .map((e) => (e as num?)?.toDouble())
-          .toList(),
-      sent: (json['sent'] as num?)?.toInt() ?? 0,
-      received: (json['received'] as num?)?.toInt() ?? 0,
-      lossPct: (json['loss_pct'] as num?)?.toDouble() ?? 0.0,
-      minMs: (json['min_ms'] as num?)?.toDouble(),
-      avgMs: (json['avg_ms'] as num?)?.toDouble(),
-      maxMs: (json['max_ms'] as num?)?.toDouble(),
-      jitterMs: (json['jitter_ms'] as num?)?.toDouble(),
-      routeType: json['route_type'] as String?,
-      tunnelProto: json['tunnel_proto'] as String?,
-      detail: (json['detail'] as String?) ?? '',
+      targetIp: _asStr(json['target_ip']),
+      method: _asStr(json['method']),
+      samplesMs: _asList(json['samples_ms']).map(_asDoubleOrNull).toList(),
+      sent: _asInt(json['sent']),
+      received: _asInt(json['received']),
+      lossPct: _asDouble(json['loss_pct']),
+      minMs: _asDoubleOrNull(json['min_ms']),
+      avgMs: _asDoubleOrNull(json['avg_ms']),
+      maxMs: _asDoubleOrNull(json['max_ms']),
+      jitterMs: _asDoubleOrNull(json['jitter_ms']),
+      routeType: _asStrOrNull(json['route_type']),
+      tunnelProto: _asStrOrNull(json['tunnel_proto']),
+      detail: _asStr(json['detail']),
     );
   }
 }
@@ -231,51 +282,45 @@ class ActiveSessionInfo {
 
   factory ActiveSessionInfo.fromJson(Map<String, dynamic> json) {
     return ActiveSessionInfo(
-      sessionId: (json['session_id'] as String?) ?? '',
-      roomId: json['room_id'] as String?,
-      label: (json['label'] as String?) ?? '',
-      devName: (json['dev_name'] as String?) ?? 'LanLink',
-      broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
-      civ6Addon: (json['civ6_addon'] as bool?) ?? false,
-      proxyNetworks: ((json['proxy_networks'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      sessionId: _asStr(json['session_id']),
+      roomId: _asStrOrNull(json['room_id']),
+      label: _asStr(json['label']),
+      devName: _asStr(json['dev_name'], 'LanLink'),
+      broadcastRelay: _asBool(json['broadcast_relay']),
+      civ6Addon: _asBool(json['civ6_addon']),
+      proxyNetworks: _asMapList(json['proxy_networks'])
           .map(ProxyNetworkRule.fromJson)
           .toList(),
-      acceptRoutes: ((json['accept_routes'] as List?) ?? const [])
-          .map((e) => e.toString())
+      acceptRoutes: _asStrList(json['accept_routes'])
           .where((s) => s.isNotEmpty)
           .toList(),
-      allowWolRelay: (json['allow_wol_relay'] as bool?) ?? false,
-      discoveredRoutes: ((json['discovered_routes'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      allowWolRelay: _asBool(json['allow_wol_relay']),
+      discoveredRoutes: _asMapList(json['discovered_routes'])
           .map(DiscoveredRoute.fromJson)
           .where((r) => r.cidr.isNotEmpty)
           .toList(),
-      status: (json['status'] as String?) ?? 'disconnected',
-      role: (json['role'] as String?) ?? 'host',
-      mode: (json['mode'] as String?) ?? 'tun',
-      nickname: (json['nickname'] as String?) ?? '',
-      roomName: (json['room_name'] as String?) ?? '',
-      virtualIp: (json['virtual_ip'] as String?) ?? '',
-      hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
-      peerUris: ((json['peer_uris'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      enableKcp: (json['enable_kcp'] as bool?) ?? true,
-      startedAt: json['started_at'] as String?,
-      errorMessage: json['error_message'] as String?,
-      connectedRelayName: json['connected_relay_name'] as String?,
-      connectedRelayRttMs: (json['connected_relay_rtt_ms'] as num?)?.toDouble(),
-      totalRxBytes: (json['total_rx_bytes'] as num?)?.toInt() ?? 0,
-      totalTxBytes: (json['total_tx_bytes'] as num?)?.toInt() ?? 0,
-      subnetAvoidedConflict:
-          (json['subnet_avoided_conflict'] as bool?) ?? false,
-      configDirtyReason: json['config_dirty_reason'] as String?,
-      ipConflictWarning: json['ip_conflict_warning'] as String?,
-      forceRelay: (json['force_relay'] as bool?) ?? false,
-      forceRelayReason: json['force_relay_reason'] as String?,
-      engineGeneration: (json['engine_generation'] as num?)?.toInt() ?? 0,
-      effectiveMtu: (json['effective_mtu'] as num?)?.toInt(),
+      status: _asStr(json['status'], 'disconnected'),
+      role: _asStr(json['role'], 'host'),
+      mode: _asStr(json['mode'], 'tun'),
+      nickname: _asStr(json['nickname']),
+      roomName: _asStr(json['room_name']),
+      virtualIp: _asStr(json['virtual_ip']),
+      hostVirtualIp: _asStr(json['host_virtual_ip'], '10.144.144.1'),
+      peerUris: _asStrList(json['peer_uris']),
+      enableKcp: _asBool(json['enable_kcp'], true),
+      startedAt: _asStrOrNull(json['started_at']),
+      errorMessage: _asStrOrNull(json['error_message']),
+      connectedRelayName: _asStrOrNull(json['connected_relay_name']),
+      connectedRelayRttMs: _asDoubleOrNull(json['connected_relay_rtt_ms']),
+      totalRxBytes: _asInt(json['total_rx_bytes']),
+      totalTxBytes: _asInt(json['total_tx_bytes']),
+      subnetAvoidedConflict: _asBool(json['subnet_avoided_conflict']),
+      configDirtyReason: _asStrOrNull(json['config_dirty_reason']),
+      ipConflictWarning: _asStrOrNull(json['ip_conflict_warning']),
+      forceRelay: _asBool(json['force_relay']),
+      forceRelayReason: _asStrOrNull(json['force_relay_reason']),
+      engineGeneration: _asInt(json['engine_generation']),
+      effectiveMtu: _asIntOrNull(json['effective_mtu']),
     );
   }
 }
@@ -301,26 +346,21 @@ class ActiveSessionEntry {
       peers.where((p) => !p.isPublicServer).toList();
 
   factory ActiveSessionEntry.fromJson(Map<String, dynamic> json) {
-    final entrySessionId = (json['session_id'] as String?) ?? '';
-    final rawSession = json['session'] is Map<String, dynamic>
-        ? Map<String, dynamic>.from(json['session'] as Map<String, dynamic>)
-        : <String, dynamic>{};
-    if ((rawSession['session_id'] as String? ?? '').isEmpty &&
+    final entrySessionId = _asStr(json['session_id']);
+    final rawSession = _asMap(json['session']) ?? <String, dynamic>{};
+    if (_asStr(rawSession['session_id']).isEmpty &&
         entrySessionId.isNotEmpty) {
       rawSession['session_id'] = entrySessionId;
     }
     return ActiveSessionEntry(
       sessionId: entrySessionId,
-      roomId: json['room_id'] as String?,
-      label: (json['label'] as String?) ?? '',
-      isEphemeral: (json['is_ephemeral'] as bool?) ?? false,
+      roomId: _asStrOrNull(json['room_id']),
+      label: _asStr(json['label']),
+      isEphemeral: _asBool(json['is_ephemeral']),
       session: rawSession.isNotEmpty
           ? ActiveSessionInfo.fromJson(rawSession)
           : const ActiveSessionInfo(),
-      peers: ((json['peers'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(PeerInfo.fromJson)
-          .toList(),
+      peers: _asMapList(json['peers']).map(PeerInfo.fromJson).toList(),
     );
   }
 }
@@ -407,43 +447,32 @@ class RoomProfile {
 
   factory RoomProfile.fromJson(Map<String, dynamic> json) {
     return RoomProfile(
-      id: (json['id'] as String?) ?? '',
-      label: (json['label'] as String?) ?? '',
-      role: (json['role'] as String?) ?? 'host',
-      mode: (json['mode'] as String?) ?? 'tun',
-      roomName: (json['room_name'] as String?) ?? '',
-      roomSecret: (json['room_secret'] as String?) ?? '',
-      peerUris: ((json['peer_uris'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
-      civ6Addon: (json['civ6_addon'] as bool?) ?? false,
-      broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
-      broadcastPorts: ((json['broadcast_ports'] as List?) ?? const [])
-          .whereType<num>()
-          .map((e) => e.toInt())
-          .where((p) => p >= 1 && p <= 65535)
-          .toList(),
-      gamePresets: ((json['game_presets'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      hostVirtualIp: json['host_virtual_ip'] as String?,
-      localVirtualIp: json['local_virtual_ip'] as String?,
-      proxyNetworks: ((json['proxy_networks'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      id: _asStr(json['id']),
+      label: _asStr(json['label']),
+      role: _asStr(json['role'], 'host'),
+      mode: _asStr(json['mode'], 'tun'),
+      roomName: _asStr(json['room_name']),
+      roomSecret: _asStr(json['room_secret']),
+      peerUris: _asStrList(json['peer_uris']),
+      usePublicRelays: _asBool(json['use_public_relays'], true),
+      civ6Addon: _asBool(json['civ6_addon']),
+      broadcastRelay: _asBool(json['broadcast_relay']),
+      broadcastPorts: _asPortList(json['broadcast_ports']),
+      gamePresets: _asStrList(json['game_presets']),
+      hostVirtualIp: _asStrOrNull(json['host_virtual_ip']),
+      localVirtualIp: _asStrOrNull(json['local_virtual_ip']),
+      proxyNetworks: _asMapList(json['proxy_networks'])
           .map(ProxyNetworkRule.fromJson)
           .toList(),
-      acceptRoutes: ((json['accept_routes'] as List?) ?? const [])
-          .map((e) => e.toString())
+      acceptRoutes: _asStrList(json['accept_routes'])
           .where((s) => s.isNotEmpty)
           .toList(),
-      allowWolRelay: (json['allow_wol_relay'] as bool?) ?? false,
-      wolWhitelistOnly: (json['wol_whitelist_only'] as bool?) ?? false,
-      wolDevices: ((json['wol_devices'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      allowWolRelay: _asBool(json['allow_wol_relay']),
+      wolWhitelistOnly: _asBool(json['wol_whitelist_only']),
+      wolDevices: _asMapList(json['wol_devices'])
           .map(WolDevice.fromJson)
           .toList(),
-      updatedAt: (json['updated_at'] as String?) ?? '',
+      updatedAt: _asStr(json['updated_at']),
     );
   }
 }
@@ -462,10 +491,10 @@ class RotateRoomSecretResult {
   factory RotateRoomSecretResult.fromJson(Map<String, dynamic> json) {
     return RotateRoomSecretResult(
       room: RoomProfile.fromJson(
-        (json['room'] as Map<String, dynamic>?) ?? const {},
+        _asMap(json['room']) ?? const <String, dynamic>{},
       ),
-      inviteCode: (json['invite_code'] as String?) ?? '',
-      reloaded: (json['reloaded'] as bool?) ?? false,
+      inviteCode: _asStr(json['invite_code']),
+      reloaded: _asBool(json['reloaded']),
     );
   }
 }
@@ -503,20 +532,19 @@ class PeerInfo {
 
   factory PeerInfo.fromJson(Map<String, dynamic> json) {
     return PeerInfo(
-      id: (json['id'] as String?) ?? '',
-      hostname: (json['hostname'] as String?) ?? 'Player',
-      virtualIp: (json['virtual_ip'] as String?) ?? '',
-      routeType: (json['route_type'] as String?) ?? 'unknown',
-      tunnelProto: (json['tunnel_proto'] as String?) ?? '-',
-      latencyMs: (json['latency_ms'] as num?)?.toDouble(),
-      lossRate: (json['loss_rate'] as num?)?.toDouble(),
-      rxBytes: (json['rx_bytes'] as num?)?.toInt() ?? 0,
-      txBytes: (json['tx_bytes'] as num?)?.toInt() ?? 0,
-      natType: (json['nat_type'] as String?) ?? 'Unknown',
-      isSelf: (json['is_self'] as bool?) ?? false,
-      isPublicServer: (json['is_public_server'] as bool?) ?? false,
-      proxyCidrs: ((json['proxy_cidrs'] as List?) ?? const [])
-          .map((e) => e.toString())
+      id: _asStr(json['id']),
+      hostname: _asStr(json['hostname'], 'Player'),
+      virtualIp: _asStr(json['virtual_ip']),
+      routeType: _asStr(json['route_type'], 'unknown'),
+      tunnelProto: _asStr(json['tunnel_proto'], '-'),
+      latencyMs: _asDoubleOrNull(json['latency_ms']),
+      lossRate: _asDoubleOrNull(json['loss_rate']),
+      rxBytes: _asInt(json['rx_bytes']),
+      txBytes: _asInt(json['tx_bytes']),
+      natType: _asStr(json['nat_type'], 'Unknown'),
+      isSelf: _asBool(json['is_self']),
+      isPublicServer: _asBool(json['is_public_server']),
+      proxyCidrs: _asStrList(json['proxy_cidrs'])
           .where((s) => s.isNotEmpty)
           .toList(),
     );
@@ -573,15 +601,15 @@ class RelayNode {
 
   factory RelayNode.fromJson(Map<String, dynamic> json) {
     return RelayNode(
-      id: (json['id'] as String?) ?? '',
-      name: (json['name'] as String?) ?? '',
-      uri: (json['uri'] as String?) ?? '',
-      notes: (json['notes'] as String?) ?? '',
-      isPublic: (json['is_public'] as bool?) ?? false,
-      isBuiltin: (json['is_builtin'] as bool?) ?? false,
-      enabled: (json['enabled'] as bool?) ?? true,
-      lastRttMs: (json['last_rtt_ms'] as num?)?.toDouble(),
-      reachable: json['reachable'] as bool?,
+      id: _asStr(json['id']),
+      name: _asStr(json['name']),
+      uri: _asStr(json['uri']),
+      notes: _asStr(json['notes']),
+      isPublic: _asBool(json['is_public']),
+      isBuiltin: _asBool(json['is_builtin']),
+      enabled: _asBool(json['enabled'], true),
+      lastRttMs: _asDoubleOrNull(json['last_rtt_ms']),
+      reachable: _asBoolOrNull(json['reachable']),
     );
   }
 }
@@ -610,16 +638,16 @@ class PortForwardRule {
   final String? remoteIp;
 
   factory PortForwardRule.fromJson(Map<String, dynamic> json) {
-    final rip = json['remote_ip'] as String?;
+    final rip = _asStrOrNull(json['remote_ip']);
     return PortForwardRule(
-      id: (json['id'] as String?) ?? '',
-      name: (json['name'] as String?) ?? '',
-      protocol: (json['protocol'] as String?) ?? 'tcp',
-      localPort: (json['local_port'] as num?)?.toInt() ?? 0,
-      remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
-      enabled: (json['enabled'] as bool?) ?? true,
-      presetId: json['preset_id'] as String?,
-      roomId: json['room_id'] as String?,
+      id: _asStr(json['id']),
+      name: _asStr(json['name']),
+      protocol: _asStr(json['protocol'], 'tcp'),
+      localPort: _asInt(json['local_port']),
+      remotePort: _asInt(json['remote_port']),
+      enabled: _asBool(json['enabled'], true),
+      presetId: _asStrOrNull(json['preset_id']),
+      roomId: _asStrOrNull(json['room_id']),
       remoteIp: rip != null && rip.trim().isNotEmpty ? rip.trim() : null,
     );
   }
@@ -638,9 +666,9 @@ class PresetPort {
 
   factory PresetPort.fromJson(Map<String, dynamic> json) {
     return PresetPort(
-      protocol: (json['protocol'] as String?) ?? 'tcp',
-      port: (json['port'] as num?)?.toInt() ?? 0,
-      label: (json['label'] as String?) ?? '',
+      protocol: _asStr(json['protocol'], 'tcp'),
+      port: _asInt(json['port']),
+      label: _asStr(json['label']),
     );
   }
 }
@@ -672,20 +700,18 @@ class GamePreset {
 
   factory GamePreset.fromJson(Map<String, dynamic> json) {
     return GamePreset(
-      id: (json['id'] as String?) ?? '',
-      nameZh: (json['name_zh'] as String?) ?? '',
-      nameEn: (json['name_en'] as String?) ?? '',
-      descriptionZh: (json['description_zh'] as String?) ?? '',
-      descriptionEn: (json['description_en'] as String?) ?? '',
-      category: (json['category'] as String?) ?? 'other',
-      ports: ((json['ports'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      id: _asStr(json['id']),
+      nameZh: _asStr(json['name_zh']),
+      nameEn: _asStr(json['name_en']),
+      descriptionZh: _asStr(json['description_zh']),
+      descriptionEn: _asStr(json['description_en']),
+      category: _asStr(json['category'], 'other'),
+      ports: _asMapList(json['ports'])
           .map(PresetPort.fromJson)
           .toList(),
-      broadcastPort: (json['broadcast_port'] as num?)?.toInt(),
-      requiresSpecialAdapter:
-          (json['requires_special_adapter'] as bool?) ?? false,
-      isExternalPlugin: (json['is_external_plugin'] as bool?) ?? false,
+      broadcastPort: _asIntOrNull(json['broadcast_port']),
+      requiresSpecialAdapter: _asBool(json['requires_special_adapter']),
+      isExternalPlugin: _asBool(json['is_external_plugin']),
     );
   }
 }
@@ -703,9 +729,9 @@ class AdapterActionSpec {
 
   factory AdapterActionSpec.fromJson(Map<String, dynamic> json) {
     return AdapterActionSpec(
-      id: (json['id'] as String?) ?? '',
-      labelZh: (json['label_zh'] as String?) ?? '',
-      labelEn: (json['label_en'] as String?) ?? '',
+      id: _asStr(json['id']),
+      labelZh: _asStr(json['label_zh']),
+      labelEn: _asStr(json['label_en']),
     );
   }
 }
@@ -758,19 +784,18 @@ class AdapterSummary {
 
   factory AdapterSummary.fromJson(Map<String, dynamic> json) {
     return AdapterSummary(
-      id: (json['id'] as String?) ?? '',
-      nameZh: (json['name_zh'] as String?) ?? '',
-      nameEn: (json['name_en'] as String?) ?? '',
-      descriptionZh: (json['description_zh'] as String?) ?? '',
-      descriptionEn: (json['description_en'] as String?) ?? '',
-      enabled: (json['enabled'] as bool?) ?? false,
-      activeMode: (json['active_mode'] as String?) ?? 'inactive',
-      statusText: (json['status_text'] as String?) ?? '',
-      actions: ((json['actions'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      id: _asStr(json['id']),
+      nameZh: _asStr(json['name_zh']),
+      nameEn: _asStr(json['name_en']),
+      descriptionZh: _asStr(json['description_zh']),
+      descriptionEn: _asStr(json['description_en']),
+      enabled: _asBool(json['enabled']),
+      activeMode: _asStr(json['active_mode'], 'inactive'),
+      statusText: _asStr(json['status_text']),
+      actions: _asMapList(json['actions'])
           .map(AdapterActionSpec.fromJson)
           .toList(),
-      ownerSessionId: json['owner_session_id'] as String?,
+      ownerSessionId: _asStrOrNull(json['owner_session_id']),
     );
   }
 }
@@ -791,15 +816,15 @@ class PortTestResult {
   bool get isUnknown => status == 'unknown';
 
   factory PortTestResult.fromJson(Map<String, dynamic> json) {
-    final reachable = (json['reachable'] as bool?) ?? false;
-    final rawStatus = (json['status'] as String?) ?? '';
+    final reachable = _asBool(json['reachable']);
+    final rawStatus = _asStr(json['status']);
     return PortTestResult(
       reachable: reachable,
       status: rawStatus.isNotEmpty
           ? rawStatus
           : (reachable ? 'reachable' : 'unreachable'),
-      latencyMs: (json['latency_ms'] as num?)?.toDouble(),
-      detail: (json['detail'] as String?) ?? '',
+      latencyMs: _asDoubleOrNull(json['latency_ms']),
+      detail: _asStr(json['detail']),
     );
   }
 }
@@ -823,12 +848,12 @@ class DetectedLanGame {
 
   factory DetectedLanGame.fromJson(Map<String, dynamic> json) {
     return DetectedLanGame(
-      game: (json['game'] as String?) ?? 'LAN Game',
-      motd: (json['motd'] as String?) ?? 'LAN World',
-      hostIp: (json['host_ip'] as String?) ?? '',
-      remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
-      localProxyPort: (json['local_proxy_port'] as num?)?.toInt(),
-      isLocal: (json['is_local'] as bool?) ?? false,
+      game: _asStr(json['game'], 'LAN Game'),
+      motd: _asStr(json['motd'], 'LAN World'),
+      hostIp: _asStr(json['host_ip']),
+      remotePort: _asInt(json['remote_port']),
+      localProxyPort: _asIntOrNull(json['local_proxy_port']),
+      isLocal: _asBool(json['is_local']),
     );
   }
 }
@@ -874,27 +899,18 @@ class BroadcastRelayStatus {
   }
 
   factory BroadcastRelayStatus.fromJson(Map<String, dynamic> json) {
+    final rawPorts = json['ports'];
     return BroadcastRelayStatus(
-      enabled: (json['enabled'] as bool?) ?? false,
-      ports: ((json['ports'] as List?) ?? const [4445])
-          .whereType<num>()
-          .map((e) => e.toInt())
-          .toList(),
-      boundPorts: ((json['bound_ports'] as List?) ?? const [])
-          .whereType<num>()
-          .map((e) => e.toInt())
-          .toList(),
-      failedPorts: ((json['failed_ports'] as List?) ?? const [])
-          .whereType<num>()
-          .map((e) => e.toInt())
-          .toList(),
-      forwardedPackets: (json['forwarded_packets'] as num?)?.toInt() ?? 0,
-      lastActivity: (json['last_activity'] as String?) ?? '',
-      detectedGames: ((json['detected_games'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      enabled: _asBool(json['enabled']),
+      ports: rawPorts is List<Object?> ? _asPortList(rawPorts) : const [4445],
+      boundPorts: _asPortList(json['bound_ports']),
+      failedPorts: _asPortList(json['failed_ports']),
+      forwardedPackets: _asInt(json['forwarded_packets']),
+      lastActivity: _asStr(json['last_activity']),
+      detectedGames: _asMapList(json['detected_games'])
           .map(DetectedLanGame.fromJson)
           .toList(),
-      ownerSessionId: json['owner_session_id'] as String?,
+      ownerSessionId: _asStrOrNull(json['owner_session_id']),
     );
   }
 }
@@ -922,11 +938,11 @@ class UpdateProgress {
 
   factory UpdateProgress.fromJson(Map<String, dynamic> json) {
     return UpdateProgress(
-      downloadedBytes: (json['downloaded_bytes'] as num?)?.toInt() ?? 0,
-      totalBytes: (json['total_bytes'] as num?)?.toInt(),
-      mirror: json['mirror'] is String ? json['mirror'] as String : '',
-      stage: json['stage'] is String ? json['stage'] as String : 'downloading',
-      speedBps: (json['speed_bps'] as num?)?.toInt(),
+      downloadedBytes: _asInt(json['downloaded_bytes']),
+      totalBytes: _asIntOrNull(json['total_bytes']),
+      mirror: _asStr(json['mirror']),
+      stage: _asStr(json['stage'], 'downloading'),
+      speedBps: _asIntOrNull(json['speed_bps']),
     );
   }
 }
@@ -960,28 +976,17 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: json['current_version'] is String
-          ? json['current_version'] as String
-          : '0.10.0',
-      latestVersion: json['latest_version'] is String
-          ? json['latest_version'] as String
-          : '0.10.0',
-      hasUpdate: (json['has_update'] as bool?) ?? false,
-      releaseNotes:
-          json['release_notes'] is String ? json['release_notes'] as String : '',
-      downloadUrl:
-          json['download_url'] is String ? json['download_url'] as String : '',
-      releaseUrl:
-          json['release_url'] is String ? json['release_url'] as String : '',
-      assetName: json['asset_name'] is String
-          ? json['asset_name'] as String
-          : 'LanLink.exe',
-      sha256: json['sha256'] is String ? json['sha256'] as String : null,
-      sigUrl: json['sig_url'] is String ? json['sig_url'] as String : null,
-      publishedAt:
-          json['published_at'] is String ? json['published_at'] as String : null,
-      checkedVia:
-          json['checked_via'] is String ? json['checked_via'] as String : '',
+      currentVersion: _asStr(json['current_version'], '0.10.0'),
+      latestVersion: _asStr(json['latest_version'], '0.10.0'),
+      hasUpdate: _asBool(json['has_update']),
+      releaseNotes: _asStr(json['release_notes']),
+      downloadUrl: _asStr(json['download_url']),
+      releaseUrl: _asStr(json['release_url']),
+      assetName: _asStr(json['asset_name'], 'LanLink.exe'),
+      sha256: _asStrOrNull(json['sha256']),
+      sigUrl: _asStrOrNull(json['sig_url']),
+      publishedAt: _asStrOrNull(json['published_at']),
+      checkedVia: _asStr(json['checked_via']),
     );
   }
 }
@@ -1003,11 +1008,11 @@ class ApplyUpdateResponse {
 
   factory ApplyUpdateResponse.fromJson(Map<String, dynamic> json) {
     return ApplyUpdateResponse(
-      ok: (json['ok'] as bool?) ?? false,
-      willRestart: (json['will_restart'] as bool?) ?? false,
-      downloadedPath: (json['downloaded_path'] as String?) ?? '',
-      mirrorUsed: (json['mirror_used'] as String?) ?? '',
-      message: (json['message'] as String?) ?? '',
+      ok: _asBool(json['ok']),
+      willRestart: _asBool(json['will_restart']),
+      downloadedPath: _asStr(json['downloaded_path']),
+      mirrorUsed: _asStr(json['mirror_used']),
+      message: _asStr(json['message']),
     );
   }
 }
@@ -1075,24 +1080,21 @@ class Civ6AdapterState {
 
   factory Civ6AdapterState.fromJson(Map<String, dynamic> json) {
     return Civ6AdapterState(
-      enabled: (json['enabled'] as bool?) ?? false,
-      activeMode: (json['active_mode'] as String?) ?? 'inactive',
-      gameRunning: (json['game_running'] as bool?) ?? false,
-      processes: ((json['processes'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      roomPort62900Ready: (json['room_port_62900_ready'] as bool?) ?? false,
-      sessionPort62056Ready:
-          (json['session_port_62056_ready'] as bool?) ?? false,
-      ephemeralPortCount: (json['ephemeral_port_count'] as num?)?.toInt() ?? 0,
-      targetHostIp: (json['target_host_ip'] as String?) ?? '10.144.144.1',
-      fakeHostIp: (json['fake_host_ip'] as String?) ?? '127.0.127.1',
-      discoveryRequests: (json['discovery_requests'] as num?)?.toInt() ?? 0,
-      discoveryResponses: (json['discovery_responses'] as num?)?.toInt() ?? 0,
-      sessionTxPackets: (json['session_tx_packets'] as num?)?.toInt() ?? 0,
-      sessionRxPackets: (json['session_rx_packets'] as num?)?.toInt() ?? 0,
-      lastActivity: (json['last_activity'] as String?) ?? '',
-      ownerSessionId: json['owner_session_id'] as String?,
+      enabled: _asBool(json['enabled']),
+      activeMode: _asStr(json['active_mode'], 'inactive'),
+      gameRunning: _asBool(json['game_running']),
+      processes: _asStrList(json['processes']),
+      roomPort62900Ready: _asBool(json['room_port_62900_ready']),
+      sessionPort62056Ready: _asBool(json['session_port_62056_ready']),
+      ephemeralPortCount: _asInt(json['ephemeral_port_count']),
+      targetHostIp: _asStr(json['target_host_ip'], '10.144.144.1'),
+      fakeHostIp: _asStr(json['fake_host_ip'], '127.0.127.1'),
+      discoveryRequests: _asInt(json['discovery_requests']),
+      discoveryResponses: _asInt(json['discovery_responses']),
+      sessionTxPackets: _asInt(json['session_tx_packets']),
+      sessionRxPackets: _asInt(json['session_rx_packets']),
+      lastActivity: _asStr(json['last_activity']),
+      ownerSessionId: _asStrOrNull(json['owner_session_id']),
     );
   }
 }
@@ -1134,29 +1136,21 @@ class DiagnosticReport {
 
   factory DiagnosticReport.fromJson(Map<String, dynamic> json) {
     return DiagnosticReport(
-      checkedAt: json['checked_at'] as String?,
-      hasPublicIpv6: (json['has_public_ipv6'] as bool?) ?? false,
-      localIpv4s: ((json['local_ipv4s'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      localIpv6s: ((json['local_ipv6s'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      stunPublicAddr: json['stun_public_addr'] as String?,
-      natHint: (json['nat_hint'] as String?) ?? '',
-      easytierFound: (json['easytier_found'] as bool?) ?? false,
-      easytierPath: json['easytier_path'] as String?,
-      easytierCliFound: (json['easytier_cli_found'] as bool?) ?? false,
-      isElevatedAdmin: (json['is_elevated_admin'] as bool?) ?? false,
-      proxyTunDetected: (json['proxy_tun_detected'] as bool?) ?? false,
-      routerFakeIpDetected: (json['router_fake_ip_detected'] as bool?) ?? false,
-      occupiedSubnets: ((json['occupied_subnets'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      logFilePath: json['log_file_path'] as String?,
-      notes: ((json['notes'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
+      checkedAt: _asStrOrNull(json['checked_at']),
+      hasPublicIpv6: _asBool(json['has_public_ipv6']),
+      localIpv4s: _asStrList(json['local_ipv4s']),
+      localIpv6s: _asStrList(json['local_ipv6s']),
+      stunPublicAddr: _asStrOrNull(json['stun_public_addr']),
+      natHint: _asStr(json['nat_hint']),
+      easytierFound: _asBool(json['easytier_found']),
+      easytierPath: _asStrOrNull(json['easytier_path']),
+      easytierCliFound: _asBool(json['easytier_cli_found']),
+      isElevatedAdmin: _asBool(json['is_elevated_admin']),
+      proxyTunDetected: _asBool(json['proxy_tun_detected']),
+      routerFakeIpDetected: _asBool(json['router_fake_ip_detected']),
+      occupiedSubnets: _asStrList(json['occupied_subnets']),
+      logFilePath: _asStrOrNull(json['log_file_path']),
+      notes: _asStrList(json['notes']),
     );
   }
 }
@@ -1186,15 +1180,14 @@ class AutoStartStatus {
 
   factory AutoStartStatus.fromJson(Map<String, dynamic> json) {
     return AutoStartStatus(
-      supported: (json['supported'] as bool?) ?? false,
-      enabled: (json['enabled'] as bool?) ?? false,
-      mode: (json['mode'] as String?) ?? 'none',
-      headless: (json['headless'] as bool?) ?? false,
-      registeredExe: json['registered_exe'] as String?,
-      currentExe: json['current_exe'] as String?,
-      pathMismatch: (json['path_mismatch'] as bool?) ?? false,
-      needsElevationForTun:
-          (json['needs_elevation_for_tun'] as bool?) ?? false,
+      supported: _asBool(json['supported']),
+      enabled: _asBool(json['enabled']),
+      mode: _asStr(json['mode'], 'none'),
+      headless: _asBool(json['headless']),
+      registeredExe: _asStrOrNull(json['registered_exe']),
+      currentExe: _asStrOrNull(json['current_exe']),
+      pathMismatch: _asBool(json['path_mismatch']),
+      needsElevationForTun: _asBool(json['needs_elevation_for_tun']),
     );
   }
 }
@@ -1227,18 +1220,15 @@ class WindowsServiceStatus {
 
   factory WindowsServiceStatus.fromJson(Map<String, dynamic> json) {
     return WindowsServiceStatus(
-      supported: (json['supported'] as bool?) ?? false,
-      installed: (json['installed'] as bool?) ?? false,
-      running: (json['running'] as bool?) ?? false,
-      activeInThisCore: (json['active_in_this_core'] as bool?) ?? false,
-      runMode: (json['run_mode'] as String?) ?? 'managed',
-      installedVersion: json['installed_version'] as String?,
-      versionMismatch: (json['version_mismatch'] as bool?) ?? false,
-      needsRepair: (json['needs_repair'] as bool?) ?? false,
-      missingFiles: (json['missing_files'] as List<dynamic>?)
-              ?.map((e) => e.toString())
-              .toList() ??
-          const [],
+      supported: _asBool(json['supported']),
+      installed: _asBool(json['installed']),
+      running: _asBool(json['running']),
+      activeInThisCore: _asBool(json['active_in_this_core']),
+      runMode: _asStr(json['run_mode'], 'managed'),
+      installedVersion: _asStrOrNull(json['installed_version']),
+      versionMismatch: _asBool(json['version_mismatch']),
+      needsRepair: _asBool(json['needs_repair']),
+      missingFiles: _asStrList(json['missing_files']),
     );
   }
 }
@@ -1366,32 +1356,31 @@ class UserSettings {
       };
 
   factory UserSettings.fromJson(Map<String, dynamic> json) {
-    final rawScale = (json['ui_scale'] as num?)?.toDouble() ?? 1.0;
+    final rawScale = _asDouble(json['ui_scale'], 1.0);
     return UserSettings(
-      nickname: (json['nickname'] as String?) ?? 'Player',
-      preferredMode: (json['preferred_mode'] as String?) ?? 'tun',
-      enableKcp: (json['enable_kcp'] as bool?) ?? false,
-      themeMode: (json['theme_mode'] as String?) ?? 'system',
-      seedColorHex: (json['seed_color_hex'] as String?) ?? '#1A73E8',
-      language: (json['language'] as String?) ?? 'zh',
-      relayFeedUrl: (json['relay_feed_url'] as String?) ?? '',
-      nicknameCustomized: (json['nickname_customized'] as bool?) ?? false,
-      closeToTray: (json['close_to_tray'] as bool?) ?? true,
-      uiScale: rawScale.clamp(0.85, 1.25),
-      broadcastRelayEnabled: (json['broadcast_relay_enabled'] as bool?) ?? false,
-      autoStartOnBoot: (json['auto_start_on_boot'] as bool?) ?? false,
-      autoStartSilent: (json['auto_start_silent'] as bool?) ?? true,
-      autoStartHeadless: (json['auto_start_headless'] as bool?) ?? false,
-      autoStartRoomIds: ((json['auto_start_room_ids'] as List?) ?? const [])
-          .map((e) => e.toString())
+      nickname: _asStr(json['nickname'], 'Player'),
+      preferredMode: _asStr(json['preferred_mode'], 'tun'),
+      enableKcp: _asBool(json['enable_kcp']),
+      themeMode: _asStr(json['theme_mode'], 'system'),
+      seedColorHex: _asStr(json['seed_color_hex'], '#1A73E8'),
+      language: _asStr(json['language'], 'zh'),
+      relayFeedUrl: _asStr(json['relay_feed_url']),
+      nicknameCustomized: _asBool(json['nickname_customized']),
+      closeToTray: _asBool(json['close_to_tray'], true),
+      uiScale: rawScale.isFinite ? rawScale.clamp(0.85, 1.25) : 1.0,
+      broadcastRelayEnabled: _asBool(json['broadcast_relay_enabled']),
+      autoStartOnBoot: _asBool(json['auto_start_on_boot']),
+      autoStartSilent: _asBool(json['auto_start_silent'], true),
+      autoStartHeadless: _asBool(json['auto_start_headless']),
+      autoStartRoomIds: _asStrList(json['auto_start_room_ids'])
           .where((e) => e.trim().isNotEmpty)
           .toList(),
-      proMode: (json['pro_mode'] as bool?) ?? false,
-      enableQuicProxy: (json['enable_quic_proxy'] as bool?) ?? false,
-      latencyFirst: (json['latency_first'] as bool?) ?? true,
-      useSmoltcp: (json['use_smoltcp'] as bool?) ?? false,
-      listenPort: (json['listen_port'] as num?)?.toInt(),
-      mtu: (json['mtu'] as num?)?.toInt(),
+      proMode: _asBool(json['pro_mode']),
+      enableQuicProxy: _asBool(json['enable_quic_proxy']),
+      latencyFirst: _asBool(json['latency_first'], true),
+      useSmoltcp: _asBool(json['use_smoltcp']),
+      listenPort: _asIntOrNull(json['listen_port']),
+      mtu: _asIntOrNull(json['mtu']),
     );
   }
 }
@@ -1414,13 +1403,13 @@ class LogEntry {
   final int repeatCount;
 
   factory LogEntry.fromJson(Map<String, dynamic> json) {
-    final rc = (json['repeat_count'] as num?)?.toInt() ?? 1;
+    final rc = _asInt(json['repeat_count'], 1);
     return LogEntry(
-      id: (json['id'] as num?)?.toInt() ?? 0,
-      timestamp: (json['timestamp'] as String?) ?? '',
-      level: (json['level'] as String?) ?? 'info',
-      source: (json['source'] as String?) ?? 'core',
-      message: (json['message'] as String?) ?? '',
+      id: _asInt(json['id']),
+      timestamp: _asStr(json['timestamp']),
+      level: _asStr(json['level'], 'info'),
+      source: _asStr(json['source'], 'core'),
+      message: _asStr(json['message']),
       repeatCount: rc < 1 ? 1 : rc,
     );
   }
@@ -1448,10 +1437,10 @@ class InvitePortForward {
 
   factory InvitePortForward.fromJson(Map<String, dynamic> json) {
     return InvitePortForward(
-      name: (json['name'] as String?) ?? '',
-      protocol: (json['protocol'] as String?) ?? 'tcp',
-      localPort: (json['local_port'] as num?)?.toInt() ?? 0,
-      remotePort: (json['remote_port'] as num?)?.toInt() ?? 0,
+      name: _asStr(json['name']),
+      protocol: _asStr(json['protocol'], 'tcp'),
+      localPort: _asInt(json['local_port']),
+      remotePort: _asInt(json['remote_port']),
     );
   }
 }
@@ -1492,31 +1481,22 @@ class InvitePayload {
 
   factory InvitePayload.fromJson(Map<String, dynamic> json) {
     return InvitePayload(
-      version: (json['version'] as num?)?.toInt() ?? 1,
-      roomName: (json['room_name'] as String?) ?? '',
-      roomSecret: json['room_secret'] as String?,
-      label: json['label'] as String?,
-      peerUris: ((json['peer_uris'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      usePublicRelays: (json['use_public_relays'] as bool?) ?? true,
-      recommendedMode: (json['recommended_mode'] as String?) ?? 'tun',
-      hostVirtualIp: (json['host_virtual_ip'] as String?) ?? '10.144.144.1',
-      gamePresets: ((json['game_presets'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toList(),
-      customPortForwards: ((json['custom_port_forwards'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      version: _asInt(json['version'], 1),
+      roomName: _asStr(json['room_name']),
+      roomSecret: _asStrOrNull(json['room_secret']),
+      label: _asStrOrNull(json['label']),
+      peerUris: _asStrList(json['peer_uris']),
+      usePublicRelays: _asBool(json['use_public_relays'], true),
+      recommendedMode: _asStr(json['recommended_mode'], 'tun'),
+      hostVirtualIp: _asStr(json['host_virtual_ip'], '10.144.144.1'),
+      gamePresets: _asStrList(json['game_presets']),
+      customPortForwards: _asMapList(json['custom_port_forwards'])
           .map(InvitePortForward.fromJson)
           .where((e) => e.localPort >= 1 && e.remotePort >= 1)
           .toList(),
-      broadcastRelay: (json['broadcast_relay'] as bool?) ?? false,
-      broadcastPorts: ((json['broadcast_ports'] as List?) ?? const [])
-          .whereType<num>()
-          .map((e) => e.toInt())
-          .where((p) => p >= 1 && p <= 65535)
-          .toList(),
-      civ6AddonSuggested: (json['civ6_addon_suggested'] as bool?) ?? false,
+      broadcastRelay: _asBool(json['broadcast_relay']),
+      broadcastPorts: _asPortList(json['broadcast_ports']),
+      civ6AddonSuggested: _asBool(json['civ6_addon_suggested']),
     );
   }
 }
@@ -1538,11 +1518,11 @@ class PokeEvent {
 
   factory PokeEvent.fromJson(Map<String, dynamic> json) {
     return PokeEvent(
-      sessionId: (json['session_id'] as String?) ?? '',
-      roomLabel: (json['room_label'] as String?) ?? '',
-      fromNickname: (json['from_nickname'] as String?) ?? '',
-      fromIp: (json['from_ip'] as String?) ?? '',
-      timestamp: (json['timestamp'] as String?) ?? '',
+      sessionId: _asStr(json['session_id']),
+      roomLabel: _asStr(json['room_label']),
+      fromNickname: _asStr(json['from_nickname']),
+      fromIp: _asStr(json['from_ip']),
+      timestamp: _asStr(json['timestamp']),
     );
   }
 }
@@ -1730,71 +1710,58 @@ class AppSnapshot {
   }
 
   factory AppSnapshot.fromJson(Map<String, dynamic> json) {
+    final sessionMap = _asMap(json['session']);
+    final broadcastMap = _asMap(json['broadcast_relay']);
+    final civ6Map = _asMap(json['civ6']);
+    final diagnosticsMap = _asMap(json['diagnostics']);
+    final autoStartMap = _asMap(json['auto_start']);
+    final serviceStatusMap = _asMap(json['service_status']);
+    final settingsMap = _asMap(json['settings']);
+    final updateInfoMap = _asMap(json['update_info']);
     return AppSnapshot(
-      coreVersion: json['core_version'] is String
-          ? json['core_version'] as String
-          : '0.10.0',
-      session: json['session'] is Map<String, dynamic>
-          ? ActiveSessionInfo.fromJson(json['session'] as Map<String, dynamic>)
+      coreVersion: _asStr(json['core_version'], '0.10.0'),
+      session: sessionMap != null
+          ? ActiveSessionInfo.fromJson(sessionMap)
           : const ActiveSessionInfo(),
-      peers: ((json['peers'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(PeerInfo.fromJson)
-          .toList(),
-      sessions: ((json['sessions'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(ActiveSessionEntry.fromJson)
-          .toList(),
-      focusedSessionId: json['focused_session_id'] as String?,
-      supportsMultiSession: (json['supports_multi_session'] as bool?) ?? false,
-      relays: ((json['relays'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(RelayNode.fromJson)
-          .toList(),
-      rooms: ((json['rooms'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(RoomProfile.fromJson)
-          .toList(),
-      activeRoomId: json['active_room_id'] as String?,
-      portForwards: ((json['port_forwards'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(PortForwardRule.fromJson)
-          .toList(),
-      broadcastRelay: json['broadcast_relay'] is Map<String, dynamic>
-          ? BroadcastRelayStatus.fromJson(
-              json['broadcast_relay'] as Map<String, dynamic>,
-            )
+      peers: _asMapList(json['peers']).map(PeerInfo.fromJson).toList(),
+      sessions:
+          _asMapList(json['sessions'])
+              .map(ActiveSessionEntry.fromJson)
+              .toList(),
+      focusedSessionId: _asStrOrNull(json['focused_session_id']),
+      supportsMultiSession: _asBool(json['supports_multi_session']),
+      relays: _asMapList(json['relays']).map(RelayNode.fromJson).toList(),
+      rooms: _asMapList(json['rooms']).map(RoomProfile.fromJson).toList(),
+      activeRoomId: _asStrOrNull(json['active_room_id']),
+      portForwards:
+          _asMapList(json['port_forwards'])
+              .map(PortForwardRule.fromJson)
+              .toList(),
+      broadcastRelay: broadcastMap != null
+          ? BroadcastRelayStatus.fromJson(broadcastMap)
           : const BroadcastRelayStatus(),
-      civ6: json['civ6'] is Map<String, dynamic>
-          ? Civ6AdapterState.fromJson(json['civ6'] as Map<String, dynamic>)
+      civ6: civ6Map != null
+          ? Civ6AdapterState.fromJson(civ6Map)
           : const Civ6AdapterState(),
-      adapters: ((json['adapters'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(AdapterSummary.fromJson)
-          .toList(),
-      diagnostics: json['diagnostics'] is Map<String, dynamic>
-          ? DiagnosticReport.fromJson(
-              json['diagnostics'] as Map<String, dynamic>,
-            )
+      adapters:
+          _asMapList(json['adapters'])
+              .map(AdapterSummary.fromJson)
+              .toList(),
+      diagnostics: diagnosticsMap != null
+          ? DiagnosticReport.fromJson(diagnosticsMap)
           : const DiagnosticReport(),
-      autoStart: json['auto_start'] is Map<String, dynamic>
-          ? AutoStartStatus.fromJson(
-              json['auto_start'] as Map<String, dynamic>,
-            )
+      autoStart: autoStartMap != null
+          ? AutoStartStatus.fromJson(autoStartMap)
           : const AutoStartStatus(),
-      serviceStatus: json['service_status'] is Map<String, dynamic>
-          ? WindowsServiceStatus.fromJson(
-              json['service_status'] as Map<String, dynamic>,
-            )
+      serviceStatus: serviceStatusMap != null
+          ? WindowsServiceStatus.fromJson(serviceStatusMap)
           : const WindowsServiceStatus(),
-      settings: json['settings'] is Map<String, dynamic>
-          ? UserSettings.fromJson(json['settings'] as Map<String, dynamic>)
+      settings: settingsMap != null
+          ? UserSettings.fromJson(settingsMap)
           : const UserSettings(),
-      updateInfo: json['update_info'] is Map<String, dynamic>
-          ? UpdateInfo.fromJson(json['update_info'] as Map<String, dynamic>)
-          : null,
-      recentLogs: ((json['recent_logs'] as List?) ?? const [])
-          .whereType<Map<String, dynamic>>()
+      updateInfo:
+          updateInfoMap != null ? UpdateInfo.fromJson(updateInfoMap) : null,
+      recentLogs: _asMapList(json['recent_logs'])
           .map(LogEntry.fromJson)
           .toList(),
     );
@@ -1820,12 +1787,12 @@ class BackupExportResult {
 
   factory BackupExportResult.fromJson(Map<String, dynamic> json) {
     return BackupExportResult(
-      format: (json['format'] as String?) ?? 'lanlink-backup-v1',
-      filename: (json['filename'] as String?) ?? 'LanLink-backup.llbak',
-      blob: (json['blob'] as String?) ?? '',
-      roomsCount: (json['rooms_count'] as num?)?.toInt() ?? 0,
-      customRelaysCount: (json['custom_relays_count'] as num?)?.toInt() ?? 0,
-      portForwardsCount: (json['port_forwards_count'] as num?)?.toInt() ?? 0,
+      format: _asStr(json['format'], 'lanlink-backup-v1'),
+      filename: _asStr(json['filename'], 'LanLink-backup.llbak'),
+      blob: _asStr(json['blob']),
+      roomsCount: _asInt(json['rooms_count']),
+      customRelaysCount: _asInt(json['custom_relays_count']),
+      portForwardsCount: _asInt(json['port_forwards_count']),
     );
   }
 }
@@ -1849,12 +1816,12 @@ class BackupImportResult {
 
   factory BackupImportResult.fromJson(Map<String, dynamic> json) {
     return BackupImportResult(
-      mode: (json['mode'] as String?) ?? 'merge',
-      importedRooms: (json['imported_rooms'] as num?)?.toInt() ?? 0,
-      skippedRooms: (json['skipped_rooms'] as num?)?.toInt() ?? 0,
-      importedRelays: (json['imported_relays'] as num?)?.toInt() ?? 0,
-      importedForwards: (json['imported_forwards'] as num?)?.toInt() ?? 0,
-      settingsApplied: (json['settings_applied'] as bool?) ?? false,
+      mode: _asStr(json['mode'], 'merge'),
+      importedRooms: _asInt(json['imported_rooms']),
+      skippedRooms: _asInt(json['skipped_rooms']),
+      importedRelays: _asInt(json['imported_relays']),
+      importedForwards: _asInt(json['imported_forwards']),
+      settingsApplied: _asBool(json['settings_applied']),
     );
   }
 }

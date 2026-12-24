@@ -9,7 +9,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::adapters::civ6::detector::{
     inspect_local_civ6, is_civ6_discovery_port, is_civ6_discovery_response,
@@ -136,14 +136,63 @@ impl Civ6BridgeHandle {
     /// so bound UDP ports (`38669`, `127.0.127.x`) are deterministically released before re-binding.
     pub async fn stop_async(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut self.tasks);
-        for mut h in handles {
-            if timeout(Duration::from_millis(1500), &mut h).await.is_err() {
-                h.abort();
-                let _ = timeout(Duration::from_millis(400), h).await;
+        let mut handles: Vec<JoinHandle<()>> = std::mem::take(&mut self.tasks);
+        if handles.is_empty() {
+            return;
+        }
+        // Unified shared deadline for ALL tasks concurrently (never N * 1.5s serial timeouts).
+        let first_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        if !await_join_handles_concurrently(&mut handles, first_deadline).await {
+            for h in &handles {
+                if !h.is_finished() {
+                    h.abort();
+                }
             }
+            let abort_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+            let _ = await_join_handles_concurrently(&mut handles, abort_deadline).await;
         }
     }
+}
+
+/// Concurrently poll all `JoinHandle`s in `handles` until every one completes or `deadline` fires.
+/// Returns `true` when all completed. Handles that return `Poll::Ready` are removed from `handles`,
+/// leaving only unfinished handles so subsequent calls never poll a completed `JoinHandle` again.
+async fn await_join_handles_concurrently(
+    handles: &mut Vec<JoinHandle<()>>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    if handles.is_empty() {
+        return true;
+    }
+    let mut finished = vec![false; handles.len()];
+    let all_done = timeout_at(deadline, async {
+        let mut remaining = handles.len();
+        std::future::poll_fn(|cx| {
+            for (i, h) in handles.iter_mut().enumerate() {
+                if !finished[i] && std::future::Future::poll(std::pin::Pin::new(h), cx).is_ready() {
+                    finished[i] = true;
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    })
+    .await
+    .is_ok();
+
+    let mut pending = Vec::with_capacity(handles.len());
+    for (handle, is_done) in handles.drain(..).zip(finished) {
+        if !is_done {
+            pending.push(handle);
+        }
+    }
+    *handles = pending;
+    all_done
 }
 
 impl Drop for Civ6BridgeHandle {
@@ -173,7 +222,9 @@ pub fn encode_tunnel_frame(kind: u8, port_or_status: u16, req_id: u32, payload: 
 pub fn decode_tunnel_frame(buf: &[u8]) -> Option<(u8, u16, u32, &[u8])> {
     let &kind = buf.first()?;
     match kind {
-        FRAME_SESSION => Some((FRAME_SESSION, 0, 0, &buf[1..])),
+        FRAME_SESSION if buf.len() > 1 && buf.len() - 1 <= GAME_UDP_BUF_SIZE => {
+            Some((FRAME_SESSION, 0, 0, &buf[1..]))
+        }
         FRAME_DISC_REQ | FRAME_DISC_RESP | FRAME_PROBE_REQ | FRAME_PROBE_RESP if buf.len() >= 7 => {
             let port_or_status = u16::from_be_bytes([buf[1], buf[2]]);
             let req_id = u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]]);
@@ -220,6 +271,7 @@ async fn query_local_civ6_lobby(
                 }
                 if !src.ip().is_loopback()
                     || !is_civ6_discovery_port(src.port())
+                    || (hit_port != 0 && src.port() != hit_port)
                     || !is_civ6_discovery_response(&rbuf[..rn])
                 {
                     continue;
@@ -227,7 +279,9 @@ async fn query_local_civ6_lobby(
                 if hit_port == 0 {
                     hit_port = src.port();
                 }
-                replies.push(rbuf[..rn].to_vec());
+                if replies.len() < 32 {
+                    replies.push(rbuf[..rn].to_vec());
+                }
             }
             Ok(Err(e)) if is_transient_udp_recv_err(&e) => continue,
             _ => break,
@@ -675,8 +729,9 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
     struct PeerSessionEntry {
         octet: u8,
         sock: Arc<UdpSocket>,
-        /// Milliseconds since `bridge_epoch` (updated on BOTH inbound and outbound traffic).
-        last_seen_ms: Arc<AtomicU64>,
+        /// Milliseconds since `bridge_epoch` (updated ONLY on inbound client -> bridge traffic;
+        /// outbound host -> client replies never refresh it, so idle eviction only uses this).
+        last_inbound_ms: Arc<AtomicU64>,
         reader_task: JoinHandle<()>,
     }
 
@@ -712,7 +767,7 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                     let expired: Vec<SocketAddr> = map
                         .iter()
                         .filter(|(_, entry)| {
-                            now_ms.saturating_sub(entry.last_seen_ms.load(Ordering::Relaxed)) > PEER_SESSION_IDLE_TTL_MS
+                            now_ms.saturating_sub(entry.last_inbound_ms.load(Ordering::Relaxed)) > PEER_SESSION_IDLE_TTL_MS
                                 || entry.reader_task.is_finished()
                         })
                         .map(|(k, _)| *k)
@@ -797,16 +852,19 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                             let now_ms = bridge_epoch.elapsed().as_millis() as u64;
                             let sess_sock = {
                                 let mut map = sessions_loop.lock().await;
+                                let mut evicted_octets: HashSet<u8> = HashSet::new();
                                 let expired: Vec<SocketAddr> = map
                                     .iter()
                                     .filter(|(_, entry)| {
-                                        now_ms.saturating_sub(entry.last_seen_ms.load(Ordering::Relaxed))
+                                        now_ms.saturating_sub(entry.last_inbound_ms.load(Ordering::Relaxed))
                                             > PEER_SESSION_IDLE_TTL_MS
+                                            || entry.reader_task.is_finished()
                                     })
                                     .map(|(k, _)| *k)
                                     .collect();
                                 for k in expired {
                                     if let Some(removed) = map.remove(&k) {
+                                        evicted_octets.insert(removed.octet);
                                         removed.reader_task.abort();
                                     }
                                 }
@@ -815,13 +873,14 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                     .is_some_and(|entry| !entry.reader_task.is_finished())
                                 {
                                     if let Some(entry) = map.get(&client_addr) {
-                                        entry.last_seen_ms.store(now_ms, Ordering::Relaxed);
+                                        entry.last_inbound_ms.store(now_ms, Ordering::Relaxed);
                                         Some(entry.sock.clone())
                                     } else {
                                         None
                                     }
                                 } else {
                                     if let Some(stale) = map.remove(&client_addr) {
+                                        evicted_octets.insert(stale.octet);
                                         stale.reader_task.abort();
                                     }
                                     None
@@ -832,36 +891,45 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                     if map.len() >= MAX_PEER_SESSIONS {
                                         if let Some(oldest_key) = map
                                             .iter()
-                                            .min_by_key(|(_, e)| e.last_seen_ms.load(Ordering::Relaxed))
+                                            .min_by_key(|(_, e)| e.last_inbound_ms.load(Ordering::Relaxed))
                                             .map(|(k, _)| *k)
                                         {
                                             if let Some(evicted) = map.remove(&oldest_key) {
+                                                evicted_octets.insert(evicted.octet);
                                                 evicted.reader_task.abort();
                                             }
                                         }
                                     }
                                     let in_use: HashSet<u8> = map.values().map(|e| e.octet).collect();
                                     let mut bound_pair: Option<(u8, UdpSocket)> = None;
-                                    for _ in 0..199 {
-                                        let raw = next_fake_octet.fetch_add(1, Ordering::Relaxed);
-                                        let octet = ((raw % 199) + 2) as u8; // 2..=200 (never collide with fake host .1)
-                                        if in_use.contains(&octet) {
-                                            continue;
+                                    // Pass 1 skips just-evicted octets (their reader tasks may still be
+                                    // releasing 127.0.127.x:62056); Pass 2 falls back to any free octet.
+                                    for allow_evicted in [false, true] {
+                                        for _ in 0..199 {
+                                            let raw = next_fake_octet.fetch_add(1, Ordering::Relaxed);
+                                            let octet = ((raw % 199) + 2) as u8; // 2..=200 (never collide with fake host .1)
+                                            if in_use.contains(&octet)
+                                                || (!allow_evicted && evicted_octets.contains(&octet))
+                                            {
+                                                continue;
+                                            }
+                                            let fake_ip = Ipv4Addr::new(127, 0, 127, octet);
+                                            if let Ok(s) = bind_udp_v4(
+                                                SocketAddrV4::new(fake_ip, CIV6_SESSION_PORT),
+                                                false,
+                                            ) {
+                                                bound_pair = Some((octet, s));
+                                                break;
+                                            }
                                         }
-                                        let fake_ip = Ipv4Addr::new(127, 0, 127, octet);
-                                        if let Ok(s) = bind_udp_v4(
-                                            SocketAddrV4::new(fake_ip, CIV6_SESSION_PORT),
-                                            false,
-                                        ) {
-                                            bound_pair = Some((octet, s));
+                                        if bound_pair.is_some() {
                                             break;
                                         }
                                     }
                                     if let Some((octet, s)) = bound_pair {
                                         let arc_s = Arc::new(s);
-                                        let last_seen_ms = Arc::new(AtomicU64::new(now_ms));
+                                        let last_inbound_ms = Arc::new(AtomicU64::new(now_ms));
                                         let reader_s = arc_s.clone();
-                                        let reader_seen = last_seen_ms.clone();
                                         let back_tunnel = sock_loop.clone();
                                         let c = counters_loop.clone();
                                         let mut s_rx = shutdown_clone.clone();
@@ -878,11 +946,8 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                                                 if sn > GAME_UDP_BUF_SIZE {
                                                                     continue;
                                                                 }
-                                                                // Refresh liveness on outbound host->client traffic as well.
-                                                                reader_seen.store(
-                                                                    bridge_epoch.elapsed().as_millis() as u64,
-                                                                    Ordering::Relaxed,
-                                                                );
+                                                                // Outbound host->client traffic intentionally does
+                                                                // NOT touch `last_inbound_ms`.
                                                                 let frame = encode_tunnel_frame(FRAME_SESSION, 0, 0, &sbuf[..sn]);
                                                                 if back_tunnel.send_to(&frame, client_addr).await.is_ok() {
                                                                     c.session_tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -902,7 +967,7 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
                                             PeerSessionEntry {
                                                 octet,
                                                 sock: arc_s.clone(),
-                                                last_seen_ms,
+                                                last_inbound_ms,
                                                 reader_task,
                                             },
                                         );
@@ -933,7 +998,7 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
         }
 
         // Clean shutdown: abort all discovery and peer reader tasks up front, then drain concurrently
-        // so all bound sockets (`38669` and `127.0.127.x:62056`) drop well within `stop_async()`'s budget.
+        // under ONE shared 300ms deadline so all bound sockets (`38669` and `127.0.127.x:62056`) drop promptly.
         disc_tasks.abort_all();
         let drained: Vec<PeerSessionEntry> = {
             let mut map = sessions_loop.lock().await;
@@ -942,10 +1007,14 @@ pub async fn start_notun_host_bridge() -> Result<Civ6BridgeHandle, String> {
         for entry in &drained {
             entry.reader_task.abort();
         }
-        while disc_tasks.join_next().await.is_some() {}
-        for entry in drained {
-            let _ = timeout(Duration::from_millis(100), entry.reader_task).await;
-        }
+        let mut reader_handles: Vec<JoinHandle<()>> =
+            drained.into_iter().map(|entry| entry.reader_task).collect();
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let _ = await_join_handles_concurrently(&mut reader_handles, drain_deadline).await;
+        let _ = timeout(Duration::from_millis(300), async {
+            while disc_tasks.join_next().await.is_some() {}
+        })
+        .await;
     });
 
     Ok(Civ6BridgeHandle {
@@ -1056,21 +1125,46 @@ pub async fn start_notun_client_bridge(
                         cur.difference(&known).copied().collect()
                     };
 
+                    let now = Instant::now();
+                    const MAX_PENDING_DISC_REQS: usize = 256;
+                    {
+                        let mut pending = pending_reqs1.write().await;
+                        pending.retain(|_, (_, ts)| now.duration_since(*ts) < DISC_REQ_TTL);
+                        while pending.len() > MAX_PENDING_DISC_REQS {
+                            if let Some(oldest_key) = pending
+                                .iter()
+                                .min_by_key(|(_, (_, ts))| *ts)
+                                .map(|(k, _)| *k)
+                            {
+                                pending.remove(&oldest_key);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
                     if added.is_empty() {
                         continue;
                     }
-                    let now = Instant::now();
-                    pending_reqs1
-                        .write()
-                        .await
-                        .retain(|_, (_, ts)| now.duration_since(*ts) < DISC_REQ_TTL);
 
                     for (pid, ephem_port) in added {
                         let key = (pid, ephem_port);
                         req_seq = req_seq.wrapping_add(1).max(1);
                         let frame = encode_tunnel_frame(FRAME_DISC_REQ, ephem_port, req_seq, &CIV6_DISCOVERY_PAYLOAD);
                         // Register BEFORE sending so ultra-fast loopback replies never race ahead of registration!
-                        pending_reqs1.write().await.insert(req_seq, (ephem_port, now));
+                        {
+                            let mut pending = pending_reqs1.write().await;
+                            if pending.len() >= MAX_PENDING_DISC_REQS {
+                                if let Some(oldest_key) = pending
+                                    .iter()
+                                    .min_by_key(|(_, (_, ts))| *ts)
+                                    .map(|(k, _)| *k)
+                                {
+                                    pending.remove(&oldest_key);
+                                }
+                            }
+                            pending.insert(req_seq, (ephem_port, now));
+                        }
                         if t_sock1.send_to(&frame, tunnel_dst).await.is_ok() {
                             known.insert(key);
                             retry_counts.remove(&key);
@@ -1133,6 +1227,7 @@ pub async fn start_notun_client_bridge(
     let expected_tunnel_src = SocketAddr::V4(tunnel_dst);
     let tunnel_recv_task = tokio::spawn(async move {
         let mut buf = [0u8; TUNNEL_UDP_BUF_SIZE];
+        let mut disc_resp_counts: HashMap<u32, u8> = HashMap::new();
         loop {
             tokio::select! {
                 res = rx3.changed() => { if res.is_err() || *rx3.borrow() { break; } }
@@ -1164,6 +1259,23 @@ pub async fn start_notun_client_bridge(
                             };
                             if !req_valid || !ephem_ports3.read().await.contains(&ephem_port) {
                                 continue;
+                            }
+                            // Cap responses per single `req_id` (at most 8) to block reply amplification.
+                            {
+                                if disc_resp_counts.len() > 256 {
+                                    let now = Instant::now();
+                                    let guard = pending_reqs3.read().await;
+                                    disc_resp_counts.retain(|id, _| {
+                                        guard
+                                            .get(id)
+                                            .is_some_and(|&(_, ts)| now.duration_since(ts) < DISC_REQ_TTL)
+                                    });
+                                }
+                                let cnt = disc_resp_counts.entry(req_id).or_insert(0);
+                                if *cnt >= 8 {
+                                    continue;
+                                }
+                                *cnt += 1;
                             }
                             let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ephem_port);
                             if f_disc3.send_to(payload, target).await.is_ok() {

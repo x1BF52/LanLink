@@ -369,17 +369,25 @@ class DesktopWindowService with TrayListener, WindowListener {
     } catch (_) {}
   }
 
-  Future<void> showFromTray() async {
-    if (!isDesktopWindowActive) return;
+  Future<bool> showFromTray() async {
+    if (!isDesktopWindowActive) return false;
     try {
       setWindowsCloaked(false);
       if (await windowManager.isMinimized()) {
         await windowManager.restore();
       }
       await windowManager.show();
+    } catch (e, st) {
+      debugPrint('DesktopWindowService: showFromTray failed: $e\n$st');
+      return false;
+    }
+    try {
       await windowManager.focus();
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DesktopWindowService: showFromTray focus failed: $e');
+    }
     _onShowRequested?.call();
+    return true;
   }
 
   Future<void> hideToTray() async {
@@ -408,10 +416,14 @@ class DesktopWindowService with TrayListener, WindowListener {
   }
 
   Future<void> triggerClose() async {
-    if (_onCloseRequested != null) {
-      await _onCloseRequested!();
-    } else if (isDesktopWindowActive) {
-      await destroyAndExit();
+    try {
+      if (_onCloseRequested != null) {
+        await _onCloseRequested!();
+      } else if (isDesktopWindowActive) {
+        await destroyAndExit();
+      }
+    } catch (e, st) {
+      debugPrint('DesktopWindowService: triggerClose failed: $e\n$st');
     }
   }
 
@@ -441,9 +453,13 @@ class DesktopWindowService with TrayListener, WindowListener {
   @override
   void onWindowClose() {
     if (_onCloseRequested != null) {
-      unawaited(_onCloseRequested!().catchError((_) {}));
+      unawaited(_onCloseRequested!().catchError((Object e) {
+        debugPrint('DesktopWindowService: onWindowClose handler failed: $e');
+      }));
     } else if (isDesktopWindowActive) {
-      unawaited(destroyAndExit());
+      unawaited(destroyAndExit().catchError((Object e) {
+        debugPrint('DesktopWindowService: destroyAndExit failed: $e');
+      }));
     }
   }
 
@@ -474,25 +490,32 @@ class DesktopWindowService with TrayListener, WindowListener {
 
   @override
   void onTrayIconMouseDown() {
-    showFromTray();
+    unawaited(showFromTray());
   }
 
   @override
   void onTrayIconRightMouseDown() {
-    trayManager.popUpContextMenu();
+    unawaited(trayManager.popUpContextMenu().catchError((Object e) {
+      debugPrint('DesktopWindowService: popUpContextMenu failed: $e');
+    }));
   }
 
   @override
   void onTrayMenuItemClick(MenuItem menuItem) {
     switch (menuItem.key) {
       case 'show_window':
-        showFromTray();
+        unawaited(showFromTray());
       case 'stop_session':
         _onStopSessionRequested?.call();
       case 'stop_all_sessions':
         (_onStopAllSessionsRequested ?? _onStopSessionRequested)?.call();
       case 'exit_app':
-        _onExitAppRequested?.call();
+        final onExit = _onExitAppRequested;
+        if (onExit != null) {
+          unawaited(onExit().catchError((Object e) {
+            debugPrint('DesktopWindowService: exit request failed: $e');
+          }));
+        }
     }
   }
 }

@@ -62,6 +62,13 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
   @override
   void initState() {
     super.initState();
+    final stage = widget.controller.updateProgress?.stage;
+    if (stage != null &&
+        stage != 'idle' &&
+        stage != 'done' &&
+        stage != 'error') {
+      _downloading = true;
+    }
     widget.controller.addListener(_syncMaxProgress);
     _syncMaxProgress();
   }
@@ -90,41 +97,70 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
 
   Future<void> _onApply() async {
     if (Platform.isAndroid || Platform.isLinux) {
-      final info = widget.controller.snapshot.updateInfo ?? widget.initialInfo;
-      String? url;
-      for (final candidate in [info.downloadUrl, info.releaseUrl]) {
-        final trimmed = candidate.trim();
-        if (trimmed.startsWith('https://') &&
-            trimmed.length > 'https://'.length) {
-          url = trimmed;
-          break;
+      if (_downloading) return;
+      setState(() {
+        _downloading = true;
+        _errorText = null;
+      });
+      var popped = false;
+      try {
+        final info =
+            widget.controller.snapshot.updateInfo ?? widget.initialInfo;
+        String? url;
+        for (final candidate in [info.downloadUrl, info.releaseUrl]) {
+          final trimmed = candidate.trim();
+          if (trimmed.startsWith('https://') &&
+              trimmed.length > 'https://'.length) {
+            url = trimmed;
+            break;
+          }
         }
-      }
-      if (url == null) {
+        if (url == null) {
+          if (mounted) {
+            context.showToast(
+              t(
+                '暂无可用下载链接，请前往 GitHub Releases 手动下载',
+                'No download URL available',
+              ),
+            );
+          }
+          return;
+        }
+        final opened = await widget.controller.openExternalUrl(url);
+        if (!mounted) return;
+        if (!opened) {
+          context.showToast(
+            t(
+              '无法打开浏览器或下载链接，请手动访问 GitHub Releases',
+              'Failed to open browser; please download from GitHub Releases manually',
+            ),
+            tone: ToastTone.error,
+          );
+          return;
+        }
+        Navigator.pop(context);
+        popped = true;
+        return;
+      } catch (_) {
         if (mounted) {
           context.showToast(
             t(
-              '暂无可用下载链接，请前往 GitHub Releases 手动下载',
-              'No download URL available',
+              '无法打开浏览器或下载链接，请手动访问 GitHub Releases',
+              'Failed to open browser; please download from GitHub Releases manually',
             ),
+            tone: ToastTone.error,
           );
         }
         return;
+      } finally {
+        if (!popped) {
+          if (mounted) {
+            setState(() => _downloading = false);
+          } else {
+            _downloading = false;
+          }
+        }
       }
-      final opened = await widget.controller.openExternalUrl(url);
-      if (!mounted) return;
-      if (!opened) {
-        context.showToast(
-          t(
-            '无法打开浏览器或下载链接，请手动访问 GitHub Releases',
-            'Failed to open browser; please download from GitHub Releases manually',
-          ),
-          tone: ToastTone.error,
-        );
-        return;
-      }
-      Navigator.pop(context);
-      return;
     }
     setState(() {
       _downloading = true;
@@ -138,12 +174,45 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
       context.showToast(res.message);
       if (res.willRestart) {
         await Future<void>.delayed(const Duration(milliseconds: 500));
-        if (exitCb != null) {
-          await exitCb();
-        } else {
-          await widget.controller.shutdownCleanly();
-          exit(0);
+        if (!mounted) return;
+        try {
+          if (exitCb != null) {
+            await exitCb();
+          } else {
+            await widget.controller.shutdownCleanly();
+            exit(0);
+          }
+        } catch (e) {
+          if (mounted) {
+            setState(() {
+              _downloading = false;
+              _errorText = e.toString();
+            });
+            context.showToast(
+              t(
+                '退出应用失败，请手动重启完成更新',
+                'Failed to exit app; please restart manually to finish updating',
+              ),
+              tone: ToastTone.error,
+            );
+          }
+          return;
         }
+        if (!mounted) return;
+        setState(() {
+          _downloading = false;
+          _errorText = t(
+            '更新已就绪，但应用未能自动退出，请手动重启完成更新',
+            'Update ready, but the app did not exit automatically — please restart manually',
+          );
+        });
+        context.showToast(
+          t(
+            '更新已就绪，请手动重启应用完成更新',
+            'Update ready — please restart the app to finish updating',
+          ),
+          tone: ToastTone.warning,
+        );
         return;
       }
       if (mounted) Navigator.pop(context);

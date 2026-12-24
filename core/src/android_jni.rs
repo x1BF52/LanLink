@@ -3,9 +3,9 @@
 //! EasyTier (`libeasytier_ffi.so`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jlong};
@@ -29,6 +29,50 @@ static STOPPING_HANDLES: OnceLock<Mutex<Vec<Arc<(Mutex<bool>, Condvar)>>>> = Onc
 static CORE_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CORE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Process-wide singleflight state for EasyTier session stop tasks. `inflight` is owned by the
+/// spawned task itself (cleared on completion, panic, or cancellation — NOT on JNI timeout),
+/// so repeated JNI retries never pile up concurrent stop tasks on the 2-worker Tokio runtime.
+struct SessionStopShared {
+    inflight: bool,
+    stop_all: bool,
+    max_gen: u64,
+}
+
+static SESSION_STOP_SHARED: OnceLock<(Mutex<SessionStopShared>, Condvar)> = OnceLock::new();
+static SESSION_STOP_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn session_stop_shared() -> &'static (Mutex<SessionStopShared>, Condvar) {
+    SESSION_STOP_SHARED.get_or_init(|| {
+        (
+            Mutex::new(SessionStopShared {
+                inflight: false,
+                stop_all: false,
+                max_gen: 0,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+struct SessionStopInflightGuard;
+
+impl Drop for SessionStopInflightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = session_stop_shared();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.inflight = false;
+        guard.stop_all = false;
+        guard.max_gen = 0;
+        cvar.notify_all();
+        // Clear the atomic flag while still holding the shared lock (after `inflight = false`) so
+        // `setTunFd` never observes atomic=false alongside guard.inflight=true, and a newly claimed
+        // stop cannot have its `true` store overwritten after we release the lock.
+        SESSION_STOP_INFLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 fn core_handle_mutex() -> &'static Mutex<Option<EmbeddedCoreHandle>> {
     CORE_HANDLE.get_or_init(|| Mutex::new(None))
 }
@@ -48,9 +92,12 @@ fn drain_stopping_handles(timeout: Duration) -> bool {
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *g)
     };
+    // Shared total deadline so draining N pending handles takes at most `timeout`, never `timeout * N`.
+    let deadline = Instant::now() + timeout;
     let mut still_running = Vec::new();
     for done in pending {
-        if !wait_for_exit(&done, timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !wait_for_exit(&done, remaining) {
             still_running.push(done);
         }
     }
@@ -189,30 +236,8 @@ fn start_core_impl(
         }
     }
 
-    // Re-check once after stopping any previous instance without holding the mutex across spawn/recv_timeout.
-    {
-        let mut guard = match core_handle_mutex().lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        if let Some(existing) = guard.as_ref() {
-            if existing.port == port_u16 {
-                if auth_token_opt.is_some() {
-                    existing.state.update_auth_token(auth_token_opt);
-                }
-                return 0;
-            }
-        }
-        if let Some(displaced) = guard.take() {
-            drop(guard);
-            displaced.shutdown.notify_one();
-            if !wait_for_exit(&displaced.exit_done, Duration::from_secs(3)) {
-                record_stopping_handle(displaced.exit_done);
-                tracing::error!("Displaced LanLink Core did not exit within 3s; aborting startCore");
-                return -6;
-            }
-        }
-    }
+    // `_lifecycle_guard` is still held here, so no concurrent startCore/stopCore could have
+    // repopulated `CORE_HANDLE` after the block above took any old handle.
 
     let my_gen = CORE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let shutdown_notify = Arc::new(Notify::new());
@@ -315,7 +340,8 @@ fn start_core_impl(
 }
 
 /// Attach Android `VpnService` TUN file descriptor to the active EasyTier network instance.
-/// Returns `0` on success, negative on failure.
+/// Returns `0` on success, `-1` if core is not running / is starting or stopping / a session stop
+/// is in flight (caller retries shortly), `-2` if the EasyTier FFI call failed.
 #[no_mangle]
 pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_setTunFd(
     _env: JNIEnv,
@@ -326,27 +352,125 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_setTunFd(
         if fd < 0 {
             return -1;
         }
-        let res =
-            crate::easytier::android_ffi::set_tun_fd(crate::easytier::EASYTIER_INSTANCE_NAME, fd);
-        {
+        if SESSION_STOP_INFLIGHT.load(Ordering::SeqCst) {
+            return -1;
+        }
+        // Non-blocking lifecycle gate: `stopCore` holds `core_lifecycle_mutex` across its multi-second
+        // `wait_for_exit`, so `try_lock` returns `-1` immediately while Core is stopping (or starting)
+        // instead of blocking the caller or risking an AB-BA deadlock. Lock order is always
+        // `core_lifecycle_mutex` -> `core_handle_mutex` (and `core_handle_mutex` is released before FFI).
+        let _lifecycle_guard = match core_lifecycle_mutex().try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return -1,
+        };
+        let (st, rt) = {
             let guard = core_handle_mutex()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = guard.as_ref() {
-                let st = handle.state.clone();
-                let msg = match &res {
-                    Ok(()) => format!("Android VpnService TUN 网卡已绑定 (fd={fd})"),
-                    Err(e) => format!("Android VpnService TUN 绑定失败 (fd={fd}): {e}"),
-                };
-                let lvl = if res.is_ok() { "info" } else { "error" };
-                handle.runtime_handle.spawn(async move {
-                    st.append_log(lvl, "android-vpn", msg).await;
-                });
+            match guard.as_ref() {
+                Some(handle) => (handle.state.clone(), handle.runtime_handle.clone()),
+                None => return -1,
             }
+        };
+        if SESSION_STOP_INFLIGHT.load(Ordering::SeqCst) {
+            return -1;
+        }
+        let res =
+            crate::easytier::android_ffi::set_tun_fd(crate::easytier::EASYTIER_INSTANCE_NAME, fd);
+        {
+            let msg = match &res {
+                Ok(()) => format!("Android VpnService TUN 网卡已绑定 (fd={fd})"),
+                Err(e) => format!("Android VpnService TUN 绑定失败 (fd={fd}): {e}"),
+            };
+            let lvl = if res.is_ok() { "info" } else { "error" };
+            rt.spawn(async move {
+                st.append_log(lvl, "android-vpn", msg).await;
+            });
         }
         if res.is_ok() { 0 } else { -2 }
     }))
     .unwrap_or(-99)
+}
+
+/// Singleflight wrapper around EasyTier session stop.
+/// - If no stop is in flight, claims the slot and spawns ONE task on Core's Tokio runtime.
+/// - If an equal/broader stop is already in flight, waits briefly on a Condvar for it to finish
+///   (or returns `-3` on timeout) WITHOUT spawning another task.
+/// - If a narrower stop is in flight (e.g. `stopSessionIfGen(5)` vs `stopSession`), returns `-3`
+///   immediately so the caller's reaper retries later without convoying `session_op_lock`.
+fn run_session_stop(is_all: bool, max_gen: u64) -> jint {
+    let (lock, cvar) = session_stop_shared();
+    let deadline = Instant::now() + SESSION_STOP_TIMEOUT;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if guard.inflight {
+        let covered = guard.stop_all || (!is_all && guard.max_gen >= max_gen);
+        if !covered {
+            return -3;
+        }
+        loop {
+            if !guard.inflight {
+                return 0;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return -3;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match cvar.wait_timeout(guard, remaining) {
+                Ok((g, timeout_res)) => {
+                    guard = g;
+                    if timeout_res.timed_out() && guard.inflight {
+                        return -3;
+                    }
+                }
+                Err(e) => {
+                    let (g, timeout_res) = e.into_inner();
+                    guard = g;
+                    if timeout_res.timed_out() && guard.inflight {
+                        return -3;
+                    }
+                }
+            }
+        }
+    }
+
+    SESSION_STOP_INFLIGHT.store(true, Ordering::SeqCst);
+    guard.inflight = true;
+    guard.stop_all = is_all;
+    guard.max_gen = max_gen;
+    drop(guard);
+
+    let maybe = {
+        let g = core_handle_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone()))
+    };
+    let Some((st, rt)) = maybe else {
+        let _guard = SessionStopInflightGuard;
+        return -1;
+    };
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    rt.spawn(async move {
+        // Keep inflight set even if JNI caller times out; clear it only when the actual
+        // EasyTier stop finishes (or if the task is cancelled/panics via Drop).
+        let inflight_guard = SessionStopInflightGuard;
+        if is_all {
+            st.stop_all_sessions().await;
+        } else {
+            st.stop_sessions_up_to_generation(max_gen).await;
+        }
+        drop(inflight_guard);
+        let _ = done_tx.send(());
+    });
+
+    match done_rx.recv_timeout(SESSION_STOP_TIMEOUT) {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }
 }
 
 /// Trigger a clean EasyTier session stop (called when user taps Disconnect in notification
@@ -359,25 +483,7 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSession(
     _class: JClass,
 ) -> jint {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let maybe = {
-            let g = core_handle_mutex()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone()))
-        };
-        if let Some((st, rt)) = maybe {
-            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-            rt.spawn(async move {
-                st.stop_all_sessions().await;
-                let _ = done_tx.send(());
-            });
-            match done_rx.recv_timeout(Duration::from_millis(2500)) {
-                Ok(()) => 0,
-                Err(_) => -3,
-            }
-        } else {
-            -1
-        }
+        run_session_stop(true, 0)
     }))
     .unwrap_or(-99)
 }
@@ -396,25 +502,7 @@ pub extern "system" fn Java_com_lanlink_app_LanLinkCoreJni_stopSessionIfGen(
         if expected_gen <= 0 {
             return 0;
         }
-        let maybe = {
-            let g = core_handle_mutex()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.as_ref().map(|h| (h.state.clone(), h.runtime_handle.clone()))
-        };
-        if let Some((st, rt)) = maybe {
-            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-            rt.spawn(async move {
-                st.stop_sessions_up_to_generation(expected_gen as u64).await;
-                let _ = done_tx.send(());
-            });
-            match done_rx.recv_timeout(Duration::from_millis(2500)) {
-                Ok(()) => 0,
-                Err(_) => -3,
-            }
-        } else {
-            -1
-        }
+        run_session_stop(false, expected_gen as u64)
     }))
     .unwrap_or(-99)
 }

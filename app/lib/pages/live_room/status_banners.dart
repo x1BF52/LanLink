@@ -92,7 +92,12 @@ extension _LiveRoomBanners on _LiveRoomPageState {
     );
   }
 
-  Widget _buildConfigDirtyBar(BuildContext context, String reason) {
+  Widget _buildConfigDirtyBar(
+    BuildContext context,
+    String reason, {
+    required String sessionId,
+    required int engineGeneration,
+  }) {
     final c = widget.controller;
     final s = c.strings;
     final cs = Theme.of(context).colorScheme;
@@ -110,14 +115,12 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                 ? null
                 : () async {
                     try {
-                      final sid = c.snapshot.session.sessionId;
-                      if (sid.isNotEmpty) {
+                      if (sessionId.isNotEmpty) {
                         await c.restartSession(
-                          sid,
-                          expectedGeneration:
-                              c.snapshot.session.engineGeneration > 0
-                                  ? c.snapshot.session.engineGeneration
-                                  : null,
+                          sessionId,
+                          expectedGeneration: engineGeneration > 0
+                              ? engineGeneration
+                              : null,
                         );
                       } else if (c.snapshot.isRunningTemporaryRoom) {
                         await c.switchNetworkMode(c.snapshot.session.mode);

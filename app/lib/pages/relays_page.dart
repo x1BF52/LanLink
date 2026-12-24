@@ -956,7 +956,9 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
                           tooltip: s.t('测速', 'Ping'),
-                          onPressed: isPinging ? null : onPing,
+                          onPressed: (!c.coreConnected || isPinging)
+                              ? null
+                              : onPing,
                           icon: isPinging
                               ? const SizedBox(
                                   width: 14,
@@ -974,7 +976,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           PopupMenuButton<String>(
                             padding: EdgeInsets.zero,
                             tooltip: s.t('更多操作', 'More'),
-                            enabled: !_busyRelayIds.contains(node.id),
+                            enabled: c.coreConnected &&
+                                !_busyRelayIds.contains(node.id),
                             icon: Icon(
                               Icons.more_horiz_rounded,
                               size: 19,
@@ -996,6 +999,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                               if (!node.isPublic)
                                 PopupMenuItem<String>(
                                   value: 'edit',
+                                  enabled: c.coreConnected,
                                   child: Row(
                                     children: [
                                       const Icon(Icons.edit_outlined, size: 18),
@@ -1006,6 +1010,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                 ),
                               PopupMenuItem<String>(
                                 value: 'delete',
+                                enabled: c.coreConnected,
                                 child: Row(
                                   children: [
                                     Icon(
@@ -1094,7 +1099,9 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                 children: [
                   IconButton(
                     tooltip: s.t('测速', 'Ping'),
-                    onPressed: isPinging ? null : onPing,
+                    onPressed: (!c.coreConnected || isPinging)
+                        ? null
+                        : onPing,
                     icon: isPinging
                         ? const SizedBox(
                             width: 16,
@@ -1107,15 +1114,18 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                     if (!node.isPublic)
                       IconButton(
                         tooltip: s.t('编辑', 'Edit'),
-                        onPressed: _busyRelayIds.contains(node.id)
+                        onPressed: (!c.coreConnected ||
+                                _busyRelayIds.contains(node.id))
                             ? null
                             : () => _showAddRelayDialog(existing: node),
                         icon: const Icon(Icons.edit_outlined, size: 18),
                       ),
                     IconButton(
                       tooltip: s.t('删除', 'Delete'),
-                      onPressed:
-                          _busyRelayIds.contains(node.id) ? null : onDelete,
+                      onPressed: (!c.coreConnected ||
+                              _busyRelayIds.contains(node.id))
+                          ? null
+                          : onDelete,
                       icon: const Icon(Icons.delete_outline_rounded, size: 18),
                     ),
                   ],

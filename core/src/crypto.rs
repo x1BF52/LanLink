@@ -26,7 +26,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     inner.update(ipad);
     inner.update(data);
-    let inner_hash = inner.finalize();
+    let mut inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(opad);
@@ -34,19 +34,35 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let out = outer.finalize();
     let mut res = [0u8; 32];
     res.copy_from_slice(&out);
+
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_hash);
     res
+}
+
+/// Overwrite sensitive intermediate buffers with volatile zero writes fenced against
+/// compiler reordering/elimination (no external crate dependency).
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, exclusively borrowed element of `buf`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Constant-time byte comparison (length mismatch short-circuits to `false`).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    if std::hint::black_box(a.len()) != std::hint::black_box(b.len()) {
         return false;
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

@@ -45,15 +45,63 @@ pub fn resolve_autostart_exe(launcher_exe: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Build the exact command-line string written to HKCU `...\Run\LanLink`.
-pub fn format_registry_command(exe_path: &Path, silent: bool, headless: bool) -> String {
-    let exe_str = exe_path.to_string_lossy();
-    if headless {
-        format!("\"{exe_str}\" --autostart --headless")
-    } else if silent {
-        format!("\"{exe_str}\" --autostart --silent")
-    } else {
-        format!("\"{exe_str}\" --autostart")
+/// Rejects embedded quotes, control characters, and trailing backslashes (which would
+/// escape the closing quote under `CommandLineToArgvW` rules).
+pub fn format_registry_command(
+    exe_path: &Path,
+    silent: bool,
+    headless: bool,
+) -> Result<String, String> {
+    let exe_str = exe_path
+        .to_str()
+        .ok_or_else(|| "开机启动可执行文件路径不是有效 UTF-8".to_string())?;
+    if exe_str.is_empty()
+        || exe_str.ends_with('\\')
+        || exe_str.chars().any(|c| c == '"' || c.is_control())
+    {
+        return Err("开机启动可执行文件路径包含非法引号或控制字符".to_string());
     }
+    if headless {
+        Ok(format!("\"{exe_str}\" --autostart --headless"))
+    } else if silent {
+        Ok(format!("\"{exe_str}\" --autostart --silent"))
+    } else {
+        Ok(format!("\"{exe_str}\" --autostart"))
+    }
+}
+
+/// Whether `--headless` appears as an argument token AFTER the executable path
+/// (after the closing quote for quoted paths), never inside the executable path itself.
+#[cfg(any(windows, test))]
+fn registry_command_has_headless_flag(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    let args = if let Some(rest) = trimmed.strip_prefix('"') {
+        match rest.find('"') {
+            Some(end) => &rest[end + 1..],
+            None => "",
+        }
+    } else {
+        trimmed
+            .find(char::is_whitespace)
+            .map(|i| &trimmed[i..])
+            .unwrap_or("")
+    };
+    args.split_whitespace().any(|tok| tok == "--headless")
+}
+
+/// Whether `--headless` appears inside the task XML `<Arguments>...</Arguments>` node only.
+#[cfg(any(windows, test))]
+fn task_xml_arguments_have_headless(xml: &str) -> bool {
+    let start_tag = "<Arguments>";
+    let Some(start) = xml.find(start_tag) else {
+        return false;
+    };
+    let rest = &xml[start + start_tag.len()..];
+    let Some(end) = rest.find("</Arguments>") else {
+        return false;
+    };
+    let inner = xml_unescape(&rest[..end]);
+    inner.split_whitespace().any(|tok| tok == "--headless")
 }
 
 /// Parse the executable path out of a Windows Registry `Run` command string
@@ -209,6 +257,31 @@ pub fn paths_match_windows(a: &str, b: &str) -> bool {
 
 /// Extract Windows SID (`S-1-5-...`) from `whoami /user /fo csv /nh` output line:
 /// e.g. `"DESKTOP-ABC\Alice","S-1-5-21-123456-7890-1001"`.
+/// Strictly validate a Windows SID matching `S-1-\d+(-\d+)+`.
+pub(crate) fn is_valid_sid(s: &str) -> bool {
+    if s.len() > 256 {
+        return false;
+    }
+    let Some(rest) = s.strip_prefix("S-1-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(authority) = parts.next() else {
+        return false;
+    };
+    if authority.is_empty() || !authority.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut subauthorities = 0usize;
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        subauthorities += 1;
+    }
+    subauthorities >= 1
+}
+
 pub fn parse_sid_from_whoami_csv(output: &str) -> Option<String> {
     for line in output.lines() {
         let trimmed = line.trim();
@@ -217,7 +290,7 @@ pub fn parse_sid_from_whoami_csv(output: &str) -> Option<String> {
         }
         if let Some((_, right)) = trimmed.rsplit_once(',') {
             let sid = right.trim().trim_matches('"').trim();
-            if sid.starts_with("S-1-") && sid.len() >= 8 && sid.chars().all(|c| c.is_ascii_digit() || c == '-' || c == 'S') {
+            if is_valid_sid(sid) {
                 return Some(sid.to_string());
             }
         }
@@ -239,6 +312,41 @@ mod win_impl {
     };
 
     use crate::win_util::{decode_windows_output, system32_tool, to_wide_null, CREATE_NO_WINDOW};
+
+    fn reject_reparse_point(path: &Path) -> Result<(), String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(format!(
+                        "拒绝在符号链接/重解析点目录写入开机启动文件: {}",
+                        path.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("检查路径属性失败 ({}): {e}", path.display())),
+        }
+    }
+
+    struct TempXmlGuard(PathBuf);
+
+    impl Drop for TempXmlGuard {
+        fn drop(&mut self) {
+            match std::fs::remove_file(&self.0) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    "清理临时计划任务 XML 失败 ({}): {e}",
+                    self.0.display()
+                ),
+            }
+        }
+    }
 
     pub fn query_registry_run() -> Option<(String, bool)> {
         let subkey = to_wide_null(REG_RUN_SUBKEY);
@@ -297,14 +405,14 @@ mod win_impl {
         let trimmed_end = slice.iter().rposition(|&c| c != 0).map(|i| i + 1).unwrap_or(0);
         let raw = String::from_utf16_lossy(&slice[..trimmed_end]);
         let exe = parse_exe_from_registry_command(&raw)?;
-        let is_headless = raw.contains("--headless");
+        let is_headless = registry_command_has_headless_flag(&raw);
         Some((exe, is_headless))
     }
 
     pub fn set_registry_run(exe_path: &Path, silent: bool, headless: bool) -> Result<(), String> {
         let subkey = to_wide_null(REG_RUN_SUBKEY);
         let value = to_wide_null(REG_VALUE_NAME);
-        let cmd_str = format_registry_command(exe_path, silent, headless);
+        let cmd_str = format_registry_command(exe_path, silent, headless)?;
         let data_wide = to_wide_null(&cmd_str);
         let mut hkey: HKEY = std::ptr::null_mut();
         let rc_open = unsafe {
@@ -384,7 +492,7 @@ mod win_impl {
         }
         let xml = decode_windows_output(&out.stdout);
         let exe = parse_command_from_task_xml(&xml)?;
-        let is_headless = xml.contains("--headless");
+        let is_headless = task_xml_arguments_have_headless(&xml);
         Some((exe, is_headless))
     }
 
@@ -408,30 +516,35 @@ mod win_impl {
         headless: bool,
         data_dir: &Path,
     ) -> Result<(), String> {
+        reject_reparse_point(data_dir)?;
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("创建计划任务临时目录 {} 失败: {e}", data_dir.display()))?;
+        reject_reparse_point(data_dir)?;
+
         let sid = current_user_sid();
         let xml = build_task_scheduler_xml(exe_path, silent, headless, sid.as_deref());
         let xml_bytes = encode_utf16le_with_bom(&xml);
-        let _ = std::fs::create_dir_all(data_dir);
         let tmp_xml = data_dir.join(format!("autostart-{}.xml", uuid::Uuid::new_v4()));
-        {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_xml)
-                .map_err(|e| format!("创建临时计划任务 XML 失败: {e}"))?;
-            f.write_all(&xml_bytes)
-                .map_err(|e| format!("写入临时计划任务 XML 失败: {e}"))?;
-        }
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_xml)
+            .map_err(|e| format!("创建临时计划任务 XML 失败: {e}"))?;
+        // Guard is armed only after `create_new` succeeded, so pre-existing files are never deleted.
+        let _xml_guard = TempXmlGuard(tmp_xml.clone());
+        f.write_all(&xml_bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("写入临时计划任务 XML 失败: {e}"))?;
+        drop(f);
+
         let out = Command::new(system32_tool("schtasks.exe"))
             .args(["/Create", "/TN", TASK_NAME, "/XML"])
             .arg(&tmp_xml)
             .arg("/F")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .output();
-        let _ = std::fs::remove_file(&tmp_xml);
-
-        let out = out.map_err(|e| format!("调用 schtasks 失败: {e}"))?;
+            .output()
+            .map_err(|e| format!("调用 schtasks 失败: {e}"))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -443,7 +556,17 @@ mod win_impl {
     }
 
     pub fn delete_scheduled_task() -> Result<(), String> {
-        if query_scheduled_task().is_none() {
+        // Use `schtasks /Query /TN` exit code to determine existence (parsing XML may fail even
+        // when the task exists, and must not cause us to skip deletion of a real task).
+        let query = Command::new(system32_tool("schtasks.exe"))
+            .args(["/Query", "/TN", TASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("调用 schtasks 查询任务失败: {e}"))?;
+        if !query.status.success() {
             return Ok(());
         }
         let out = Command::new(system32_tool("schtasks.exe"))
@@ -562,8 +685,11 @@ pub fn apply_autostart_os(
             return Err("无法定位 LanLink 可执行文件路径，无法配置开机自启".to_string());
         };
         let exe_str = exe_path.to_string_lossy();
-        if exe_str.chars().any(char::is_control) {
-            return Err("可执行文件路径包含非法控制字符".to_string());
+        if exe_str.is_empty()
+            || exe_str.ends_with('\\')
+            || exe_str.chars().any(|c| c == '"' || c.is_control())
+        {
+            return Err("可执行文件路径包含非法引号、控制字符或尾部反斜杠".to_string());
         }
 
         if prefer_elevated_task && is_elevated_admin {
@@ -611,7 +737,7 @@ mod tests {
     #[test]
     fn test_registry_command_format_and_parse() {
         let path = Path::new(r"C:\Users\张三\Desktop\LanLink.exe");
-        let cmd_silent = format_registry_command(path, true, false);
+        let cmd_silent = format_registry_command(path, true, false).unwrap();
         assert_eq!(
             cmd_silent,
             r#""C:\Users\张三\Desktop\LanLink.exe" --autostart --silent"#
@@ -621,13 +747,13 @@ mod tests {
             Some(r"C:\Users\张三\Desktop\LanLink.exe")
         );
 
-        let cmd_headless = format_registry_command(path, true, true);
+        let cmd_headless = format_registry_command(path, true, true).unwrap();
         assert_eq!(
             cmd_headless,
             r#""C:\Users\张三\Desktop\LanLink.exe" --autostart --headless"#
         );
 
-        let cmd_visible = format_registry_command(path, false, false);
+        let cmd_visible = format_registry_command(path, false, false).unwrap();
         assert_eq!(
             cmd_visible,
             r#""C:\Users\张三\Desktop\LanLink.exe" --autostart"#
@@ -636,6 +762,39 @@ mod tests {
             parse_exe_from_registry_command(&cmd_visible).as_deref(),
             Some(r"C:\Users\张三\Desktop\LanLink.exe")
         );
+
+        assert!(format_registry_command(Path::new(r#"C:\bad"LanLink.exe"#), false, false).is_err());
+        assert!(format_registry_command(Path::new("C:\\bad\nLanLink.exe"), false, false).is_err());
+        assert!(format_registry_command(Path::new(r"C:\dir\"), false, false).is_err());
+    }
+
+    #[test]
+    fn test_headless_flag_scoped_to_arguments_only() {
+        assert!(registry_command_has_headless_flag(
+            r#""C:\Tools\LanLink.exe" --autostart --headless"#
+        ));
+        assert!(!registry_command_has_headless_flag(
+            r#""C:\--headless\Tools\LanLink.exe" --autostart"#
+        ));
+        assert!(!registry_command_has_headless_flag(
+            r#""C:\Tools\LanLink.exe" --not-headless"#
+        ));
+        assert!(registry_command_has_headless_flag(
+            r"C:\Tools\LanLink.exe --headless"
+        ));
+
+        let xml = build_task_scheduler_xml(
+            Path::new(r"C:\--headless\LanLink.exe"),
+            true,
+            false,
+            None,
+        );
+        assert!(!task_xml_arguments_have_headless(&xml));
+        let xml_h = build_task_scheduler_xml(Path::new(r"C:\LanLink.exe"), true, true, None);
+        assert!(task_xml_arguments_have_headless(&xml_h));
+        assert!(!task_xml_arguments_have_headless(
+            r#"<Command>C:\--headless\x.exe</Command>"#
+        ));
     }
 
     #[test]
@@ -668,6 +827,26 @@ mod tests {
             Some("S-1-5-21-3623811015-3361044348-30300820-1013")
         );
         assert_eq!(parse_sid_from_whoami_csv("invalid line"), None);
+        assert!(is_valid_sid("S-1-5-32-544"));
+        assert!(is_valid_sid("S-1-3-4"));
+        for bad in [
+            "",
+            "S-1-",
+            "S-1-5",
+            "S-1-5-",
+            "S-1--5-18",
+            "S-1-5-SS",
+            "s-1-5-18",
+            "S-1-5-18 ",
+            "S-1-5-18-extra",
+            "S-1-5:18",
+        ] {
+            assert!(!is_valid_sid(bad), "SID should be rejected: {bad}");
+        }
+        assert_eq!(
+            parse_sid_from_whoami_csv("\"PC\\u\",\"S-1-5-18-SS\"\n"),
+            None
+        );
     }
 
     #[test]

@@ -151,6 +151,13 @@ impl AppState {
                                 )
                                 .await;
                             let _op2 = state_poll.session_op_lock.lock().await;
+                            let still_same = !state_poll.is_shutting_down()
+                                && state_poll.sessions.read().await.iter().any(|s| {
+                                    s.session_id == slot_poll.session_id && s.gen == my_gen
+                                });
+                            if !still_same {
+                                break;
+                            }
                             let mut err_info = slot_poll.info.read().await.clone();
                             err_info.status = SessionStatus::Error;
                             err_info.error_message = Some(restart_err);
@@ -174,6 +181,13 @@ impl AppState {
                     )
                     .await;
                 let _op = state_poll.session_op_lock.lock().await;
+                let still_same = !state_poll.is_shutting_down()
+                    && state_poll.sessions.read().await.iter().any(|s| {
+                        s.session_id == slot_poll.session_id && s.gen == my_gen
+                    });
+                if !still_same {
+                    break;
+                }
                 let mut err_info = slot_poll.info.read().await.clone();
                 err_info.status = SessionStatus::Error;
                 err_info.error_message = Some(msg);
@@ -663,13 +677,17 @@ impl AppState {
                         .partial_cmp(&b.loss_rate.unwrap_or(0.0))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
+            let loss_key = (slot.session_id.clone(), slot.gen);
             if has_connected_relay {
                 if let Some(bad_peer) = worst_lossy_udp_peer {
-                    let streak = slot
-                        .udp_p2p_loss_streak
-                        .fetch_add(1, Ordering::SeqCst)
-                        .saturating_add(1);
-                    if streak >= 5
+                    let _streak = slot.udp_p2p_loss_streak.fetch_add(1, Ordering::SeqCst);
+                    let now = std::time::Instant::now();
+                    let sustained = {
+                        let mut since_map = self.udp_p2p_loss_since.lock().await;
+                        let first = *since_map.entry(loss_key.clone()).or_insert(now);
+                        now.duration_since(first) >= Duration::from_secs(10)
+                    };
+                    if sustained
                         && !slot
                             .auto_relay_fallback_triggered
                             .swap(true, Ordering::SeqCst)
@@ -680,10 +698,12 @@ impl AppState {
                             "检测到与「{peer_name}」UDP 直连持续高丢包 ({loss_pct}%)，已自动回退至稳定中继"
                         );
                         let state_fb = Arc::clone(self);
+                        let slot_fb = Arc::clone(slot);
                         let sid = slot.session_id.clone();
                         let expected_gen = slot.gen;
+                        let loss_key_fb = loss_key.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = state_fb
+                            match state_fb
                                 .set_session_force_relay_for_gen(
                                     true,
                                     Some(&sid),
@@ -692,21 +712,43 @@ impl AppState {
                                 )
                                 .await
                             {
-                                state_fb
-                                    .append_log(
-                                        "warn",
-                                        "session",
-                                        format!("UDP 丢包自动切换稳定中继失败：{err}"),
-                                    )
-                                    .await;
+                                Ok(()) => {
+                                    state_fb
+                                        .udp_p2p_loss_since
+                                        .lock()
+                                        .await
+                                        .remove(&loss_key_fb);
+                                }
+                                Err(err) => {
+                                    slot_fb
+                                        .auto_relay_fallback_triggered
+                                        .store(false, Ordering::SeqCst);
+                                    slot_fb
+                                        .udp_p2p_loss_streak
+                                        .store(0, Ordering::SeqCst);
+                                    state_fb
+                                        .udp_p2p_loss_since
+                                        .lock()
+                                        .await
+                                        .remove(&loss_key_fb);
+                                    state_fb
+                                        .append_log(
+                                            "warn",
+                                            "session",
+                                            format!("UDP 丢包自动切换稳定中继失败：{err}"),
+                                        )
+                                        .await;
+                                }
                             }
                         });
                     }
                 } else {
                     slot.udp_p2p_loss_streak.store(0, Ordering::SeqCst);
+                    self.udp_p2p_loss_since.lock().await.remove(&loss_key);
                 }
             } else {
                 slot.udp_p2p_loss_streak.store(0, Ordering::SeqCst);
+                self.udp_p2p_loss_since.lock().await.remove(&loss_key);
             }
         }
 

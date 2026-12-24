@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::config::decode_invite;
+use crate::crypto::constant_time_eq;
 use crate::models::{
     AddPortForwardRequest, ContinuousPingRequest, GenerateInviteRequest, InstallServiceRequest,
     NetworkMode, ParseInviteRequest, PortTestRequest, RelayNodeInput, RestartSessionRequest,
@@ -29,6 +30,13 @@ struct ApiError {
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     (status, Json(ApiError { error: msg.into() }))
+}
+
+fn is_valid_local_port(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('0')
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && p.parse::<u16>().is_ok()
 }
 
 /// Strictly validate whether a browser `Origin` header belongs to localhost/loopback.
@@ -56,8 +64,7 @@ pub fn is_allowed_local_origin(origin: &str) -> bool {
         }
         return port_part
             .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .is_some_and(|p| p > 0);
+            .is_some_and(is_valid_local_port);
     }
     let (host, port_opt) = match rest.split_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -68,7 +75,7 @@ pub fn is_allowed_local_origin(origin: &str) -> bool {
     }
     match port_opt {
         None => true,
-        Some(p) => p.parse::<u16>().is_ok_and(|port| port > 0),
+        Some(p) => is_valid_local_port(p),
     }
 }
 
@@ -86,17 +93,6 @@ fn is_allowed_local_host(host_header: &str) -> bool {
         return false;
     }
     is_allowed_local_origin(&format!("http://{trimmed}"))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -148,21 +144,42 @@ async fn local_security_middleware(
     next: Next,
 ) -> Response {
     // 0. Always enforce strict local Host whitelist when Host header is present (blocks DNS Rebinding!)
-    if let Some(host_val) = req.headers().get(axum::http::header::HOST) {
-        let allowed = host_val.to_str().is_ok_and(is_allowed_local_host);
-        if !allowed {
-            return err_resp(StatusCode::FORBIDDEN, "拒绝非法 Host 请求头（疑似 DNS 重绑定）")
+    {
+        let headers = req.headers();
+        if headers
+            .get_all(axum::http::header::HOST)
+            .iter()
+            .nth(1)
+            .is_some()
+        {
+            return err_resp(StatusCode::FORBIDDEN, "拒绝重复的 Host 请求头（疑似 DNS 重绑定）")
                 .into_response();
         }
-    }
+        if let Some(host_val) = headers.get(axum::http::header::HOST) {
+            let allowed = host_val.to_str().is_ok_and(is_allowed_local_host);
+            if !allowed {
+                return err_resp(StatusCode::FORBIDDEN, "拒绝非法 Host 请求头（疑似 DNS 重绑定）")
+                    .into_response();
+            }
+        }
 
-    // 1. Always enforce strict Origin check when an Origin header is present (protects HTTP & WS!)
-    if let Some(origin_val) = req.headers().get(axum::http::header::ORIGIN) {
-        let allowed = origin_val
-            .to_str()
-            .is_ok_and(is_allowed_local_origin);
-        if !allowed {
-            return err_resp(StatusCode::FORBIDDEN, "拒绝来自非本机源的跨域请求").into_response();
+        // 1. Always enforce strict Origin check when an Origin header is present (protects HTTP & WS!)
+        if headers
+            .get_all(axum::http::header::ORIGIN)
+            .iter()
+            .nth(1)
+            .is_some()
+        {
+            return err_resp(StatusCode::FORBIDDEN, "拒绝重复的 Origin 请求头")
+                .into_response();
+        }
+        if let Some(origin_val) = headers.get(axum::http::header::ORIGIN) {
+            let allowed = origin_val
+                .to_str()
+                .is_ok_and(is_allowed_local_origin);
+            if !allowed {
+                return err_resp(StatusCode::FORBIDDEN, "拒绝来自非本机源的跨域请求").into_response();
+            }
         }
     }
 
@@ -272,7 +289,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/service/install", post(install_service_handler))
         .route("/api/v1/service/uninstall", post(uninstall_service_handler))
         .route("/api/v1/backup/export", post(export_backup_handler))
-        .route("/api/v1/backup/import", post(import_backup_handler))
+        .route(
+            "/api/v1/backup/import",
+            post(import_backup_handler).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -788,9 +808,13 @@ async fn get_plugins_dir(State(state): State<Arc<AppState>>) -> impl IntoRespons
 
 async fn switch_to_client(
     State(state): State<Arc<AppState>>,
-    body: Option<Json<StopSessionRequest>>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let session_id = body.and_then(|Json(r)| r.session_id);
+    let req = match parse_optional_json::<StopSessionRequest>(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let session_id = req.session_id;
     let res = tokio::spawn(async move {
         state
             .switch_active_role_to_client(session_id.as_deref())
@@ -852,6 +876,8 @@ struct TogglePresetRequest {
     enable: bool,
     #[serde(default)]
     room_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn toggle_game_preset(
@@ -860,7 +886,12 @@ async fn toggle_game_preset(
 ) -> impl IntoResponse {
     let res = tokio::spawn(async move {
         state
-            .toggle_game_preset_for_room(&req.preset_id, req.enable, req.room_id.as_deref())
+            .toggle_game_preset_for_target(
+                &req.preset_id,
+                req.enable,
+                req.room_id.as_deref(),
+                req.session_id.as_deref(),
+            )
             .await
     })
     .await
@@ -1188,7 +1219,9 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
     // Construct the guard BEFORE upgrade so even if the handshake fails and the
     // on_upgrade callback future is dropped without running, Drop decrements the counter.
     let guard = WsConnGuard(Arc::clone(&state));
-    ws.on_upgrade(move |socket| handle_ws(socket, state, guard))
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_ws(socket, state, guard))
         .into_response()
 }
 

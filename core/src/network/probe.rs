@@ -19,7 +19,7 @@ pub async fn run_continuous_ping(
     let trimmed = target_ip.trim();
     let count = count.clamp(3, 10);
     let parsed_ip: Option<Ipv4Addr> = trimmed.parse().ok();
-    let allowed = parsed_ip.is_some_and(|ip| ip.is_private() || ip.is_loopback());
+    let allowed = parsed_ip.is_some_and(|ip| is_allowed_probe_target(IpAddr::V4(ip)));
     if !allowed {
         return crate::models::ContinuousPingReport {
             target_ip: trimmed.to_string(),
@@ -148,13 +148,38 @@ fn run_single_icmp_ping(ip: &str) -> Option<f64> {
     };
     #[cfg(not(windows))]
     let output = {
+        use std::process::Stdio;
         let mut cmd = std::process::Command::new("ping");
         cmd.args(["-c", "1"]);
         #[cfg(target_os = "macos")]
         cmd.args(["-W", "1000"]);
         #[cfg(not(target_os = "macos"))]
         cmd.args(["-W", "1"]);
-        cmd.arg(ip).output().ok()?
+        cmd.arg(ip)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        child.wait_with_output().ok()?
     };
     if !output.status.success() {
         return None;
@@ -181,7 +206,12 @@ pub(super) fn parse_ping_time_ms(text: &str) -> Option<f64> {
         };
         if let Some(raw) = val_part {
             let num = raw
-                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())
+                .trim_end_matches(|c: char| {
+                    c.is_ascii_alphabetic()
+                        || c.is_whitespace()
+                        || c == ','
+                        || c == ';'
+                })
                 .trim();
             if let Ok(v) = num.parse::<f64>() {
                 return Some(v.max(0.1));
@@ -191,15 +221,21 @@ pub(super) fn parse_ping_time_ms(text: &str) -> Option<f64> {
     None
 }
 
-fn is_allowed_port_test_target(ip: IpAddr) -> bool {
+/// Unified target allowlist for both continuous ping and one-shot port diagnostics.
+/// Permits only loopback, RFC1918 private, CGNAT/virtual (except Alibaba metadata 100.100.100.200),
+/// and IPv6 ULA/loopback targets; rejects public, link-local, multicast, broadcast and unspecified IPs.
+fn is_allowed_probe_target(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             // Explicitly reject Alibaba Cloud metadata endpoint (100.100.100.200)
             if v4 == Ipv4Addr::new(100, 100, 100, 200) {
                 return false;
             }
-            // Explicitly block link-local / cloud metadata (169.254.0.0/16)
-            if v4.is_link_local() {
+            if v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+            {
                 return false;
             }
             if v4.is_loopback() || v4.is_private() {
@@ -210,6 +246,9 @@ fn is_allowed_port_test_target(ip: IpAddr) -> bool {
             o[0] == 100 && (64..=127).contains(&o[1])
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_allowed_probe_target(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
         }
@@ -330,7 +369,7 @@ pub async fn test_remote_port(
             detail: format!("无效目标 IP: {target_ip}"),
         };
     };
-    if !is_allowed_port_test_target(ip) {
+    if !is_allowed_probe_target(ip) {
         return PortTestResponse {
             reachable: false,
             status: "unreachable".to_string(),

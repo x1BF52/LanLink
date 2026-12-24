@@ -152,28 +152,36 @@ pub fn parse_sc_query_state(output: &str) -> (bool, bool) {
     (installed, running)
 }
 
+fn service_bin_arg_path(path: &Path, label: &str) -> Result<String, String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| format!("{label} 不是有效 UTF-8 路径"))?;
+    if s.is_empty() || s.ends_with('\\') || s.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(format!(
+            "{label} 包含非法引号、控制字符或尾部反斜杠，已拒绝构造服务 binPath"
+        ));
+    }
+    Ok(s.to_string())
+}
+
 /// Build the `sc.exe create` binPath command string for `LanLinkService`.
 pub fn format_service_bin_path(
     exe_path: &Path,
     data_dir: &Path,
     easytier_dir: &Path,
     port: u16,
-) -> String {
+) -> Result<String, String> {
+    let exe = service_bin_arg_path(exe_path, "服务可执行文件路径")?;
+    let data = service_bin_arg_path(data_dir, "服务数据目录")?;
+    let easytier = service_bin_arg_path(easytier_dir, "EasyTier 目录")?;
     if port != 17890 {
-        format!(
-            "\"{}\" --service --port {} --data-dir \"{}\" --easytier-dir \"{}\"",
-            exe_path.to_string_lossy(),
-            port,
-            data_dir.to_string_lossy(),
-            easytier_dir.to_string_lossy()
-        )
+        Ok(format!(
+            "\"{exe}\" --service --port {port} --data-dir \"{data}\" --easytier-dir \"{easytier}\""
+        ))
     } else {
-        format!(
-            "\"{}\" --service --data-dir \"{}\" --easytier-dir \"{}\"",
-            exe_path.to_string_lossy(),
-            data_dir.to_string_lossy(),
-            easytier_dir.to_string_lossy()
-        )
+        Ok(format!(
+            "\"{exe}\" --service --data-dir \"{data}\" --easytier-dir \"{easytier}\""
+        ))
     }
 }
 
@@ -251,20 +259,92 @@ pub fn write_runtime_token_file(
 /// Copy `config.json`, `.secret.key`, and optional `plugins/` JSON files between two data directories
 /// transactionally via a staging folder, verifying that the staged `.secret.key` can decrypt all
 /// rooms in the staged `config.json` before replacing the destination files.
+/// Reject symlinks (cross-platform) and Windows reparse points (junctions, mount points, etc.)
+/// using `symlink_metadata` so the link itself is inspected and never followed.
+fn reject_reparse_point(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let is_link = meta.file_type().is_symlink();
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                is_link || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = is_link;
+            if is_reparse {
+                Err(format!(
+                    "拒绝操作符号链接或目录联接点以防提权劫持: {}",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("检查路径属性失败 ({}): {e}", path.display())),
+    }
+}
+
+/// Atomically move `from` onto `to` when possible. If `rename` fails, never `fs::copy` directly
+/// through `to` (which may have been swapped to a symlink): write a fresh sibling temp file and
+/// atomically rename that over `to` after re-checking `to` is not a reparse point.
+fn commit_staged_file_no_follow(from: &Path, to: &Path) -> Result<(), String> {
+    reject_reparse_point(to)?;
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let parent = to
+        .parent()
+        .ok_or_else(|| format!("目标路径缺少父目录: {}", to.display()))?;
+    let tmp = parent.join(format!(
+        ".sync-commit-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let copy_res: std::io::Result<()> = (|| {
+        let mut src_f = fs::File::open(from)?;
+        let mut dst_f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        std::io::copy(&mut src_f, &mut dst_f)?;
+        dst_f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("暂存替换文件写入失败 ({}): {e}", to.display()));
+    }
+    if let Err(e) = reject_reparse_point(to) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, to) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换目标文件失败 ({}): {e}", to.display()));
+    }
+    Ok(())
+}
+
 pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
+    reject_reparse_point(src)?;
+    reject_reparse_point(dst)?;
     if src == dst {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| format!("创建数据目录 {} 失败: {e}", dst.display()))?;
+    reject_reparse_point(dst)?;
 
     let stage_dir = dst.join(format!(".sync-stage-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&stage_dir)
         .map_err(|e| format!("创建数据同步暂存目录 {} 失败: {e}", stage_dir.display()))?;
+    reject_reparse_point(&stage_dir)?;
 
     let result = (|| -> Result<(), String> {
         let mut staged_core_files: Vec<&str> = Vec::new();
         for fname in ["config.json", ".secret.key"] {
             let s = src.join(fname);
+            let d = dst.join(fname);
+            reject_reparse_point(&s)?;
+            reject_reparse_point(&d)?;
             if s.is_file() {
                 fs::copy(&s, stage_dir.join(fname))
                     .map_err(|e| format!("暂存 {fname} 到 {} 失败: {e}", stage_dir.display()))?;
@@ -281,15 +361,18 @@ pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
         // Stage plugins strictly before committing
         let mut staged_plugins: Vec<std::ffi::OsString> = Vec::new();
         let src_plugins = src.join("plugins");
+        reject_reparse_point(&src_plugins)?;
         if src_plugins.is_dir() {
             let stage_plugins = stage_dir.join("plugins");
             fs::create_dir_all(&stage_plugins)
                 .map_err(|e| format!("创建暂存插件目录失败: {e}"))?;
+            reject_reparse_point(&stage_plugins)?;
             let entries = fs::read_dir(&src_plugins)
                 .map_err(|e| format!("读取源插件目录 {} 失败: {e}", src_plugins.display()))?;
             for entry in entries {
                 let entry = entry.map_err(|e| format!("遍历源插件目录失败: {e}"))?;
                 let p = entry.path();
+                reject_reparse_point(&p)?;
                 if p.is_file() {
                     let name = entry.file_name();
                     fs::copy(&p, stage_plugins.join(&name))
@@ -299,13 +382,14 @@ pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
             }
         }
 
-        // Back up previous destination core files, commit staged files, and roll back on any failure.
+        // Back up previous destination core files into stage_dir (same volume, fresh names),
+        // commit staged files, and roll back via atomic no-follow replacement on any failure.
         let mut backups: Vec<(&str, PathBuf)> = Vec::new();
         for &fname in &staged_core_files {
             let dst_file = dst.join(fname);
+            reject_reparse_point(&dst_file)?;
             if dst_file.is_file() {
-                let bak = dst.join(format!("{fname}.sync-bak"));
-                let _ = fs::remove_file(&bak);
+                let bak = stage_dir.join(format!("backup-{fname}"));
                 fs::copy(&dst_file, &bak)
                     .map_err(|e| format!("备份旧 {fname} 失败，已中止迁移: {e}"))?;
                 backups.push((fname, bak));
@@ -316,10 +400,8 @@ pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
             for &fname in &staged_core_files {
                 let from = stage_dir.join(fname);
                 let to = dst.join(fname);
-                if fs::rename(&from, &to).is_err() {
-                    fs::copy(&from, &to)
-                        .map_err(|e| format!("提交 {fname} 到 {} 失败: {e}", dst.display()))?;
-                }
+                commit_staged_file_no_follow(&from, &to)
+                    .map_err(|e| format!("提交 {fname} 到 {} 失败: {e}", dst.display()))?;
             }
             Ok(())
         })();
@@ -327,37 +409,38 @@ pub fn sync_data_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
         if let Err(commit_err) = commit_core {
             for (fname, bak) in &backups {
                 let to = dst.join(fname);
-                if fs::rename(bak, &to).is_err() {
-                    let _ = fs::copy(bak, &to);
+                if let Err(rb_err) = commit_staged_file_no_follow(bak, &to) {
+                    tracing::warn!("数据同步回滚 {fname} 失败 ({}): {rb_err}", to.display());
                 }
             }
             return Err(commit_err);
         }
 
-        for (_, bak) in backups {
-            let _ = fs::remove_file(bak);
-        }
-
         if !staged_plugins.is_empty() {
             let dst_plugins = dst.join("plugins");
+            reject_reparse_point(&dst_plugins)?;
             fs::create_dir_all(&dst_plugins)
                 .map_err(|e| format!("创建目标插件目录 {} 失败: {e}", dst_plugins.display()))?;
+            reject_reparse_point(&dst_plugins)?;
             let stage_plugins = stage_dir.join("plugins");
             for name in staged_plugins {
                 let from = stage_plugins.join(&name);
                 let to = dst_plugins.join(&name);
-                if fs::rename(&from, &to).is_err() {
-                    fs::copy(&from, &to).map_err(|e| {
-                        format!("提交插件 {} 失败: {e}", name.to_string_lossy())
-                    })?;
-                }
+                reject_reparse_point(&to)?;
+                commit_staged_file_no_follow(&from, &to).map_err(|e| {
+                    format!("提交插件 {} 失败: {e}", name.to_string_lossy())
+                })?;
             }
         }
 
         Ok(())
     })();
 
-    let _ = fs::remove_dir_all(&stage_dir);
+    if let Err(e) = fs::remove_dir_all(&stage_dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("清理数据同步暂存目录失败 ({}): {e}", stage_dir.display());
+        }
+    }
     result
 }
 
@@ -594,10 +677,10 @@ mod win_impl {
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
 
-    use crate::autostart::{apply_autostart_os, parse_sid_from_whoami_csv};
+    use crate::autostart::{apply_autostart_os, is_valid_sid, parse_sid_from_whoami_csv};
     use crate::easytier::discover_easytier_binaries;
     use crate::win_util::{
-        system32_tool, to_wide_null, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        decode_windows_output, system32_tool, to_wide_null, CREATE_NO_WINDOW, DETACHED_PROCESS,
     };
 
     struct ServiceBootConfig {
@@ -627,8 +710,8 @@ mod win_impl {
         };
         let combined = format!(
             "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            decode_windows_output(&out.stdout),
+            decode_windows_output(&out.stderr)
         );
         if !out.status.success() && combined.contains("1060") {
             return (false, false, true);
@@ -647,7 +730,7 @@ mod win_impl {
         if !out.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = decode_windows_output(&out.stdout);
         parse_sid_from_whoami_csv(&text)
     }
 
@@ -662,7 +745,16 @@ mod win_impl {
     ) -> Result<(), String> {
         let path_str = path.to_string_lossy().into_owned();
         // Reset first to strip any pre-existing explicit ACEs before applying a protected DACL.
-        let _ = run_hidden("icacls.exe", &[&path_str, "/reset"]);
+        let reset_out = run_hidden("icacls.exe", &[&path_str, "/reset"])
+            .map_err(|e| format!("重置令牌文件 ACL 失败 ({}): {e}", path.display()))?;
+        if !reset_out.status.success() {
+            return Err(format!(
+                "重置令牌文件 ACL 失败 (icacls exit {:?}, {}): {}",
+                reset_out.status.code(),
+                path.display(),
+                String::from_utf8_lossy(&reset_out.stderr).trim()
+            ));
+        }
         let perm = if grant_sid_full { "(F)" } else { "(R)" };
         let mut args: Vec<String> = vec![
             path_str,
@@ -672,7 +764,7 @@ mod win_impl {
             "/grant:r".to_string(),
             "*S-1-5-32-544:(F)".to_string(),
         ];
-        if let Some(sid) = grant_sid.filter(|s| s.starts_with("S-1-")) {
+        if let Some(sid) = grant_sid.filter(|s| is_valid_sid(s)) {
             args.push("/grant:r".to_string());
             args.push(format!("*{sid}:{perm}"));
         } else if grant_sid_full {
@@ -704,36 +796,17 @@ mod win_impl {
         Ok(())
     }
 
-    /// Reject symlinks / NTFS junctions (reparse points) before operating on privileged service paths.
-    fn reject_reparse_point(path: &Path) -> Result<(), String> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return Err(format!(
-                        "拒绝操作符号链接或目录联接点以防提权劫持: {}",
-                        path.display()
-                    ));
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("检查服务目录属性失败 ({}): {e}", path.display())),
-        }
-    }
-
-    /// Take Administrators ownership of `dir` before stripping inherited ACLs so a standard user who
-    /// pre-created a directory under `C:\ProgramData` cannot retain implicit `WRITE_DAC` ownership rights.
-    fn set_dir_owner_administrators(dir: &Path) -> Result<(), String> {
-        let dir_str = dir.to_string_lossy().into_owned();
-        let out = run_hidden("icacls.exe", &[&dir_str, "/setowner", "*S-1-5-32-544"])
-            .map_err(|e| format!("重置服务目录所有者失败 (icacls /setowner): {e}"))?;
+    /// Take Administrators ownership of a file or directory before stripping inherited ACLs so a
+    /// standard user who pre-created it under `C:\ProgramData` cannot retain implicit `WRITE_DAC` rights.
+    fn set_owner_administrators(path: &Path) -> Result<(), String> {
+        reject_reparse_point(path)?;
+        let path_str = path.to_string_lossy().into_owned();
+        let out = run_hidden("icacls.exe", &[&path_str, "/setowner", "*S-1-5-32-544"])
+            .map_err(|e| format!("重置所有者失败 (icacls /setowner, {}): {e}", path.display()))?;
         if !out.status.success() {
             return Err(format!(
-                "重置服务目录所有者失败 (icacls exit {:?}): {}",
+                "重置所有者失败 ({} icacls exit {:?}): {}",
+                path.display(),
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
@@ -741,13 +814,67 @@ mod win_impl {
         Ok(())
     }
 
+    fn run_icacls_checked(args: &[&str], label: &str) -> Result<(), String> {
+        let out = run_hidden("icacls.exe", args)
+            .map_err(|e| format!("{label} 执行 icacls 失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{label} 失败 (icacls exit {:?}): {} {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reject any pre-existing symlinks / junctions / reparse entries inside a service directory.
+    fn reject_existing_service_entries_non_reparse(dir: &Path) -> Result<(), String> {
+        reject_reparse_point(dir)?;
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("读取服务目录失败 ({}): {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("遍历服务目录失败: {e}"))?;
+            reject_reparse_point(&entry.path())?;
+        }
+        Ok(())
+    }
+
+    /// After installing binaries, clear any pre-planted explicit ACEs and ownership on every `.exe`/`.dll`
+    /// in `dir` and restore inheritance from the already-hardened parent directory.
+    fn reset_service_binaries_acl(dir: &Path) -> Result<(), String> {
+        reject_reparse_point(dir)?;
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("读取服务二进制目录失败 ({}): {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("遍历服务二进制目录失败: {e}"))?;
+            let path = entry.path();
+            let is_binary = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"));
+            if !is_binary {
+                continue;
+            }
+            reject_reparse_point(&path)?;
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            set_owner_administrators(&path)?;
+            let p_str = path.to_string_lossy().into_owned();
+            run_icacls_checked(&[&p_str, "/reset"], "重置二进制文件 ACL")?;
+            run_icacls_checked(&[&p_str, "/inheritance:e"], "启用二进制文件权限继承")?;
+        }
+        Ok(())
+    }
+
     /// Lock service binary directory so non-admins cannot plant/overwrite `lanlink-core.exe` or `easytier-core.exe`.
     fn restrict_service_bin_dir_acl(dir: &Path) -> Result<(), String> {
         reject_reparse_point(dir)?;
-        set_dir_owner_administrators(dir)?;
+        set_owner_administrators(dir)?;
         let dir_str = dir.to_string_lossy().into_owned();
         // `/reset` clears any pre-planted explicit ACEs before `/inheritance:r` + `/grant:r` builds a clean DACL.
-        let _ = run_hidden("icacls.exe", &[&dir_str, "/reset"]);
+        run_icacls_checked(&[&dir_str, "/reset"], "重置服务目录 ACL")?;
         let out = run_hidden(
             "icacls.exe",
             &[
@@ -775,9 +902,9 @@ mod win_impl {
     /// Lock service data directory so SYSTEM, Administrators, and installing user can access configs.
     fn restrict_service_data_dir_acl(dir: &Path, installer_sid: Option<&str>) -> Result<(), String> {
         reject_reparse_point(dir)?;
-        set_dir_owner_administrators(dir)?;
+        set_owner_administrators(dir)?;
         let dir_str = dir.to_string_lossy().into_owned();
-        let _ = run_hidden("icacls.exe", &[&dir_str, "/reset"]);
+        run_icacls_checked(&[&dir_str, "/reset"], "重置服务数据目录 ACL")?;
         let mut args: Vec<String> = vec![
             dir_str,
             "/inheritance:r".to_string(),
@@ -786,7 +913,7 @@ mod win_impl {
             "/grant:r".to_string(),
             "*S-1-5-32-544:(OI)(CI)(F)".to_string(),
         ];
-        if let Some(sid) = installer_sid.filter(|s| s.starts_with("S-1-")) {
+        if let Some(sid) = installer_sid.filter(|s| is_valid_sid(s)) {
             args.push("/grant:r".to_string());
             args.push(format!("*{sid}:(OI)(CI)(F)"));
         }
@@ -817,6 +944,8 @@ mod win_impl {
     }
 
     fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+        reject_reparse_point(dst)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         let parent = dst.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "目标路径缺少父目录")
         })?;
@@ -829,9 +958,17 @@ mod win_impl {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp, dst) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+        if fs::rename(&tmp, dst).is_err() {
+            // Pre-existing targets with hostile DACLs can block rename-over; parent directory ACL
+            // has already been hardened (granting Administrators FILE_DELETE_CHILD), and `dst` was
+            // verified non-reparse above, so unlink once and retry the atomic rename.
+            reject_reparse_point(dst)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let _ = fs::remove_file(dst);
+            if let Err(e) = fs::rename(&tmp, dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -923,19 +1060,28 @@ mod win_impl {
         let installer_sid = prev_meta
             .as_ref()
             .and_then(|m| m.installer_sid.clone())
-            .filter(|s| s != "S-1-5-18")
-            .or_else(|| current_user_sid().filter(|s| s != "S-1-5-18"));
+            .filter(|s| s != "S-1-5-18" && is_valid_sid(s))
+            .or_else(|| current_user_sid().filter(|s| s != "S-1-5-18" && is_valid_sid(s)));
 
         // If service is already running or stopping from another instance, wait for true SERVICE_STOPPED.
+        // Never overwrite service binaries while the old service process is still running.
         let mut stopped_running_service = false;
         if (already_running || (already_installed && !already_stopped)) && active_run_mode != "service" {
             let _ = run_hidden("sc.exe", &["stop", SERVICE_NAME]);
+            let mut reached_stopped = false;
             for _ in 0..120 {
                 let (inst, _, stopped) = query_sc_status_full();
                 if !inst || stopped {
+                    reached_stopped = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(150));
+            }
+            if !reached_stopped {
+                return Err(
+                    "停止 LanLinkService 超时（18 秒内未进入 STOPPED），已中止安装以防覆盖运行中的二进制"
+                        .to_string(),
+                );
             }
             if already_running {
                 stopped_running_service = true;
@@ -962,18 +1108,26 @@ mod win_impl {
         restrict_service_bin_dir_acl(&svc_et_dir)?;
         restrict_service_data_dir_acl(&svc_data, installer_sid.as_deref())?;
 
-        // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.),
-        // skipping unchanged files via SHA-256 to avoid redundant Defender scans.
-        // Stage and back up every replaced file inside a rollback log so any mid-upgrade I/O
-        // failure restores the complete previous file set before restarting the old service!
+        // Even after directory ACLs are locked, pre-planted target files could still carry their own
+        // reparse points or attacker-controlled ACLs. Verify existing entries are never reparse points.
+        reject_existing_service_entries_non_reparse(&svc_dir)?;
+        reject_existing_service_entries_non_reparse(&svc_et_dir)?;
+
+        // Copy core + EasyTier binaries & ALL runtime DLLs (Packet.dll, wintun.dll, etc.).
+        // On first install (`!already_installed`) NEVER trust pre-existing identical files — force
+        // overwrite every target so pre-planted content/ACLs cannot survive a fast-path skip.
         let target_core = svc_dir.join("lanlink-core.exe");
+        reject_reparse_point(&target_core)?;
         let backup_dir = svc_root.join(format!("upgrade-bak-{}", uuid::Uuid::new_v4()));
+        reject_reparse_point(&backup_dir)?;
         let mut replaced_files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         let mut copy_with_rollback = |src: &Path, dst: &Path, label: &str| -> Result<(), String> {
-            if files_identical_sha256(src, dst) {
+            reject_reparse_point(dst)?;
+            if already_installed && files_identical_sha256(src, dst) {
                 return Ok(());
             }
-            let prev_backup = if dst.is_file() {
+            let prev_backup = if already_installed && dst.is_file() {
+                reject_reparse_point(&backup_dir)?;
                 fs::create_dir_all(&backup_dir)
                     .map_err(|e| format!("创建升级回滚备份目录失败: {e}"))?;
                 let bak_name = format!(
@@ -1033,24 +1187,46 @@ mod win_impl {
                     missing.join("、")
                 ));
             }
+            // Strip any residual explicit ACEs/foreign ownership on target executables & DLLs
+            // (including unchanged files skipped on upgrade) and restore parent inheritance.
+            reset_service_binaries_acl(&svc_dir)?;
+            reset_service_binaries_acl(&svc_et_dir)?;
             Ok(())
         })();
 
         if let Err(err) = copy_res {
             for (dst, prev_bak) in replaced_files.into_iter().rev() {
+                if reject_reparse_point(&dst).is_err() {
+                    tracing::warn!("升级回滚跳过异常目标路径: {}", dst.display());
+                    continue;
+                }
                 match prev_bak {
                     Some(bak) => {
-                        let _ = copy_file_atomically(&bak, &dst);
+                        if let Err(rb_err) = copy_file_atomically(&bak, &dst) {
+                            tracing::warn!("升级回滚恢复 {} 失败: {rb_err}", dst.display());
+                        }
                     }
                     None => {
-                        let _ = fs::remove_file(&dst);
+                        if let Err(rb_err) = fs::remove_file(&dst) {
+                            if rb_err.kind() != std::io::ErrorKind::NotFound {
+                                tracing::warn!("升级回滚删除 {} 失败: {rb_err}", dst.display());
+                            }
+                        }
                     }
                 }
             }
-            let _ = fs::remove_dir_all(&backup_dir);
+            if let Err(e) = fs::remove_dir_all(&backup_dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("清理升级回滚目录失败 ({}): {e}", backup_dir.display());
+                }
+            }
             return Err(err);
         }
-        let _ = fs::remove_dir_all(&backup_dir);
+        if let Err(e) = fs::remove_dir_all(&backup_dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("清理升级备份目录失败 ({}): {e}", backup_dir.display());
+            }
+        }
 
         // Sync user's rooms/config/secret key into C:\ProgramData\LanLink\data
         // (in `--upgrade-service` mode, preserve existing service config.json if already populated)
@@ -1088,6 +1264,7 @@ mod win_impl {
         let meta_bytes =
             serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化服务元数据失败: {e}"))?;
         let meta_path = service_meta_path();
+        reject_reparse_point(&meta_path)?;
         let meta_tmp = svc_root.join(format!("service_meta.{}.tmp", uuid::Uuid::new_v4()));
         {
             let mut f = OpenOptions::new()
@@ -1105,7 +1282,7 @@ mod win_impl {
         }
 
         let bin_path_arg =
-            format_service_bin_path(&target_core, &svc_data, &svc_et_dir, service_port);
+            format_service_bin_path(&target_core, &svc_data, &svc_et_dir, service_port)?;
 
         let sc_out = if already_installed {
             run_hidden(
@@ -1195,7 +1372,20 @@ mod win_impl {
         })();
 
         if deploy_res.is_err() && stopped_running_service {
-            let _ = run_hidden("sc.exe", &["start", SERVICE_NAME]);
+            match run_hidden("sc.exe", &["start", SERVICE_NAME]) {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    tracing::warn!(
+                        "安装失败后回滚启动 {SERVICE_NAME} 失败 (sc start exit {:?}): {} {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stdout).trim(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("安装失败后回滚启动 {SERVICE_NAME} 执行失败: {e}");
+                }
+            }
         }
         deploy_res
     }
@@ -1220,30 +1410,53 @@ mod win_impl {
 
         if active_run_mode == "service" {
             cleanup_stale_uninstall_helpers();
-            // Stage detached uninstall helper inside a fresh ACL-locked directory so SYSTEM never
-            // executes an unhardened binary directly from shared `%TEMP%`, while still allowing
-            // `C:\ProgramData\LanLink\service\` to be deleted cleanly.
+            // Stage detached uninstall helper inside a fresh ACL-locked directory under the controlled
+            // service_root_dir() (NEVER attacker-influenced %TEMP%), as a sibling of `service\` so
+            // `service\` can still be deleted cleanly by the running helper.
+            let svc_root = service_root_dir();
+            reject_reparse_point(&svc_root)?;
+            fs::create_dir_all(&svc_root)
+                .map_err(|e| format!("创建服务根目录 {} 失败: {e}", svc_root.display()))?;
+            restrict_service_bin_dir_acl(&svc_root)?;
+
             let cur_exe = std::env::current_exe()
                 .map_err(|e| format!("无法获取服务程序路径: {e}"))?;
-            let helper_dir = std::env::temp_dir()
-                .join(format!("lanlink-svc-uninstall-{}", uuid::Uuid::new_v4()));
+            let helper_dir = svc_root.join(format!(
+                "lanlink-svc-uninstall-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
             fs::create_dir(&helper_dir)
                 .map_err(|e| format!("创建卸载辅助目录失败: {e}"))?;
-            if let Err(e) = restrict_service_bin_dir_acl(&helper_dir) {
-                let _ = fs::remove_dir_all(&helper_dir);
+            let prepare_res: Result<(), String> = (|| {
+                restrict_service_bin_dir_acl(&helper_dir)?;
+                let helper_exe = helper_dir.join("lanlink-core-uninstall.exe");
+                copy_file_atomically(&cur_exe, &helper_exe)
+                    .map_err(|e| format!("创建卸载辅助程序失败: {e}"))?;
+                if !files_identical_sha256(&cur_exe, &helper_exe) {
+                    return Err("卸载辅助程序完整性校验失败".to_string());
+                }
+                Ok(())
+            })();
+            if let Err(e) = prepare_res {
+                if let Err(rm_err) = fs::remove_dir_all(&helper_dir) {
+                    tracing::warn!(
+                        "卸载准备失败后清理辅助目录失败 ({}): {rm_err}",
+                        helper_dir.display()
+                    );
+                }
                 return Err(e);
             }
             let helper_exe = helper_dir.join("lanlink-core-uninstall.exe");
-            if let Err(e) = copy_file_atomically(&cur_exe, &helper_exe) {
-                let _ = fs::remove_dir_all(&helper_dir);
-                return Err(format!("创建卸载辅助程序失败: {e}"));
-            }
-            if !files_identical_sha256(&cur_exe, &helper_exe) {
-                let _ = fs::remove_dir_all(&helper_dir);
-                return Err("卸载辅助程序完整性校验失败".to_string());
-            }
             let my_pid = std::process::id();
-            spawn_detached_helper(&helper_exe, "--helper-uninstall-service", my_pid)?;
+            if let Err(e) = spawn_detached_helper(&helper_exe, "--helper-uninstall-service", my_pid) {
+                if let Err(rm_err) = fs::remove_dir_all(&helper_dir) {
+                    tracing::warn!(
+                        "卸载拉起失败后清理辅助目录失败 ({}): {rm_err}",
+                        helper_dir.display()
+                    );
+                }
+                return Err(e);
+            }
             return Ok((
                 true,
                 "正在停止并卸载 LanLink 系统服务（房间配置已同步回本地用户目录）".to_string(),
@@ -1274,32 +1487,54 @@ mod win_impl {
                 String::from_utf8_lossy(&del_out.stderr).trim()
             ));
         }
-        let _ = fs::remove_dir_all(service_bin_dir());
+        let svc_bin = service_bin_dir();
+        if reject_reparse_point(&svc_bin).is_ok() {
+            if let Err(e) = fs::remove_dir_all(&svc_bin) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("卸载后清理服务程序目录失败 ({}): {e}", svc_bin.display());
+                }
+            }
+        } else {
+            tracing::warn!("卸载后跳过清理异常服务程序目录（疑似重解析点）: {}", svc_bin.display());
+        }
         cleanup_stale_uninstall_helpers();
         Ok((false, "已卸载 LanLink Windows 系统服务".to_string()))
     }
 
-    /// Best-effort cleanup of stale `%TEMP%\lanlink-svc-uninstall-*` staging directories left by
-    /// earlier detached service uninstalls (always skipping the currently executing helper's own dir).
+    /// Best-effort cleanup of stale `lanlink-svc-uninstall-*` staging directories under
+    /// `service_root_dir()` (and legacy `%TEMP%` leftovers from older builds), always skipping
+    /// the currently executing helper's own directory and any reparse points.
     fn cleanup_stale_uninstall_helpers() {
         let cur_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        for base in [service_root_dir(), std::env::temp_dir()] {
+            if reject_reparse_point(&base).is_err() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&base) else {
                 continue;
             };
-            if !name.starts_with("lanlink-svc-uninstall-") {
-                continue;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("lanlink-svc-uninstall-") {
+                    continue;
+                }
+                if cur_dir.as_ref().is_some_and(|cur| cur == &path) {
+                    continue;
+                }
+                if reject_reparse_point(&path).is_err()
+                    || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                {
+                    continue;
+                }
+                if let Err(e) = fs::remove_dir_all(&path) {
+                    tracing::warn!("清理过期卸载辅助目录失败 ({}): {e}", path.display());
+                }
             }
-            if cur_dir.as_ref().is_some_and(|cur| cur == &path) {
-                continue;
-            }
-            let _ = fs::remove_dir_all(&path);
         }
     }
 
@@ -1378,7 +1613,22 @@ mod win_impl {
             }
         }
         std::thread::sleep(Duration::from_millis(350));
-        let _ = fs::remove_dir_all(service_bin_dir());
+        let svc_bin = service_bin_dir();
+        if reject_reparse_point(&svc_bin).is_ok() {
+            if let Err(e) = fs::remove_dir_all(&svc_bin) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "helper_uninstall_service 删除服务目录失败 ({}): {e}",
+                        svc_bin.display()
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                "helper_uninstall_service 跳过删除异常服务目录（疑似重解析点）: {}",
+                svc_bin.display()
+            );
+        }
         cleanup_stale_uninstall_helpers();
         Ok(())
     }
@@ -1625,7 +1875,8 @@ SERVICE_NAME: LanLinkService
             Path::new(r"C:\ProgramData\LanLink\data"),
             Path::new(r"C:\ProgramData\LanLink\service\bin"),
             17890,
-        );
+        )
+        .unwrap();
         assert_eq!(
             s,
             r#""C:\ProgramData\LanLink\service\lanlink-core.exe" --service --data-dir "C:\ProgramData\LanLink\data" --easytier-dir "C:\ProgramData\LanLink\service\bin""#
@@ -1635,11 +1886,33 @@ SERVICE_NAME: LanLinkService
             Path::new(r"C:\ProgramData\LanLink\data"),
             Path::new(r"C:\ProgramData\LanLink\service\bin"),
             17990,
-        );
+        )
+        .unwrap();
         assert_eq!(
             custom,
             r#""C:\ProgramData\LanLink\service\lanlink-core.exe" --service --port 17990 --data-dir "C:\ProgramData\LanLink\data" --easytier-dir "C:\ProgramData\LanLink\service\bin""#
         );
+        assert!(format_service_bin_path(
+            Path::new(r#"C:\bad"path\core.exe"#),
+            Path::new(r"C:\data"),
+            Path::new(r"C:\bin"),
+            17890,
+        )
+        .is_err());
+        assert!(format_service_bin_path(
+            Path::new("C:\\bad\npath\\core.exe"),
+            Path::new(r"C:\data"),
+            Path::new(r"C:\bin"),
+            17890,
+        )
+        .is_err());
+        assert!(format_service_bin_path(
+            Path::new(r"C:\bin\core.exe"),
+            Path::new(r"C:\data\"),
+            Path::new(r"C:\bin"),
+            17890,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1688,6 +1961,32 @@ SERVICE_NAME: LanLinkService
         assert!(files_identical_sha256(&bin_dir.join("Packet.dll"), &dup));
         fs::write(&dup, b"packet2").unwrap();
         assert!(!files_identical_sha256(&bin_dir.join("Packet.dll"), &dup));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sync_data_dir_files_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("lanlink_svc_sym_{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let outside = root.join("outside");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("key"), b"outside-secret").unwrap();
+
+        symlink(outside.join("key"), src.join(".secret.key")).unwrap();
+        assert!(sync_data_dir_files(&src, &root.join("dst1")).is_err());
+        fs::remove_file(src.join(".secret.key")).unwrap();
+
+        symlink(&outside, src.join("plugins")).unwrap();
+        assert!(sync_data_dir_files(&src, &root.join("dst2")).is_err());
+        fs::remove_file(src.join("plugins")).unwrap();
+
+        let dst_link = root.join("dst_link");
+        symlink(&outside, &dst_link).unwrap();
+        assert!(sync_data_dir_files(&src, &dst_link).is_err());
 
         let _ = fs::remove_dir_all(root);
     }
