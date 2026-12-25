@@ -200,7 +200,9 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                   );
                 }
 
-                final cols = box.maxWidth >= 680 ? 2 : 1;
+                // Only switch to 2 columns once every tile has >= 360dp inner width
+                // (2 * (360 + 26) + 10 = 782dp), avoiding the 680-781dp height jump to 94dp.
+                final cols = box.maxWidth >= 782 ? 2 : 1;
                 final tileWidth = (box.maxWidth - (cols - 1) * 10) / cols;
                 // Keep normal 2-column desktop tiles slim (68px); expand to 94px whenever card
                 // inner width drops below 360px ((tileWidth - 26) < 360px), matching CommonCard's
@@ -353,7 +355,9 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                       ),
                     ),
                   CopyIpChip(
-                    label: s.t('房主 IP', 'Host IP'),
+                    label: isNoTunClient
+                        ? s.t('本机地址', 'Local Addr')
+                        : s.t('房主 IP', 'Host IP'),
                     value: gameIp,
                     tooltip: s.t('点击复制 $gameIp', 'Copy $gameIp'),
                     onCopied: () {

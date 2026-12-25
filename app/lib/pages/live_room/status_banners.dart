@@ -225,66 +225,80 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                                   : cs.outlineVariant.withValues(alpha: 0.4),
                             ),
                           ),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(20),
-                            onTap: isFocused
-                                ? null
-                                : () async {
-                                    try {
-                                      await c.focusSession(entry.sessionId);
-                                    } catch (e) {
-                                      if (context.mounted) {
-                                        context.showToast(e.toString());
-                                      }
-                                    }
-                                  },
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 7,
-                                    height: 7,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: entry.session.isConnected
-                                          ? (Theme.of(context).brightness ==
-                                                  Brightness.dark
-                                              ? const Color(0xFF3FB978)
-                                              : const Color(0xFF22C55E))
-                                          : cs.tertiary,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Flexible(
-                                    child: ConstrainedBox(
-                                      constraints: BoxConstraints(
-                                        maxWidth:
-                                            AppBreakpoints.isCompactToolbar(
-                                              MediaQuery.sizeOf(ctx).width,
-                                            )
-                                                ? 112
-                                                : 168,
-                                      ),
-                                      child: Text(
-                                        label,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: tt.labelMedium?.copyWith(
-                                          fontWeight: isFocused
-                                              ? FontWeight.w700
-                                              : FontWeight.w600,
-                                          color: isFocused
-                                              ? cs.onPrimaryContainer
-                                              : cs.onSurface,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              InkWell(
+                                borderRadius: const BorderRadius.horizontal(
+                                  left: Radius.circular(20),
+                                ),
+                                onTap: isFocused
+                                    ? null
+                                    : () async {
+                                        try {
+                                          await c.focusSession(entry.sessionId);
+                                        } catch (e) {
+                                          if (context.mounted) {
+                                            context.showToast(e.toString());
+                                          }
+                                        }
+                                      },
+                                child: Padding(
+                                  padding:
+                                      const EdgeInsets.fromLTRB(10, 6, 8, 6),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 7,
+                                        height: 7,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: entry.session.isConnected
+                                              ? (Theme.of(context).brightness ==
+                                                      Brightness.dark
+                                                  ? const Color(0xFF3FB978)
+                                                  : const Color(0xFF22C55E))
+                                              : cs.tertiary,
                                         ),
                                       ),
-                                    ),
+                                      const SizedBox(width: 6),
+                                      ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxWidth:
+                                              AppBreakpoints.isCompactToolbar(
+                                            MediaQuery.sizeOf(ctx).width,
+                                          )
+                                                  ? 112
+                                                  : 168,
+                                        ),
+                                        child: Text(
+                                          label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: tt.labelMedium?.copyWith(
+                                            fontWeight: isFocused
+                                                ? FontWeight.w700
+                                                : FontWeight.w600,
+                                            color: isFocused
+                                                ? cs.onPrimaryContainer
+                                                : cs.onSurface,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                  const SizedBox(width: 4),
-                                  InkWell(
-                                    borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                              Tooltip(
+                                message: s.t('断开此房间', 'Disconnect room'),
+                                child: Semantics(
+                                  button: true,
+                                  label: s.t('断开此房间', 'Disconnect room'),
+                                  child: InkWell(
+                                    borderRadius: const BorderRadius.horizontal(
+                                      right: Radius.circular(20),
+                                    ),
                                     onTap: c.busy
                                         ? null
                                         : () async {
@@ -299,7 +313,12 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                                             }
                                           },
                                     child: Padding(
-                                      padding: const EdgeInsets.all(2),
+                                      padding: const EdgeInsets.fromLTRB(
+                                        6,
+                                        6,
+                                        9,
+                                        6,
+                                      ),
                                       child: Icon(
                                         Icons.close_rounded,
                                         size: 14,
@@ -309,9 +328,9 @@ extension _LiveRoomBanners on _LiveRoomPageState {
                                       ),
                                     ),
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
+                            ],
                           ),
                         ),
                       );

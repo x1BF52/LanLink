@@ -159,8 +159,10 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
     required String searchQuery,
     required String routeFilter,
   }) {
-    final effectiveFilter = raw.length >= 4 ? routeFilter : 'all';
     final q = searchQuery.trim().toLowerCase();
+    // Keep routeFilter active whenever the filter bar is visible (>= 4 peers or active search).
+    final effectiveFilter =
+        (raw.length >= 4 || q.isNotEmpty) ? routeFilter : 'all';
     final filtered = raw.where((p) {
       if (effectiveFilter == 'p2p' && !p.isSelf && p.routeType != 'p2p') {
         return false;

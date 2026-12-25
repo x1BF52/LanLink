@@ -295,9 +295,10 @@ class _DesktopToastPillState extends State<_DesktopToastPill>
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final media = MediaQuery.of(context);
-    // Keep the floating toast clear of the bottom NavigationBar (matches AppBreakpoints.mobile = 600).
+    // Keep the floating toast clear of BOTH the bottom NavigationBar (66dp) AND the
+    // extended FAB (56dp + 16dp margin = 138dp) on mobile widths (< 600dp).
     final bottomOffset =
-        (AppBreakpoints.isMobileWidth(media.size.width) ? 84.0 : 22.0) +
+        (AppBreakpoints.isMobileWidth(media.size.width) ? 146.0 : 22.0) +
             media.viewPadding.bottom;
 
     final bgColor = isDark ? const Color(0xFF262932) : const Color(0xFF23262E);

@@ -166,13 +166,8 @@ Future<void> showWolWakeDialog(
               }
             }
 
-          final isCompactDialog =
-              AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
           return AlertDialog(
-            insetPadding: EdgeInsets.symmetric(
-              horizontal: isCompactDialog ? 14 : 20,
-              vertical: isCompactDialog ? 20 : 24,
-            ),
+            insetPadding: AppBreakpoints.dialogInsetPadding(ctx),
             icon: const Icon(Icons.power_settings_new_rounded),
             title: Text(s.t('远程唤醒 WoL', 'Wake-on-LAN')),
             content: SizedBox(

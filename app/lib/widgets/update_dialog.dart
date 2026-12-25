@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../models/app_models.dart';
 import '../state/app_controller.dart';
+import '../theme/breakpoints.dart';
 import '../theme/md3_theme.dart';
 import '../utils/ui_helpers.dart';
 import 'md3_motion.dart';
@@ -416,8 +417,13 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
           if (mirrorPart.isNotEmpty) mirrorPart,
         ].join(' · ');
 
-          return AlertDialog(
-            contentPadding: const EdgeInsets.fromLTRB(26, 18, 18, 14),
+        final isCompactUpdateDialog =
+            AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(context).width);
+        return AlertDialog(
+          insetPadding: AppBreakpoints.dialogInsetPadding(context),
+          contentPadding: isCompactUpdateDialog
+              ? const EdgeInsets.fromLTRB(16, 16, 16, 12)
+              : const EdgeInsets.fromLTRB(24, 18, 24, 14),
           icon: Container(
             width: 48,
             height: 48,

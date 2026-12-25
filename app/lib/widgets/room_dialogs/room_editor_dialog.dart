@@ -91,11 +91,10 @@ Future<void> showRoomEditorDialog(
           final isCompactSheet =
               AppBreakpoints.isMobileWidth(MediaQuery.sizeOf(ctx).width);
           return AlertDialog(
-            insetPadding: EdgeInsets.symmetric(
-              horizontal: isCompactSheet ? 14 : 20,
-              vertical: isCompactSheet ? 20 : 24,
-            ),
-            contentPadding: const EdgeInsets.fromLTRB(26, 18, 16, 14),
+            insetPadding: AppBreakpoints.dialogInsetPadding(ctx),
+            contentPadding: isCompactSheet
+                ? const EdgeInsets.fromLTRB(16, 16, 12, 12)
+                : const EdgeInsets.fromLTRB(24, 18, 16, 14),
             icon: Icon(isEdit ? Icons.edit_outlined : Icons.add_box_outlined),
             title: Text(
               isEdit

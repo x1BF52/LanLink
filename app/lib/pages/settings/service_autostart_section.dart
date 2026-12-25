@@ -276,27 +276,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                       color: cs.tertiaryContainer.withValues(alpha: 0.60),
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.admin_panel_settings_outlined,
-                          size: 18,
-                          color: cs.onTertiaryContainer,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            s.t(
-                              '所选房间包含 TUN 模式，建议升级为计划任务，开机免 UAC 提示。',
-                              'Selected TUN rooms need Task Scheduler auto-start to avoid UAC prompts on boot.',
-                            ),
-                            style: tt.bodySmall?.copyWith(
-                              color: cs.onTertiaryContainer,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
+                    child: LayoutBuilder(
+                      builder: (_, calloutBox) {
+                        final actionBtn = FilledButton.tonal(
                           style: FilledButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             minimumSize: const Size(0, 38),
@@ -316,8 +298,46 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                           child: Text(
                             s.t('升级计划任务', 'Upgrade to Scheduled Task'),
                           ),
-                        ),
-                      ],
+                        );
+                        final infoRow = Row(
+                          children: [
+                            Icon(
+                              Icons.admin_panel_settings_outlined,
+                              size: 18,
+                              color: cs.onTertiaryContainer,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                s.t(
+                                  '所选房间包含 TUN 模式，建议升级为计划任务，开机免 UAC 提示。',
+                                  'Selected TUN rooms need Task Scheduler auto-start to avoid UAC prompts on boot.',
+                                ),
+                                style: tt.bodySmall?.copyWith(
+                                  color: cs.onTertiaryContainer,
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                        if (calloutBox.maxWidth < 360) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              infoRow,
+                              const SizedBox(height: 8),
+                              actionBtn,
+                            ],
+                          );
+                        }
+                        return Row(
+                          children: [
+                            Expanded(child: infoRow),
+                            const SizedBox(width: 8),
+                            actionBtn,
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ],
@@ -333,27 +353,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                       color: cs.errorContainer.withValues(alpha: 0.50),
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.drive_file_move_outlined,
-                          size: 18,
-                          color: cs.onErrorContainer,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            s.t(
-                              '检测到程序路径已变动，点击立即同步最新的启动路径。',
-                              'Executable path changed; click to update the boot entry.',
-                            ),
-                            style: tt.bodySmall?.copyWith(
-                              color: cs.onErrorContainer,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.tonal(
+                    child: LayoutBuilder(
+                      builder: (_, calloutBox) {
+                        final actionBtn = FilledButton.tonal(
                           style: FilledButton.styleFrom(
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             minimumSize: const Size(0, 38),
@@ -378,8 +380,46 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                         autoStart.isTaskScheduler,
                                   ),
                           child: Text(s.t('修复路径', 'Fix Path')),
-                        ),
-                      ],
+                        );
+                        final infoRow = Row(
+                          children: [
+                            Icon(
+                              Icons.drive_file_move_outlined,
+                              size: 18,
+                              color: cs.onErrorContainer,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                s.t(
+                                  '检测到程序路径已变动，点击立即同步最新的启动路径。',
+                                  'Executable path changed; click to update the boot entry.',
+                                ),
+                                style: tt.bodySmall?.copyWith(
+                                  color: cs.onErrorContainer,
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                        if (calloutBox.maxWidth < 360) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              infoRow,
+                              const SizedBox(height: 8),
+                              actionBtn,
+                            ],
+                          );
+                        }
+                        return Row(
+                          children: [
+                            Expanded(child: infoRow),
+                            const SizedBox(width: 8),
+                            actionBtn,
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ],

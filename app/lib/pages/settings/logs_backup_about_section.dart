@@ -235,13 +235,23 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
               ),
               if (isNarrowLog) ...[
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: copyLogsBtn),
-                    const SizedBox(width: 8),
-                    Expanded(child: exportLogsBtn),
-                  ],
-                ),
+                if (logBox.maxWidth < 320)
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      copyLogsBtn,
+                      const SizedBox(height: 8),
+                      exportLogsBtn,
+                    ],
+                  )
+                else
+                  Row(
+                    children: [
+                      Expanded(child: copyLogsBtn),
+                      const SizedBox(width: 8),
+                      Expanded(child: exportLogsBtn),
+                    ],
+                  ),
               ],
               const SizedBox(height: 10),
               if (isNarrowLog)

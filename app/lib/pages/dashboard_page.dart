@@ -95,7 +95,11 @@ class DashboardPage extends StatelessWidget {
         // 1) right gutter could intersect the bottom-right capsule (~168px wide), AND
         // 2) actual content height is tall enough to reach the bottom FAB zone (avoids phantom scroll!).
         final contentWidth = (box.maxWidth - hPad * 2).clamp(0.0, 960.0);
-        final twoCols = contentWidth >= 580;
+        // Match the inner width of the Saved Rooms CommonCard (padding + 2px border) so FAB
+        // clearance uses the exact same 2-column breakpoint as the actual room grid.
+        final roomsInnerWidth =
+            (contentWidth - (isCompact ? 30.0 : 38.0)).clamp(0.0, 960.0);
+        final twoCols = roomsInnerWidth >= 580;
         final rightGutter = (box.maxWidth - contentWidth) / 2;
         final hasRightSideBottomCard =
             snap.rooms.isNotEmpty && (!twoCols || snap.rooms.length.isEven);
@@ -1327,13 +1331,23 @@ class DashboardPage extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(child: newRoomBtn),
-                      const SizedBox(width: 8),
-                      Expanded(child: quickTempBtn),
-                    ],
-                  ),
+                  if (sectionBox.maxWidth < 256)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        newRoomBtn,
+                        const SizedBox(height: 8),
+                        quickTempBtn,
+                      ],
+                    )
+                  else
+                    Row(
+                      children: [
+                        Expanded(child: newRoomBtn),
+                        const SizedBox(width: 8),
+                        Expanded(child: quickTempBtn),
+                      ],
+                    ),
                 ],
               )
             : Wrap(
