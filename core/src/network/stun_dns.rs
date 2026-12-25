@@ -282,10 +282,7 @@ pub fn is_public_global_ipv6(ip: Ipv6Addr) -> bool {
     if seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8) {
         return false;
     }
-    if seg[0] == 0x2002 {
-        return false;
-    }
-    true
+    seg[0] != 0x2002
 }
 
 /// True if an IPv4 address belongs to the `198.18.0.0/15` proxy Fake-IP / benchmark range.

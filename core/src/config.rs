@@ -1459,10 +1459,7 @@ pub(crate) fn is_safe_invite_relay_uri(norm_uri: &str) -> bool {
     let hex_literal = last_label
         .strip_prefix("0x")
         .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    if all_digits || hex_literal {
-        return false;
-    }
-    true
+    !(all_digits || hex_literal)
 }
 
 #[cfg(test)]

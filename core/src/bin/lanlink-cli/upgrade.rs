@@ -111,13 +111,9 @@ fn is_valid_semver_id(id: &str, strict_numeric_leading_zero: bool) -> bool {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return false;
     }
-    if strict_numeric_leading_zero
+    !(strict_numeric_leading_zero
         && id.bytes().all(|b| b.is_ascii_digit())
-        && parse_semver_numeric(id).is_none()
-    {
-        return false;
-    }
-    true
+        && parse_semver_numeric(id).is_none())
 }
 
 #[cfg(unix)]
