@@ -949,8 +949,8 @@ class UpdateProgress {
 
 class UpdateInfo {
   const UpdateInfo({
-    this.currentVersion = '0.10.0',
-    this.latestVersion = '0.10.0',
+    this.currentVersion = '0.10.1',
+    this.latestVersion = '0.10.1',
     this.hasUpdate = false,
     this.releaseNotes = '',
     this.downloadUrl = '',
@@ -976,8 +976,8 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     return UpdateInfo(
-      currentVersion: _asStr(json['current_version'], '0.10.0'),
-      latestVersion: _asStr(json['latest_version'], '0.10.0'),
+      currentVersion: _asStr(json['current_version'], '0.10.1'),
+      latestVersion: _asStr(json['latest_version'], '0.10.1'),
       hasUpdate: _asBool(json['has_update']),
       releaseNotes: _asStr(json['release_notes']),
       downloadUrl: _asStr(json['download_url']),
@@ -1529,7 +1529,7 @@ class PokeEvent {
 
 class AppSnapshot {
   const AppSnapshot({
-    this.coreVersion = '0.10.0',
+    this.coreVersion = '0.10.1',
     this.session = const ActiveSessionInfo(),
     this.peers = const [],
     this.sessions = const [],
@@ -1719,7 +1719,7 @@ class AppSnapshot {
     final settingsMap = _asMap(json['settings']);
     final updateInfoMap = _asMap(json['update_info']);
     return AppSnapshot(
-      coreVersion: _asStr(json['core_version'], '0.10.0'),
+      coreVersion: _asStr(json['core_version'], '0.10.1'),
       session: sessionMap != null
           ? ActiveSessionInfo.fromJson(sessionMap)
           : const ActiveSessionInfo(),
