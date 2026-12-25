@@ -902,11 +902,10 @@ pub(crate) fn do_relay_server_command(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn relay_cmdline_matches_exact_binary_and_config_path() {
         let expected = Path::new("/tmp/lanlink-relay-unit-a/relay-server.toml");
