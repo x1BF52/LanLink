@@ -1049,7 +1049,7 @@ class _LanLinkShellState extends State<LanLinkShell>
           left: isCompactWidth ? 14 : 18,
           right: DesktopWindowService.instance.isCustomFramelessActive
               ? (isCompactWidth ? 6 : 10)
-              : (isCompactWidth ? 10 : 14),
+              : (isCompactWidth ? 14 : 18),
         ),
         child: Row(
           children: [
@@ -1172,14 +1172,18 @@ class _LanLinkShellState extends State<LanLinkShell>
             ),
             extendedPadding: const EdgeInsets.symmetric(horizontal: 20),
             extendedIconLabelSpacing: 8,
-            label: Padding(
-              padding: EdgeInsets.only(bottom: kWindowsCjkButtonBottomLift),
-              child: Text(
-                fabLabel,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w700,
-                  height: 1.2,
-                  leadingDistribution: TextLeadingDistribution.even,
+            label: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 68),
+              child: Padding(
+                padding: EdgeInsets.only(bottom: kWindowsCjkButtonBottomLift),
+                child: Text(
+                  fabLabel,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    height: 1.2,
+                    leadingDistribution: TextLeadingDistribution.even,
+                  ),
                 ),
               ),
             ),

@@ -585,6 +585,7 @@ Future<void> showRoomEditorDialog(
                                       selectedCustomPeers.contains(node.uri);
                                   return FilterChip(
                                     selected: on,
+                                    showCheckmark: false,
                                     label: Text(node.name),
                                     onSelected: (v) {
                                       setState(() {

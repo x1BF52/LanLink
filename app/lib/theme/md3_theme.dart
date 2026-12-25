@@ -178,13 +178,13 @@ ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
   return raw.copyWith(
     surface: calmSurface,
     surfaceContainerLowest:
-        Color.lerp(const Color(0xFF0E0F12), raw.surfaceContainerLowest, 0.06),
-    surfaceContainerLow:
         Color.lerp(const Color(0xFF17191D), raw.surfaceContainerLow, 0.06),
+    surfaceContainerLow:
+        Color.lerp(const Color(0xFF1B1D22), raw.surfaceContainer, 0.06),
     surfaceContainer:
-        Color.lerp(const Color(0xFF1D1F25), raw.surfaceContainer, 0.06),
+        Color.lerp(const Color(0xFF202228), raw.surfaceContainerHigh, 0.06),
     surfaceContainerHigh:
-        Color.lerp(const Color(0xFF24272F), raw.surfaceContainerHigh, 0.06),
+        Color.lerp(const Color(0xFF252830), raw.surfaceContainerHighest, 0.06),
     surfaceContainerHighest:
         Color.lerp(const Color(0xFF2C2F38), raw.surfaceContainerHighest, 0.06),
     onSurface: const Color(0xFFD8DBE2),
@@ -204,8 +204,8 @@ ColorScheme _harmonizeDarkScheme(ColorScheme raw) {
     onError: const Color(0xFF2B1012),
     errorContainer: const Color(0xFF351D20),
     onErrorContainer: const Color(0xFFECC0BC),
-    outline: const Color(0xFF3A3E49),
-    outlineVariant: const Color(0xFF262931),
+    outline: const Color(0xFF3E4350),
+    outlineVariant: const Color(0xFF2E323C),
   );
 }
 
@@ -251,17 +251,15 @@ ThemeData buildLanLinkTheme({
       titleTextStyle: TextStyle(
         fontFamily: kLanLinkFontFamily,
         fontFamilyFallback: kLanLinkFontFallback,
-        fontSize: 19,
-        fontWeight: FontWeight.w600,
+        fontSize: 20,
+        fontWeight: FontWeight.w700,
         color: colorScheme.onSurface,
         letterSpacing: -0.2,
       ),
     ),
     cardTheme: CardThemeData(
       elevation: 0,
-      color: isDark
-          ? colorScheme.surfaceContainerLow
-          : colorScheme.surfaceContainerLowest,
+      color: colorScheme.surfaceContainerLowest,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
@@ -360,9 +358,7 @@ ThemeData buildLanLinkTheme({
           if (states.contains(WidgetState.selected)) {
             return colorScheme.primaryContainer;
           }
-          return isDark
-              ? colorScheme.surfaceContainerLow
-              : colorScheme.surfaceContainerLowest;
+          return colorScheme.surfaceContainerLowest;
         }),
         foregroundColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) {
@@ -392,7 +388,7 @@ ThemeData buildLanLinkTheme({
             fontFamily: kLanLinkFontFamily,
             fontFamilyFallback: kLanLinkFontFallback,
             fontSize: 13.5,
-            fontWeight: FontWeight.w500,
+            fontWeight: FontWeight.w600,
             height: 1.2,
             leadingDistribution: TextLeadingDistribution.even,
           ),

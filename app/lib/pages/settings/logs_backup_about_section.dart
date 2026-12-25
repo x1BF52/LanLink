@@ -337,7 +337,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                               _logFilter == _LogFilterMode.errors
                                   ? Icons.check_circle_outline_rounded
                                   : Icons.receipt_long_outlined,
-                              size: 28,
+                              size: 24,
                               color: cs.onSurfaceVariant.withValues(alpha: 0.7),
                             ),
                             const SizedBox(height: 8),
@@ -986,7 +986,7 @@ extension _SettingsLogsBackupAboutSection on _SettingsPageState {
                 ),
                 if (value.isNotEmpty)
                   Padding(
-                    padding: const EdgeInsets.only(left: 27, top: 3),
+                    padding: const EdgeInsets.only(left: 25, top: 3),
                     child: buildValue(),
                   ),
               ],

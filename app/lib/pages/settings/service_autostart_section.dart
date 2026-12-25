@@ -202,6 +202,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                                 : s.t('免权限', 'No-TUN');
                             return FilterChip(
                               selected: selected,
+                              showCheckmark: false,
                               visualDensity: VisualDensity.compact,
                               label: Text(
                                 '${room.label} · $modeTag',
@@ -272,7 +273,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      color: cs.tertiaryContainer,
+                      color: cs.tertiaryContainer.withValues(alpha: 0.60),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Row(
@@ -297,10 +298,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                         const SizedBox(width: 8),
                         FilledButton.tonal(
                           style: FilledButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                            ),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(0, 38),
+                            padding: lanLinkButtonPadding(horizontal: 12),
                           ),
                           onPressed: (!controller.coreConnected ||
                                   _updatingAutoStart)
@@ -330,7 +330,7 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      color: cs.errorContainer,
+                      color: cs.errorContainer.withValues(alpha: 0.50),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Row(
@@ -355,10 +355,9 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                         const SizedBox(width: 8),
                         FilledButton.tonal(
                           style: FilledButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                            ),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(0, 38),
+                            padding: lanLinkButtonPadding(horizontal: 12),
                           ),
                           onPressed: (!controller.coreConnected ||
                                   _updatingAutoStart)
@@ -418,10 +417,11 @@ extension _SettingsServiceAutostartSection on _SettingsPageState {
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: needsRepair
-                              ? cs.errorContainer.withValues(alpha: 0.72)
+                              ? cs.errorContainer.withValues(alpha: 0.42)
                               : (svcStatus.installed
                                   ? cs.primaryContainer.withValues(alpha: 0.35)
-                                  : cs.surfaceContainerHigh),
+                                  : cs.surfaceContainerHighest
+                                      .withValues(alpha: 0.45)),
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Column(

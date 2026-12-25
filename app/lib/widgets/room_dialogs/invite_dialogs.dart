@@ -218,7 +218,7 @@ Widget _buildInvitePreviewCard(
           children: [
             Icon(
               Icons.tag_rounded,
-              size: 18,
+              size: 16,
               color: cs.primary,
             ),
             const SizedBox(width: 5),
@@ -227,10 +227,10 @@ Widget _buildInvitePreviewCard(
                 payload.roomName,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: tt.titleLarge?.copyWith(
-                  fontSize: 18.5,
+                style: tt.titleMedium?.copyWith(
+                  fontSize: 16,
                   height: 1.2,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w700,
                   color: cs.onSecondaryContainer,
                   fontFeatures: kTabularFigures,
                 ),

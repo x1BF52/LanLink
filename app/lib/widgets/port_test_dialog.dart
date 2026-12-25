@@ -256,6 +256,7 @@ Future<void> showPortTestDialog(
                       ),
                       const SizedBox(height: 10),
                       SegmentedButton<String>(
+                        showSelectedIcon: false,
                         segments: const [
                           ButtonSegment(value: 'tcp', label: Text('TCP')),
                           ButtonSegment(value: 'udp', label: Text('UDP')),
@@ -283,8 +284,10 @@ Future<void> showPortTestDialog(
                                   decoration: BoxDecoration(
                                     color: result!.reachable
                                         ? cs.primaryContainer
+                                            .withValues(alpha: 0.65)
                                         : (result!.isUnknown
                                             ? cs.secondaryContainer
+                                                .withValues(alpha: 0.65)
                                             : cs.errorContainer),
                                     borderRadius: BorderRadius.circular(12),
                                   ),

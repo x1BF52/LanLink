@@ -274,9 +274,7 @@ extension _SettingsNetworkSection on _SettingsPageState {
                         style: FilledButton.styleFrom(
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           minimumSize: const Size(0, 42),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                          ),
+                          padding: lanLinkButtonPadding(horizontal: 16),
                         ),
                         onPressed: !controller.coreConnected
                             ? null

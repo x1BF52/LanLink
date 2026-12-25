@@ -484,59 +484,17 @@ class _GamesPageState extends State<GamesPage> {
                               height: 1.4,
                             ),
                           ),
-                          Material(
-                            color: cs.primaryContainer.withValues(alpha: 0.72),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              side: BorderSide(
-                                color: cs.primary.withValues(alpha: 0.35),
-                              ),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: InkWell(
-                              onTap: () async {
-                                await Clipboard.setData(
-                                  ClipboardData(text: hostIp),
+                          CopyIpChip(
+                            value: hostIp,
+                            compact: true,
+                            tooltip: s.t('点击复制 $hostIp', 'Copy $hostIp'),
+                            onCopied: () {
+                              if (context.mounted) {
+                                context.showToast(
+                                  s.t('已复制 $hostIp', 'Copied $hostIp'),
                                 );
-                                if (context.mounted) {
-                                  context.showToast(
-                                    s.t('已复制 $hostIp', 'Copied $hostIp'),
-                                  );
-                                }
-                              },
-                              child: Padding(
-                                padding: EdgeInsets.fromLTRB(
-                                  8,
-                                  3,
-                                  7,
-                                  3 + kWindowsCjkButtonBottomLift,
-                                ),
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerLeft,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        hostIp,
-                                        style: tt.labelLarge?.copyWith(
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.w800,
-                                          color: cs.onPrimaryContainer,
-                                          fontFeatures: kTabularFigures,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 5),
-                                      Icon(
-                                        Icons.copy_rounded,
-                                        size: 13.5,
-                                        color: cs.primary,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
+                              }
+                            },
                           ),
                           Text(
                             s.t(
@@ -1484,13 +1442,13 @@ class _GamesPageState extends State<GamesPage> {
               const SizedBox(height: 10),
               if (rules.isEmpty)
                 Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
                   child: Row(
                     children: [
                       Icon(
                         Icons.swap_horiz_rounded,
-                        size: 28,
-                        color: cs.onSurfaceVariant,
+                        size: 22,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.78),
                       ),
                       const SizedBox(width: 10),
                       Expanded(

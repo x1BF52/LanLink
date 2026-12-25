@@ -351,8 +351,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                 children: [
                   if (Platform.isAndroid && _externalVpnActive) ...[
                     CommonCard(
-                      color: cs.tertiaryContainer,
-                      borderColor: cs.tertiary.withValues(alpha: 0.4),
+                      color: cs.tertiaryContainer.withValues(alpha: 0.42),
+                      borderColor: cs.tertiary.withValues(alpha: 0.35),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 10,
@@ -401,48 +401,35 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                             Flexible(
                               child: Text.rich(
                                 TextSpan(
+                                  style: tt.bodySmall?.copyWith(
+                                    fontSize: 13,
+                                    color: cs.onSurfaceVariant,
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                   children: s.isZh
                                       ? [
-                                          TextSpan(
-                                            text: '已启用 ',
-                                            style: tt.bodySmall?.copyWith(
-                                              color: cs.onSurfaceVariant,
-                                              fontWeight: FontWeight.w500,
-                                            ),
-                                          ),
+                                          const TextSpan(text: '已启用 '),
                                           TextSpan(
                                             text: '$enabledCount',
-                                            style: tt.titleMedium?.copyWith(
-                                              fontSize: 16,
+                                            style: TextStyle(
                                               color: cs.primary,
-                                              fontWeight: FontWeight.w800,
+                                              fontWeight: FontWeight.w700,
                                               fontFeatures: kTabularFigures,
                                             ),
                                           ),
-                                          TextSpan(
-                                            text: ' 个节点',
-                                            style: tt.bodySmall?.copyWith(
-                                              color: cs.onSurfaceVariant,
-                                              fontWeight: FontWeight.w500,
-                                            ),
-                                          ),
+                                          const TextSpan(text: ' 个节点'),
                                         ]
                                       : [
                                           TextSpan(
                                             text: '$enabledCount',
-                                            style: tt.titleMedium?.copyWith(
-                                              fontSize: 16,
+                                            style: TextStyle(
                                               color: cs.primary,
-                                              fontWeight: FontWeight.w800,
+                                              fontWeight: FontWeight.w700,
                                               fontFeatures: kTabularFigures,
                                             ),
                                           ),
-                                          TextSpan(
+                                          const TextSpan(
                                             text: ' nodes enabled',
-                                            style: tt.bodySmall?.copyWith(
-                                              color: cs.onSurfaceVariant,
-                                              fontWeight: FontWeight.w500,
-                                            ),
                                           ),
                                         ],
                                 ),
@@ -518,8 +505,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           children: [
                             Icon(
                               Icons.public_rounded,
-                              size: 28,
-                              color: cs.onSurfaceVariant,
+                              size: 22,
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.78),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
@@ -598,8 +585,8 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                           children: [
                             Icon(
                               Icons.dns_outlined,
-                              size: 28,
-                              color: cs.onSurfaceVariant,
+                              size: 22,
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.78),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
@@ -616,7 +603,7 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
                                   const SizedBox(height: 2),
                                   Text(
                                     s.t(
-                                      '点击右上角「添加节点」接入私有中继节点。',
+                                      '点击「添加节点」接入私有中继节点。',
                                       'Tap "Add Node" to add a private relay node.',
                                     ),
                                     style: tt.bodySmall?.copyWith(
@@ -790,23 +777,10 @@ class _RelaysPageState extends State<RelaysPage> with WidgetsBindingObserver {
           label: s.t('不可达', 'Offline'),
         );
       } else if (node.lastRttMs != null) {
-        final rtt = node.lastRttMs!;
-        final Color bg;
-        final Color fg;
-        if (rtt < 80) {
-          bg = cs.primaryContainer;
-          fg = cs.onPrimaryContainer;
-        } else if (rtt < 150) {
-          bg = cs.secondaryContainer;
-          fg = cs.onSecondaryContainer;
-        } else {
-          bg = cs.tertiaryContainer;
-          fg = cs.onTertiaryContainer;
-        }
         latencyBadge = TonalBadge(
-          backgroundColor: bg,
-          foregroundColor: fg,
-          label: '${rtt.toStringAsFixed(0)} ms',
+          backgroundColor: cs.primaryContainer,
+          foregroundColor: cs.onPrimaryContainer,
+          label: '${node.lastRttMs!.toStringAsFixed(0)} ms',
         );
       } else if (ok && node.isUdpLike) {
         latencyBadge = TonalBadge(

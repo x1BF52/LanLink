@@ -421,7 +421,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
         : (session.virtualIp.isNotEmpty ? session.virtualIp : '-');
     final hasValidIp = gameIpValue != '-' && gameIpValue.isNotEmpty;
 
-    final rawHostIpChip = _CopyIpChip(
+    final rawHostIpChip = CopyIpChip(
       label: gameIpLabel,
       value: gameIpValue,
       tooltip: hasValidIp
@@ -816,7 +816,7 @@ class _LiveRoomPageState extends State<LiveRoomPage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: tt.titleLarge?.copyWith(
-                                fontSize: 19,
+                                fontSize: 18,
                                 height: 1.2,
                                 fontWeight: FontWeight.w700,
                               ),

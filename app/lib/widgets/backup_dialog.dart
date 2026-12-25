@@ -341,7 +341,7 @@ Future<void> showBackupExportDialog(
                   label: Text(s.t('加密导出', 'Encrypt & Export')),
                 ),
               ] else
-                FilledButton(
+                TextButton(
                   onPressed: () => Navigator.pop(ctx),
                   child: Text(s.t('完成', 'Done')),
                 ),

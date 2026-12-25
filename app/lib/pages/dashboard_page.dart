@@ -685,79 +685,16 @@ class DashboardPage extends StatelessWidget {
     final focusedId = snap.focusedSessionId ?? session.sessionId;
 
     Widget buildIpChip(String ip, {bool prominent = false}) {
-      final isDark = Theme.of(context).brightness == Brightness.dark;
-      return Material(
-        color: prominent
-            ? cs.primaryContainer.withValues(alpha: isDark ? 0.55 : 0.72)
-            : cs.surfaceContainerLowest,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(prominent ? 12 : 999),
-          side: BorderSide(
-            color: cs.primary.withValues(
-              alpha: prominent
-                  ? (isDark ? 0.40 : 0.48)
-                  : (isDark ? 0.28 : 0.35),
-            ),
-          ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () async {
-            await Clipboard.setData(ClipboardData(text: ip));
-            if (context.mounted) {
-              context.showToast(s.t('已复制 $ip', 'Copied $ip'));
-            }
-          },
-          child: Padding(
-            padding: prominent
-                ? EdgeInsets.fromLTRB(
-                    12,
-                    6,
-                    11,
-                    6 + kWindowsCjkButtonBottomLift,
-                  )
-                : EdgeInsets.fromLTRB(
-                    10,
-                    4.5,
-                    10,
-                    4.5 + kWindowsCjkButtonBottomLift,
-                  ),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (prominent) ...[
-                    Text(
-                      'IP ',
-                      style: tt.labelSmall?.copyWith(
-                        color: cs.onPrimaryContainer.withValues(alpha: 0.75),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                  Text(
-                    ip,
-                    style:
-                        (prominent ? tt.titleSmall : tt.labelMedium)?.copyWith(
-                      fontSize: prominent ? 15.5 : 13,
-                      color: prominent ? cs.onPrimaryContainer : cs.primary,
-                      fontWeight: FontWeight.w800,
-                      fontFeatures: kTabularFigures,
-                    ),
-                  ),
-                  SizedBox(width: prominent ? 6 : 5),
-                  Icon(
-                    Icons.copy_rounded,
-                    size: prominent ? 15 : 13.5,
-                    color: cs.primary,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
+      return CopyIpChip(
+        value: ip,
+        label: prominent ? 'IP' : null,
+        compact: !prominent,
+        tooltip: s.t('点击复制 $ip', 'Copy $ip'),
+        onCopied: () {
+          if (context.mounted) {
+            context.showToast(s.t('已复制 $ip', 'Copied $ip'));
+          }
+        },
       );
     }
 
@@ -1183,7 +1120,7 @@ class DashboardPage extends StatelessWidget {
               width: double.infinity,
               child: FilledButton.tonalIcon(
                 style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 42),
+                  minimumSize: const Size(0, 40),
                   padding: lanLinkButtonPadding(horizontal: 16, hasIcon: true),
                 ),
                 onPressed: c.coreConnected
@@ -1341,7 +1278,6 @@ class DashboardPage extends StatelessWidget {
     );
 
     return CommonCard(
-      padding: const EdgeInsets.all(18),
       child: LayoutBuilder(
         builder: (ctx, sectionBox) {
         final isNarrow = AppBreakpoints.isCompactToolbar(sectionBox.maxWidth);
@@ -1353,7 +1289,7 @@ class DashboardPage extends StatelessWidget {
                     children: [
                       Icon(
                         Icons.meeting_room_outlined,
-                        size: 21,
+                        size: 20,
                         color: cs.primary,
                       ),
                       const SizedBox(width: 8),
@@ -1366,7 +1302,7 @@ class DashboardPage extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: tt.titleMedium?.copyWith(
-                                  fontSize: 17,
+                                  fontSize: 16.5,
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
@@ -1411,14 +1347,14 @@ class DashboardPage extends StatelessWidget {
                     children: [
                       Icon(
                         Icons.meeting_room_outlined,
-                        size: 21,
+                        size: 20,
                         color: cs.primary,
                       ),
                       const SizedBox(width: 8),
                       Text(
                         s.t('常用房间', 'Saved Rooms'),
                         style: tt.titleMedium?.copyWith(
-                          fontSize: 17,
+                          fontSize: 16.5,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -1462,17 +1398,17 @@ class DashboardPage extends StatelessWidget {
             const SizedBox(height: 14),
             if (rooms.isEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 22),
+                padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
                         Icons.meeting_room_outlined,
-                        size: 32,
-                        color: cs.onSurfaceVariant,
+                        size: 24,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.78),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 6),
                       Text(
                         s.t('暂无常用房间', 'No saved rooms'),
                         style: tt.titleSmall?.copyWith(

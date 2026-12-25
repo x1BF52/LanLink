@@ -582,7 +582,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                               : stage == 'downloading'
                                                   ? Icons.downloading_rounded
                                                   : Icons.sync_rounded,
-                                      size: 17,
+                                      size: 15,
                                       color: cs.primary,
                                     ),
                                     const SizedBox(width: 7),
@@ -593,7 +593,7 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                         overflow: TextOverflow.ellipsis,
                                         style: tt.labelLarge?.copyWith(
                                           color: cs.onSurface,
-                                          fontWeight: FontWeight.w700,
+                                          fontWeight: FontWeight.w600,
                                         ),
                                       ),
                                     ),
@@ -607,23 +607,23 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                         curve: Curves.easeOutCubic,
                                         builder: (_, pct, __) => Text(
                                           '${pct.round()}%',
-                                          style: tt.headlineSmall?.copyWith(
-                                            fontSize: 21,
-                                            height: 1.1,
+                                          style: tt.titleMedium?.copyWith(
+                                            fontSize: 17,
+                                            height: 1.15,
                                             color: cs.primary,
-                                            fontWeight: FontWeight.w800,
+                                            fontWeight: FontWeight.w700,
                                             fontFeatures: kTabularFigures,
                                           ),
                                         ),
                                       ),
                                   ],
                                 ),
-                                const SizedBox(height: 10),
+                                const SizedBox(height: 9),
                                 ClipRRect(
                                   borderRadius: BorderRadius.circular(999),
                                   child: isIndeterminate || stage == 'verifying'
                                       ? const LinearProgressIndicator(
-                                          minHeight: 11,
+                                          minHeight: 8,
                                         )
                                       : TweenAnimationBuilder<double>(
                                           tween: Tween<double>(
@@ -636,11 +636,11 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                           builder: (_, animatedVal, __) =>
                                               LinearProgressIndicator(
                                             value: animatedVal,
-                                            minHeight: 11,
+                                            minHeight: 8,
                                           ),
                                         ),
                                 ),
-                                const SizedBox(height: 10),
+                                const SizedBox(height: 8),
                                 Row(
                                   crossAxisAlignment:
                                       CrossAxisAlignment.baseline,
@@ -661,10 +661,10 @@ class _UpdateDialogContentState extends State<_UpdateDialogContent> {
                                         textAlign: TextAlign.right,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: tt.titleSmall?.copyWith(
-                                          fontSize: 13.5,
+                                        style: tt.labelMedium?.copyWith(
+                                          fontSize: 12.5,
                                           color: cs.primary,
-                                          fontWeight: FontWeight.w700,
+                                          fontWeight: FontWeight.w600,
                                           fontFeatures: kTabularFigures,
                                         ),
                                       ),
@@ -845,7 +845,11 @@ Future<void> showProxyTunGuideDialog(
         ),
       ),
       actions: [
-        OutlinedButton.icon(
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: Text(s.t('知道了', 'Got it')),
+        ),
+        FilledButton.icon(
           onPressed: () async {
             try {
               await Clipboard.setData(
@@ -862,10 +866,6 @@ Future<void> showProxyTunGuideDialog(
           },
           icon: const Icon(Icons.copy_rounded, size: 16),
           label: Text(s.t('一键复制覆写规则', 'Copy Override Rules')),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: Text(s.t('知道了', 'Got it')),
         ),
       ],
     ),

@@ -352,64 +352,17 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                         s.t('复制邀请口令', 'Copy Invite'),
                       ),
                     ),
-                  Material(
-                    color: cs.primaryContainer.withValues(alpha: 0.72),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      side: BorderSide(
-                        color: cs.primary.withValues(alpha: 0.35),
-                      ),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () async {
-                        await Clipboard.setData(ClipboardData(text: gameIp));
-                        if (context.mounted) {
-                          context.showToast(
-                            s.t('已复制 $gameIp', 'Copied $gameIp'),
-                          );
-                        }
-                      },
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          11,
-                          7,
-                          10,
-                          7 + kWindowsCjkButtonBottomLift,
-                        ),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                s.t('房主 IP ', 'Host IP '),
-                                style: tt.labelSmall?.copyWith(
-                                  color: cs.onPrimaryContainer
-                                      .withValues(alpha: 0.78),
-                                ),
-                              ),
-                              Text(
-                                gameIp,
-                                style: tt.titleSmall?.copyWith(
-                                  fontSize: 15,
-                                  color: cs.onPrimaryContainer,
-                                  fontWeight: FontWeight.w800,
-                                  fontFeatures: kTabularFigures,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Icon(
-                                Icons.copy_rounded,
-                                size: 14,
-                                color: cs.primary,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
+                  CopyIpChip(
+                    label: s.t('房主 IP', 'Host IP'),
+                    value: gameIp,
+                    tooltip: s.t('点击复制 $gameIp', 'Copy $gameIp'),
+                    onCopied: () {
+                      if (context.mounted) {
+                        context.showToast(
+                          s.t('已复制 $gameIp', 'Copied $gameIp'),
+                        );
+                      }
+                    },
                   ),
                 ],
               ),
@@ -566,12 +519,7 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                   if (!compactCard) ...[
                     const SizedBox(width: 6),
                     if (isHostIp) ...[
-                      TonalBadge(
-                        icon: Icons.star_rounded,
-                        backgroundColor: cs.primaryContainer,
-                        foregroundColor: cs.onPrimaryContainer,
-                        label: s.t('房主', 'Host'),
-                      ),
+                      TonalBadge(label: s.t('房主', 'Host')),
                       const SizedBox(width: 4),
                     ],
                     TonalBadge(
@@ -590,12 +538,7 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (isHostIp) ...[
-                        TonalBadge(
-                          icon: Icons.star_rounded,
-                          backgroundColor: cs.primaryContainer,
-                          foregroundColor: cs.onPrimaryContainer,
-                          label: s.t('房主', 'Host'),
-                        ),
+                        TonalBadge(label: s.t('房主', 'Host')),
                         const SizedBox(width: 4),
                       ],
                       TonalBadge(
@@ -627,9 +570,11 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                     TextSpan(
                       text: p.virtualIp,
                       style: tt.labelMedium?.copyWith(
-                        fontSize: compactCard ? 12 : 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: isPoor ? cs.error : cs.onSurface,
+                        fontSize: compactCard ? 11.5 : 12,
+                        fontWeight: FontWeight.w600,
+                        color: isPoor
+                            ? cs.error
+                            : cs.onSurface.withValues(alpha: 0.86),
                         fontFeatures: kTabularFigures,
                       ),
                     ),
@@ -680,37 +625,16 @@ extension _LiveRoomMembers on _LiveRoomPageState {
                       ),
               ),
               const SizedBox(width: 6),
-              if (lat != null && !compactCard) ...[
-                const SizedBox(width: 6),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minWidth: 52),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
-                    children: [
-                      Text(
-                        lat.toStringAsFixed(0),
-                        maxLines: 1,
-                        softWrap: false,
-                        style: tt.titleMedium?.copyWith(
-                          fontSize: 16.5,
-                          height: 1.1,
-                          color: latColor,
-                          fontWeight: FontWeight.w800,
-                          fontFeatures: kTabularFigures,
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      Text(
-                        'ms',
-                        style: tt.labelSmall?.copyWith(
-                          color: latColor.withValues(alpha: 0.85),
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
+              if (latText != null && !compactCard) ...[
+                const SizedBox(width: 4),
+                Text(
+                  latText,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: tt.titleSmall?.copyWith(
+                    color: latColor,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: kTabularFigures,
                   ),
                 ),
               ],
